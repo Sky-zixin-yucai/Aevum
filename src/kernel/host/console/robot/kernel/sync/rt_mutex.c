@@ -73,8 +73,9 @@ int rt_mutex_lock(struct rt_mutex *m)
         }
 
         /*
-         * P13.7：先记录当前任务阻塞在哪把锁，再提升 owner。若 owner 自己
-         * 也阻塞在内层锁上，boost_chain 会继续提升内层 owner；最多 2 层。
+         * P13.14：先记录当前任务阻塞在哪把锁，再提升 owner。若 owner 自己
+         * 也阻塞在内层锁上，boost_chain 会继续提升内层 owner；最多 3 个
+         * owner，并在遍历时检查内层 owner 仍持有该锁。
          */
         task_rt_mutex_set_blocked_on(self, m);
         if (m->pi) {

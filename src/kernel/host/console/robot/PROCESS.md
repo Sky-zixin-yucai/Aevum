@@ -1515,3 +1515,77 @@ low_p=0 low_after=3 med_after=1 high_p=0 b_depth=1 low_rounds=1000
 - 不覆盖同优先级多等待者 tie、EINTR 退出等待后重算 owner boost、SMP/per-CPU、用户态 mutex ABI；`wait_queue` 仍是 16 槽 O(16) 线性扫描。
 
 证据：`tests/kernel/results/2026-11-28/p1313-chain-stress.md`、`p1313-chain.sh`、`p1313-c0-r1..r3.log`、`p1313-c1-r1..r3.log`、`p1313-c0-kernel.bin`、`p1313-c1-kernel.bin`、`p1313-default-smoke.log`、`p1313-default.png`。
+
+## P13.14 三层 RT 锁与三层链 1000 轮
+
+P13.14a 先做三条件预检：BSS 预算、链传播观测字段、三层矩阵验收口径。临时副本把常量改成 3 后测得 `kernel.bin=99,496B`、`bss=18,396`、`__bss_end=0x9CC9C`，距设计余量门槛 `0x9CD00` 还有 100B，判定 Go；残余风险是链遍历合法性检查和最终体积必须复测。P13.14b 在用户批准后实现。
+
+### 实现
+
+- `TASK_RT_MUTEX_HOLD_MAX 2 -> 3`；`task_rt_mutex_boost_chain()` 的递归上限改为该常量，最多提升 3 个 owner。
+- 新增 `task_rt_mutex_holds()`，每跳确认下一 owner 仍持有当前内层锁；`inner->owner` 为空、等于当前任务或 origin 时停，origin 截断环和重复 owner。
+- `rt_mutex_unlock()` 仍用 `task_rt_mutex_unhold()` 做 LIFO 检查，仍只在 `held_mutex_depth==0` 时恢复 base_priority；三层解锁复用原结构。
+- `rtbench.c` 新增 `RT_CHAIN3`、`RT_CHAIN3_CHAIN`、`RT_CHAIN3_ROUNDS`、`RT_HOLD3`，接入 `rt_control()`；`RT_BOOT` 改为 `P13.14`。
+- P13.11/P13.8 的边界夹具同步从“第 3 把锁 -1”改为“第 3 把锁 0、第 4 把锁 -1”；A/B 两层竞争循环不变。
+
+### 三层链夹具
+
+`p3c`（RT3）先持 C 等 `c_release_seq`；`p3med`（RT2）持 B 后阻塞 C；`p3low`（RT3）持 A 后阻塞 B；主控（RT0）等 A；`p3obs`（RT3）先 warm 确认 med 已阻塞 C，每轮先确认 B 深度 1 并放行主控等 A，再确认 A 深度 1，读三个深度和三个 owner 优先级，最后放行 c。所有门控用单调序号。
+
+初始化必须 `create c -> wait c_ready -> create med -> wait b_ready -> create low -> wait a_ready -> create obs -> warm`。如果先全部创建再统一等待，med 会在 c 拿到 C 前完成一轮，正式矩阵会少一次 A/B/C 等待。`chain=1` 还要求 low 先阻塞 B、主控再等 A，否则 A 链只提升 low，`a_boost` 停在 2000。
+
+### 正式结果
+
+2 模式 × 3 次 × 1000 轮，六次共同：
+
+```text
+done=1 err=0 high_err=0 low_err=0 med_err=0 c_err=0 obs_err=0
+a_locks=2000 b_locks=2000 c_locks=2000
+a_waits=1000 b_waits=1000 c_waits=1000
+a_restore=1000 b_restore=1000 c_restore=1000
+low_p=0 a_depth=1 b_depth=1 c_depth=1
+low_after=3 med_after=2 c_after=3 high_p=0
+low_rounds=1000 med_rounds=1000 c_rounds=1000
+```
+
+| mode | a_boost | b_boost | c_boost | med_p | c_p | wait_us（R1/R2/R3） |
+|---|---:|---:|---:|---:|---:|---|
+| `chain=0` | 1000 | 1000 | 1000 | 2 | 2 | 82,172 / 78,347 / 77,360 |
+| `chain=1` | 3000 | 2000 | 1000 | 0 | 0 | 76,078 / 77,104 / 75,984 |
+
+`chain=1` 的 `a_boost=3000` 是 `high -> low(A) -> med(B) -> c(C)` 走满三层；`b_boost=2000` 是 low 等 B 时再走 `med -> c` 一层；`c_boost=1000` 两边相同，因为 med 等 C 时直接提升 c，c 的 `pi_blocked_on=0` 截断。
+
+### HOLD3 边界
+
+独立 build（`RT_HOLD3=1`）3 次一致：
+
+```text
+HOLD3 locks=3 depth=3 fourth=-1 bad_unlock=-1 after=0 err=0
+```
+
+单任务拿 A/B/C 后 `depth=3`；第 4 把 D 返回 -1；持 A/B/C 时解锁 A 返回 -1；按 C/B/A 释放后 `depth=0`。
+
+### 回归
+
+- P13.13 六次保持 `err=0`、`a_locks=2000 b_locks=2000 a_waits=1000 b_waits=1000 a_boost=1000/2000 b_boost=1000 low_p=0 med_p=1/0 b_depth=1 low_rounds=1000`；`chain=0` wait_us `27,659/27,789/27,176`，`chain=1` `27,367/27,955/28,674`。
+- P13.12 六次保持 FIFO `3,2,1`、优先级 `1,2,3`，两边 `depth=3 end_depth=0 locks/waits=4/3 boost/restore=3/1 err=0 done=3 holder_p=3`。
+- P13.11 九次保持 `rc=0 err=0 lo=1000 hi=1000 depth=0 low_depth=0 high_depth=0 a_locks=2000 b_locks=2000 a_waits=1000 b_waits=0 low_p=3`；边界变为 `third=0 fourth=-1 lifo=-1`。M0 `32,542/33,210/31,394 med_ticks=3`，M1 `1,165/1,267/1,087 med_ticks=0`，M2 `1,219/1,981/1,333 med_ticks=0`；最大 `exec_max_us=2,014`，M2 R3 有 1 次 `exec_wall_over=1`，其余 `miss=0 qerr=0`。
+- P13.8 `LOCK_STRESS loops=1000 err=0 third=0 fourth=-1 lifo=-1 depth=0 a_locks=1000 b_locks=1000 a_waits=0 b_waits=0`。
+
+P13.11 的 `third` 从 -1 变成 0，是三层锁扩大的直接结果；A/B 两层竞争、PI、立即天花板数值仍保持。
+
+### 构建与体积
+
+- 默认 clean build：`kernel.bin=99,496B`（P13.13 +64B）；`text=99,233`、`data=232`、`bss=18,396`。
+- `__bss_start=0x984C0`、`__bss_end=0x9CC9C`，距 `AEVUM_KERNEL_END=0x9D000` 余 `0x364`（868B）；`__bss_end<=0x9CD00` 的设计余量满足。
+- 195/232 扇区，镜像上限 118,784B，余 19,288B；`disk.img=1,474,560B`。
+- SHA256：kernel `1007116252d68a947f6ca797fb9e1916e4345bba4d36c52c12c77273611a2ccf`，disk `a8effaff01383b9175e671752b9b9ef2c73f76475976da7f4d3087c9e10c5d21`。
+- 12 秒默认 smoke 保持运行；6 秒 `screendump` 主页面正常。c0/c1/h3 测试镜像重建后逐字节一致。
+
+### 边界
+
+- 最多 3 个 owner；第 4 个不追。环检测只有 origin 截断和“仍持有内层锁”校验，不是通用死锁检测。
+- 只覆盖单核、内核态 RT 锁；不覆盖 SMP/per-CPU、用户态 mutex ABI、EINTR 退出等待后的 boost 重算、同优先级多等待者 tie。
+- `wait_queue` 仍是 16 槽 O(16) 线性扫描。BSS 只剩 868B，后续不能默认继续扩静态数组。
+
+证据：`tests/kernel/results/2026-11-29/p1314-three-layer-lock.md`、`p1314-chain3.sh`、`p1314-c0-r1..r3.log`、`p1314-c1-r1..r3.log`、`p1314-h3-r1..r3.log`、`p1314-regress-p1313.out`、`p1314-regress-p1312.out`、`p1314-regress-p1311.out`、`p1314-default.png`。

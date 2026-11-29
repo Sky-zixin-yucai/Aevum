@@ -6,7 +6,7 @@
 
 ## 当前目标
 
-内核已经走完进程、地址空间、信号、exec、fd/pipe、线程、动态内核线程、阻塞调度和只读文件 ABI。P12.1 已完成；P11.9 的公平份额基线和 P11.10 / RT-0b 的 A1 before 已完成。RT-1 第一刀（`need_resched` + 最小 RT 类 + 全部唤醒路径）已完成并闭合 10ms 模型：确定性口径 4/8 过 1ms 门槛，宿主墙钟在 0.5ms 定时器分辨率下 4/8 也过 1ms；12 后台单独报告。RT-2 第一版已完成 CBS 预算账本、throttle 和 3ms 恶意记账：确定性 4/8 正常 1.8ms 控制零 miss/零预算超限；但 tick 级账本不能 2ms 硬切，PIT one-shot 宿主不稳定，默认关闭。P13.2 已接入 LAPIC 1ms one-shot 与 2ms 硬截断，P13.3/P13.4 已给出 bg=2/4/8 可调度矩阵和 2.1ms 边界；P13.5–P13.13 已完成 RT 锁的 PI、立即天花板、两层链、等待队列优先级选序，以及内层 B 的真实竞争与 1000 轮链式提升。当前下一项候选是 P13.14 三层锁，但需要用户单独批准，`TASK_RT_MUTEX_HOLD_MAX` 仍为 2。P12.2 范围未定，不提前写块设备、写路径、目录、权限或 cwd。
+内核已经走完进程、地址空间、信号、exec、fd/pipe、线程、动态内核线程、阻塞调度和只读文件 ABI。P12.1 已完成；P11.9 的公平份额基线和 P11.10 / RT-0b 的 A1 before 已完成。RT-1 第一刀（`need_resched` + 最小 RT 类 + 全部唤醒路径）已完成并闭合 10ms 模型：确定性口径 4/8 过 1ms 门槛，宿主墙钟在 0.5ms 定时器分辨率下 4/8 也过 1ms；12 后台单独报告。RT-2 第一版已完成 CBS 预算账本、throttle 和 3ms 恶意记账：确定性 4/8 正常 1.8ms 控制零 miss/零预算超限；但 tick 级账本不能 2ms 硬切，PIT one-shot 宿主不稳定，默认关闭。P13.2 已接入 LAPIC 1ms one-shot 与 2ms 硬截断，P13.3/P13.4 已给出 bg=2/4/8 可调度矩阵和 2.1ms 边界；P13.5–P13.14 已完成 RT 锁的 PI、立即天花板、两层链、等待队列优先级选序、内层 B 的真实竞争与 1000 轮链式提升，以及三层持锁和三层链。fair O(1) 就绪队列是下一项候选，fair 仍是 CFS-lite 的 16 槽线性扫描。P12.2 范围未定，不提前写块设备、写路径、目录、权限或 cwd。
 
 ## 已完成
 
@@ -77,14 +77,15 @@
 
 - P13.1：RT O(1) 就绪队列，4 级位图 + 每优先级双向链表；RT 同优先级 FIFO、高优先级抢占，fair 继续 CFS-lite 线性 `vruntime` 扫描。
 - P13.2–P13.4：LAPIC 1ms one-shot 伺服 + 第 2ms 硬截断；bg=2/4/8 的 1.5ms 组零 miss，2.1ms 组全部 `cut_us=2000`、补跑约 99µs；同口径 Linux i386 HZ=100/PREEMPT_NONE 的 1.5ms 组 `miss=1000`，只说明普通 tick 粒度。
-- P13.5–P13.7：RT 互斥锁、等待者 PI、立即天花板、2 层持锁栈与 `owner -> blocked_on` 链式提升；第 3 把锁仍返回 -1。
+- P13.5–P13.7：RT 互斥锁、等待者 PI、立即天花板、2 层持锁栈与 `owner -> blocked_on` 链式提升；当时第 3 把锁返回 -1。
 - P13.8–P13.11：两层锁 1000 轮压力、join-EINTR 修复后全量回归、有竞争跨优先级的两层锁矩阵；PI/天花板在 1000 轮真实等待下成立。
 - P13.12：`wait_queue` 增加优先级模式，`rt_mutex` 默认按有效优先级选序，同优先级按 ticket FIFO；RT2→RT1→RT0 逆序排队时 FIFO 得 `3,2,1`、优先级模式得 `1,2,3`，`depth=3`、`err=0`。
 - P13.13：同一把外层 A、内层 B 加入独立 med 持有者，low 每轮真实阻塞 B，共 1000 轮；`chain=0` 只提升直接 owner（`med_p=1`），`chain=1` 经 `high -> low(A) -> med(B)` 提升内层 owner（`med_p=0`），`b_waits=1000`、`b_depth=1`、`b_locks=2000`，六次矩阵一致。
+- P13.14：`TASK_RT_MUTEX_HOLD_MAX 2 -> 3`，单任务可依次持 A/B/C，第 4 把锁返回 -1；链式提升最多追 3 个 owner，每跳校验仍持有内层锁，origin 截断环。`chain=0/1` 各 3 次 × 1000 轮，`high -> low(A) -> med(B) -> c(C)` 六次 `err=0`，`a_boost=1000/3000`、`b_boost=1000/2000`、`c_boost=1000`；HOLD3 `depth=3 fourth=-1 bad_unlock=-1 after=0`。默认 `kernel.bin=99,496B`，`__bss_end=0x9CC9C`。
 
 ## 下一阶段
 
-P13.13 已完成。P13.14 三层锁尚未获批准；当前 `TASK_RT_MUTEX_HOLD_MAX=2`，第 3 把锁仍返回 -1，只有用户明确批准后才开工。fair O(1) 就绪队列尚未开始，fair 仍是 CFS-lite 的 16 槽线性扫描。
+P13.14 已完成。`TASK_RT_MUTEX_HOLD_MAX=3`，第 4 把锁返回 -1，三层链与 HOLD3 边界均已验证；BSS 距 `0x9D000` 只剩 868B，后续不再默认扩静态数组。fair O(1) 就绪队列尚未开始，fair 仍是 CFS-lite 的 16 槽线性扫描。
 
 P12.2：范围待定。只会在明确后决定是否接块设备、写路径、目录、权限或 cwd；不在 P12.1 里提前实现。RT-1 的 10ms 模型已闭合；RT-2 第一版账本已落地，但 2ms 硬截断仍需 APIC/HPET one-shot；1ms 伺服也需要同一套高精度定时器。P12.2 的编号和范围都不被占用。
 

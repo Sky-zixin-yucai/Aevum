@@ -34,7 +34,7 @@ struct task_struct {
     int  base_priority;  /* P13.5：用户可见的基准优先级 */
     int  pi_priority;    /* P13.5：继承来的最高等待者优先级；无继承时等于 base */
     u8   pi_boosted;     /* P13.5：1 表示当前 priority 来自 PI 提升 */
-    /* P13.7：多锁嵌套。pi_blocked_on 指向当前等待的锁；held 是 LIFO 持锁栈。 */
+    /* P13.14：多锁嵌套。pi_blocked_on 指向当前等待的锁；held 是 LIFO 持锁栈。 */
     struct rt_mutex *pi_blocked_on;
     struct rt_mutex *held_mutex[TASK_RT_MUTEX_HOLD_MAX];
     u8   held_mutex_depth;
@@ -871,25 +871,48 @@ void task_rt_mutex_set_blocked_on(struct task_struct *task, struct rt_mutex *m)
 }
 
 /*
- * P13.7：提升 owner 本身，再沿 owner->pi_blocked_on 追一层。max 2 层，
- * 到第 2 个 owner 后停止，避免环或无限链。
+ * P13.14：提升 owner 本身，再沿 owner->pi_blocked_on 追到最多 3 个 owner。
+ * 每跳都确认下一 owner 仍持有当前内层锁；origin 用来截断环和重复 owner。
+ * 到 TASK_RT_MUTEX_HOLD_MAX 个 owner 后停止，不建图、不做死锁检测。
  */
-int task_rt_mutex_boost_chain(struct task_struct *task, int priority, int depth)
+static int task_rt_mutex_holds(struct task_struct *task, struct rt_mutex *m)
 {
-    int count = 0;
+    int i;
+
+    if (!task || !m) return 0;
+    for (i = (int)task->held_mutex_depth - 1; i >= 0; i--)
+        if (task->held_mutex[i] == m) return 1;
+    return 0;
+}
+
+static int task_rt_mutex_boost_chain_walk(struct task_struct *task,
+                                           int priority, int depth,
+                                           struct task_struct *origin)
+{
+    int count;
     struct rt_mutex *inner;
     struct task_struct *next;
 
-    if (!task || depth >= 2) return 0;
+    if (!task || depth >= TASK_RT_MUTEX_HOLD_MAX) return 0;
 
     count = task_rt_mutex_boost(task, priority);
-    if (!count || depth + 1 >= 2) return count;
+    if (!count || depth + 1 >= TASK_RT_MUTEX_HOLD_MAX) return count;
 
     inner = task->pi_blocked_on;
     if (!inner || !inner->owner || inner->owner == task) return count;
     next = inner->owner;
-    count += task_rt_mutex_boost_chain(next, priority, depth + 1);
+    if (next == origin || next == task) return count;
+    if (!task_rt_mutex_holds(next, inner)) return count;
+
+    count += task_rt_mutex_boost_chain_walk(next, priority, depth + 1,
+                                            origin);
     return count;
+}
+
+int task_rt_mutex_boost_chain(struct task_struct *task, int priority, int depth)
+{
+    if (!task || depth >= TASK_RT_MUTEX_HOLD_MAX) return 0;
+    return task_rt_mutex_boost_chain_walk(task, priority, depth, task);
 }
 
 

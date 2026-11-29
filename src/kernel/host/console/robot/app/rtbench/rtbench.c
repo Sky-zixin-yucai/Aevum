@@ -108,6 +108,26 @@ extern u8 user_program_end[];
 #error "RT_CHAIN_STRESS_ROUNDS must be >= 1"
 #endif
 
+#ifndef RT_CHAIN3
+#define RT_CHAIN3 0
+#endif
+
+#ifndef RT_CHAIN3_CHAIN
+#define RT_CHAIN3_CHAIN 1
+#endif
+
+#ifndef RT_CHAIN3_ROUNDS
+#define RT_CHAIN3_ROUNDS 1000
+#endif
+
+#if RT_CHAIN3_ROUNDS < 1
+#error "RT_CHAIN3_ROUNDS must be >= 1"
+#endif
+
+#ifndef RT_HOLD3
+#define RT_HOLD3 0
+#endif
+
 #if RT_BG_TASKS > 12
 #error "RT_BG_TASKS must be 0..12 (PROC_MAX=12)"
 #endif
@@ -182,7 +202,7 @@ static void out_u32(u32 v)
     uart_write((const u8 *)buf, (u32)n);
 }
 
-#if RT_LOCK_STRESS || RT_LOCK_CONTEND
+#if RT_LOCK_STRESS || RT_LOCK_CONTEND || RT_CHAIN3 || RT_HOLD3
 static void out_i32(int v)
 {
     if (v < 0) {
@@ -426,12 +446,14 @@ static void rt_pi_run(void)
 
 #if RT_LOCK_STRESS
 /*
- * P13.8：无竞争的两层锁压力。每轮 A->B，B->A LIFO 解锁；
- * 第一轮在持 A/B 时验证第三把锁 -1、乱序解锁 -1。
+ * P13.8/P13.14：无竞争的三层锁压力。每轮 A->B，B->A LIFO 解锁；
+ * 第一轮在持 A/B 时先拿 C，再验证第四把锁 D=-1、乱序解锁 A=-1，
+ * 随后释放 C 回到 A/B 两层循环。
  */
 static struct rt_mutex lock_stress_a;
 static struct rt_mutex lock_stress_b;
 static struct rt_mutex lock_stress_c;
+static struct rt_mutex lock_stress_d;
 
 static void rt_lock_stress_run(void)
 {
@@ -440,11 +462,13 @@ static void rt_lock_stress_run(void)
     u32 a_locks, a_waits, a_boosts, a_restores;
     u32 b_locks, b_waits, b_boosts, b_restores;
     int third = 0;
+    int fourth = 0;
     int lifo = 0;
 
     rt_mutex_init(&lock_stress_a, 0, RT_MUTEX_NO_CEILING);
     rt_mutex_init(&lock_stress_b, 0, RT_MUTEX_NO_CEILING);
     rt_mutex_init(&lock_stress_c, 0, RT_MUTEX_NO_CEILING);
+    rt_mutex_init(&lock_stress_d, 0, RT_MUTEX_NO_CEILING);
 
     for (i = 0; i < 1000u; i++) {
         if (rt_mutex_lock(&lock_stress_a) != 0) {
@@ -458,7 +482,9 @@ static void rt_lock_stress_run(void)
         }
         if (i == 0) {
             third = rt_mutex_lock(&lock_stress_c);
+            fourth = rt_mutex_lock(&lock_stress_d);
             lifo = rt_mutex_unlock(&lock_stress_a);
+            if (rt_mutex_unlock(&lock_stress_c) != 0) err = 5;
         }
         if (rt_mutex_unlock(&lock_stress_b) != 0) err = 3;
         if (rt_mutex_unlock(&lock_stress_a) != 0) err = 4;
@@ -470,10 +496,12 @@ static void rt_lock_stress_run(void)
     out_u32(err);
     out(" third=");
     out_i32(third);
+    out(" fourth=");
+    out_i32(fourth);
     out(" lifo=");
     out_i32(lifo);
     out(" depth=");
-    out_u32((u32)task_rt_mutex_held_depth(0));
+    out_u32((u32)task_rt_mutex_held_depth(task_current()));
     out(" a_locks=");
     out_u32(a_locks);
     out(" b_locks=");
@@ -501,12 +529,14 @@ static void rt_lock_stress_run(void)
  * - lockmed（RT 1）在 go 后空转最多 3 tick，制造优先级反转压力；
  * - 主控（RT 0）在 low 持锁时抢 A，随后与 low 交替持 A->B。
  * PI 关闭时主控的首次等锁应被 lockmed 拖到约 30ms；PI 开启时应只等
- * low 的短临界区，且 lockmed 拿不到 CPU。两层契约（第三把锁 -1、
- * 乱序解锁 -1、最终 depth=0）在竞争循环里再检查一次。
+ * low 的短临界区，且 lockmed 拿不到 CPU。三层契约（第三把锁 0、第四把
+ * 锁 -1、乱序解锁 -1、最终 depth=0）在竞争循环里再检查一次；A/B 两层
+ * 竞争矩阵保持不变。
  */
 static struct rt_mutex contend_a;
 static struct rt_mutex contend_b;
 static struct rt_mutex contend_c;
+static struct rt_mutex contend_d;
 static struct task_struct *contend_low_task;
 static struct task_struct *contend_med_task;
 static volatile u32 contend_go;
@@ -520,6 +550,7 @@ static volatile u32 contend_turn;
 static volatile u32 contend_high_parked;
 static int contend_high_pid;
 static int contend_third = 0;
+static int contend_fourth = 0;
 static int contend_lifo = 0;
 
 static void rt_lock_contend_low(void)
@@ -540,7 +571,9 @@ static void rt_lock_contend_low(void)
     }
 
     contend_third = rt_mutex_lock(&contend_c);
+    contend_fourth = rt_mutex_lock(&contend_d);
     contend_lifo = rt_mutex_unlock(&contend_a);
+    if (rt_mutex_unlock(&contend_c) != 0) contend_low_err = 7;
     contend_low_ready = 1;
     while (!contend_go) (void)task_block();
 
@@ -604,6 +637,7 @@ static void rt_lock_contend_run(void)
     rt_mutex_init(&contend_a, RT_LOCK_CONTEND_PI, RT_LOCK_CONTEND_CEIL);
     rt_mutex_init(&contend_b, RT_LOCK_CONTEND_PI, RT_LOCK_CONTEND_CEIL);
     rt_mutex_init(&contend_c, 0, RT_MUTEX_NO_CEILING);
+    rt_mutex_init(&contend_d, 0, RT_MUTEX_NO_CEILING);
     contend_go = 0;
     contend_stop = 0;
     contend_low_ready = 0;
@@ -615,6 +649,7 @@ static void rt_lock_contend_run(void)
     contend_high_parked = 0;
     contend_high_pid = task_pid_of(task_current());
     contend_third = 0;
+    contend_fourth = 0;
     contend_lifo = 0;
 
     rc = task_create(3, "locklow", rt_lock_contend_low,
@@ -724,6 +759,8 @@ static void rt_lock_contend_run(void)
     out_u32(contend_low_err * 100u + high_err);
     out(" third=");
     out_i32(contend_third);
+    out(" fourth=");
+    out_i32(contend_fourth);
     out(" lifo=");
     out_i32(contend_lifo);
     out(" depth=");
@@ -1371,6 +1408,586 @@ static void rt_chain_stress_run(void)
 }
 #endif
 
+#if RT_CHAIN3
+/*
+ * P13.14：三层链 high -> low(A) -> med(B) -> c(C)。
+ *
+ * c(RT3) 持 C，等 c_release；med(RT2) 持 B 后阻塞在 C；low(RT3) 持 A 后
+ * 阻塞在 B；主控(RT0) 等 A；观测任务(RT3) 在链形成后读取 A/B/C 三个
+ * 队列深度和三个 owner 的有效优先级，再放行 c。所有门控用单调序号，
+ * 避免布尔边沿让 owner 跳过或重复拿放锁。
+ */
+struct rt_c3_gate {
+    volatile u32 *seq;
+    u32 target;
+};
+
+static int rt_c3_gate_ok(void *ctx)
+{
+    struct rt_c3_gate *g = (struct rt_c3_gate *)ctx;
+    return g && *g->seq >= g->target;
+}
+
+static struct rt_mutex c3_a_mutex;
+static struct rt_mutex c3_b_mutex;
+static struct rt_mutex c3_c_mutex;
+static struct task_struct *c3_low_task;
+static struct task_struct *c3_med_task;
+static struct task_struct *c3_c_task;
+static struct task_struct *c3_observer_task;
+
+static volatile u32 c3_a_ready_seq;
+static volatile u32 c3_b_ready_seq;
+static volatile u32 c3_c_ready_seq;
+static volatile u32 c3_low_go_seq;
+static volatile u32 c3_med_next_seq;
+static volatile u32 c3_low_next_seq;
+static volatile u32 c3_c_next_seq;
+static volatile u32 c3_c_release_seq;
+static volatile u32 c3_warm_req;
+static volatile u32 c3_warm_done;
+static volatile u32 c3_low_blocked_seq;
+static volatile u32 c3_observe_req;
+static volatile u32 c3_observe_seen;
+static volatile u32 c3_low_rounds;
+static volatile u32 c3_med_rounds;
+static volatile u32 c3_c_rounds;
+static volatile u32 c3_low_done;
+static volatile u32 c3_med_done;
+static volatile u32 c3_c_done;
+static volatile u32 c3_low_err;
+static volatile u32 c3_med_err;
+static volatile u32 c3_c_err;
+static volatile u32 c3_obs_err;
+static volatile u32 c3_low_p;
+static volatile u32 c3_med_p;
+static volatile u32 c3_c_p;
+static volatile u32 c3_low_after;
+static volatile u32 c3_med_after;
+static volatile u32 c3_c_after;
+static volatile u32 c3_a_depth;
+static volatile u32 c3_b_depth;
+static volatile u32 c3_c_depth;
+static int c3_main_pid;
+static int c3_low_pid;
+static int c3_med_pid;
+static int c3_c_pid;
+
+static int rt_c3_all_done_ok(void *ctx)
+{
+    (void)ctx;
+    return c3_low_done && c3_med_done && c3_c_done;
+}
+
+static int rt_c3_wait_seq(volatile u32 *seq, u32 target)
+{
+    struct rt_c3_gate g;
+    int rc;
+
+    g.seq = seq;
+    g.target = target;
+    while (*seq < target) {
+        rc = task_block_until(rt_c3_gate_ok, &g);
+        if (rc < 0) return rc;
+    }
+    return 0;
+}
+
+static const char *rt_c3_create(const char *name, int priority,
+                                void (*entry)(void *),
+                                struct task_struct **out)
+{
+    u32 stack_top = kernel_stack_alloc();
+    const char *rc;
+
+    if (!stack_top) return "stack";
+    rc = task_create_kernel_arg(priority, name, entry, 0, stack_top, out);
+    if (rc) {
+        kernel_stack_free(stack_top);
+        return rc;
+    }
+    task_set_rt(*out);
+    return 0;
+}
+
+static void rt_c3_c_task(void *arg)
+{
+    u32 round;
+    u32 start;
+
+    (void)arg;
+    if (rt_mutex_lock(&c3_c_mutex) != 0) {
+        c3_c_err++;
+        for (;;) (void)task_block();
+    }
+    c3_c_ready_seq = 1;
+    (void)task_wake(c3_main_pid);
+
+    for (round = 1u; round <= (u32)RT_CHAIN3_ROUNDS; round++) {
+        if (rt_c3_wait_seq(&c3_c_release_seq, round) < 0) {
+            c3_c_err++;
+            break;
+        }
+        start = tsc_read32();
+        rt_work(start, cycles_per_us * 20u);
+        if (rt_mutex_unlock(&c3_c_mutex) != 0) c3_c_err++;
+        c3_c_after = (u32)task_priority_get(0);
+        c3_c_rounds = round;
+        (void)task_wake(c3_main_pid);
+
+        if (round >= (u32)RT_CHAIN3_ROUNDS) break;
+        if (rt_c3_wait_seq(&c3_c_next_seq, round) < 0) {
+            c3_c_err++;
+            break;
+        }
+        if (rt_mutex_lock(&c3_c_mutex) != 0) {
+            c3_c_err++;
+            break;
+        }
+        c3_c_ready_seq = round + 1u;
+        (void)task_wake(c3_main_pid);
+    }
+    c3_c_done = 1;
+    (void)task_wake(c3_main_pid);
+    for (;;) (void)task_block();
+}
+
+static void rt_c3_med_task(void *arg)
+{
+    u32 round;
+    u32 start;
+
+    (void)arg;
+    for (round = 1u; round <= (u32)RT_CHAIN3_ROUNDS; round++) {
+        if (rt_mutex_lock(&c3_b_mutex) != 0) {
+            c3_med_err++;
+            break;
+        }
+        c3_b_ready_seq = round;
+        (void)task_wake(c3_main_pid);
+
+        if (rt_mutex_lock(&c3_c_mutex) != 0) {
+            c3_med_err++;
+            break;
+        }
+        start = tsc_read32();
+        rt_work(start, cycles_per_us * 20u);
+        if (rt_mutex_unlock(&c3_c_mutex) != 0) c3_med_err++;
+        c3_c_next_seq = round;
+        (void)task_wake(c3_c_pid);
+        if (rt_mutex_unlock(&c3_b_mutex) != 0) c3_med_err++;
+        c3_med_after = (u32)task_priority_get(0);
+        c3_med_rounds = round;
+        (void)task_wake(c3_main_pid);
+
+        if (round >= (u32)RT_CHAIN3_ROUNDS) break;
+        if (rt_c3_wait_seq(&c3_med_next_seq, round) < 0) {
+            c3_med_err++;
+            break;
+        }
+    }
+    c3_med_done = 1;
+    (void)task_wake(c3_main_pid);
+    for (;;) (void)task_block();
+}
+
+static void rt_c3_low_task_entry(void *arg)
+{
+    u32 round;
+    u32 start;
+
+    (void)arg;
+    if (rt_mutex_lock(&c3_a_mutex) != 0) {
+        c3_low_err++;
+        for (;;) (void)task_block();
+    }
+    c3_a_ready_seq = 1;
+    (void)task_wake(c3_main_pid);
+
+    for (round = 1u; round <= (u32)RT_CHAIN3_ROUNDS; round++) {
+        if (rt_c3_wait_seq(&c3_low_go_seq, round) < 0) {
+            c3_low_err++;
+            break;
+        }
+        if (rt_mutex_lock(&c3_b_mutex) != 0) {
+            c3_low_err++;
+            break;
+        }
+        start = tsc_read32();
+        rt_work(start, cycles_per_us * 20u);
+        if (rt_mutex_unlock(&c3_b_mutex) != 0) c3_low_err++;
+        if (rt_mutex_unlock(&c3_a_mutex) != 0) c3_low_err++;
+        c3_low_after = (u32)task_priority_get(0);
+        c3_low_rounds = round;
+        (void)task_wake(c3_main_pid);
+
+        if (round >= (u32)RT_CHAIN3_ROUNDS) break;
+        if (rt_c3_wait_seq(&c3_low_next_seq, round) < 0) {
+            c3_low_err++;
+            break;
+        }
+        if (rt_mutex_lock(&c3_a_mutex) != 0) {
+            c3_low_err++;
+            break;
+        }
+        c3_a_ready_seq = round + 1u;
+        (void)task_wake(c3_main_pid);
+    }
+    c3_low_done = 1;
+    (void)task_wake(c3_main_pid);
+    for (;;) (void)task_block();
+}
+
+static void rt_c3_observer_task_entry(void *arg)
+{
+    u32 req;
+    u32 t;
+
+    (void)arg;
+    while (c3_warm_req == 0)
+        (void)task_block();
+    for (t = 0; t < 80u; t++) {
+        c3_c_depth = wait_queue_depth(&c3_c_mutex.waiters);
+        if (c3_c_depth >= 1u) break;
+        (void)task_yield();
+    }
+    if (t >= 80u) c3_obs_err++;
+    c3_warm_done = 1;
+    (void)task_wake(c3_main_pid);
+
+    for (;;) {
+        while (c3_observe_req == c3_observe_seen)
+            (void)task_block();
+        req = c3_observe_req;
+        for (t = 0; t < 80u; t++) {
+            c3_b_depth = wait_queue_depth(&c3_b_mutex.waiters);
+            if (c3_b_depth >= 1u) break;
+            (void)task_yield();
+        }
+        if (t >= 80u) c3_obs_err++;
+        c3_low_blocked_seq = req;
+        (void)task_wake(c3_main_pid);
+
+        for (t = 0; t < 80u; t++) {
+            c3_a_depth = wait_queue_depth(&c3_a_mutex.waiters);
+            if (c3_a_depth >= 1u) break;
+            (void)task_yield();
+        }
+        if (t >= 80u) c3_obs_err++;
+        c3_b_depth = wait_queue_depth(&c3_b_mutex.waiters);
+        c3_c_depth = wait_queue_depth(&c3_c_mutex.waiters);
+        c3_low_p = (u32)task_priority_get(c3_low_pid);
+        c3_med_p = (u32)task_priority_get(c3_med_pid);
+        c3_c_p = (u32)task_priority_get(c3_c_pid);
+        c3_observe_seen = req;
+        c3_c_release_seq = req;
+        (void)task_wake(c3_c_pid);
+    }
+}
+
+static void rt_chain3_run(void)
+{
+    const char *rc;
+    u32 i;
+    u32 wait_cycles = 0;
+    u32 wait_start;
+    u32 held = 0;
+    u32 high_err = 0;
+    u32 a_locks, a_waits, a_boosts, a_restores;
+    u32 b_locks, b_waits, b_boosts, b_restores;
+    u32 c_locks, c_waits, c_boosts, c_restores;
+    int brc;
+    int lock_rc;
+
+    rt_mutex_init(&c3_a_mutex, 1, RT_MUTEX_NO_CEILING);
+    rt_mutex_init(&c3_b_mutex, 1, RT_MUTEX_NO_CEILING);
+    rt_mutex_init(&c3_c_mutex, 1, RT_MUTEX_NO_CEILING);
+    rt_mutex_set_chain(&c3_a_mutex, RT_CHAIN3_CHAIN);
+    rt_mutex_set_chain(&c3_b_mutex, RT_CHAIN3_CHAIN);
+    rt_mutex_set_chain(&c3_c_mutex, RT_CHAIN3_CHAIN);
+
+    c3_a_ready_seq = 0;
+    c3_b_ready_seq = 0;
+    c3_c_ready_seq = 0;
+    c3_low_go_seq = 0;
+    c3_med_next_seq = 0;
+    c3_low_next_seq = 0;
+    c3_c_next_seq = 0;
+    c3_c_release_seq = 0;
+    c3_warm_req = 0;
+    c3_warm_done = 0;
+    c3_low_blocked_seq = 0;
+    c3_observe_req = 0;
+    c3_observe_seen = 0;
+    c3_low_rounds = 0;
+    c3_med_rounds = 0;
+    c3_c_rounds = 0;
+    c3_low_done = 0;
+    c3_med_done = 0;
+    c3_c_done = 0;
+    c3_low_err = 0;
+    c3_med_err = 0;
+    c3_c_err = 0;
+    c3_obs_err = 0;
+    c3_low_p = 9;
+    c3_med_p = 9;
+    c3_c_p = 9;
+    c3_low_after = 9;
+    c3_med_after = 9;
+    c3_c_after = 9;
+    c3_a_depth = 0;
+    c3_b_depth = 0;
+    c3_c_depth = 0;
+    c3_main_pid = task_pid_of(task_current());
+
+    rc = rt_c3_create("p3c", 3, rt_c3_c_task, &c3_c_task);
+    if (rc) {
+        out("CHAIN3 create_c=");
+        out(rc);
+        out("\n");
+        return;
+    }
+    c3_c_pid = task_pid_of(c3_c_task);
+    brc = rt_c3_wait_seq(&c3_c_ready_seq, 1);
+    if (brc < 0) {
+        out("CHAIN3 wait_c=");
+        out_i32(brc);
+        out("\n");
+        return;
+    }
+
+    rc = rt_c3_create("p3med", 2, rt_c3_med_task, &c3_med_task);
+    if (rc) {
+        out("CHAIN3 create_med=");
+        out(rc);
+        out("\n");
+        return;
+    }
+    c3_med_pid = task_pid_of(c3_med_task);
+    brc = rt_c3_wait_seq(&c3_b_ready_seq, 1);
+    if (brc < 0) {
+        out("CHAIN3 wait_b=");
+        out_i32(brc);
+        out("\n");
+        return;
+    }
+
+    rc = rt_c3_create("p3low", 3, rt_c3_low_task_entry, &c3_low_task);
+    if (rc) {
+        out("CHAIN3 create_low=");
+        out(rc);
+        out("\n");
+        return;
+    }
+    c3_low_pid = task_pid_of(c3_low_task);
+    brc = rt_c3_wait_seq(&c3_a_ready_seq, 1);
+    if (brc < 0) {
+        out("CHAIN3 wait_a=");
+        out_i32(brc);
+        out("\n");
+        return;
+    }
+
+    rc = rt_c3_create("p3obs", 3, rt_c3_observer_task_entry,
+                      &c3_observer_task);
+    if (rc) {
+        out("CHAIN3 create_obs=");
+        out(rc);
+        out("\n");
+        return;
+    }
+
+    c3_warm_req = 1;
+    (void)task_wake(task_pid_of(c3_observer_task));
+    brc = rt_c3_wait_seq(&c3_warm_done, 1);
+    if (brc < 0) high_err = 4;
+
+    for (i = 1u; i <= (u32)RT_CHAIN3_ROUNDS && !high_err; i++) {
+        brc = rt_c3_wait_seq(&c3_a_ready_seq, i);
+        if (brc < 0) { high_err = 4; break; }
+        brc = rt_c3_wait_seq(&c3_b_ready_seq, i);
+        if (brc < 0) { high_err = 5; break; }
+        brc = rt_c3_wait_seq(&c3_c_ready_seq, i);
+        if (brc < 0) { high_err = 6; break; }
+
+        c3_low_go_seq = i;
+        (void)task_wake(c3_low_pid);
+        c3_observe_req = i;
+        (void)task_wake(task_pid_of(c3_observer_task));
+
+        brc = rt_c3_wait_seq(&c3_low_blocked_seq, i);
+        if (brc < 0) { high_err = 7; break; }
+
+        wait_start = tsc_read32();
+        lock_rc = rt_mutex_lock(&c3_a_mutex);
+        if (lock_rc != 0) { high_err = 8; break; }
+        wait_cycles += tsc_read32() - wait_start;
+        held = 1;
+
+        brc = rt_c3_wait_seq(&c3_low_rounds, i);
+        if (brc < 0) { high_err = 9; break; }
+        brc = rt_c3_wait_seq(&c3_med_rounds, i);
+        if (brc < 0) { high_err = 10; break; }
+        brc = rt_c3_wait_seq(&c3_c_rounds, i);
+        if (brc < 0) { high_err = 11; break; }
+        brc = rt_c3_wait_seq(&c3_observe_seen, i);
+        if (brc < 0) { high_err = 12; break; }
+
+        if (i < (u32)RT_CHAIN3_ROUNDS) {
+            brc = rt_c3_wait_seq(&c3_c_ready_seq, i + 1u);
+            if (brc < 0) { high_err = 13; break; }
+            c3_med_next_seq = i;
+            (void)task_wake(c3_med_pid);
+            c3_low_next_seq = i;
+            (void)task_wake(c3_low_pid);
+        }
+
+        if (rt_mutex_unlock(&c3_a_mutex) != 0) {
+            high_err = 14;
+            break;
+        }
+        held = 0;
+
+        if (i < (u32)RT_CHAIN3_ROUNDS) {
+            brc = rt_c3_wait_seq(&c3_a_ready_seq, i + 1u);
+            if (brc < 0) { high_err = 15; break; }
+            brc = rt_c3_wait_seq(&c3_b_ready_seq, i + 1u);
+            if (brc < 0) { high_err = 16; break; }
+        }
+    }
+
+    if (held) (void)rt_mutex_unlock(&c3_a_mutex);
+    while (!(c3_low_done && c3_med_done && c3_c_done)) {
+        brc = task_block_until(rt_c3_all_done_ok, 0);
+        if (brc < 0) break;
+    }
+
+    rt_mutex_stats(&c3_a_mutex, &a_locks, &a_waits, &a_boosts, &a_restores);
+    rt_mutex_stats(&c3_b_mutex, &b_locks, &b_waits, &b_boosts, &b_restores);
+    rt_mutex_stats(&c3_c_mutex, &c_locks, &c_waits, &c_boosts, &c_restores);
+
+    out("CHAIN3 chain=");
+    out_u32(RT_CHAIN3_CHAIN);
+    out(" rounds=");
+    out_u32(RT_CHAIN3_ROUNDS);
+    out(" done=");
+    out_u32(c3_low_done && c3_med_done && c3_c_done);
+    out(" err=");
+    out_u32(high_err * 10000u + c3_low_err * 1000u +
+            c3_med_err * 100u + c3_c_err * 10u + c3_obs_err);
+    out(" high_err=");
+    out_u32(high_err);
+    out(" low_err=");
+    out_u32(c3_low_err);
+    out(" med_err=");
+    out_u32(c3_med_err);
+    out(" c_err=");
+    out_u32(c3_c_err);
+    out(" obs_err=");
+    out_u32(c3_obs_err);
+    out(" a_locks=");
+    out_u32(a_locks);
+    out(" b_locks=");
+    out_u32(b_locks);
+    out(" c_locks=");
+    out_u32(c_locks);
+    out(" a_waits=");
+    out_u32(a_waits);
+    out(" b_waits=");
+    out_u32(b_waits);
+    out(" c_waits=");
+    out_u32(c_waits);
+    out(" a_boost=");
+    out_u32(a_boosts);
+    out(" b_boost=");
+    out_u32(b_boosts);
+    out(" c_boost=");
+    out_u32(c_boosts);
+    out(" a_restore=");
+    out_u32(a_restores);
+    out(" b_restore=");
+    out_u32(b_restores);
+    out(" c_restore=");
+    out_u32(c_restores);
+    out(" low_p=");
+    out_u32(c3_low_p);
+    out(" med_p=");
+    out_u32(c3_med_p);
+    out(" c_p=");
+    out_u32(c3_c_p);
+    out(" low_after=");
+    out_u32(c3_low_after);
+    out(" med_after=");
+    out_u32(c3_med_after);
+    out(" c_after=");
+    out_u32(c3_c_after);
+    out(" high_p=");
+    out_u32((u32)task_priority_get(0));
+    out(" a_depth=");
+    out_u32(c3_a_depth);
+    out(" b_depth=");
+    out_u32(c3_b_depth);
+    out(" c_depth=");
+    out_u32(c3_c_depth);
+    out(" low_rounds=");
+    out_u32(c3_low_rounds);
+    out(" med_rounds=");
+    out_u32(c3_med_rounds);
+    out(" c_rounds=");
+    out_u32(c3_c_rounds);
+    out(" wait_us=");
+    out_u32(rt_cycles_to_us(wait_cycles));
+    out("\n");
+}
+#endif
+
+#if RT_HOLD3
+/*
+ * P13.14：单任务三层持锁边界。拿 A/B/C 后 depth=3；第 4 把 D 必须失败；
+ * 非栈顶解锁 A 必须失败；按 C/B/A 释放后 depth=0。
+ */
+static void rt_hold3_run(void)
+{
+    struct rt_mutex hold3_a;
+    struct rt_mutex hold3_b;
+    struct rt_mutex hold3_c;
+    struct rt_mutex hold3_d;
+    u32 depth = 0;
+    u32 after = 0;
+    u32 err = 0;
+    int fourth = 0;
+    int bad_unlock = 0;
+
+    rt_mutex_init(&hold3_a, 0, RT_MUTEX_NO_CEILING);
+    rt_mutex_init(&hold3_b, 0, RT_MUTEX_NO_CEILING);
+    rt_mutex_init(&hold3_c, 0, RT_MUTEX_NO_CEILING);
+    rt_mutex_init(&hold3_d, 0, RT_MUTEX_NO_CEILING);
+
+    if (rt_mutex_lock(&hold3_a) != 0) err++;
+    if (rt_mutex_lock(&hold3_b) != 0) err++;
+    if (rt_mutex_lock(&hold3_c) != 0) err++;
+    depth = (u32)task_rt_mutex_held_depth(task_current());
+    fourth = rt_mutex_lock(&hold3_d);
+    bad_unlock = rt_mutex_unlock(&hold3_a);
+    if (rt_mutex_unlock(&hold3_c) != 0) err++;
+    if (rt_mutex_unlock(&hold3_b) != 0) err++;
+    if (rt_mutex_unlock(&hold3_a) != 0) err++;
+    after = (u32)task_rt_mutex_held_depth(task_current());
+
+    out("HOLD3 locks=3 depth=");
+    out_u32(depth);
+    out(" fourth=");
+    out_i32(fourth);
+    out(" bad_unlock=");
+    out_i32(bad_unlock);
+    out(" after=");
+    out_u32(after);
+    out(" err=");
+    out_u32(err);
+    out("\n");
+}
+#endif
+
 #if RT_PI_CHAIN
 /*
  * P13.7 链式夹具：
@@ -1795,6 +2412,12 @@ static void rt_control(void)
 #if RT_CHAIN_STRESS
     rt_chain_stress_run();
 #endif
+#if RT_CHAIN3
+    rt_chain3_run();
+#endif
+#if RT_HOLD3
+    rt_hold3_run();
+#endif
     period_cycles = cycles_per_us * RT_PERIOD_US;
     budget_cycles = cycles_per_us * RT_BUDGET_US;
     work_cycles = cycles_per_us * RT_WORK_US;
@@ -1930,7 +2553,7 @@ void rtbench_start(void)
 {
     const char *rc;
 
-    out("RT_BOOT P13.13\n");
+    out("RT_BOOT P13.14\n");
     rc = task_create(3, "rtidle", rt_idle, AEVUM_STACK_IDLE, &rt_idle_task);
     if (rc) {
         out("RT_STAT task_create idle failed: ");

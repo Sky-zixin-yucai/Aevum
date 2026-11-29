@@ -6,8 +6,8 @@
 #define TASK_NAME_MAX 15
 #define TASK_MAX 16
 #define TASK_PRIORITY_MAX 3
-/* P13.7：每个任务最多同时持有 2 层 RT 互斥锁。 */
-#define TASK_RT_MUTEX_HOLD_MAX 2
+/* P13.14：每个任务最多同时持有 3 层 RT 互斥锁。 */
+#define TASK_RT_MUTEX_HOLD_MAX 3
 /* P11.5：显式 PIT 时间片；100Hz 下 4 tick = 40ms。 */
 #define TASK_SLICE_TICKS 4u
 
