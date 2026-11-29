@@ -1388,3 +1388,17 @@ P13.9 改了 join 重查和新用户线程首片，P13.8 的非 P11 数据全部
 
 证据：`tests/kernel/results/2026-11-28/p1310-regression.md`、`p1310-p53-r1/r2.txt`、`p1310-p133-bg2/4/8.log`、`p1310-p134-1500|2100-bg2/4/8.log`、`p1310-m0/1/2-r1..r3.log`、`p1310-lock-r1..r3.log`、`p1310-default-smoke.log`。
 
+## P13.11 有竞争、跨优先级的两层锁矩阵
+
+P13.8 的两层锁压力没有等待者，`a_waits/b_waits` 都是 0，不能证明 PI 或立即天花板在真实竞争下仍成立。P13.11 增加 `RT_LOCK_CONTEND`（默认 0）夹具：`locklow`（RT 3）先持 A、再持 B，每轮在持两层时做 20µs 临界区；`lockmed`（RT 1）在主控首次等锁窗口内空转；主控 `rt_control`（RT 0）每轮在 low 持 A 时抢 A。low 先放行主控尝试并阻塞，再完成临界区释放，保证每轮产生一次真实等待。
+
+- 三种模式：M0 `PI=0, ceiling=-1` 反转对照；M1 `PI=1`；M2 `PI=0, ceiling=0` 立即天花板。各独立 clean build、各跑 3 次。
+- 九次全部 `rc=0 err=0 lo=1000 hi=1000 third=-1 lifo=-1 depth=0 low_depth=0 high_depth=0 a_locks=2000 b_locks=2000 a_waits=1000 b_waits=0 low_p=3`。
+- M0：`wait_us=31,340/31,235/33,296`，`med_ticks=3`，`a_boost/a_restore=0/0`；反转对照有效。
+- M1：`wait_us=1,188/1,248/1,229`，`med_ticks=0`，`a_boost/a_restore=1000/1000`。
+- M2：`wait_us=986/1,016/986`，`med_ticks=0`，`a_boost/a_restore=1000/1000`。
+- 次级 RT 九次全部 `miss=0 qerr=0 exec_wall_over=0`，最大 `exec_max_us=1947`，距 2ms 预算余 53µs。
+- 边界：只覆盖外层 A 的真实竞争，B 作为第二层全程被持有但无独立等待者（`b_waits=0`）；没有新增第 3 层锁，也没有修改 `TASK_RT_MUTEX_HOLD_MAX`。内层锁的链式提升仍是 P13.7 的单次夹具。
+- 默认 clean build 不变：`kernel.bin=99,400B`、`text=99,124`、`data=232`、`bss=18,300`；12 秒 smoke 无 panic。
+
+证据：`tests/kernel/results/2026-11-28/p1311-lock-contention.md`、`p1311-lock.sh`、`p1311-m0/1/2-r1..r3.log`、`p1311-m0/1/2-kernel.bin`、`p1311-default-smoke.log`。

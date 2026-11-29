@@ -68,6 +68,22 @@ extern u8 user_program_end[];
 #define RT_LOCK_STRESS 0
 #endif
 
+#ifndef RT_LOCK_CONTEND
+#define RT_LOCK_CONTEND 0
+#endif
+
+#ifndef RT_LOCK_CONTEND_PI
+#define RT_LOCK_CONTEND_PI 1
+#endif
+
+#ifndef RT_LOCK_CONTEND_CEIL
+#define RT_LOCK_CONTEND_CEIL RT_MUTEX_NO_CEILING
+#endif
+
+#ifndef RT_LOCK_CONTEND_ROUNDS
+#define RT_LOCK_CONTEND_ROUNDS 1000
+#endif
+
 #if RT_BG_TASKS > 12
 #error "RT_BG_TASKS must be 0..12 (PROC_MAX=12)"
 #endif
@@ -448,6 +464,266 @@ static void rt_lock_stress_run(void)
     out_u32(a_restores);
     out(" b_restore=");
     out_u32(b_restores);
+    out("\n");
+}
+#endif
+
+#if RT_LOCK_CONTEND
+/*
+ * P13.11：有竞争、跨优先级的两层锁矩阵。
+ * - locklow（RT 3）先持 A->B，等 go 后做 1000 轮短临界区；
+ * - lockmed（RT 1）在 go 后空转最多 3 tick，制造优先级反转压力；
+ * - 主控（RT 0）在 low 持锁时抢 A，随后与 low 交替持 A->B。
+ * PI 关闭时主控的首次等锁应被 lockmed 拖到约 30ms；PI 开启时应只等
+ * low 的短临界区，且 lockmed 拿不到 CPU。两层契约（第三把锁 -1、
+ * 乱序解锁 -1、最终 depth=0）在竞争循环里再检查一次。
+ */
+static struct rt_mutex contend_a;
+static struct rt_mutex contend_b;
+static struct rt_mutex contend_c;
+static struct task_struct *contend_low_task;
+static struct task_struct *contend_med_task;
+static volatile u32 contend_go;
+static volatile u32 contend_stop;
+static volatile u32 contend_low_ready;
+static volatile u32 contend_low_done;
+static volatile u32 contend_low_rounds;
+static volatile u32 contend_low_err;
+static volatile u32 contend_med_ticks;
+static volatile u32 contend_turn;
+static volatile u32 contend_high_parked;
+static int contend_high_pid;
+static int contend_third = 0;
+static int contend_lifo = 0;
+
+static void rt_lock_contend_low(void)
+{
+    u32 i;
+    u32 start;
+
+    if (rt_mutex_lock(&contend_a) != 0) {
+        contend_low_err = 1;
+        contend_low_ready = 1;
+        for (;;) (void)task_block();
+    }
+    if (rt_mutex_lock(&contend_b) != 0) {
+        (void)rt_mutex_unlock(&contend_a);
+        contend_low_err = 2;
+        contend_low_ready = 1;
+        for (;;) (void)task_block();
+    }
+
+    contend_third = rt_mutex_lock(&contend_c);
+    contend_lifo = rt_mutex_unlock(&contend_a);
+    contend_low_ready = 1;
+    while (!contend_go) (void)task_block();
+
+    for (i = 0; i < (u32)RT_LOCK_CONTEND_ROUNDS; i++) {
+        if (i != 0) {
+            if (rt_mutex_lock(&contend_a) != 0) {
+                contend_low_err = 3;
+                break;
+            }
+            if (rt_mutex_lock(&contend_b) != 0) {
+                (void)rt_mutex_unlock(&contend_a);
+                contend_low_err = 4;
+                break;
+            }
+        }
+        /*
+         * 先让主控看到 A 被占并阻塞，低任务随后才跑完临界区释放；
+         * 这样每轮都产生一次真实等待和继承，而不是解锁后立刻重抢。
+         */
+        contend_turn = 1;
+        if (contend_high_parked) (void)task_wake(contend_high_pid);
+        (void)task_yield();
+        start = tsc_read32();
+        rt_work(start, cycles_per_us * 20u);
+        if (rt_mutex_unlock(&contend_b) != 0) contend_low_err = 5;
+        if (rt_mutex_unlock(&contend_a) != 0) contend_low_err = 6;
+        contend_low_rounds++;
+        if (i + 1u < (u32)RT_LOCK_CONTEND_ROUNDS) {
+            while (contend_turn != 0) (void)task_block();
+        }
+    }
+    contend_low_done = 1;
+    for (;;) (void)task_block();
+}
+
+static void rt_lock_contend_med(void)
+{
+    u32 start = task_tick_total();
+
+    while (!contend_stop && (u32)(task_tick_total() - start) < 3u)
+        __asm__ __volatile__("pause" ::: "memory");
+    contend_med_ticks = task_tick_total() - start;
+    for (;;) (void)task_block();
+}
+
+static void rt_lock_contend_run(void)
+{
+    const char *rc;
+    u32 i;
+    u32 t;
+    u32 wait_start;
+    u32 wait_cycles = 0;
+    u32 high_rounds = 0;
+    u32 high_err = 0;
+    u32 med_snapshot = 0;
+    u32 a_locks, a_waits, a_boosts, a_restores;
+    u32 b_locks, b_waits, b_boosts, b_restores;
+    int low_pid;
+    int lock_rc;
+
+    rt_mutex_init(&contend_a, RT_LOCK_CONTEND_PI, RT_LOCK_CONTEND_CEIL);
+    rt_mutex_init(&contend_b, RT_LOCK_CONTEND_PI, RT_LOCK_CONTEND_CEIL);
+    rt_mutex_init(&contend_c, 0, RT_MUTEX_NO_CEILING);
+    contend_go = 0;
+    contend_stop = 0;
+    contend_low_ready = 0;
+    contend_low_done = 0;
+    contend_low_rounds = 0;
+    contend_low_err = 0;
+    contend_med_ticks = 0;
+    contend_turn = 0;
+    contend_high_parked = 0;
+    contend_high_pid = task_pid_of(task_current());
+    contend_third = 0;
+    contend_lifo = 0;
+
+    rc = task_create(3, "locklow", rt_lock_contend_low,
+                     AEVUM_STACK_PROBE, &contend_low_task);
+    if (rc) {
+        out("LOCK_CONTEND create_low=");
+        out(rc);
+        out("\n");
+        return;
+    }
+    task_set_rt(contend_low_task);
+    low_pid = task_pid_of(contend_low_task);
+
+    (void)task_sleep_ticks(2);
+    if (!contend_low_ready) {
+        out("LOCK_CONTEND low_ready=0\n");
+        return;
+    }
+    if (contend_low_err) {
+        out("LOCK_CONTEND low_lock_err=");
+        out_u32(contend_low_err);
+        out("\n");
+        return;
+    }
+
+    rc = task_create(1, "lockmed", rt_lock_contend_med,
+                     AEVUM_STACK_DUEL_B, &contend_med_task);
+    if (rc) {
+        out("LOCK_CONTEND create_med=");
+        out(rc);
+        out("\n");
+        return;
+    }
+    task_set_rt(contend_med_task);
+
+    contend_go = 1;
+    (void)task_wake(low_pid);
+
+    /*
+     * low 还持着 A->B。主控先抢 A：PI 关闭时 lockmed 会先跑 3 tick，
+     * PI 开启时 low 先完成一轮再释放。
+     */
+    wait_start = tsc_read32();
+    lock_rc = rt_mutex_lock(&contend_a);
+    if (lock_rc == 0) wait_cycles = tsc_read32() - wait_start;
+
+    /*
+     * 中优先级只在主控首次等锁的窗口里保持可运行；一旦首次拿到 A，
+     * 立刻关门，避免后续交接窗口把 med 的 tick 算进反转统计。
+     */
+    med_snapshot = contend_med_ticks;
+    contend_stop = 1;
+
+    if (lock_rc == 0) {
+        for (i = 0; i < (u32)RT_LOCK_CONTEND_ROUNDS; i++) {
+            if (i != 0) {
+                if (rt_mutex_lock(&contend_a) != 0) {
+                    high_err = 1;
+                    break;
+                }
+            }
+            if (rt_mutex_lock(&contend_b) != 0) {
+                (void)rt_mutex_unlock(&contend_a);
+                high_err = 2;
+                break;
+            }
+            wait_start = tsc_read32();
+            rt_work(wait_start, cycles_per_us * 20u);
+            if (rt_mutex_unlock(&contend_b) != 0) high_err = 3;
+            if (rt_mutex_unlock(&contend_a) != 0) high_err = 4;
+            high_rounds++;
+            if (i + 1u < (u32)RT_LOCK_CONTEND_ROUNDS) {
+                contend_turn = 0;
+                contend_high_parked = 1;
+                (void)task_wake(low_pid);
+                while (contend_turn != 1) (void)task_block();
+                contend_high_parked = 0;
+            }
+        }
+    } else {
+        high_err = 5;
+    }
+
+    med_snapshot = contend_med_ticks;
+    contend_stop = 1;
+    for (t = 0; t < 200u && !contend_low_done; t++)
+        (void)task_sleep_ticks(1);
+
+    rt_mutex_stats(&contend_a, &a_locks, &a_waits, &a_boosts, &a_restores);
+    rt_mutex_stats(&contend_b, &b_locks, &b_waits, &b_boosts, &b_restores);
+
+    out("LOCK_CONTEND pi=");
+    out_u32(RT_LOCK_CONTEND_PI);
+    out(" ceil=");
+    out_i32((int)RT_LOCK_CONTEND_CEIL);
+    out(" rc=");
+    out_u32(lock_rc < 0 ? (u32)(-lock_rc) : 0u);
+    out(" wait_us=");
+    out_u32(rt_cycles_to_us(wait_cycles));
+    out(" med_ticks=");
+    out_u32(med_snapshot);
+    out(" lo=");
+    out_u32(contend_low_rounds);
+    out(" hi=");
+    out_u32(high_rounds);
+    out(" err=");
+    out_u32(contend_low_err * 100u + high_err);
+    out(" third=");
+    out_i32(contend_third);
+    out(" lifo=");
+    out_i32(contend_lifo);
+    out(" depth=");
+    out_u32((u32)task_rt_mutex_held_depth(0));
+    out(" low_depth=");
+    out_u32((u32)task_rt_mutex_held_depth(contend_low_task));
+    out(" high_depth=");
+    out_u32((u32)task_rt_mutex_held_depth(0));
+    out(" a_locks=");
+    out_u32(a_locks);
+    out(" b_locks=");
+    out_u32(b_locks);
+    out(" a_waits=");
+    out_u32(a_waits);
+    out(" b_waits=");
+    out_u32(b_waits);
+    out(" a_boost=");
+    out_u32(a_boosts);
+    out(" b_boost=");
+    out_u32(b_boosts);
+    out(" a_restore=");
+    out_u32(a_restores);
+    out(" b_restore=");
+    out_u32(b_restores);
+    out(" low_p=");
+    out_u32((u32)task_priority_get(low_pid));
     out("\n");
 }
 #endif
@@ -866,6 +1142,9 @@ static void rt_control(void)
 #endif
 #if RT_LOCK_STRESS
     rt_lock_stress_run();
+#endif
+#if RT_LOCK_CONTEND
+    rt_lock_contend_run();
 #endif
     period_cycles = cycles_per_us * RT_PERIOD_US;
     budget_cycles = cycles_per_us * RT_BUDGET_US;

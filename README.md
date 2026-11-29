@@ -20,7 +20,7 @@ Aevum 是一个开源 3D 角色与世界运行时。当前仓库的重点是两�
 | 部分 | 路径 | 当前状态 |
 | --- | --- | --- |
 | 渲染引擎 | `engine/` | 可运行；`validate.html` 是主要验证入口 |
-| 32 位裸机内核 | `src/kernel/host/console/robot/` | 可在 QEMU 运行；已推进到 P13.10，接入 3R 控制、Forge 状态回传和 VGA 方向可视化；此前已完成 ring3、独立 CR3、`int 0x80`、VMA/brk/guard/copyin-copyout、COW fork、同步异常默认信号、用户 handler/signal frame/`sigreturn`、SIGCHLD/wait status、exec/fd/pipe、12 槽内核栈池、P5.3 的 100 轮 fork/wait 压测、不经过 fork 的 `spawn`、`clone/thread_exit/gettid/thread_join` 最小线程组、detach、主线程先退、主线程不 join 的整组回收、用户态与内核态 `#PF` 故障边界，以及 `V` 页 4 页观测面（槽/树/地址/fd）。P13.10 已复核 P13.9 修复后的 P5.3 与全部 RT/锁矩阵，功能契约保持 |
+| 32 位裸机内核 | `src/kernel/host/console/robot/` | 可在 QEMU 运行；已推进到 P13.11，接入 3R 控制、Forge 状态回传和 VGA 方向可视化；此前已完成 ring3、独立 CR3、`int 0x80`、VMA/brk/guard/copyin-copyout、COW fork、同步异常默认信号、用户 handler/signal frame/`sigreturn`、SIGCHLD/wait status、exec/fd/pipe、12 槽内核栈池、P5.3 的 100 轮 fork/wait 压测、不经过 fork 的 `spawn`、`clone/thread_exit/gettid/thread_join` 最小线程组、detach、主线程先退、主线程不 join 的整组回收、用户态与内核态 `#PF` 故障边界，以及 `V` 页 4 页观测面（槽/树/地址/fd）。P13.10 已复核 P13.9 修复后的 P5.3 与全部 RT/锁矩阵；P13.11 已补有竞争、跨优先级的两层锁矩阵，PI/立即天花板在 1000 轮真实等待下保持成立，功能契约保持 |
 | Forge 工作台 | `interface/web/forge/` | 3D 机械臂结构树、视口、Inspector、身体描述下发、手动目标、GRAB/SWEEP 演示；车辆作为 3R avatar，带四轮关节反馈和四态车相机 |
 | Fortuna 内核骨架 | `src/kernel/fortuna/` | 有 boot/mm/sched/fs/net/sandbox 等模块；设计验证阶段，没有稳定 CLI |
 | 串口桥 | `src/kernel/host/bridge/` | 把内核 COM1 差量帧/状态帧转为 WebSocket，并下发 `B/J/R` 命令 |
