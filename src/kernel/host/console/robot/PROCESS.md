@@ -1458,3 +1458,60 @@ P13.11 每把 A 只有一个等待者，`a_waits=1000` 是 1000 次串行等待�
 - `wait_us` 没有作为验收指标；本夹具的结论以 `order/depth/waits/boost/restore/err` 为准。
 
 证据：`tests/kernel/results/2026-11-28/p1312-priority-wait.md`、`p1312-prio.sh`、`p1312-fifo-r1..r3.log`、`p1312-prio-r1..r3.log`、`p1312-fifo-kernel.bin`、`p1312-prio-kernel.bin`、`p1312-default-smoke.log`。
+
+## P13.13 内层 B 的真实竞争与 1000 轮链式提升
+
+P13.11 的 B 只被 low 持有，`b_waits=0`，没有独立等待者；P13.7 的链式提升只有单次夹具。P13.13 在同一把 A、B 上加入 RT1 的 med 持有者，让 RT3 的 low 每轮真实阻塞在 B 上，共 1000 轮；主控 RT0 每轮等 A，形成 `high -> low(A) -> med(B)`。
+
+### 夹具
+
+`app/rtbench/rtbench.c` 新增 `RT_CHAIN_STRESS`（默认 0）、`RT_CHAIN_STRESS_CHAIN`（默认 1）、`RT_CHAIN_STRESS_ROUNDS`（默认 1000），并接入 `rt_control()`。
+
+- `pstressmed`（RT1）：拿 B，等 `med_release_seq`；释放 B 后等 `med_next_seq` 再拿下一轮 B。
+- `pstresslow`（RT3）：拿 A，等 B；拿到 B 后做 20µs 临界区，释放 B、A；每轮经 `low_next_seq` 重新拿 A。
+- 主控（RT0）：每轮等 A；链只在这时形成。
+- `pstressobs`（RT3）：主控设置 `observe_req=i` 后阻塞；low 先运行并阻塞 B，observer 随后读 `wait_queue_depth(&B.waiters)==1`，置 `observe_seen=i` 并唤醒主控。主控在 RT0 调 `task_yield()` 不会切到 RT3，所以必须用真正阻塞加观测任务，不能靠主控轮询。
+- 输出 `CHAIN_STRESS chain= rounds= done= err= high_err= low_err= med_err= obs_err= a_locks= b_locks= a_waits= b_waits= a_boost= b_boost= a_restore= b_restore= low_p= med_p= low_after= med_after= high_p= b_depth= low_rounds= wait_us=`。
+
+调试中布尔握手失败：10 轮 `b_locks=848,852`、1000 轮 `b_locks=115,616,417`，med 在 `release`/`next` 同时为 1 时反复拿/放 B。改成单调序号 `med_release_seq`/`med_next_seq`/`med_free_seq`/`low_go_seq`/`low_next_seq` 后，10 轮 `b_locks=20`、1000 轮 `b_locks=2000`。
+
+### 正式结果
+
+2 模式 × 3 次，每次 1000 轮，六次共同：
+
+```text
+done=1 err=0 high_err=0 low_err=0 med_err=0 obs_err=0
+a_locks=2000 b_locks=2000 a_waits=1000 b_waits=1000
+a_restore=1000 b_restore=1000
+low_p=0 low_after=3 med_after=1 high_p=0 b_depth=1 low_rounds=1000
+```
+
+| mode | a_boost | b_boost | med_p | wait_us（R1/R2/R3） |
+|---|---:|---:|---:|---|
+| `chain=0` | 1000 | 1000 | 1 | 28,575 / 28,332 / 27,799 |
+| `chain=1` | 2000 | 1000 | 0 | 27,854 / 28,444 / 29,332 |
+
+- `chain=0` 的 A 等待只提升直接 owner low，med 保持 RT1；`chain=1` 通过 `high -> low(A) -> med(B)` 把 med 提升到 RT0。
+- `b_waits=1000`、`b_depth=1` 证明 low 每轮真的阻塞在 B 上；`b_locks=2000` 证明 med 与 low 各拿 B 1000 次；`a_locks=2000` 是主控与 low 各拿 A 1000 次。
+- `b_boost=1000` 两种模式都有；`a_boost=1000/2000` 是链是否多提升一层 med 的直接差异。
+- 六次 `a_restore=b_restore=1000`、`low_after=3`、`med_after=1`、`high_p=0`，无优先级泄漏。
+- `wait_us` 是 TCG 墙钟累计，不作为验收门槛。
+
+### 回归
+
+- P13.11 九次保持 `rc=0 err=0 lo=1000 hi=1000 third=-1 lifo=-1 depth=0 low_depth=0 high_depth=0 a_locks=2000 b_locks=2000 a_waits=1000 b_waits=0 low_p=3`；M0 `30,830/33,094/31,005`、`med_ticks=3`，M1 `1,182/1,133/1,182`、`med_ticks=0`，M2 `964/1,076/658`、`med_ticks=0`；最大 `exec_max_us=1,952`，`miss=0 qerr=0 exec_wall_over=0`。
+- P13.12 六次保持：FIFO `3,2,1`，优先级 `1,2,3`；两边 `depth=3 end_depth=0 locks/waits=4/3 boost/restore=3/1 err=0 done=3`。
+
+### 构建与体积
+
+- 默认 clean build：`kernel.bin=99,432B`，与 P13.12 相同；`text=99,166`、`data=232`、`bss=18,332`。
+- `__bss_start=0x98480`、`__bss_end=0x9CC1C`，距 `AEVUM_KERNEL_END=0x9D000` 余 `0x3E4`（996B）；195/232 扇区，镜像上限 118,784B，余 19,352B。
+- 默认镜像 SHA256 与 P13.12 相同；12 秒 smoke 在 timeout 处保持运行（124），6 秒 `screendump` 主页面正常，无 panic。
+- `out_i32` 定义改为只在 `RT_LOCK_STRESS || RT_LOCK_CONTEND` 时编译，默认构建不再报 unused-function；重建 c0/c1 测试镜像与正式矩阵镜像逐字节一致。
+
+### 边界
+
+- 只覆盖“3 个不同优先级任务 + 单把外层 A + 单把内层 B”；没有第 3 层锁，`TASK_RT_MUTEX_HOLD_MAX` 仍为 2。
+- 不覆盖同优先级多等待者 tie、EINTR 退出等待后重算 owner boost、SMP/per-CPU、用户态 mutex ABI；`wait_queue` 仍是 16 槽 O(16) 线性扫描。
+
+证据：`tests/kernel/results/2026-11-28/p1313-chain-stress.md`、`p1313-chain.sh`、`p1313-c0-r1..r3.log`、`p1313-c1-r1..r3.log`、`p1313-c0-kernel.bin`、`p1313-c1-kernel.bin`、`p1313-default-smoke.log`、`p1313-default.png`。

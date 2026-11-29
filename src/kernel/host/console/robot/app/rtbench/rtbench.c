@@ -92,6 +92,22 @@ extern u8 user_program_end[];
 #define RT_LOCK_PRIO_ORDER 1
 #endif
 
+#ifndef RT_CHAIN_STRESS
+#define RT_CHAIN_STRESS 0
+#endif
+
+#ifndef RT_CHAIN_STRESS_CHAIN
+#define RT_CHAIN_STRESS_CHAIN 1
+#endif
+
+#ifndef RT_CHAIN_STRESS_ROUNDS
+#define RT_CHAIN_STRESS_ROUNDS 1000
+#endif
+
+#if RT_CHAIN_STRESS_ROUNDS < 1
+#error "RT_CHAIN_STRESS_ROUNDS must be >= 1"
+#endif
+
 #if RT_BG_TASKS > 12
 #error "RT_BG_TASKS must be 0..12 (PROC_MAX=12)"
 #endif
@@ -166,6 +182,7 @@ static void out_u32(u32 v)
     uart_write((const u8 *)buf, (u32)n);
 }
 
+#if RT_LOCK_STRESS || RT_LOCK_CONTEND
 static void out_i32(int v)
 {
     if (v < 0) {
@@ -175,6 +192,7 @@ static void out_i32(int v)
         out_u32((u32)v);
     }
 }
+#endif
 
 static void rt_idle(void)
 {
@@ -943,6 +961,416 @@ static void rt_lock_prio_run(void)
 }
 #endif
 
+#if RT_CHAIN_STRESS
+/*
+ * P13.13：内层 B 的真实竞争 + 1000 轮 PI 链。
+ *
+ * 三个任务：
+ * - pstressmed（RT1）先拿 B，等 med_release；释放后等 med_next 再拿 B；
+ * - pstresslow（RT3）先拿 A，然后等 B；拿到 B 后做 20us 临界区，释放 B、A；
+ * - 主控（RT0）每轮等 A，形成 high -> low(A) -> med(B) 的两层链。
+ *
+ * 每轮顺序：low 先阻塞在 B 上，主控再等 A。这样 med 在 low 等 B 时只被
+ * 提升到 RT3；主控等 A 后 chain=1 才把 med 提升到 RT0，chain=0 只提升
+ * low。med 在释放 B 时读到的有效优先级就是 chain 是否传播的直接证据。
+ * 1000 轮由 low_rounds 和 med_b_seq 两个序号闭环；主控每轮等观测任务
+ * 回报 depth=1，确认 low 真的阻塞在 B 上，不是拿锁失败或串行通过。
+ */
+static struct rt_mutex chain_stress_a;
+static struct rt_mutex chain_stress_b;
+static struct task_struct *chain_stress_low_task;
+static struct task_struct *chain_stress_med_task;
+static struct task_struct *chain_stress_observer_task;
+
+static volatile u32 chain_stress_med_b_seq;
+static volatile u32 chain_stress_med_free_seq;
+static volatile u32 chain_stress_med_release_seq;
+static volatile u32 chain_stress_med_next_seq;
+static volatile u32 chain_stress_low_a_seq;
+static volatile u32 chain_stress_low_go_seq;
+static volatile u32 chain_stress_low_next_seq;
+static volatile u32 chain_stress_low_rounds;
+static volatile u32 chain_stress_low_done;
+static volatile u32 chain_stress_low_err;
+static volatile u32 chain_stress_med_err;
+static volatile u32 chain_stress_observe_req;
+static volatile u32 chain_stress_observe_seen;
+static volatile u32 chain_stress_observe_err;
+static volatile u32 chain_stress_low_p;
+static volatile u32 chain_stress_med_p;
+static volatile u32 chain_stress_low_after;
+static volatile u32 chain_stress_med_after;
+static int chain_stress_main_pid;
+
+static int rt_chain_stress_med_seq_ok(void *ctx)
+{
+    return chain_stress_med_b_seq >= *(u32 *)ctx;
+}
+
+static int rt_chain_stress_med_free_ok(void *ctx)
+{
+    return chain_stress_med_free_seq >= *(u32 *)ctx;
+}
+
+static int rt_chain_stress_low_seq_ok(void *ctx)
+{
+    return chain_stress_low_a_seq >= *(u32 *)ctx;
+}
+
+static int rt_chain_stress_low_rounds_ok(void *ctx)
+{
+    return chain_stress_low_rounds >= *(u32 *)ctx;
+}
+
+static int rt_chain_stress_observe_ok(void *ctx)
+{
+    return chain_stress_observe_seen >= *(u32 *)ctx;
+}
+
+static int rt_chain_stress_low_done_ok(void *ctx)
+{
+    (void)ctx;
+    return chain_stress_low_done != 0;
+}
+
+static const char *rt_chain_stress_create(const char *name, int priority,
+                                          void (*entry)(void *),
+                                          struct task_struct **out)
+{
+    u32 stack_top = kernel_stack_alloc();
+    const char *rc;
+
+    if (!stack_top) return "stack";
+    rc = task_create_kernel_arg(priority, name, entry, 0, stack_top, out);
+    if (rc) {
+        kernel_stack_free(stack_top);
+        return rc;
+    }
+    task_set_rt(*out);
+    return 0;
+}
+
+static void rt_chain_stress_observer(void *arg)
+{
+    u32 req;
+    u32 t;
+
+    (void)arg;
+    for (;;) {
+        while (chain_stress_observe_req == chain_stress_observe_seen)
+            (void)task_block();
+        req = chain_stress_observe_req;
+        for (t = 0; t < 50u; t++) {
+            if (wait_queue_depth(&chain_stress_b.waiters) >= 1u) break;
+            (void)task_yield();
+        }
+        if (t >= 50u) chain_stress_observe_err++;
+        chain_stress_observe_seen = req;
+        (void)task_wake(chain_stress_main_pid);
+    }
+}
+
+static void rt_chain_stress_med(void *arg)
+{
+    u32 round;
+
+    (void)arg;
+    for (round = 1u;; round++) {
+        if (rt_mutex_lock(&chain_stress_b) != 0) {
+            chain_stress_med_err++;
+            for (;;) (void)task_block();
+        }
+        chain_stress_med_b_seq = round;
+        (void)task_wake(chain_stress_main_pid);
+        while (chain_stress_med_release_seq < round) (void)task_block();
+        chain_stress_med_p = (u32)task_priority_get(0);
+        if (rt_mutex_unlock(&chain_stress_b) != 0) chain_stress_med_err++;
+        chain_stress_med_after = (u32)task_priority_get(0);
+        chain_stress_med_free_seq = round;
+        (void)task_wake(chain_stress_main_pid);
+
+        if (round >= (u32)RT_CHAIN_STRESS_ROUNDS) {
+            for (;;) (void)task_block();
+        }
+        while (chain_stress_med_next_seq < round) (void)task_block();
+    }
+}
+
+static void rt_chain_stress_low(void *arg)
+{
+    u32 round;
+    u32 start;
+
+    (void)arg;
+    if (rt_mutex_lock(&chain_stress_a) != 0) {
+        chain_stress_low_err++;
+        for (;;) (void)task_block();
+    }
+    chain_stress_low_a_seq = 1;
+    (void)task_wake(chain_stress_main_pid);
+
+    for (round = 1u; round <= (u32)RT_CHAIN_STRESS_ROUNDS; round++) {
+        while (chain_stress_med_b_seq < round) (void)task_block();
+        while (chain_stress_low_go_seq < round) (void)task_block();
+
+        if (rt_mutex_lock(&chain_stress_b) != 0) {
+            chain_stress_low_err++;
+            break;
+        }
+        chain_stress_low_p = (u32)task_priority_get(0);
+        start = tsc_read32();
+        rt_work(start, cycles_per_us * 20u);
+        if (rt_mutex_unlock(&chain_stress_b) != 0) chain_stress_low_err++;
+        if (rt_mutex_unlock(&chain_stress_a) != 0) chain_stress_low_err++;
+        chain_stress_low_after = (u32)task_priority_get(0);
+        chain_stress_low_rounds++;
+        (void)task_wake(chain_stress_main_pid);
+
+        if (round >= (u32)RT_CHAIN_STRESS_ROUNDS) break;
+        while (chain_stress_low_next_seq < round) (void)task_block();
+        if (rt_mutex_lock(&chain_stress_a) != 0) {
+            chain_stress_low_err++;
+            break;
+        }
+        chain_stress_low_a_seq = round + 1u;
+        (void)task_wake(chain_stress_main_pid);
+    }
+    chain_stress_low_done = 1;
+    (void)task_wake(chain_stress_main_pid);
+    for (;;) (void)task_block();
+}
+
+static void rt_chain_stress_run(void)
+{
+    const char *rc;
+    u32 i;
+    u32 one;
+    u32 depth;
+    u32 b_depth = 0;
+    u32 high_err = 0;
+    u32 held = 0;
+    u32 wait_cycles = 0;
+    u32 wait_start;
+    u32 a_locks, a_waits, a_boosts, a_restores;
+    u32 b_locks, b_waits, b_boosts, b_restores;
+    int brc;
+    int lock_rc;
+    int low_pid = 0;
+    int med_pid = 0;
+    int obs_pid = 0;
+
+    rt_mutex_init(&chain_stress_a, 1, RT_MUTEX_NO_CEILING);
+    rt_mutex_init(&chain_stress_b, 1, RT_MUTEX_NO_CEILING);
+    rt_mutex_set_chain(&chain_stress_a, RT_CHAIN_STRESS_CHAIN);
+    rt_mutex_set_chain(&chain_stress_b, RT_CHAIN_STRESS_CHAIN);
+
+    chain_stress_med_b_seq = 0;
+    chain_stress_med_free_seq = 0;
+    chain_stress_med_release_seq = 0;
+    chain_stress_med_next_seq = 0;
+    chain_stress_low_a_seq = 0;
+    chain_stress_low_go_seq = 0;
+    chain_stress_low_next_seq = 0;
+    chain_stress_low_rounds = 0;
+    chain_stress_low_done = 0;
+    chain_stress_low_err = 0;
+    chain_stress_med_err = 0;
+    chain_stress_observe_req = 0;
+    chain_stress_observe_seen = 0;
+    chain_stress_observe_err = 0;
+    chain_stress_low_p = 9;
+    chain_stress_med_p = 9;
+    chain_stress_low_after = 9;
+    chain_stress_med_after = 9;
+    chain_stress_main_pid = task_pid_of(task_current());
+
+    rc = rt_chain_stress_create("pstressmed", 1, rt_chain_stress_med,
+                                &chain_stress_med_task);
+    if (rc) {
+        out("CHAIN_STRESS create_med=");
+        out(rc);
+        out("\n");
+        return;
+    }
+    med_pid = task_pid_of(chain_stress_med_task);
+    one = 1;
+    while (!chain_stress_med_b_seq) {
+        brc = task_block_until(rt_chain_stress_med_seq_ok, &one);
+        if (brc < 0) {
+            out("CHAIN_STRESS med_b=0\n");
+            return;
+        }
+    }
+
+    rc = rt_chain_stress_create("pstresslow", 3, rt_chain_stress_low,
+                                &chain_stress_low_task);
+    if (rc) {
+        out("CHAIN_STRESS create_low=");
+        out(rc);
+        out("\n");
+        return;
+    }
+    low_pid = task_pid_of(chain_stress_low_task);
+    while (!chain_stress_low_a_seq) {
+        brc = task_block_until(rt_chain_stress_low_seq_ok, &one);
+        if (brc < 0) {
+            out("CHAIN_STRESS low_a=0\n");
+            return;
+        }
+    }
+
+    rc = rt_chain_stress_create("pstressobs", 3, rt_chain_stress_observer,
+                                &chain_stress_observer_task);
+    if (rc) {
+        out("CHAIN_STRESS create_obs=");
+        out(rc);
+        out("\n");
+        return;
+    }
+    obs_pid = task_pid_of(chain_stress_observer_task);
+
+    for (i = 1u; i <= (u32)RT_CHAIN_STRESS_ROUNDS; i++) {
+        while (chain_stress_low_a_seq < i) {
+            brc = task_block_until(rt_chain_stress_low_seq_ok, &i);
+            if (brc < 0) { high_err = 1; break; }
+        }
+        if (high_err) break;
+        while (chain_stress_med_b_seq < i) {
+            brc = task_block_until(rt_chain_stress_med_seq_ok, &i);
+            if (brc < 0) { high_err = 1; break; }
+        }
+        if (high_err) break;
+
+        chain_stress_low_go_seq = i;
+        (void)task_wake(low_pid);
+        chain_stress_observe_req = i;
+        (void)task_wake(obs_pid);
+        while (chain_stress_observe_seen < i) {
+            brc = task_block_until(rt_chain_stress_observe_ok, &i);
+            if (brc < 0) { high_err = 2; break; }
+        }
+        if (high_err) break;
+
+        depth = wait_queue_depth(&chain_stress_b.waiters);
+        if (depth < 1u) {
+            high_err = 3;
+            break;
+        }
+        if (depth > b_depth) b_depth = depth;
+
+        chain_stress_med_release_seq = i;
+        (void)task_wake(med_pid);
+        wait_start = tsc_read32();
+        lock_rc = rt_mutex_lock(&chain_stress_a);
+        if (lock_rc != 0) {
+            high_err = 4;
+            break;
+        }
+        wait_cycles += tsc_read32() - wait_start;
+        held = 1;
+
+        while (chain_stress_low_rounds < i) {
+            brc = task_block_until(rt_chain_stress_low_rounds_ok, &i);
+            if (brc < 0) { high_err = 5; break; }
+        }
+        if (high_err) break;
+        while (chain_stress_med_free_seq < i) {
+            brc = task_block_until(rt_chain_stress_med_free_ok, &i);
+            if (brc < 0) { high_err = 6; break; }
+        }
+        if (high_err) break;
+
+        if (i < (u32)RT_CHAIN_STRESS_ROUNDS) {
+            chain_stress_med_next_seq = i;
+            (void)task_wake(med_pid);
+            one = i + 1u;
+            while (chain_stress_med_b_seq < i + 1u) {
+                brc = task_block_until(rt_chain_stress_med_seq_ok, &one);
+                if (brc < 0) { high_err = 7; break; }
+            }
+            if (high_err) break;
+        }
+
+        if (rt_mutex_unlock(&chain_stress_a) != 0) {
+            high_err = 8;
+            break;
+        }
+        held = 0;
+
+        if (i < (u32)RT_CHAIN_STRESS_ROUNDS) {
+            chain_stress_low_next_seq = i;
+            (void)task_wake(low_pid);
+            one = i + 1u;
+            while (chain_stress_low_a_seq < i + 1u) {
+                brc = task_block_until(rt_chain_stress_low_seq_ok, &one);
+                if (brc < 0) { high_err = 9; break; }
+            }
+            if (high_err) break;
+        }
+    }
+
+    if (held) (void)rt_mutex_unlock(&chain_stress_a);
+    while (!chain_stress_low_done) {
+        brc = task_block_until(rt_chain_stress_low_done_ok, &one);
+        if (brc < 0) break;
+    }
+
+    rt_mutex_stats(&chain_stress_a, &a_locks, &a_waits, &a_boosts, &a_restores);
+    rt_mutex_stats(&chain_stress_b, &b_locks, &b_waits, &b_boosts, &b_restores);
+
+    out("CHAIN_STRESS chain=");
+    out_u32(RT_CHAIN_STRESS_CHAIN);
+    out(" rounds=");
+    out_u32(RT_CHAIN_STRESS_ROUNDS);
+    out(" done=");
+    out_u32(chain_stress_low_done);
+    out(" err=");
+    out_u32(high_err * 10000u + chain_stress_low_err * 100u +
+            chain_stress_med_err);
+    out(" high_err=");
+    out_u32(high_err);
+    out(" low_err=");
+    out_u32(chain_stress_low_err);
+    out(" med_err=");
+    out_u32(chain_stress_med_err);
+    out(" obs_err=");
+    out_u32(chain_stress_observe_err);
+    out(" a_locks=");
+    out_u32(a_locks);
+    out(" b_locks=");
+    out_u32(b_locks);
+    out(" a_waits=");
+    out_u32(a_waits);
+    out(" b_waits=");
+    out_u32(b_waits);
+    out(" a_boost=");
+    out_u32(a_boosts);
+    out(" b_boost=");
+    out_u32(b_boosts);
+    out(" a_restore=");
+    out_u32(a_restores);
+    out(" b_restore=");
+    out_u32(b_restores);
+    out(" low_p=");
+    out_u32(chain_stress_low_p);
+    out(" med_p=");
+    out_u32(chain_stress_med_p);
+    out(" low_after=");
+    out_u32(chain_stress_low_after);
+    out(" med_after=");
+    out_u32(chain_stress_med_after);
+    out(" high_p=");
+    out_u32((u32)task_priority_get(0));
+    out(" b_depth=");
+    out_u32(b_depth);
+    out(" low_rounds=");
+    out_u32(chain_stress_low_rounds);
+    out(" wait_us=");
+    out_u32(rt_cycles_to_us(wait_cycles));
+    out("\n");
+}
+#endif
+
 #if RT_PI_CHAIN
 /*
  * P13.7 链式夹具：
@@ -1364,6 +1792,9 @@ static void rt_control(void)
 #if RT_LOCK_PRIO
     rt_lock_prio_run();
 #endif
+#if RT_CHAIN_STRESS
+    rt_chain_stress_run();
+#endif
     period_cycles = cycles_per_us * RT_PERIOD_US;
     budget_cycles = cycles_per_us * RT_BUDGET_US;
     work_cycles = cycles_per_us * RT_WORK_US;
@@ -1499,7 +1930,7 @@ void rtbench_start(void)
 {
     const char *rc;
 
-    out("RT_BOOT P13.12\n");
+    out("RT_BOOT P13.13\n");
     rc = task_create(3, "rtidle", rt_idle, AEVUM_STACK_IDLE, &rt_idle_task);
     if (rc) {
         out("RT_STAT task_create idle failed: ");
