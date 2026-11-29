@@ -1374,3 +1374,17 @@ P13.8 的 P11.7 失败不是单纯调度饿死，而是 join 的重查条件漏�
 - 本轮没有新增第 3 层锁，也没有改 P13.3/P13.4/P13.6/P13.8 的 RT 矩阵口径。
 - exec_io 直接 `sigreturn` 是测试镜像对“没有自带 trampoline”的适配；内核仍按 signal frame 原契约工作，ring3 的 trampoline 路径未改。
 
+## P13.10 join 修复后的全量回归复核
+
+P13.9 改了 join 重查和新用户线程首片，P13.8 的非 P11 数据全部早于该改动，不能直接代表当前源码。P13.10 从 `7b52853` 重新 clean build，逐项复核 P5.3、P13.3、P13.4、P13.6、P13.8。
+
+- P5.3 两轮均 `round 100/100 first 5 -> 5 STRESS OK`、`PHYS 6/255 proc/AS/KSTK 1/12`。
+- P13.3 bg=2/4/8：`lat_max_us=7/30/16`，`post_avg_us=9099/9180/9360`，全部 `cut_n=1000 cut_us=2000 after_avg_us=999 qerr=0`。bg4 的 30µs 是单次宿主抖动，`post_avg` 与 P13.8 基本逐微秒一致。
+- P13.4 1500µs 组全部 `miss=0 hard=0 cut_n=0 exec_max_us=1500`；2100µs 组全部 `cut_n=1000 cut_us=2000`，`post_avg_us=8199/8281/8460`，`after_avg_us=99`。
+- P13.6 三模式各 3 次 `rc=0`：mode0 `wait_us=35,051/41,760/40,427 med_ticks=3 boost/restore=0/0`；mode1 `10,819/10,913/12,416 med_ticks=0 1/1`；mode2 `10,505/8,923/8,168 lock_p=0 med_ticks=0 1/1`。
+- P13.8 两层锁 3/3 `loops=1000 err=0 third=-1 lifo=-1 depth=0 a_locks/b_locks=1000`，无等待、无 boost/restore。次级 RT `exec_max_us=1908/1972/1923`、`exec_wall_over=0/0/0`；距 2ms 预算仅约 30µs，列为余量风险。
+- 最终恢复默认 clean build：`kernel.bin=99,400B`、`text=99,124`、`bss=18,300`；12 秒 smoke 无 panic。
+- 边界：没有增加有竞争的两层锁、跨优先级竞争或第 3 层锁；P13.6 的 `wait_us` 是 QEMU 墙钟，判断以 `med_ticks/lock_p/boost/restore/rc` 为准。
+
+证据：`tests/kernel/results/2026-11-28/p1310-regression.md`、`p1310-p53-r1/r2.txt`、`p1310-p133-bg2/4/8.log`、`p1310-p134-1500|2100-bg2/4/8.log`、`p1310-m0/1/2-r1..r3.log`、`p1310-lock-r1..r3.log`、`p1310-default-smoke.log`。
+
