@@ -581,25 +581,25 @@ user_io_exec_start:
     mov ecx, 0x401158
     int 0x80
     cmp eax, -3
-    jne .bad25
+    jne .bad33
     push byte 4
     pop eax
     mov ebx, [0x401150]
     mov ecx, 0x401158
     int 0x80
     cmp eax, [0x401150]
-    jne .bad25
+    jne .bad34
     cmp dword [0x401158], 0
-    jne .bad25
+    jne .bad35
     push byte 22
     pop eax
     mov ebx, [0x40115C]
     mov ecx, 0x401158
     int 0x80
     test eax, eax
-    jne .bad25
+    jne .bad36
     cmp dword [0x401158], 0
-    jne .bad25
+    jne .bad37
 
     ; P11.8 (6)：kill(pid,SIGINT) 打断子进程 sleep；子进程 handler 必须执行一次，
     ; sleep 返回 -3，handler 返回后子进程正常 exit(0)。
@@ -613,21 +613,21 @@ user_io_exec_start:
     pop eax
     push byte 2
     pop ebx
-    mov ecx, sig_handler + 0x400000
+    mov ecx, sig_handler - user_io_exec_start + 0x400000
     xor edx, edx
     xor esi, esi
     int 0x80
     cmp eax, 0
-    jne .child_bad26
-    mov dword [0x401168], 0
+    jne .child_bad40
+    mov dword [0x401050], 0
     push byte 24
     pop eax
     mov ebx, 200
     int 0x80
     cmp eax, -3
-    jne .child_bad26
-    cmp dword [0x401168], 1
-    jne .child_bad26
+    jne .child_bad41
+    cmp dword [0x401050], 1
+    jne .child_bad42
     push byte 3
     pop eax
     xor ebx, ebx
@@ -678,20 +678,20 @@ user_io_exec_start:
     pop eax
     push byte 2
     pop ebx
-    mov ecx, sig_handler + 0x400000
+    mov ecx, sig_handler - user_io_exec_start + 0x400000
     xor edx, edx
     mov esi, 0x10000000
     int 0x80
     cmp eax, 0
     jne .child_bad27
-    mov dword [0x401168], 0
+    mov dword [0x401050], 0
     push byte 24
     pop eax
     mov ebx, 200
     int 0x80
     cmp eax, 0
     jne .child_bad27
-    cmp dword [0x401168], 1
+    cmp dword [0x401050], 1
     jne .child_bad27
     push byte 3
     pop eax
@@ -777,23 +777,25 @@ user_io_exec_start:
     pop eax
     push byte 2
     pop ebx
-    mov ecx, sig_handler + 0x400000
+    mov ecx, sig_handler - user_io_exec_start + 0x400000
     xor edx, edx
     xor esi, esi
     int 0x80
     cmp eax, 0
     jne .child_bad29
-    mov dword [0x401168], 0
-    mov ecx, 200
+    mov dword [0x401050], 0
+    mov ecx, 100000
 .async_outer:
-    mov edx, 2000000
+    mov edx, 1000
 .async_inner:
     dec edx
     jnz .async_inner
+    cmp dword [0x401050], 1
+    je .async_done
     dec ecx
     jnz .async_outer
-    cmp dword [0x401168], 1
-    jne .child_bad29
+    jmp .child_bad29
+.async_done:
     push byte 3
     pop eax
     push byte 90
@@ -830,7 +832,7 @@ user_io_exec_start:
     pop eax
     push byte 1
     pop ebx
-    mov ecx, io_ok + 0x400000
+    mov ecx, io_ok - user_io_exec_start + 0x400000
     push byte 12
     pop edx
     int 0x80
@@ -838,7 +840,7 @@ user_io_exec_start:
     pop eax
     push byte 1
     pop ebx
-    mov ecx, wq_ok + 0x400000
+    mov ecx, wq_ok - user_io_exec_start + 0x400000
     push byte 12
     pop edx
     int 0x80
@@ -846,7 +848,7 @@ user_io_exec_start:
     pop eax
     push byte 1
     pop ebx
-    mov ecx, eintr_ok + 0x400000
+    mov ecx, eintr_ok - user_io_exec_start + 0x400000
     push byte 15
     pop edx
     int 0x80
@@ -854,10 +856,20 @@ user_io_exec_start:
     pop eax
     push byte 1
     pop ebx
-    mov ecx, kill_ok + 0x400000
+    mov ecx, kill_ok - user_io_exec_start + 0x400000
     push byte 14
     pop edx
     int 0x80
+
+    ; P12.1 前清掉 image3 残留的 fd，保证 image4 的 open 从 fd 2 开始。
+    mov ebx, 2
+.p121_fd_clean:
+    push byte 17
+    pop eax
+    int 0x80
+    inc ebx
+    cmp ebx, 8
+    jb .p121_fd_clean
 
     ; P12.1：image3 末尾拉起 image4 做只读 ramfs 验收；image4 非 0 则 image3 失败 30。
     push byte 18
@@ -1104,6 +1116,21 @@ user_io_exec_start:
 .bad25:
     mov ebx, 25
     jmp .fail
+.bad33:
+    mov ebx, 33
+    jmp .fail
+.bad34:
+    mov ebx, 34
+    jmp .fail
+.bad35:
+    mov ebx, 35
+    jmp .fail
+.bad36:
+    mov ebx, 36
+    jmp .fail
+.bad37:
+    mov ebx, 37
+    jmp .fail
 .bad26:
     mov ebx, 26
     jmp .fail
@@ -1118,6 +1145,15 @@ user_io_exec_start:
     jmp .fail
 .child_bad26:
     mov ebx, 26
+    jmp .fail
+.child_bad40:
+    mov ebx, 40
+    jmp .fail
+.child_bad41:
+    mov ebx, 41
+    jmp .fail
+.child_bad42:
+    mov ebx, 42
     jmp .fail
 .child_bad27:
     mov ebx, 27
@@ -1134,7 +1170,7 @@ user_io_exec_start:
     pop eax
     push byte 1
     pop ebx
-    mov ecx, io_bad + 0x400000
+    mov ecx, io_bad - user_io_exec_start + 0x400000
     push byte 6
     pop edx
     int 0x80
@@ -1146,7 +1182,7 @@ user_io_exec_start:
 
 ; P11.7 thread_join 的 worker：必须保持 RUNNING/READY，不能用 sleep，
 ; 否则 SIGCHLD 会把 worker 的 sleep 也打断并抢走同一个进程 pending 位。
-; 这里用纯用户态计数循环拖到子进程退出之后，再 thread_exit(0)。
+; 用足够长的用户态计数循环保证第一次 join 先阻塞在 SIGCHLD 上。
 intr_thread:
     mov ecx, 100
 .intr_outer:
@@ -1169,8 +1205,12 @@ io_fill:
 
 ; P11.8 用户态 SIGINT handler：只记录一次执行，然后 sigreturn 回原上下文。
 sig_handler:
-    mov dword [0x401168], 1
-    ret
+    mov dword [0x401050], 1
+    add esp, 4
+    push byte 12
+    pop eax
+    int 0x80
+    jmp $
 
 io_ok:
     db 'P11.3 IO OK', 10

@@ -604,6 +604,12 @@ const char *task_create_thread_user(int tid, const char *name,
     /* P11.9：线程继承全局下界；父线程随后 yield/join，子线程不会因 0 值
      * 获得超过一整轮的历史信用。 */
     task->vruntime = min_vruntime;
+    /*
+     * P11.7：新线程首次只拿 1 tick 片。若拿满 4 tick，创建者可能在整个片内
+     * 得不到 CPU，等它进入 join 时 worker 已经退完；join 会直接返回 0，
+     * SIGCHLD 的 EINTR 路径永远走不到。
+     */
+    task->slice_left = 1;
     return 0;
 }
 

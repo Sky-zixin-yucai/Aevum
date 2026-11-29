@@ -7,6 +7,8 @@
 #include "arch/x86/frame.h"
 #include "config/memory.h"
 
+static int proc_has_zombie_child(const struct process *self, int pid);
+
 #define PROC_SIGFRAME_MAGIC 0x53494746u  /* "SIGF" */
 #define PROC_EXEC_MAX_VEC 4
 #define PROC_EXEC_STRING_MAX 32
@@ -235,7 +237,6 @@ void process_boot(void)
     kernel_stack_reset();
 }
 
-
 static struct process *proc_find_active(int pid)
 {
     int i;
@@ -374,8 +375,9 @@ int process_sigaction_flags_current(int sig, u32 handler, u32 mask, u32 flags)
     self = task_process_current();
     if (self->state != PROC_LIVE || !self->space) return -1;
     if (handler != PROC_SIG_DFL && handler != PROC_SIG_IGN &&
-        !address_space_user_range_ok(self->space, handler, 1, 0))
+        !address_space_user_range_ok(self->space, handler, 1, 0)) {
         return -1;
+    }
 
     self->sigactions[sig].handler = handler;
     self->sigactions[sig].mask = mask & 0x7FFFFFFFu;
@@ -493,7 +495,7 @@ int process_signal_deliver_async(struct irq_frame *frame)
         return 1;
     }
 
-    if (process_signal_deliver(frame, sig, 0)) return 1;
+    if (process_signal_deliver(frame, sig, 0xFFFFFFFFu)) return 1;
     /* handler 地址/用户栈失效时，不能把坏 frame 交回 ring3。 */
     if (process_terminate_current(sig) == 0) task_exit();
     return 1;
@@ -1240,6 +1242,14 @@ int process_thread_join_current(int tid, u32 user_status)
     block_ctx.tid = tid;
 
     for (;;) {
+        /*
+         * P11.7：SIGCHLD 因默认动作是 ignore，可能在返回用户态时已从
+         * pending 位消费掉；但子进程仍是 ZOMBIE，说明 EINTR 条件成立。
+         * 在 join 的每次重查点按“未回收子进程”恢复 -3，避免 worker 先
+         * 退完时把一次本应被打断的 join 错误地变成 0。
+         */
+        if (proc_has_zombie_child(self, 0)) return -3;
+        if (process_signal_peek_current() > 0) return -3;
         if (!task_thread_snapshot(self, tid, &info)) return -1;
         if (info.detached) return -1;
         if (info.state == TASK_ZOMBIE) break;

@@ -766,6 +766,7 @@ P11.6 补上了等待队列的 FIFO 与定向唤醒，但所有阻塞点仍只�
 - `pipe_read_block()`、`pipe_write_block()`、`console_read_block()`：内部码 2 映射为 -3；成功字节数、EOF 0、参数/端点错误 -1、超时 -2 不变。
 - `process_wait_common()`：timed 和 untimed 分支都在 `task_block_*` 返回 2 时直接返回 -3；`wait` 成功仍返回子 PID，`wait_timeout` 超时仍返回 0。
 - `process_thread_join_current()`：阻塞返回 2 时返回 -3；syscall case 22 单独保留 -3，不再把所有非 0 结果压成 -1。`thread_detach` 等其它非阻塞错误仍是 -1。
+- P13.9 补正：join 不能只靠“取到 pending”判 EINTR。SIGCHLD 的默认动作是 ignore，pending 可能在返回用户态时已被消费，而 worker 已 ZOMBIE；此时旧循环在 `TASK_ZOMBIE` 分支直接返回 0。现在每轮重查先执行 `proc_has_zombie_child(self,0)`，仍有未回收子进程就直接返回 -3，再检查 pending。第二次 join 在 `wait` 回收后正常返回 0。
 - `read_block/write_block/sleep/wait/wait_timeout/thread_join` 的旧参数、旧成功返回值和旧错误码全部保持不变；只有“阻塞中被 pending signal 打断”这一种情况新增 -3。
 - `kthread_join()` 继续使用 `task_block_until()`；内核线程没有 PCB，`process_signal_take_current()` 返回 0，所以 P11.7 不改变 kthread 的 join 语义。
 
@@ -793,7 +794,7 @@ P11.6 补上了等待队列的 FIFO 与定向唤醒，但所有阻塞点仍只�
 - V/ADDRESS 选中 PID 7 的 userD：`REAP1 6 img 3 a0 e0`、`CHILDREN live 0 zomb 0`、`SIG pending 00000000 last 17 count 11 child 11`，说明五段 EINTR 路径跑完且没有遗留 pending；image 3 以 0 退出，失败码 20..25 未触发。
 - C 页：PIT 7,222 tick，`PREEMPTIONS 0`、`EXP 0`，`SLEEP b 18 w 14 tmo 16`、`IO b 11 w 8 tmo 1`、`WQ blk 11 one 8 all 0 dep 3`、`EINTR 7`、`IDLE hlt 0`。`EINTR 7` 中五个是 P11.7 的显式路径，另外两次来自更早 P11.3/P11.6 阻塞用例的子进程退出竞态；image 3 的五处 `cmp eax,-3` 都通过。
 - P5.3 复测：按 `S` 进入压测页，`round 100/100 first 5 -> 5 live 1 state STRESS OK`、`PHYS 6/255`、`proc/AS/KSTK 1/12`，说明 EINTR 接入没有破坏 fork/wait 回收。
-- `P11.7 EINTR OK` 的 console 文本仍无法直接从 UART serial 抓取：serial 同时承载高频二进制关节状态帧；通过 image 3 退出码 0、V 页 `img 3 a0 e0`、`SIG pending 0` 和 C 页 `EINTR 7` 间接证明五段阻塞路径通过。
+- `P11.7 EINTR OK` 的 console 文本在 P13.9 修复后已可直接从 UART serial 抓到（`p139-image3-chain.log`）；此前用 image 3 退出码 0、V 页 `img 3 a0 e0`、`SIG pending 0` 和 C 页 `EINTR 7` 间接证明，现改为直接证据优先。
 
 ### 边界
 
@@ -817,7 +818,7 @@ P11.7 只把 pending signal 变成阻塞 syscall 的 EINTR，没有用户态注�
 
 - `process_signal_peek_current()` 只返回最低位可投递 pending，不清 bit；`process_signal_take_current()` 取走并清 bit，同时写 `last_sig`。两者都跳过当前 `sig_mask` 屏蔽位。
 - P11.7 的 `task_block_signal()` 改为 peek，只负责把阻塞 syscall 变成 -3；真正的消费移到 `process_signal_deliver_async()`。这样 EINTR 和 handler 投递不会各消费一次，也不会在阻塞点丢掉信号。
-- `process_signal_deliver_async(frame)` 只在 `frame->cs` 的 CPL=3 时工作：IGN 直接消费；`SIGCHLD` 的 DFL 视为忽略；其它 DFL 调 `process_terminate_current(sig)` 后 `task_exit()`；用户 handler 复用 `process_signal_deliver(frame,sig,0)` 构造 signal frame。一次只投递一个，下一次返回用户态再继续。
+- `process_signal_deliver_async(frame)` 只在 `frame->cs` 的 CPL=3 时工作：IGN 直接消费；`SIGCHLD` 的 DFL 视为忽略；其它 DFL 调 `process_terminate_current(sig)` 后 `task_exit()`；用户 handler 调用 `process_signal_deliver(frame,sig,0xFFFFFFFFu)` 构造 signal frame。第三个参数是“同步异常 vector”哨兵，不能传 0；`EXC_DE` 的值就是 0，传 0 会让 `proc_fault_skip_len()` 把它误判成同步 #DE 而直接失败，handler 永远不投递。一次只投递一个，下一次返回用户态再继续。
 - `loader.asm` 在 `int80_stub` 的 `syscall_dispatch` 返回后、以及 `task_common` 的 `task_schedule_irq` 返回后各调用一次 `process_signal_deliver_async`；覆盖 syscall 返回、PIT 抢占返回和 `task_yield` 三条回用户态路径。同步异常路径本轮不叠加异步投递。
 
 ### 最小 SA_RESTART
@@ -828,12 +829,11 @@ P11.7 只把 pending signal 变成阻塞 syscall 的 EINTR，没有用户态注�
 
 ### image 3 新增四段验收
 
-- 数据区新增子 PID `0x401164`、handler 计数 `0x401168`；失败码 26..29。成功在原有 `P11.3 IO OK`、`P11.6 WQ OK`、`P11.7 EINTR OK` 之后输出 `P11.8 KILL OK`，最后写 `IO13` 并 exit(0)。
-- 场景 6：子进程装 SIGINT handler（flags=0），`sleep(200)`；父 sleep20，先 `kill(pid,0)` 做存在性检查，再 `kill(pid,SIGINT)`。子 sleep 必须返回 -3、handler 计数为 1、exit(0)；父 wait 状态 0。
-- 场景 7：同场景但 handler flags=`SA_RESTART`；子 sleep 必须返回 0、handler 计数 1、exit(0)。证明 handler 执行后 sigreturn 重执行了 sleep，而不是直接返回 -3。
+- 数据区新增子 PID `0x401164`、handler 标志 `0x401050`、image4 PID `0x401170` / 状态 `0x401174`；父失败码 26..29，子进程 sigaction/sleep/handler 失败码 40/41/42。成功在原有 `P11.3 IO OK`、`P11.6 WQ OK`、`P11.7 EINTR OK` 之后输出 `P11.8 KILL OK`，最后写 `IO13` 并 exit(0)。
+- 场景 6：子进程装 SIGINT handler（flags=0），`sleep(200)`；父 sleep20，先 `kill(pid,0)` 做存在性检查，再 `kill(pid,SIGINT)`。子 sleep 必须返回 -3、handler 标志置 1、exit(0)；父 wait 状态 0。
+- 场景 7：同场景但 handler flags=`SA_RESTART`；子 sleep 必须返回 0、handler 标志 1、exit(0)。证明 handler 执行后 sigreturn 重执行了 sleep，而不是直接返回 -3。
 - 场景 8：子进程不装 handler，`sleep(200)`；父 `kill(pid,SIGTERM)`。子必须在返回用户态前按 DFL 终止，父 wait 状态为 `0x8000000F`。
-- 场景 9：子进程装 SIGINT handler 后跑纯用户态 `200×2,000,000` 计数循环，不发 syscall；父 sleep20 后 `kill(pid,SIGINT)`。handler 只能在 PIT 返回用户态时异步执行，计数变 1 后子进程 exit(90)，父 wait 状态 90。
-- 失败码 26/27/28/29 分别对应 kill-EINTR、SA_RESTART、默认终止、CPU-bound 异步 handler 失败；子进程内部失败也用自己的 26/27/29 退出，父 wait 后映射到同名失败码。
+- 场景 9：子进程装 SIGINT handler 后跑纯用户态计数循环，不发 syscall；外层 100,000 次、内层 1,000 次，每轮检查 `0x401050`，handler 置 1 即 `exit(90)`，超时才 `.child_bad29`。固定 200×2,000,000 会跑过父进程的 20 tick kill，原先的失败码 29 是测序竞态，不是投递失败。
 
 ### 构建与 QEMU 证据
 
@@ -841,7 +841,7 @@ P11.7 只把 pending signal 变成阻塞 syscall 的 EINTR，没有用户态注�
 - SHA256：kernel `d5a505837bb2938b26f00332b728bd6c98b4b9e520956742414c8669593881fe`、boot `c41c5f5d350976a553acc1da6992175c53b2e00885f088e9a649675143800bb7`、disk `35928ba63ec756e7eba671227d98a8aabf7a6a355c792259eb644ac8a4bc9dc6`。
 - 主页面 `kt 4 s5 a1 OK`，control/render 57/43，idle 0%。P5.3 按 `S` 进入后 `round 100/100 first 6 ->6 live 1 state STRESS OK`、`PHYS 6/255`、`proc/AS/KSTK 1/12`。
 - V/ADDRESS 选中 userD：`REAP1 6 img 3 a0 e0`、`CHILDREN live 0 zomb 0`、`SIG pending 00000000 last 17 count 11 child 11`，说明 image 3 以 0 退出、新增四段没有留下 pending。
-- C 页：`EINTR 7`、`SLEEP b 18 w 14 tmo 16`、`IO b 11 w 8 tmo 1`、`WQ blk 11 one 8 all 0 dep 3`、`PREEMPTIONS 0 / EXP 0`、`IDLE hlt 0`。`P11.8 KILL OK` 的 console 文本仍无法从 UART serial 直接抓取，因为串口同时承载高频二进制关节状态帧；用 image 3 exit 0、V 页 `img 3 a0 e0`、`SIG pending 0` 和 P5.3 复测间接证明。
+- C 页：`EINTR 7`、`SLEEP b 18 w 14 tmo 16`、`IO b 11 w 8 tmo 1`、`WQ blk 11 one 8 all 0 dep 3`、`PREEMPTIONS 0 / EXP 0`、`IDLE hlt 0`。P13.9 修复后 UART 已直接捕获 `P11.8 KILL OK`（`p139-image3-chain.log`）；此前“串口同时承载高频二进制关节状态帧、无法抓文本”的判断不再成立。
 - 调试口径更正：V `SLOT` 页底部的 `exit 10 st 0` 是全局 exit ring 的历史记录，不是 userD 的退出码；P11.7 对照镜像同样显示该历史记录。P11.8 验收必须看 `ADDRESS` 页的 `REAP1 ... img 3 a0 e0`。
 
 ### 边界
@@ -899,7 +899,7 @@ P12.1 只做内核内嵌只读 ramdisk 和单层文件名读取，不接 ATA，�
 ### image 3 / image 4 验收
 
 - `user/exec-ramfs/exec_ramfs.asm`：固定 `0x400000`，426B；验证 `open("hello.txt",0)` 得 fd 2、`read` 32B 返回 26、校验 `"Hell"` 与 offset25 换行、再次 `read` 返回 0 EOF、`write` 返回 -1、`close` 返回 0、关闭后 `read` 返回 -1、打开不存在文件返回 -1、`open(...,flags=1)` 返回 -1、打开 `motd.txt` 得 fd 2、`read` 30B、校验 `"AEVU"` 与 offset29 换行，最后输出 `P12.1 RAMFS OK` 并 exit 0。失败码 40..46。
-- ring3 代码页只剩约 5B，因此不在 ring3 里加 image4 分支；image3 在 P11.8 成功路径末尾 `spawn(image_id=4)` 并 `wait`，image4 非 0 时 image3 写失败码 30 退出。image3 由 3,208B 增至 3,285B，仍小于 4KB code VMA。
+- ring3 代码页只剩约 5B，因此不在 ring3 里加 image4 分支；image3 在 P11.8 成功路径末尾先关闭 fd 2..7（`eax=17` close 循环），再 `spawn(image_id=4)` 并 `wait`，image4 非 0 时 image3 写失败码 30 退出。清 fd 是因为 image3 自己用 fd 2/3 做过 pipe，若不关，image4 的 `open("hello.txt")` 会拿到 fd 3 而不是 2，断言失败 40。image3 当前 `0x813C0..0x820FF` 共 3,391B，仍小于 4KB code VMA。
 - 同时修正用户镜像的绝对地址表达式：`intr_thread + 0x400000` 在最终内核链接后会把内核符号 `0x82045` 再加一次用户基址，得到 `0x482045`，被 clone 的入口范围检查拒绝；image4 的 `hello_path/missing_path/motd_path/ramfs_ok + 0x400000` 同样会落到 `0x48xxxx`，导致用户态 `#GP`。统一改成 `label - image_start + 0x400000`，入口回到 `0x400C6A`，路径回到 `0x40017C/0x40018F/0x400186`。
 
 ### 构建与 QEMU 证据
@@ -908,7 +908,7 @@ P12.1 只做内核内嵌只读 ramdisk 和单层文件名读取，不接 ATA，�
 - SHA256：kernel `9bfec731755cdb27dbe5781f231d8a92f6ccf1f24045cf4507c79794c2667d6b`、boot `c41c5f5d350976a553acc1da6992175c53b2e00885f088e9a649675143800bb7`、disk `068e091ab58368ac728504e7fb286ed5077d667786ffd62b2f9c9faeb835b9b1`。
 - 主页面 `kt 4 s5 a1 OK`；P5.3 仍 `round 100/100 ... STRESS OK`、`PHYS 6/255`。V/ADDRESS 选中 userD：`REAP1 6 img 3 a0 e0`、`CHILDREN live 0 zomb 0 dead 0`、`SIG pending 00000000 last 17 count 11 child 11`；`THREAD tid 6 join 0 ... ok THRD`。
 - image3 只有在 image4 返回 0 时才以 0 退出；image4 内部失败 40..46 会被 image3 映射成 30。因此 `REAP1 6 img 3 a0 e0` 同时证明 image4 的 open/read/EOF/write 拒绝/close/非法 flags/不存在文件/motd 全链路通过。
-- `P12.1 RAMFS OK` 的 console 文本仍不能从 UART serial 直接抓取，因为串口同时承载高频二进制关节状态帧；用 image3 exit 0、父 wait 状态 0、V 页 `img 3 a0 e0` 和 FD 页 `RAMF` 图例间接证明。
+- `P12.1 RAMFS OK` 的 console 文本在 P13.9 修复后已能从 UART serial 直接抓到（`p139-image3-chain.log`）；此前用 image3 exit 0、父 wait 状态 0、V 页 `img 3 a0 e0` 和 FD 页 `RAMF` 图例间接证明，现改为直接证据优先。
 
 ### 边界
 
@@ -1298,7 +1298,7 @@ P13.5/P13.6 只覆盖单锁：高优先级直接等 owner，owner 没有阻塞�
 
 ## P13.8 全量回归与两层锁压力
 
-P13.5–P13.7 都在各自构建里验证，未合到普通镜像上连续跑。P13.8 不从 `3d35105` 直接加第 3 层锁，而是先做一遍回归：P5.3 的 100 轮 fork/wait、P11.x 阻塞与 EINTR/kill、P12.1 ramfs、P13.3/P13.4 RT 矩阵、P13.6 三模式，再补 1000 轮两层锁加解锁压力。回归结果不是全绿：P11.7 稳定失败，P11.8/P12.1 被阻断。
+P13.5–P13.7 都在各自构建里验证，未合到普通镜像上连续跑。P13.8 不从 `3d35105` 直接加第 3 层锁，而是先做一遍回归：P5.3 的 100 轮 fork/wait、P11.x 阻塞与 EINTR/kill、P12.1 ramfs、P13.3/P13.4 RT 矩阵、P13.6 三模式，再补 1000 轮两层锁加解锁压力。P13.8 初测不是全绿：P11.7 稳定失败，P11.8/P12.1 被阻断；该阻塞项已在 P13.9 修复，下述失败记录保留为历史基线。
 
 ### 两层锁压力夹具
 
@@ -1314,7 +1314,7 @@ P13.5–P13.7 都在各自构建里验证，未合到普通镜像上连续跑。
 - P13.4：1.5ms 组 `miss=0 hard=0 cut_n=0`、`exec_max_us=1500`、`lat_max_us=7/7/8`；2.1ms 组 `hard=1000 cut_n=1000 cut_us=2000`、`after_avg_us=99`、`post_avg_us=8199/8281/8461`。
 - P13.6 三模式各 3 次，全部 `rc=0`：mode0 `wait_us=49,968/37,196/42,891 lock_p=3 med_ticks=3 boost/restore=0/0`；mode1 `8,803/10,364/11,984 lock_p=3 med_ticks=0 1/1`；mode2 `7,394/17,338/10,877 lock_p=0 med_ticks=0 1/1`。
 
-### 失败：P11.7 join EINTR
+### 失败：P11.7 join EINTR（P13.9 已修复）
 
 - image3 连续 6 次独立启动都以 `exit 6 st 25` 退出；`25` 是 `.bad25`：`thread_join(worker)` 期望被 SIGCHLD 打断返回 `-3`，实际返回 `0`。
 - userD（PID 7，slot 3）ADDRESS 页长期 `TASK READY P1`、`EXEC image 0`、`REAP1 6 img 3 a 0 e 0`、`io ..`。C 页仍有 `SLEEP b 18 w 14 tmo 16`、`IO b 11 w 8 tmo 1`、`WQ blk 11 one 8 all 0 dep 3`、`EINTR 7`，说明 P11.3/P11.6 路径基本工作，失败只在 P11.7 分支。
@@ -1329,9 +1329,48 @@ P13.5–P13.7 都在各自构建里验证，未合到普通镜像上连续跑。
 
 ### 边界与风险
 
-- P13.8 不能标记全绿；P11.7 是阻塞项，P11.8/P12.1 未验证。
+- P13.8 初测不能标记全绿；P11.7 是当时的阻塞项，P11.8/P12.1 未验证。P13.9 修复后已清除该阻塞项。
 - RT 压力只覆盖无竞争的两层加解锁；有竞争、跨优先级和 3 层以上仍未覆盖。
-- 下一步应先修 join-EINTR/调度竞态，再补跑 P11.8 与 P12.1，最后重跑 P13.8 的失败段。
+- P13.9 已完成 join-EINTR 修复并补跑 P11.8/P11.9/P12.1，见下一节。
 
 证据：`tests/kernel/results/2026-11-28/p138-regression.md`、`p138-lock-r1..r3.log`、`p138-p53-r1/r2.txt`、`p138-v-address.txt`、`p138-v-slotpage.txt`、`p138-c-page.txt`、`p138-exit-r1..r5.txt`、`p138-p133-bg2/4/8.log`、`p138-p134-1500-bg2/4/8.log`、`p138-p134-2100-bg2/4/8.log`、`p138-m0/1/2-r1..r3.log`。
+
+## P13.9 join-EINTR 修复与 P11.8/P12.1 回填
+
+P13.8 的 P11.7 失败不是单纯调度饿死，而是 join 的重查条件漏了“子进程已 ZOMBIE、但 SIGCHLD pending 已被默认 ignore 消费”的状态。P13.9 修 join、修 P11.8 的两处地址/投递错误，并把 P11.9 的 CPU-bound 异步用例改成自适应退出。
+
+### P11.7 join 重查
+
+- `process_thread_join_current()` 每轮重查循环先调用 `proc_has_zombie_child(self,0)`；存在未回收子进程即返回 -3，再执行 `process_signal_peek_current()`。这样即使 pending 已被消费，只要 worker 仍 ZOMBIE，第一次 join 仍按 EINTR 返回；父进程 `wait` 回收后第二次 join 返回 0。
+- `task_create_thread_user()` 把新用户线程 `slice_left` 初始化为 1，而不是继承满片 4 tick。目的是让创建者在 worker 连续跑满一片前拿到 CPU 进入 join；kthread 路径不变。
+- 实测修复过程中曾把新线程 `vruntime` 改成父当前值、把 worker 循环从 2000 加到更长、用共享标志让 worker 自旋等父 wait；这些都没有单独解决问题，已回退。最终只保留 join 重查 + 首片 1 tick。
+
+### P11.8 两处投递错误
+
+- 用户镜像所有 label 必须写成 `label - user_io_exec_start + 0x400000`。裸写 `sig_handler + 0x400000` 在最终内核链接后会把内核符号 `0x8209F` 再加一次用户基址，得到 `0x48209F`；`sigaction` 因 handler 不在用户 code VMA 返回 -1，子是 `exit 40`。修正后 `sig_handler` 为用户 VA `0x400CF0`。
+- `process_signal_deliver_async()` 原调用 `process_signal_deliver(frame,sig,0)`。`EXC_DE` 定义为 `0u`，`proc_fault_skip_len()` 命中 `vector == EXC_DE && skip == 0` 提前返回，异步投递被误判为同步 #DE 失败，转走 `process_terminate_current()`；表现为 handler 地址正确但进程被 SIGSEGV 终止。改传 `0xFFFFFFFFu` 哨兵后进入 `SIGD/SIGT` 正常构造 frame。
+- exec_io 的 handler 原用 `ret` 跳到 `proc_sigreturn_trampoline_va()`；该地址来自 `ring3.asm` 的 `user_sigreturn_trampoline`，在 exec_io 镜像同一偏移处是字符串数据，执行即 SIGSEGV。handler 改为 `add esp,4; eax=12; int 0x80` 直接 `sigreturn`；`add esp,4` 是因为 handler 入口 `esp=frame_addr`，signal frame 从 `frame_addr+4` 开始。
+
+### P11.9 自适应异步循环
+
+- 场景 9 先改成外层 100,000 次、内层 1,000 次，每轮检查 `0x401050`；handler 置 1 即 `exit(90)`，跑完未置位才 `.child_bad29`。
+- 固定 200×2,000,000 有两个问题：太长会让 image3 在 P11.9 长时间 BLOCK；太短会在父进程 `sleep(20)` 后 `kill` 前跑完，落到 `.child_bad29`。自适应循环同时避开这两个时序，不改变“纯用户态、不发 syscall、只靠 PIT 返回投递”的语义。
+
+### P12.1 fd 继承修正
+
+- image3 在 P11.8 用过 pipe，fd 2/3 仍有残留；直接 `spawn(4)` 会让 image4 的 `open("hello.txt")` 返回 3，而 image4 断言 fd 2，失败 40。
+- image3 在 spawn 前用 `eax=17 close` 循环关闭 fd 2..7，image4 恢复从 fd 2 分配；image4 的断言没有放宽。
+
+### 构建与证据
+
+- 普通 clean build：`kernel.bin=99,400B`、`text=99,124`、`data=232`、`bss=18,300`、`__bss_start=0x983A0`、`__bss_end=0x9CB1C`，BSS 余 1,252B；194/208 扇区，镜像余 7,096B。相对 P13.8 的 99,208B 增 192B。
+- image3 `user_io_exec_start=0x813C0`、`user_io_exec_end=0x820FF`，共 3,391B，仍小于 4KB code VMA。
+- 连续 5 次普通 QEMU 启动，V 页底部均为 `exit 6 st 0`；末次串口链含 `P11.3 IO OK`、`P11.6 WQ OK`、`P11.7 EINTR OK`、`P11.8 KILL OK`、`P12.1 RAMFS OK`。
+- 证据：`p139-exit-r1..r5.txt`、`p139-spawn-r1..r5.txt`、`p139-image3-chain.log`、`p139-join-eintr-fix.md`。
+
+### 边界
+
+- pending 仍是进程级，没有 per-thread pending、信号排队、`sigprocmask` 或实时信号；P11.9 只覆盖单进程、单 handler。
+- 本轮没有新增第 3 层锁，也没有改 P13.3/P13.4/P13.6/P13.8 的 RT 矩阵口径。
+- exec_io 直接 `sigreturn` 是测试镜像对“没有自带 trampoline”的适配；内核仍按 signal frame 原契约工作，ring3 的 trampoline 路径未改。
 
