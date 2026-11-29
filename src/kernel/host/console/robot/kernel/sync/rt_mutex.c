@@ -12,6 +12,7 @@ void rt_mutex_init(struct rt_mutex *m, int pi, int ceiling)
     if (!m) return;
     m->owner = 0;
     wait_queue_init(&m->waiters);
+    wait_queue_set_priority(&m->waiters, 1);
     m->lock_count = 0;
     m->wait_count = 0;
     m->boost_count = 0;

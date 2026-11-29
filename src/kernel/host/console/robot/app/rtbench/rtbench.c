@@ -84,6 +84,14 @@ extern u8 user_program_end[];
 #define RT_LOCK_CONTEND_ROUNDS 1000
 #endif
 
+#ifndef RT_LOCK_PRIO
+#define RT_LOCK_PRIO 0
+#endif
+
+#ifndef RT_LOCK_PRIO_ORDER
+#define RT_LOCK_PRIO_ORDER 1
+#endif
+
 #if RT_BG_TASKS > 12
 #error "RT_BG_TASKS must be 0..12 (PROC_MAX=12)"
 #endif
@@ -728,6 +736,213 @@ static void rt_lock_contend_run(void)
 }
 #endif
 
+#if RT_LOCK_PRIO
+/*
+ * P13.12：同一把 RT 锁上的多等待者选序。
+ * - RT3 holder 先持锁并阻塞；
+ * - RT2、RT1、RT0 按这个逆序入队，FIFO 会先放 RT2；
+ * - 优先级模式应先放 RT0，再 RT1，最后 RT2。
+ * 三个等待者必须同时处于 BLOCKED 才释放，depth 由 wait_queue_depth 直接
+ * 读出，避免把“串行等锁”误当成并发排队。
+ */
+static struct rt_mutex prio_mutex;
+static struct task_struct *prio_holder_task;
+static struct task_struct *prio_waiter_task[3];
+static volatile u32 prio_held;
+static volatile u32 prio_holder_done;
+static volatile u32 prio_release;
+static volatile u32 prio_start[3];
+static volatile u32 prio_ready[3];
+static volatile u32 prio_entered[3];
+static volatile u32 prio_order[3];
+static volatile u32 prio_seq;
+static volatile u32 prio_done;
+static volatile u32 prio_err;
+static u32 prio_depth;
+static u32 prio_end_depth;
+static int prio_holder_pid;
+static int prio_waiter_pid[3];
+
+static int rt_lock_prio_started(void *ctx)
+{
+    return *(volatile u32 *)ctx != 0;
+}
+
+static const char *rt_lock_prio_create(const char *name, int priority,
+                                       void (*entry)(void *), void *arg,
+                                       struct task_struct **out)
+{
+    u32 stack_top = kernel_stack_alloc();
+    const char *rc;
+
+    if (!stack_top) return "stack";
+    rc = task_create_kernel_arg(priority, name, entry, arg, stack_top, out);
+    if (rc) {
+        kernel_stack_free(stack_top);
+        return rc;
+    }
+    task_set_rt(*out);
+    return 0;
+}
+
+static void rt_lock_prio_holder(void *arg)
+{
+    (void)arg;
+    if (rt_mutex_lock(&prio_mutex) != 0) {
+        prio_err++;
+        prio_held = 1;
+        for (;;) (void)task_block();
+    }
+    prio_held = 1;
+    while (!prio_release) (void)task_block();
+    if (rt_mutex_unlock(&prio_mutex) != 0) prio_err++;
+    prio_holder_done = 1;
+    for (;;) (void)task_block();
+}
+
+static void rt_lock_prio_waiter(void *arg)
+{
+    u32 idx = (u32)arg;
+    int rc;
+
+    prio_ready[idx] = 1;
+    (void)task_block_until(rt_lock_prio_started, (void *)&prio_start[idx]);
+    prio_entered[idx] = 1;
+    rc = rt_mutex_lock(&prio_mutex);
+    if (rc != 0) {
+        prio_err++;
+        prio_done++;
+        for (;;) (void)task_block();
+    }
+    prio_order[idx] = ++prio_seq;
+    if (rt_mutex_unlock(&prio_mutex) != 0) prio_err++;
+    prio_done++;
+    for (;;) (void)task_block();
+}
+
+static void rt_lock_prio_run(void)
+{
+    const char *rc;
+    u32 i;
+    u32 t;
+    u32 depth;
+    u32 locks, waits, boosts, restores;
+
+    rt_mutex_init(&prio_mutex, 1, RT_MUTEX_NO_CEILING);
+    wait_queue_set_priority(&prio_mutex.waiters, RT_LOCK_PRIO_ORDER);
+    prio_held = 0;
+    prio_holder_done = 0;
+    prio_release = 0;
+    prio_seq = 0;
+    prio_done = 0;
+    prio_err = 0;
+    prio_depth = 0;
+    prio_end_depth = 0;
+    for (i = 0; i < 3u; i++) {
+        prio_start[i] = 0;
+        prio_ready[i] = 0;
+        prio_entered[i] = 0;
+        prio_order[i] = 0;
+        prio_waiter_task[i] = 0;
+        prio_waiter_pid[i] = 0;
+    }
+
+    rc = rt_lock_prio_create("priohold", 3, rt_lock_prio_holder, 0,
+                             &prio_holder_task);
+    if (rc) {
+        out("LOCK_PRIO create_holder=");
+        out(rc);
+        out("\n");
+        return;
+    }
+    prio_holder_pid = task_pid_of(prio_holder_task);
+    for (i = 0; i < 50u && !prio_held; i++)
+        (void)task_sleep_ticks(1);
+    if (!prio_held) {
+        out("LOCK_PRIO held=0\n");
+        return;
+    }
+
+    for (i = 0; i < 3u; i++) {
+        rc = rt_lock_prio_create(i == 0 ? "priow0" :
+                                 i == 1 ? "priow1" : "priow2",
+                                 (int)i, rt_lock_prio_waiter,
+                                 (void *)(u32)i, &prio_waiter_task[i]);
+        if (rc) {
+            out("LOCK_PRIO create_waiter=");
+            out(rc);
+            out("\n");
+            return;
+        }
+        prio_waiter_pid[i] = task_pid_of(prio_waiter_task[i]);
+    }
+
+    for (i = 0; i < 3u; i++) {
+        for (t = 0; t < 50u && !prio_ready[i]; t++)
+            (void)task_sleep_ticks(1);
+        if (!prio_ready[i]) {
+            out("LOCK_PRIO ready=0\n");
+            return;
+        }
+    }
+
+    /*
+     * 逆优先级入队：RT2 先拿 ticket 1，RT1 ticket 2，RT0 ticket 3。
+     * 每步等到该等待者真正 BLOCKED 再放行下一个，保证 depth 递增。
+     */
+    depth = 0;
+    for (i = 0; i < 3u; i++) {
+        u32 idx = 2u - i;
+        prio_start[idx] = 1;
+        (void)task_wake(prio_waiter_pid[idx]);
+        for (t = 0; t < 50u; t++) {
+            depth = wait_queue_depth(&prio_mutex.waiters);
+            if (depth >= i + 1u) break;
+            (void)task_sleep_ticks(1);
+        }
+        if (depth < i + 1u) {
+            prio_err++;
+            break;
+        }
+    }
+    prio_depth = depth;
+
+    prio_release = 1;
+    (void)task_wake(prio_holder_pid);
+    for (t = 0; t < 200u && prio_done < 3u; t++)
+        (void)task_sleep_ticks(1);
+    prio_end_depth = wait_queue_depth(&prio_mutex.waiters);
+
+    rt_mutex_stats(&prio_mutex, &locks, &waits, &boosts, &restores);
+    out("LOCK_PRIO mode=");
+    out_u32(RT_LOCK_PRIO_ORDER);
+    out(" order=");
+    for (i = 0; i < 3u; i++) {
+        if (i) out(",");
+        out_u32(prio_order[i]);
+    }
+    out(" depth=");
+    out_u32(prio_depth);
+    out(" end_depth=");
+    out_u32(prio_end_depth);
+    out(" locks=");
+    out_u32(locks);
+    out(" waits=");
+    out_u32(waits);
+    out(" boost=");
+    out_u32(boosts);
+    out(" restore=");
+    out_u32(restores);
+    out(" err=");
+    out_u32(prio_err);
+    out(" done=");
+    out_u32(prio_done);
+    out(" holder_p=");
+    out_u32((u32)task_priority_get(prio_holder_pid));
+    out("\n");
+}
+#endif
+
 #if RT_PI_CHAIN
 /*
  * P13.7 链式夹具：
@@ -1146,6 +1361,9 @@ static void rt_control(void)
 #if RT_LOCK_CONTEND
     rt_lock_contend_run();
 #endif
+#if RT_LOCK_PRIO
+    rt_lock_prio_run();
+#endif
     period_cycles = cycles_per_us * RT_PERIOD_US;
     budget_cycles = cycles_per_us * RT_BUDGET_US;
     work_cycles = cycles_per_us * RT_WORK_US;
@@ -1281,7 +1499,7 @@ void rtbench_start(void)
 {
     const char *rc;
 
-    out("RT_BOOT P13.8\n");
+    out("RT_BOOT P13.12\n");
     rc = task_create(3, "rtidle", rt_idle, AEVUM_STACK_IDLE, &rt_idle_task);
     if (rc) {
         out("RT_STAT task_create idle failed: ");

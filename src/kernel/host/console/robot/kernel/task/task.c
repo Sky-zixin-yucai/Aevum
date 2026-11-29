@@ -1788,7 +1788,7 @@ int task_sleep_ticks(u32 ticks)
     return rc < 0 ? -1 : 0;
 }
 
-static u32 wait_queue_depth(struct wait_queue *q)
+u32 wait_queue_depth(struct wait_queue *q)
 {
     int i;
     u32 n = 0;
@@ -1815,12 +1815,19 @@ void wait_queue_init(struct wait_queue *q)
     if (!q) return;
     q->next_ticket = 1;
     q->wakes = 0;
+    q->priority = 0;
+}
+
+void wait_queue_set_priority(struct wait_queue *q, int priority)
+{
+    if (q) q->priority = priority ? 1 : 0;
 }
 
 /*
- * P11.6：定向唤醒。只把票据最小的 BLOCKED 成员改 READY，不清 wait_ticket；
- * 被唤醒者若重查条件后仍不满足，会带着原票据重新入队，保持 FIFO 位置。
- * 真正返回调用方或超时/退出时才清票据。
+ * P11.6：定向唤醒。priority=0 时只把票据最小的 BLOCKED 成员改 READY，
+ * 保持 pipe/console 的 FIFO；P13.12 的 priority=1 先比较有效优先级，
+ * 同优先级再比较票据。两种情况都不清 wait_ticket，被唤醒者若重查条件
+ * 后仍不满足，会带着原票据重新入队。
  */
 void wait_queue_wake_one(struct wait_queue *q)
 {
@@ -1834,7 +1841,10 @@ void wait_queue_wake_one(struct wait_queue *q)
     for (i = 0; i < TASK_MAX; i++) {
         struct task_struct *t = &tasks[i];
         if (t->state != TASK_BLOCKED || t->waitq != q) continue;
-        if (!best || (int)(t->wait_ticket - best_ticket) < 0) {
+        if (!best ||
+            (q->priority && t->priority < best->priority) ||
+            ((!q->priority || t->priority == best->priority) &&
+             (int)(t->wait_ticket - best_ticket) < 0)) {
             best = t;
             best_ticket = t->wait_ticket;
         }

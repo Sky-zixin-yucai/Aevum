@@ -154,14 +154,22 @@ typedef int (*task_block_check_t)(void *ctx);
  * task_struct.waitq 指向这里，调度器仍是 16 槽扫描。
  * P11.6：队列只保存票据分配器；每个等待者拿一个单调票据，定向唤醒取
  * 最小票据。成员仍不挂链，FIFO 顺序靠 16 槽扫描比较票据实现。
+ * P13.12：priority=1 时定向唤醒改为先取有效优先级最高者，同优先级再按
+ * 票据 FIFO；pipe/console 保持 priority=0 的原 FIFO 语义。
  */
 struct wait_queue {
     u32 next_ticket;
     u32 wakes;
+    u8 priority;
+    u8 pad[3];
 };
 void wait_queue_init(struct wait_queue *q);
-/* P11.6：按票据顺序只唤醒最早的一个等待者；没有等待者时不计唤醒。 */
+/* P13.12：切换等待队列的唤醒选序；0=FIFO，非 0=有效优先级优先。 */
+void wait_queue_set_priority(struct wait_queue *q, int priority);
+/* P11.6/P13.12：按队列选序唤醒一个等待者；没有等待者时不计唤醒。 */
 void wait_queue_wake_one(struct wait_queue *q);
+/* P13.12：当前该队列的 BLOCKED 成员数，夹具用来确认并发排队深度。 */
+u32 wait_queue_depth(struct wait_queue *q);
 /* 关闭/EOF 等终止条件仍广播所有等待者。 */
 void wait_queue_wake_all(struct wait_queue *q);
 /*

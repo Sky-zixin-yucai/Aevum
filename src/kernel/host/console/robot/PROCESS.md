@@ -1402,3 +1402,59 @@ P13.8 的两层锁压力没有等待者，`a_waits/b_waits` 都是 0，不能证
 - 默认 clean build 不变：`kernel.bin=99,400B`、`text=99,124`、`data=232`、`bss=18,300`；12 秒 smoke 无 panic。
 
 证据：`tests/kernel/results/2026-11-28/p1311-lock-contention.md`、`p1311-lock.sh`、`p1311-m0/1/2-r1..r3.log`、`p1311-m0/1/2-kernel.bin`、`p1311-default-smoke.log`。
+
+## P13.12 RT 锁等待队列按有效优先级选序
+
+P13.11 每把 A 只有一个等待者，`a_waits=1000` 是 1000 次串行等待，不能证明多个不同优先级等待者同时排队时的选序。P13.12 给 `wait_queue` 增加优先级模式，`rt_mutex` 的 `waiters` 默认启用；pipe/console 仍保持 ticket FIFO。
+
+### 实现
+
+- `struct wait_queue` 增加 `u8 priority` 和 3 字节显式填充；`wait_queue_init()` 默认 `priority=0`，新增 `wait_queue_set_priority(q, 0|1)`。
+- `wait_queue_wake_one()`：`priority=0` 仍只比较 `wait_ticket`，保持 P11.6 的 FIFO；`priority=1` 先比较 `task_struct.priority`（有效优先级，数值小者高），同优先级再比较 `wait_ticket`。
+- `wait_queue_depth()` 从 static 改为公开，夹具用它确认三个等待者真的同时处于 `BLOCKED`，避免串行等锁被误判成并发排队。
+- `rt_mutex_init()` 在初始化 `waiters` 后调用 `wait_queue_set_priority(...,1)`；P13.5/P13.6/P13.7 的 PI、天花板、两层链和 LIFO 解锁语义未改。
+- 没有改 `TASK_RT_MUTEX_HOLD_MAX`，没有加第 3 层锁，也没有改通用 wait_queue 的 FIFO 默认值。
+
+### 夹具
+
+`app/rtbench/rtbench.c` 新增 `RT_LOCK_PRIO`（默认 0）和 `RT_LOCK_PRIO_ORDER`（默认 1）：
+
+- `priohold`（RT 3）先拿锁并阻塞；
+- `priow2`、`priow1`、`priow0` 按 RT2→RT1→RT0 的逆优先级顺序入队，每步等到 `wait_queue_depth()==n` 再放行下一个；
+- 三个等待者全部 BLOCKED 后释放 holder；FIFO 应唤醒 ticket 最小的 RT2，优先级模式应唤醒有效优先级最高的 RT0；
+- 输出 `LOCK_PRIO mode= order= depth= end_depth= locks= waits= boost= restore= err= done= holder_p=`。
+
+构建：`-DAEVUM_RT_BENCH -DRT_LOCK_PRIO=1 -DRT_LOCK_PRIO_ORDER=0|1 -DRT_LOCK_CONTEND=0 -DRT_PI_TEST=0 -DRT_PI_CHAIN=0 -DRT_BG_TASKS=0`，两种模式各独立 clean build、各跑 3 次。
+
+### 结果
+
+| mode | order（RT0/RT1/RT2 的获得顺序） | depth | locks/waits | boost/restore | err |
+|---|---|---|---|---|---|
+| FIFO `ORDER=0` | `3,2,1`（RT2→RT1→RT0） | 3 | 4/3 | 3/1 | 0 |
+| 优先级 `ORDER=1` | `1,2,3`（RT0→RT1→RT2） | 3 | 4/3 | 3/1 | 0 |
+
+- 两种模式三次逐字一致；`depth=3` 证明三个等待者同时排队，`end_depth=0` 证明全部离开队列，`done=3` 证明三个都完成。
+- `boost=3` 是 RT2、RT1、RT0 依次把 owner 从 RT3 提升到 0 的累计次数；`restore=1` 是 holder 最外层解锁后恢复 RT3，`holder_p=3` 与之一致。
+- FIFO 对照的 `3,2,1` 与优先级模式的 `1,2,3` 直接证明“解锁不再按 ticket 选人”，而不是只验证了锁能释放。
+
+### P13.11 回归
+
+- 九次全部保持 `rc=0 err=0 lo=1000 hi=1000 third=-1 lifo=-1 depth=0 low_depth=0 high_depth=0 a_locks=2000 b_locks=2000 a_waits=1000 b_waits=0 low_p=3`。
+- M0 `wait_us=30,906/34,590/32,751`、`med_ticks=3`；M1 `1,068/809/1,071`、`med_ticks=0`；M2 `1,013/692/1,027`、`med_ticks=0`。
+- 九次 `miss=0 qerr=0 exec_wall_over=0`，最大 `exec_max_us=1941`，仍在 2ms 预算内。
+- P13.11 每把 A 只有一个等待者，所以本次改动不改变其选序结果；回归用于确认 `wait_queue` 结构、`rt_mutex_init` 和 boost/restore 没有被破坏。
+
+### 构建与体积
+
+- 默认 clean build：`kernel.bin=99,432B`（P13.11 99,400B，+32B）、`text=99,166`、`data=232`、`bss=18,332`；`__bss_start=0x98480`、`__bss_end=0x9CC1C`，距 `AEVUM_KERNEL_END=0x9D000` 余 `0x3E4`（996B）。
+- 194+1 扇区，镜像上限 118,784B，余 19,352B；`disk.img=1,474,560B`。
+- 默认镜像 12 秒 smoke，QEMU 返回 0，串口未见 panic 文本；`kernel.bin`/`disk.img` 已恢复为默认构建。
+
+### 边界
+
+- 只覆盖“3 个不同优先级等待者 + 单把锁”；同优先级 tie 已按 ticket 实现，但本轮没有单独构造同优先级等待者矩阵。
+- 没有覆盖多把锁链上的多等待者、内层 B 的独立等待者、第 3 层锁、EINTR 退出等待后重新计算 owner boost、SMP/per-CPU 或用户态 mutex ABI。
+- `wait_queue` 仍是 16 槽线性扫描，`wake_one` 是 O(16)，不是真正的有序链表；本轮只改选序，不改复杂度。
+- `wait_us` 没有作为验收指标；本夹具的结论以 `order/depth/waits/boost/restore/err` 为准。
+
+证据：`tests/kernel/results/2026-11-28/p1312-priority-wait.md`、`p1312-prio.sh`、`p1312-fifo-r1..r3.log`、`p1312-prio-r1..r3.log`、`p1312-fifo-kernel.bin`、`p1312-prio-kernel.bin`、`p1312-default-smoke.log`。
