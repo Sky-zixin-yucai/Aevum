@@ -78,7 +78,7 @@ build\memoria_train.exe --data data\tinyshakespeare_3000.txt --save build\checkp
 ops\scripts\generate.ps1 -Checkpoint "build\checkpoint_demo" -Prompt "What " -MaxNewTokens 8 -Device cpu
 ```
 
-输出契约：stdout 打印 `checkpoint:`、`device:`、`param_device:`、`generated:`；监控服务抓 `generated:` 前缀。
+输出契约：stdout 打印 `checkpoint:`、`device:`、`param_device:`、`generated:`；上层调用方按 `generated:` 前缀解析。
 
 ## 常见问题
 

@@ -2,11 +2,10 @@
 
 ```text
 src/kernel/
-├─ fortuna/       # 内核主包，原 src/fortuna
-└─ host/          # 内核宿主：串口桥、引导盘、机器人例程
+├─ fortuna/       # 目标 RISC-V 的新内核；当前 F001 架构无关进程层
+└─ host/          # 旧 x86 内核、串口桥、宿主适配
 ```
 
-`fortuna` 保持包名不变；运行 `python` 时把 `src/kernel` 放进 `PYTHONPATH`。
-
-`host/` 只放“让内核跑起来”的宿主代码，不放通用框架能力；新增内核模块进入
-`fortuna/` 对应子系统，不放进 `host/`。
+`fortuna` 是新内核，先做 RISC-V bring-up 和通用核心。F001 文件少，全部平铺在
+`fortuna/` 根目录；后续模块超过三个文件再建子目录。旧 `host/console/robot`
+原位保留，只作为行为和测试对照，不再扩展功能。`host/bridge` 继续作为宿主侧串口桥。

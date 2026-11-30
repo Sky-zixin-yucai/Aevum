@@ -15,14 +15,12 @@
 [CmdletBinding()]
 param(
     [string]$ElectronDist,
-    [string]$MonitorExe,
     [string]$RelayExe,
     [string]$BridgeExe,
     [string]$ModelExe,
     [string]$TorchLib,
     [string]$QemuDir,
     [string]$CheckpointDir,
-    [switch]$SkipMonitorCheck,
     [switch]$SkipModel,
     [switch]$SkipQemu
 )
@@ -46,8 +44,6 @@ $stage = Join-Path $distApp $stageName
 $stageRel = "dist-app\$stageName"
 if (-not $ElectronDist) { $ElectronDist = $env:MEMORIA_ELECTRON_DIST }
 if (-not $ElectronDist) { $ElectronDist = Join-Path $app "node_modules\electron\dist" }
-if (-not $MonitorExe) { $MonitorExe = $env:MEMORIA_MONITOR_EXE }
-if (-not $MonitorExe) { $MonitorExe = Join-Path $root "archive\backend-python\monitor\dist\memoria-monitor.exe" }
 if (-not $RelayExe) { $RelayExe = $env:MEMORIA_RELAY_EXE }
 if (-not $RelayExe) { $RelayExe = Join-Path $root "control\relay\dist\memoria-relay.exe" }
 if (-not $BridgeExe) { $BridgeExe = $env:MEMORIA_BRIDGE_EXE }
@@ -75,11 +71,9 @@ $version = $pkg.version
 $exeName = "$productName.exe"
 $outFile = Join-Path $distApp "Memoria-Control-Desk-Setup-$version.exe"
 
-if (-not $SkipMonitorCheck) {
-    foreach ($path in @($MonitorExe, $RelayExe, $BridgeExe)) {
-        if (-not (Test-Path -LiteralPath $path)) {
-            throw "missing $path; run ops\scripts\package-desktop.ps1 -SkipElectron first, or pass the *_EXE overrides."
-        }
+foreach ($path in @($RelayExe, $BridgeExe)) {
+    if (-not (Test-Path -LiteralPath $path)) {
+        throw "missing $path; run ops\scripts\package-desktop.ps1 -SkipElectron first, or pass the *_EXE overrides."
     }
 }
 
@@ -119,7 +113,6 @@ $runtimeDest = Join-Path $buildDest "runtime"
 New-Item -ItemType Directory -Force -Path @(
     (Join-Path $resources "app"),
     (Join-Path $resources "web"),
-    (Join-Path $resources "monitor"),
     (Join-Path $resources "relay"),
     (Join-Path $resources "bridge"),
     (Join-Path $resources "contracts"),
@@ -130,7 +123,6 @@ New-Item -ItemType Directory -Force -Path @(
 ) | Out-Null
 Copy-Item -LiteralPath (Join-Path $app "main.js"), $packageJson, $icon -Destination (Join-Path $resources "app") -Force
 Copy-Tree (Join-Path $root "interface\web") (Join-Path $resources "web")
-Copy-Item -LiteralPath $MonitorExe -Destination (Join-Path $resources "monitor\memoria-monitor.exe") -Force
 Copy-Item -LiteralPath $RelayExe -Destination (Join-Path $resources "relay\memoria-relay.exe") -Force
 Copy-Item -LiteralPath $BridgeExe -Destination (Join-Path $resources "bridge\memoria-bridge.exe") -Force
 Copy-Item -LiteralPath (Join-Path $root "control\relay\contracts\errors.json") -Destination (Join-Path $resources "contracts") -Force

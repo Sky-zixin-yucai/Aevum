@@ -7,8 +7,8 @@
 先启动本地静态服务：
 
 ```powershell
-$env:LIBERTAS_DATA_DIR='C:\Temp\aevum-auth-test'
-python D:\Aevum\archive\backend-python\monitor\desktop_server.py --port 8799
+cd D:\Aevum\interface\web
+python -m http.server 8799
 ```
 
 | 页面 | 地址 |

@@ -25,7 +25,7 @@ interface/web/
         └── desktop/          看板入口、窗口系统、面板
 ```
 
-展示页是桌面壳里的一个窗口，不是另起一份；页面不直接读权重，只调 `archive/backend-python/monitor` 的 API。
+展示页是桌面壳里的一个窗口，不是另起一份；页面不直接读权重。旧 Python 后端已删除，页面不再调用 `archive/backend-python/monitor` 的 API。
 
 ## 本地预览
 

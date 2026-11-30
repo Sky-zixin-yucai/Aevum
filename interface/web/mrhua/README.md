@@ -1,5 +1,7 @@
 # MrHua 页面结构
 
+> 2026-11-30：旧 Python 后端 `archive/backend-python/monitor` 已整体删除。下文 `/api/*`、身份认证、对话、广域网和 `desktop_server.py` 的接线说明只保留为历史记录，当前仓库不再提供这些接口。
+
 这是从旧 `mrhua/interfaces/templates/index.html` 直接拆出来的模块化版本。页面标题、开门文案、窗口内容和视觉样式保持 MrHua 原样，只把组织方式改成“壳 + partials + 独立样式/脚本”。
 
 ## 目录
@@ -62,18 +64,10 @@ mrhua/
 - 原页面 5 个 `<style>` 块、5 个内联 `<script>` 块分别落入 `styles/` 和 `js/`。
 - 没有改写任何窗口内的文案、按钮、id 或 `onclick`。
 
-## 已接的功能
+## 历史接线（已失效）
 
-- 身份认证：`/api/auth/*` 由 `archive/backend-python/monitor/auth_api.py` 接到
-  `libertas.identity.user.UserManager`（账号、密码、会话）与
-  `libertas.identity.auth_manager.AuthManager`（验证码、许可证、激活、账号找回/重置、子用户）。
-  `win-identity` 的注册、登录、验证码、激活、账号找回、重置账户和身份档案均使用这套真实后端。
-- 对话：`/api/chat/stream_token`、`/api/chat/with_file`、`/api/chat/new_session`、
-  `/api/chat/cancel` 由 `archive/backend-python/monitor/chat_api.py` 接到 `desktop_server.py` 已有的
-  本地生成器（`POST /api/model/generate` 同一套检查点、数据文件和设备参数）。前端收到的是
-  SSE `chunk/done/error` 事件，附件消息收到普通 JSON `{success, reply}`。
-- 页面静态资源：`desktop_server.py` 现在可以直接提供
-  `/interface/console/*`、`/engine/*` 和 `/interface/web/*`，不需要再单独复制脚本。
+- 身份、对话、页面静态路由都依赖已删除的 `archive/backend-python/monitor`，当前不再提供 `/api/auth/*`、`/api/chat/*`。
+- 页面文件仍保留拆分后的窗口、样式和脚本结构，只用于静态布局。
 
 ## 广域网嵌入模式
 
@@ -85,32 +79,18 @@ http://127.0.0.1:8799/mrhua/?embed=wanshare
 
 嵌入模式只把 `#win-wanshare` 留在页面上，隐藏开门动画、灵体、任务栏、启动器和其它窗口；`boot.js` 会跳过开门动画并自动打开广域网窗口，`app-shell.js` 在 `window.MR_EMBED_WANSHARE` 为真时不做身份认证拦截。窗口内部的文案、控件、id 和样式保持原样。
 
-广域网后端已经由 `archive/backend-python/monitor/wan_api.py` 接到
-`src/architecture/libertas/tools/legacy_tools/wan_share` 的真实 MQTT 房间实现：
-`desktop_server.py` 注册了 `/api/wan/status`、`/api/wan/auto_join`、
-`/api/wan/connect`、`/api/wan/rooms`、`/api/wan/rooms/join`、
-`/api/wan/rooms/create`、`/api/wan/send` 等路由。服务启动后会异步尝试
-自动加入默认公共房间 `my_era`，页面打开广域网窗口时也会再确认一次；
-“+ 创建”会用输入的新房间号和密码建立独立房间，不需要前端猜接口。
+广域网后端随 `wan_api.py` 一起删除。页面里的广域网窗口只保留静态结构和文案；`/api/wan/*` 路由不再存在。
 
 ## 本地运行
 
-身份认证和对话依赖 `desktop_server.py` 的真实后端，不能用纯静态服务验收。启动：
+只能做静态预览，注册、登录、对话、广域网都会失败：
 
 ```powershell
-$env:LIBERTAS_DATA_DIR = "C:\Temp\aevum-auth-test"
-python D:\Aevum\archive\backend-python\monitor\desktop_server.py --port 8799
+cd D:\Aevum\interface\web
+python -m http.server 8799
 ```
 
-打开：
-
-```text
-http://127.0.0.1:8799/mrhua/
-```
-
-`LIBERTAS_DATA_DIR` 只用于隔离测试账户；正式运行不要设置它，默认数据仍在
-`D:\LibertasData`。页面也可以从
-`http://127.0.0.1:8799/interface/web/mrhua/index.html` 打开。
+打开 `http://127.0.0.1:8799/mrhua/`。
 
 `python -m http.server` 只适合看静态布局：它没有 `/api/auth/*` 和 `/api/chat/*`，
 注册、登录、对话都会失败。

@@ -8,5 +8,5 @@ src/architecture/
 
 两个包名都保持不变；运行 `python` 时把 `src/architecture` 放进 `PYTHONPATH`。
 
-`libertas` 不再承接 Web 业务后端；业务后端已归档到 `archive/backend-python/`。
+`libertas` 不再承接 Web 业务后端；旧业务后端已删除，不再保留归档副本。
 `memoria` 的 C++ 源码和公共头文件保持在包内，不改 include 约定。

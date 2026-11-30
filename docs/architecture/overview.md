@@ -34,17 +34,15 @@ engine/                   渲染引擎（Render Engine）：数学、PMX/VMD、V
 
 1. **控制平面**：`control/`。只认 `CoreSpec` 和 `CoreStatus`，不 import 任何核心。
 2. **核心运行时**：`src/kernel`、`src/architecture`、`engine`。三个核心运行时各自有 README 和目录边界。
-3. **共享层**：`src/shared`。只放跨核心基础件，不放业务。
-4. **呈现层**：`interface/web`、`interface/desktop`、`interface/console`。不直接碰串口和数据库。
-5. **运维层**：`ops/`。部署、构建、脚本、工具。
-6. **归档层**：`archive/backend-python`。已放弃的 Python 业务后端，只读保留，不参与新主线。
+3. **呈现层**：`interface/web`、`interface/desktop`、`interface/console`。不直接碰串口和数据库。
+4. **运维层**：`ops/`。部署、构建、脚本、工具。
 
 ## 关键原则
 
 - 页面只呈现，不推断后端状态。
 - 目录按职责分层：底层模块放在更深的目录；同一层一个文件只承担一个职责。
 - `control/` 是控制平面，不是第四个核心；它不写业务状态。
-- 新代码只进三个核心运行时、共享层、呈现层、运维层或实验层；不再回填 `archive/backend-python`。
+- 新代码只进三个核心运行时、呈现层或运维层；不再保留废弃业务后端的归档副本，也不建只有占位文件的空目录。
 - 旧安全模块保留兼容入口，但新代码按 `foundation / identity / observability / security` 分层引用。
 
 ## 相关文档
@@ -55,4 +53,3 @@ engine/                   渲染引擎（Render Engine）：数学、PMX/VMD、V
 - [内核模块](../../src/kernel/README.md)
 - [AI 运行时](../../src/architecture/README.md)
 - [控制平面](../../control/README.md)
-- [归档说明](../../archive/backend-python/README.md)

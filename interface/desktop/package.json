@@ -33,10 +33,6 @@
         "to": "web"
       },
       {
-        "from": "../../archive/backend-python/monitor/dist/memoria-monitor.exe",
-        "to": "monitor/memoria-monitor.exe"
-      },
-      {
         "from": "../../control/relay/dist/memoria-relay.exe",
         "to": "relay/memoria-relay.exe"
       },

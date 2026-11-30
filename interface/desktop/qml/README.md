@@ -9,12 +9,11 @@
 
 ## 运行
 
-先启动现有桌面服务：
+先启动静态页面服务：
 
 ```powershell
-$env:LIBERTAS_DATA_DIR='D:\LibertasData\AevumData'
-$env:PYTHONPATH='D:\Aevum\src;D:\Aevum'
-D:\venv\Scripts\python.exe D:\Aevum\archive\backend-python\monitor\desktop_server.py --port 8799
+cd D:\Aevum\interface\web
+python -m http.server 8799
 ```
 
 再启动 QML 外壳：

@@ -1,8 +1,11 @@
 # Fortuna 示例
 
-当前 Fortuna 没有稳定的端到端示例。建议从 `src/kernel/fortuna/core` 的调度、分页和中断模块开始，用单元测试验证状态转换；需要启动链时，在独立虚拟机中加载 `boot/` 产物。
+当前没有端到端内核示例。最小验证是 F001 的 host 单测：
 
-示例代码只放在 `examples/` 或测试夹具，不直接接入 Web 服务。
-## 最小验证
+```bash
+cd src/kernel/fortuna
+make test
+```
 
-先跑 `core` 的调度与分页单测，再在独立虚拟机里加载 `boot` 产物。验证的是状态转换和结构化错误，不是页面效果；不要把实验内核接到 `desktop_server`。
+单测覆盖分配、查找、状态迁移、当前进程设置、回收和槽位复用。RISC-V 启动示例要等
+bring-up 任务完成后再补。

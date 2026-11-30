@@ -3,8 +3,8 @@
 > This is the standalone **relay-only** installer. For the current Aevum deployment
 > (MrHua, kernel VGA, exhibit page and relay), use `ops/deploy/systemd/install.sh`
 > instead. It installs three services (`aevum-kernel`, `aevum-bridge`, `aevum-relay`)
-> and the nginx routes those pages need. The old monitor and auth/chat APIs are archived under
-> `archive/backend-python/monitor` and are not part of the current deployment.
+> and the nginx routes those pages need. The old monitor and auth/chat APIs were removed with
+> the Python backend and are not part of the current deployment.
 
 One command brings up the static site and the in-memory relay on one host:
 

@@ -1,8 +1,32 @@
 # Fortuna 架构
 
-Fortuna 是内核方向，目录按启动、架构、核心、内存、调度、文件系统、网络、沙箱拆分。`boot/` 保留链接脚本和加载器，`core/` 放中断、分页、调度、打印与异常，`arch/` 按 x86、ARM、RISC-V 分文件。
+Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
+旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前状态是骨架与设计验证，不是可直接替换生产内核的完整实现。任何对外能力先经过单元测试和接口冻结，再进入站点或安装包。
-## 与当前运行时的关系
+当前只有 F001，文件平铺：
 
-Fortuna 不参与 Web 展示与订阅链路。它的价值是把内核边界先在目录和测试里固定下来，等调度、分页和串口协议稳定后，再决定是否接入 QEMU 演示。当前排查页面或模型问题时，不需要从 Fortuna 开始。
+```text
+src/kernel/fortuna/
+├─ types.h          # u8/u16/u32/s32
+├─ process.h        # 进程描述符、状态、API
+├─ process.c        # 16 槽静态进程表与状态迁移
+├─ test_process.c   # host 单测
+├─ Makefile
+└─ README.md
+```
+
+## F001 结构
+
+- 静态 `process_table[16]`，无堆分配。
+- `process_alloc()` 线性找第一个 `UNUSED`，分配递增 PID，状态 `NEW`。
+- 状态：`UNUSED / NEW / READY / RUNNING / BLOCKED / ZOMBIE`。
+- `process_set_state()` 校验最小迁移；`process_set_current()` 只换当前指针。
+- `process_release()` 只回收非当前描述符。
+
+## 还没接
+
+- RISC-V 启动、trap、UART、链接脚本、平台层。
+- 进程上下文、内核栈、家族树、调度器。
+- 地址空间、文件表、信号、并发保护。
+
+Fortuna 不参与 Web 展示和订阅链路。旧 x86 内核仍是当前唯一可运行的裸机内核。

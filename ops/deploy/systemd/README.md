@@ -18,8 +18,8 @@ sudo env DOMAIN=www.mrhua.cn EMAIL=admin@mrhua.cn bash ops/deploy/systemd/instal
 
 - 安装 nginx、QEMU、Python 3.10+ 和 `curl`；
 - 如果服务器上还没有可用 venv，就在仓库根目录创建 `.venv`，安装 `websockets`、`pyyaml`，并按 `requirements.txt` 安装 `fastapi`、`uvicorn`、`cryptography`；
-- 写入三个 systemd 服务：`aevum-kernel`（QEMU 串口内核）、`aevum-bridge`（串口转 WebSocket）、`aevum-relay`（内存中继）；监控与模型后端已归档到 `archive/backend-python/monitor`，不再由本脚本启动；
-- 写入 nginx 配置：静态首页、`desktop.html`、`/mrhua/`、`/engine/`、`/ws`、`/v1/`；角色模型与动作库按 7 天缓存，页面脚本仍为 `no-cache`；`/api/` 不再挂到归档后端；
+- 写入三个 systemd 服务：`aevum-kernel`（QEMU 串口内核）、`aevum-bridge`（串口转 WebSocket）、`aevum-relay`（内存中继）；旧监控与模型后端已删除，不再由本脚本启动；
+- 写入 nginx 配置：静态首页、`desktop.html`、`/mrhua/`、`/engine/`、`/ws`、`/v1/`；角色模型与动作库按 7 天缓存，页面脚本仍为 `no-cache`；`/api/` 不再挂到已删除的旧后端；
 - 默认使用 `src/kernel/host/console/robot/disk.img`，也就是已经接好串口上报的真实内核镜像；
 - 模型生成器与旧监控 API 不再作为部署前置条件；网站、MrHua、内核实况照常启动。
 

@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-# Memoria desktop launcher: relay + desktop monitor + optional QEMU/bridge.
+# Memoria desktop launcher: relay + optional QEMU/bridge.
 # Logs and pid state stay under build\desktop-logs, never in apps or src.
 
 [CmdletBinding(PositionalBinding=$false)]
@@ -9,7 +9,6 @@ param(
     [switch]$NoBrowser,
     [switch]$Electron,
     [int]$RelayPort = 8790,
-    [int]$MonitorPort = 8781,
     [int]$SerialPort = 5555,
     [int]$WsPort = 8765,
     [string]$Python = "",
@@ -77,11 +76,11 @@ function Stop-Dev {
         Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
     }
 
-    foreach ($port in @($RelayPort, $MonitorPort, $SerialPort, $WsPort)) {
+    foreach ($port in @($RelayPort, $SerialPort, $WsPort)) {
         $owner = Get-ListenPid -Port $port
         if ($owner -gt 0) {
             $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$owner" -ErrorAction SilentlyContinue
-            if ($null -ne $proc -and $proc.CommandLine -match "relay|desktop_server|serial_bridge|qemu-system-i386") {
+            if ($null -ne $proc -and $proc.CommandLine -match "relay|serial_bridge|qemu-system-i386") {
                 Stop-Tree -ProcessId $owner
             }
         }
@@ -89,7 +88,6 @@ function Stop-Dev {
 
     $leftovers = @(Get-CimInstance Win32_Process | Where-Object {
         $_.CommandLine -match "-m relay" -or
-        $_.CommandLine -match "desktop_server\.py" -or
         $_.CommandLine -match "serial_bridge\.py"
     })
     foreach ($proc in $leftovers) { Stop-Tree -ProcessId $proc.ProcessId }
@@ -99,7 +97,7 @@ function Stop-Dev {
 
 if ($Stop) { Stop-Dev; return }
 
-$ports = @($RelayPort, $MonitorPort)
+$ports = @($RelayPort)
 if (-not $NoKernel) { $ports += @($SerialPort, $WsPort) }
 foreach ($port in $ports) {
     if (Test-Listen -Port $port) {
@@ -141,11 +139,10 @@ if (-not $NoKernel -and -not (Test-Path -LiteralPath $Qemu)) { throw "QEMU 不�
 
 $RelayDir = Join-Path $Root "control\relay"
 $WebDir = Join-Path $Root "interface\web"
-$MonitorDir = Join-Path $Root "archive\backend-python\monitor"
 $KernelDir = Join-Path $Root "src\kernel\host\console"
 $BridgeDir = Join-Path $Root "src\kernel\host\bridge"
 $ElectronDir = Join-Path $Root "interface\desktop"
-foreach ($path in @($RelayDir, $WebDir, $MonitorDir, (Join-Path $MonitorDir "desktop_server.py"))) {
+foreach ($path in @($RelayDir, $WebDir)) {
     if (-not (Test-Path -LiteralPath $path)) { throw "目录或文件不存在：$path" }
 }
 if (-not $NoKernel) {
@@ -159,10 +156,6 @@ try {
     Start-DevProcess -Name "relay" -FilePath $Python `
         -Arguments "-X utf8 -m relay --port $RelayPort" -WorkDir $RelayDir | Out-Null
     if (-not (Wait-Port -Port $RelayPort)) { throw "中继没有起来，看 $LogDir\relay.err.log" }
-
-    Start-DevProcess -Name "monitor" -FilePath $Python `
-        -Arguments "-X utf8 desktop_server.py --port $MonitorPort --relay-port $RelayPort --bridge-port $WsPort --serial-port $SerialPort" -WorkDir $MonitorDir | Out-Null
-    if (-not (Wait-Port -Port $MonitorPort)) { throw "桌面监控没有起来，看 $LogDir\monitor.err.log" }
 
     if (-not $NoKernel) {
         $qemuArgs = "-drive format=raw,file=disk.img -display none -monitor none -no-reboot " +
@@ -180,7 +173,6 @@ try {
         started_at = (Get-Date).ToString("s")
         services = [ordered]@{
             relay = @{ pid = [int]$script:Started["relay"]; port = $RelayPort }
-            monitor = @{ pid = [int]$script:Started["monitor"]; port = $MonitorPort }
         }
     }
     if (-not $NoKernel) {
@@ -191,7 +183,6 @@ try {
 
     Write-Host ""
     Write-Host "Memoria desktop is up:"
-    Write-Host "  desktop  http://127.0.0.1:$MonitorPort/"
     Write-Host "  relay    http://127.0.0.1:$RelayPort/v1/health"
     if (-not $NoKernel) { Write-Host "  kernel   tcp://127.0.0.1:$SerialPort  ->  ws://127.0.0.1:$WsPort" }
     Write-Host "  logs     $LogDir"
@@ -200,8 +191,6 @@ try {
 
     if ($Electron -and (Test-Path -LiteralPath (Join-Path $ElectronDir "node_modules\electron"))) {
         Start-Process -FilePath "npm" -ArgumentList "start" -WorkingDirectory $ElectronDir -WindowStyle Hidden | Out-Null
-    } elseif (-not $NoBrowser) {
-        Start-Process "http://127.0.0.1:$MonitorPort/"
     }
 } catch {
     foreach ($name in $script:Started.Keys) { Stop-Tree -ProcessId ([int]$script:Started[$name]) }

@@ -17,8 +17,8 @@ python -m compileall -q control src\architecture\libertas src\kernel\host\bridge
 导入回归：
 
 ```powershell
-$env:PYTHONPATH = "src\kernel;src\architecture;src\shared"
-python -c "import libertas, fortuna, memoria, common; from control.registry import DEFAULT_CORES"
+$env:PYTHONPATH = "src\kernel;src\architecture"
+python -c "import libertas, fortuna, memoria; from control.registry import DEFAULT_CORES"
 ```
 
-归档后端只用于查旧行为，不参与主线回归。涉及订阅等旧接口时，必须走真实代码路径，不要用临时 SMTP 脚本代替。
+旧业务后端和归档副本已删除。需要查旧行为时从 Git 历史取，不再有可运行的归档目录。

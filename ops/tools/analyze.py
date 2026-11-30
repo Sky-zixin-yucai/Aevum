@@ -190,7 +190,6 @@ def split_metrics() -> dict:
     paths += list(_iter_py(ROOT / "control"))
     paths += list(_iter_py(ROOT / "interface"))
     paths += list(_iter_py(ROOT / "ops"))
-    paths += list(_iter_py(ROOT / "labs"))
     sizes = [(path, _line_count(path)) for path in paths]
     sizes.sort(key=lambda item: item[1], reverse=True)
     over_500 = [item for item in sizes if item[1] > 500]

@@ -1,0 +1,182 @@
+#include <stdio.h>
+
+#include "process.h"
+
+static int failures;
+
+#define CHECK(cond)                                                         \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            failures++;                                                     \
+        }                                                                   \
+    } while (0)
+
+static void test_alloc_and_lookup(void)
+{
+    struct process *a;
+    struct process *b;
+
+    process_system_init();
+    CHECK(process_count() == 0);
+    CHECK(process_current() == 0);
+
+    a = process_alloc();
+    CHECK(a != 0);
+    CHECK(a->pid == 1);
+    CHECK(a->state == PROCESS_NEW);
+    CHECK(a->slot == 0);
+
+    b = process_alloc();
+    CHECK(b != 0);
+    CHECK(b->pid == 2);
+    CHECK(b->state == PROCESS_NEW);
+    CHECK(b->slot == 1);
+
+    CHECK(process_find(1) == a);
+    CHECK(process_find(2) == b);
+    CHECK(process_find(0) == 0);
+    CHECK(process_find(99) == 0);
+    CHECK(process_at(0) == a);
+    CHECK(process_at(1) == b);
+    CHECK(process_at(99) == 0);
+    CHECK(process_capacity() == FORTUNA_MAX_PROCESSES);
+    CHECK(process_count() == 2);
+}
+
+static void test_state_machine(void)
+{
+    struct process *p;
+
+    process_system_init();
+    p = process_alloc();
+    CHECK(p != 0);
+    CHECK(process_set_current(p) == -1);
+    CHECK(process_current() == 0);
+
+    CHECK(process_set_state(p, PROCESS_READY) == 0);
+    CHECK(p->state == PROCESS_READY);
+    CHECK(process_set_state(p, PROCESS_BLOCKED) == -1);
+    CHECK(process_set_state(p, PROCESS_ZOMBIE) == 0);
+    CHECK(process_set_state(p, PROCESS_READY) == -1);
+    CHECK(process_set_state(p, PROCESS_UNUSED) == -1);
+    CHECK(process_set_state(0, PROCESS_READY) == -1);
+
+    process_system_init();
+    p = process_alloc();
+    CHECK(process_set_state(p, PROCESS_READY) == 0);
+    CHECK(process_set_current(p) == 0);
+    CHECK(process_current() == p);
+    CHECK(process_current_set_state(PROCESS_RUNNING) == 0);
+    CHECK(p->state == PROCESS_RUNNING);
+    CHECK(process_current_set_state(PROCESS_READY) == 0);
+    CHECK(p->state == PROCESS_READY);
+    CHECK(process_set_current(p) == 0);
+    CHECK(process_current_set_state(PROCESS_RUNNING) == 0);
+    CHECK(process_current_set_state(PROCESS_BLOCKED) == 0);
+    CHECK(p->state == PROCESS_BLOCKED);
+    CHECK(process_current_set_state(PROCESS_READY) == 0);
+    CHECK(p->state == PROCESS_READY);
+    CHECK(process_current_set_state(PROCESS_ZOMBIE) == 0);
+    CHECK(p->state == PROCESS_ZOMBIE);
+    CHECK(process_set_current(p) == -1);
+    CHECK(process_current() == p);
+    CHECK(process_release(p) == -1);
+
+    CHECK(process_set_current(0) == 0);
+    CHECK(process_current() == 0);
+    CHECK(process_current_set_state(PROCESS_READY) == -1);
+    CHECK(process_release(p) == 0);
+    CHECK(p->state == PROCESS_UNUSED);
+    CHECK(process_find(p->pid) == 0);
+    CHECK(process_count() == 0);
+}
+
+static void test_release_and_reuse(void)
+{
+    struct process *a;
+    struct process *b;
+
+    process_system_init();
+    a = process_alloc();
+    b = process_alloc();
+    CHECK(a != 0);
+    CHECK(b != 0);
+
+    CHECK(process_set_state(a, PROCESS_READY) == 0);
+    CHECK(process_set_current(a) == 0);
+    CHECK(process_release(a) == -1);
+    CHECK(process_release(a) == -1);
+
+    CHECK(process_set_state(b, PROCESS_READY) == 0);
+    CHECK(process_set_current(b) == 0);
+    CHECK(process_release(a) == 0);
+    CHECK(a->state == PROCESS_UNUSED);
+    CHECK(process_find(a->pid) == 0);
+    CHECK(process_count() == 1);
+
+    CHECK(process_release(b) == -1);
+    CHECK(process_set_current(0) == 0);
+    CHECK(process_release(b) == 0);
+    CHECK(process_count() == 0);
+
+    a = process_alloc();
+    CHECK(a != 0);
+    CHECK(a->slot == 0);
+    CHECK(a->pid == 3);
+    CHECK(a->state == PROCESS_NEW);
+}
+
+static void test_full_table(void)
+{
+    u32 i;
+    struct process *p;
+
+    process_system_init();
+    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
+        p = process_alloc();
+        CHECK(p != 0);
+        CHECK(p->state == PROCESS_NEW);
+        CHECK(p->slot == i);
+    }
+
+    CHECK(process_count() == FORTUNA_MAX_PROCESSES);
+    CHECK(process_alloc() == 0);
+
+    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
+        p = process_at(i);
+        CHECK(p != 0);
+        CHECK(p->state != PROCESS_UNUSED);
+        CHECK(process_release(p) == 0);
+    }
+
+    CHECK(process_count() == 0);
+}
+
+static void test_state_names(void)
+{
+    CHECK(process_state_name(PROCESS_UNUSED)[0] == 'u');
+    CHECK(process_state_name(PROCESS_NEW)[0] == 'n');
+    CHECK(process_state_name(PROCESS_READY)[0] == 'r');
+    CHECK(process_state_name(PROCESS_RUNNING)[0] == 'r');
+    CHECK(process_state_name(PROCESS_BLOCKED)[0] == 'b');
+    CHECK(process_state_name(PROCESS_ZOMBIE)[0] == 'z');
+    CHECK(process_state_name((enum process_state)99)[0] == 'u');
+}
+
+int main(void)
+{
+    test_alloc_and_lookup();
+    test_state_machine();
+    test_release_and_reuse();
+    test_full_table();
+    test_state_names();
+
+    if (failures != 0) {
+        fprintf(stderr, "fortuna process tests: %d failure(s)\n", failures);
+        return 1;
+    }
+
+    printf("fortuna process tests: OK\n");
+    return 0;
+}

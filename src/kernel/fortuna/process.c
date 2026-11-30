@@ -1,0 +1,203 @@
+#include "process.h"
+
+/*
+ * F001：进程描述符的静态存放。
+ *
+ * 这里不分配堆，不建 free list，不碰上下文。
+ * 16 个槽位对 bring-up 足够，分配就是线性找第一个 UNUSED。
+ * 等真正有调度器时再决定是否换成 free list 或 per-CPU 表。
+ */
+static struct process process_table[FORTUNA_MAX_PROCESSES];
+static struct process *current_process;
+static u32 next_pid = 1u;
+
+static int process_valid(const struct process *p)
+{
+    return p != 0 &&
+           p->slot < FORTUNA_MAX_PROCESSES &&
+           &process_table[p->slot] == p;
+}
+
+static void process_clear(struct process *p)
+{
+    p->pid = FORTUNA_PID_NONE;
+    p->state = PROCESS_UNUSED;
+    p->reserved = 0;
+}
+
+static int process_transition_allowed(enum process_state from,
+                                      enum process_state to)
+{
+    switch (from) {
+    case PROCESS_NEW:
+        return to == PROCESS_READY;
+    case PROCESS_READY:
+        return to == PROCESS_RUNNING || to == PROCESS_ZOMBIE;
+    case PROCESS_RUNNING:
+        return to == PROCESS_READY ||
+               to == PROCESS_BLOCKED ||
+               to == PROCESS_ZOMBIE;
+    case PROCESS_BLOCKED:
+        return to == PROCESS_READY || to == PROCESS_ZOMBIE;
+    default:
+        return 0;
+    }
+}
+
+void process_system_init(void)
+{
+    u32 i;
+
+    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
+        process_table[i].pid = FORTUNA_PID_NONE;
+        process_table[i].state = PROCESS_UNUSED;
+        process_table[i].slot = (u8)i;
+        process_table[i].reserved = 0;
+    }
+
+    current_process = 0;
+    next_pid = 1u;
+}
+
+struct process *process_alloc(void)
+{
+    u32 i;
+
+    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
+        struct process *p = &process_table[i];
+
+        if (p->state != PROCESS_UNUSED)
+            continue;
+
+        p->pid = next_pid++;
+        if (next_pid == FORTUNA_PID_NONE)
+            next_pid = 1u;
+
+        p->state = PROCESS_NEW;
+        p->slot = (u8)i;
+        p->reserved = 0;
+        return p;
+    }
+
+    return 0;
+}
+
+int process_release(struct process *p)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+        return -1;
+    if (p == current_process)
+        return -1;
+
+    process_clear(p);
+    return 0;
+}
+
+struct process *process_find(u32 pid)
+{
+    u32 i;
+
+    if (pid == FORTUNA_PID_NONE)
+        return 0;
+
+    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
+        struct process *p = &process_table[i];
+
+        if (p->state != PROCESS_UNUSED && p->pid == pid)
+            return p;
+    }
+
+    return 0;
+}
+
+struct process *process_at(u32 index)
+{
+    if (index >= FORTUNA_MAX_PROCESSES)
+        return 0;
+    return &process_table[index];
+}
+
+u32 process_capacity(void)
+{
+    return FORTUNA_MAX_PROCESSES;
+}
+
+u32 process_count(void)
+{
+    u32 i;
+    u32 count = 0;
+
+    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
+        if (process_table[i].state != PROCESS_UNUSED)
+            count++;
+    }
+
+    return count;
+}
+
+struct process *process_current(void)
+{
+    return current_process;
+}
+
+int process_set_current(struct process *p)
+{
+    if (p == 0) {
+        current_process = 0;
+        return 0;
+    }
+
+    if (!process_valid(p))
+        return -1;
+    if (p->state == PROCESS_UNUSED ||
+        p->state == PROCESS_NEW ||
+        p->state == PROCESS_ZOMBIE)
+        return -1;
+
+    current_process = p;
+    return 0;
+}
+
+int process_set_state(struct process *p, enum process_state state)
+{
+    enum process_state from;
+
+    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+        return -1;
+
+    from = (enum process_state)p->state;
+    if (from == state)
+        return 0;
+    if (!process_transition_allowed(from, state))
+        return -1;
+
+    p->state = (u8)state;
+    return 0;
+}
+
+int process_current_set_state(enum process_state state)
+{
+    if (current_process == 0)
+        return -1;
+    return process_set_state(current_process, state);
+}
+
+const char *process_state_name(enum process_state state)
+{
+    switch (state) {
+    case PROCESS_UNUSED:
+        return "unused";
+    case PROCESS_NEW:
+        return "new";
+    case PROCESS_READY:
+        return "ready";
+    case PROCESS_RUNNING:
+        return "running";
+    case PROCESS_BLOCKED:
+        return "blocked";
+    case PROCESS_ZOMBIE:
+        return "zombie";
+    default:
+        return "unknown";
+    }
+}

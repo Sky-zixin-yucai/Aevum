@@ -4,10 +4,8 @@
 # the single-file portable target needs more memory than this host currently has.
 # Usage:
 #   .\ops\scripts\package-desktop.ps1
-#   .\ops\scripts\package-desktop.ps1 -SkipMonitor
 #   .\ops\scripts\package-desktop.ps1 -SkipServices -SkipElectron
 param(
-    [switch]$SkipMonitor,
     [switch]$SkipRelay,
     [switch]$SkipBridge,
     [switch]$SkipElectron,
@@ -43,17 +41,6 @@ function Invoke-PyInstaller([string]$name, [string]$entry, [string]$dist, [strin
     return $exe
 }
 
-$monitorDir = Join-Path $repo "archive\backend-python\monitor"
-$monitorDist = Join-Path $monitorDir "dist"
-$monitorWork = Join-Path $repo "build\pyinstaller\monitor"
-$monitorExe = Join-Path $monitorDist "memoria-monitor.exe"
-
-if (-not $SkipMonitor) {
-    Write-Step "PyInstaller: monitor"
-    # desktop_server.py only imports the standard library.
-    $monitorExe = Invoke-PyInstaller "memoria-monitor" (Join-Path $monitorDir "desktop_server.py") $monitorDist $monitorWork
-}
-
 $relayDir = Join-Path $repo "control\relay"
 $relayDist = Join-Path $relayDir "dist"
 $relayWork = Join-Path $repo "build\pyinstaller\relay"
@@ -83,9 +70,6 @@ if (-not $SkipElectron) {
     $nodeModules = Join-Path $desktopDir "node_modules"
     if (-not (Test-Path -LiteralPath $nodeModules)) {
         throw "interface\desktop\node_modules is missing; run npm install in interface\desktop first."
-    }
-    if (-not (Test-Path -LiteralPath $monitorExe)) {
-        throw "Monitor executable is missing; package the monitor before the Electron app."
     }
     Push-Location $desktopDir
     try {

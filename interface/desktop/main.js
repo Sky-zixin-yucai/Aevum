@@ -8,11 +8,9 @@ const APP_ID = "cn.mrhua.memoria";
 const APP_ICON = path.join(__dirname, "icon.ico");
 const PORTS = {
   relay: Number(process.env.MEMORIA_RELAY_PORT || 8790),
-  monitor: Number(process.env.MEMORIA_MONITOR_PORT || 8781),
   bridge: Number(process.env.MEMORIA_BRIDGE_PORT || 8765),
   serial: Number(process.env.MEMORIA_SERIAL_PORT || 5555),
 };
-const MONITOR_URL = process.env.MEMORIA_MONITOR_URL || `http://127.0.0.1:${PORTS.monitor}/`;
 const children = new Map();
 let mainWindow = null;
 let shuttingDown = false;
@@ -46,17 +44,21 @@ function appRoot() {
   return app.isPackaged ? process.resourcesPath : repoRoot();
 }
 
+function desktopEntry() {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, "web", "desktop.html")
+    : path.join(repoRoot(), "interface", "web", "desktop.html");
+}
+
 function serviceDir(name) {
   const roots = app.isPackaged
     ? {
-        monitor: path.join(process.resourcesPath, "monitor"),
         relay: path.join(process.resourcesPath, "relay"),
         bridge: path.join(process.resourcesPath, "bridge"),
         kernel: path.join(process.resourcesPath, "kernel"),
         qemu: path.join(process.resourcesPath, "qemu"),
       }
     : {
-        monitor: path.join(repoRoot(), "archive", "backend-python", "monitor"),
         relay: path.join(repoRoot(), "control", "relay"),
         bridge: path.join(repoRoot(), "src", "kernel", "host", "bridge"),
         kernel: path.join(repoRoot(), "src", "kernel", "host", "console"),
@@ -136,28 +138,6 @@ async function waitForPort(name, port, seconds = 20) {
   }
   appendLog(name, `port ${port} did not open within ${seconds}s`);
   return false;
-}
-
-function monitorLaunch() {
-  const dir = serviceDir("monitor");
-  const exe = process.env.MEMORIA_MONITOR_EXE
-    || (app.isPackaged ? path.join(dir, "memoria-monitor.exe") : "");
-  const common = [
-    "--port", String(PORTS.monitor),
-    "--relay-port", String(PORTS.relay),
-    "--bridge-port", String(PORTS.bridge),
-    "--serial-port", String(PORTS.serial),
-  ];
-  if (exe && fs.existsSync(exe)) {
-    return { command: exe, args: common, cwd: path.dirname(exe) };
-  }
-  const script = path.join(dir, "desktop_server.py");
-  if (!fs.existsSync(script)) return null;
-  return {
-    command: pythonPath(),
-    args: ["-X", "utf8", "desktop_server.py", ...common],
-    cwd: dir,
-  };
 }
 
 function relayLaunch() {
@@ -264,11 +244,6 @@ async function ensureRelay() {
   return ensurePort("relay", PORTS.relay, relayLaunch());
 }
 
-async function ensureMonitor() {
-  if (process.env.MEMORIA_NO_MONITOR === "1") return true;
-  return ensurePort("monitor", PORTS.monitor, monitorLaunch());
-}
-
 async function ensureKernel() {
   if (process.env.MEMORIA_NO_KERNEL === "1") return true;
   const qemu = qemuLaunch();
@@ -283,7 +258,6 @@ async function ensureKernel() {
 
 async function ensureServices() {
   await ensureRelay();
-  await ensureMonitor();
   await ensureKernel();
 }
 
@@ -337,7 +311,7 @@ async function createWindow() {
     return { action: "deny" };
   });
 
-  await mainWindow.loadURL(MONITOR_URL);
+  await mainWindow.loadFile(desktopEntry());
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
@@ -350,7 +324,7 @@ app.whenReady().then(async () => {
   } catch (error) {
     dialog.showErrorBox(
       "Memoria Control Desk",
-      `无法打开桌面监控服务。\n\n日志目录：${logDir()}\n\n${error.message}`,
+      `无法打开桌面页面。\n\n日志目录：${logDir()}\n\n${error.message}`,
     );
     app.quit();
   }

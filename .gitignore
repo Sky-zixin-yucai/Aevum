@@ -12,7 +12,11 @@ __pycache__/
 
 # Build outputs and local tooling
 build/
+var/
 src/kernel/host/console/robot/kernel.elf
+src/kernel/host/console/robot/kernel.bin
+src/kernel/host/console/robot/boot.bin
+src/kernel/host/console/robot/disk.img
 src/kernel/host/console/robot/os.img
 src/kernel/host/console/robot/build-baseline/
 interface/desktop/node_modules/
@@ -56,8 +60,6 @@ engine/tests/
 !interface/web/models/**/*.glb
 !interface/web/models/**/*.bin
 engine/assets/
-# 外部参考实现与源码包只在本地
-labs/reference/
 *.tgz
 
 # P2P 运行期数据

@@ -2,24 +2,23 @@
 
 ```text
 浏览器 / Electron
-   │  HTTP + WebSocket
+   │  静态页面
    ▼
 interface/web        展示页、看板（静态文件，可 nginx 托管）
-archive/backend-python/monitor      /api/model、/api/trainer、/api/errors、/api/health
-control/relay                纯内存中继：会话、上下文、分片
+control/relay        纯内存中继：会话、上下文、分片
 src/kernel/host/bridge       串口帧 -> WebSocket
 src/kernel/host/console/robot  引导、状态机、结构化错误、80×25 单元格
    │
    ▼
-src/architecture/memoria               C++ 训练/生成；由 monitor 作为子进程拉起
+src/architecture/memoria      C++ 训练/生成；命令行运行，不再由 Python 监控服务拉起
 ```
 
 ## 边界
 
-- 页面不直接碰内核，也不直接读权重文件；只调监控 API。
-- 监控只起本地 exe，不把训练逻辑写进 Python。
+- 页面不直接碰内核，也不直接读权重文件；页面只读 `interface/web` 下的静态资源。
+- 旧 Python 监控服务已删除，`8781` 不再是仓库的本地入口；需要模型数据时直接调用 Memoria 的命令行产物。
 - 中继不保存对话内容；它和 Memoria 的记忆是两件事。
-- `archive/backend-python/monitor/desktop_server.py` 是当前唯一“页面 -> 模型”的入口；云端接口以后也接在这里，不要让页面直连模型进程。
+- Memoria 的权重、检查点和指标放在 `build/` 或部署侧目录，不提交。
 
 ## 目录映射
 
@@ -28,8 +27,7 @@ src/architecture/memoria               C++ 训练/生成；由 monitor 作为子
 | `src/*.cpp` | `src/architecture/memoria/*.cpp` |
 | `src/architecture/memoria/include/*.h` | `src/architecture/memoria/include/*.h` |
 | `interface/web` | `interface/web` |
-| `archive/backend-python/monitor` | `archive/backend-python/monitor` |
 | `interface/desktop` | `interface/desktop` |
 | `data/tinyshakespeare_3000.txt` | `data/tinyshakespeare_3000.txt` |
 
-`src/kernel/host/console/robot`、`bridge`、`relay` 沿用开源仓库原有结构；本轮只把实际实现覆盖进去，不改变职责划分。
+`src/kernel/host/console/robot`、`bridge`、`relay` 沿用开源仓库原有结构；职责划分不变。

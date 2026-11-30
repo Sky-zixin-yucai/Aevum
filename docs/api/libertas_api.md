@@ -1,6 +1,6 @@
 # Libertas API
 
-Libertas 的公开面分为 Python 模块 API 与监控服务的 HTTP API 两层。
+Libertas 的公开面是 Python 模块 API。旧 Python 监控服务已删除，仓库不再提供 `/api/*` HTTP 入口。
 
 ## Python 入口
 
@@ -11,12 +11,4 @@ Libertas 的公开面分为 Python 模块 API 与监控服务的 HTTP API 两层
 
 ## HTTP 入口
 
-监控服务默认监听 `127.0.0.1:8781`。常用路由：
-
-- `GET /api/health`、`GET /api/model`
-- `POST /api/loop/subscribe`、`GET /api/loop/confirm`
-- `GET /api/loop/subscriptions`、`GET /api/loop/next`
-- `POST /api/auth/login`、`POST /api/auth/register`
-- `GET /api/visitor/bootstrap`、`GET /api/community/overview`
-
-管理端需要 `mrhua_session` cookie。监控 API 默认不对公网开放；远程访问用 SSH 隧道。
+已移除。原来的 `127.0.0.1:8781` 路由随 `archive/backend-python/monitor` 一起删除，不再作为当前接口。

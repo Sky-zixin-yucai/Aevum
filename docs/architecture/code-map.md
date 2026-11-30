@@ -41,13 +41,6 @@
 | `engine/assets/` | 引擎侧素材与验证页 |
 | `engine/*.md` | 引擎模块说明与架构 |
 
-## 共享模块
-
-| 目录 | 职责 |
-| --- | --- |
-| `src/shared/common` | 跨核心基础件 |
-| `src/shared/integrations` | 外部系统适配 |
-
 ## 呈现模块
 
 | 目录 | 职责 |
@@ -56,15 +49,14 @@
 | `interface/desktop` | Electron 壳与安装包 |
 | `interface/console` | 旧 QML / Web UI |
 
-## 归档模块
+## 旧后端
 
-`archive/backend-python/monitor/` 只读保留已放弃的 Python 业务后端。新代码不进入这里。
+旧的 Python 业务后端已删除，不再保留只读副本。需要恢复相关能力时，重写到三个核心运行时之一，不从历史目录接回主线。
 
 ## 拆分规则
 
 - 单文件目标不超过 500 行；超过 800 行必须说明原因。
 - 一个文件只承担一个变化原因：路由、投影、持久化、生成、通知不要混在一起。
-- 核心运行时层可以依赖共享层；共享层不能反向依赖三个核心运行时。
 - 兼容入口只做 re-export，不复制实现。
 - 新拆出的 mixin 必须带模块 docstring 和类 docstring，公开方法保留原有签名。
 - 大型旧模块（如 `generation_stream.py`）留作单独文件，先在审计报告中标记为高风险例外，不在没有回归测试的情况下强拆。

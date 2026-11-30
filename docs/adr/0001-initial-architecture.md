@@ -1,6 +1,6 @@
 # ADR 0001：初始架构
 
-> 状态：历史记录。当前结构见 [STRUCTURE.md](../../STRUCTURE.md) 和 [架构总览](../architecture/overview.md)。文中“本地监控 API”已归档到 `archive/backend-python/monitor`，不再作为当前入口。
+> 状态：历史记录。当前结构见 [STRUCTURE.md](../../STRUCTURE.md) 和 [架构总览](../architecture/overview.md)。文中“本地监控 API”已随旧 Python 后端一起删除，不再作为当前入口。
 
 ## 决定
 

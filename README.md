@@ -3,11 +3,11 @@
 Aevum 是一个开源 3D 角色与世界运行时。当前仓库的重点是两条线：
 
 - **渲染引擎**：WebGL2 角色渲染、PMX/MMD、VRM/glTF、Live2D，以及地形、天气、水体、植被和 LOD。
-- **内核**：可运行的 32 位 x86 裸机内核，和一套用于设计验证的 Fortuna 内核骨架。
+- **内核**：可运行的 32 位 x86 裸机内核，和从零实现的 Fortuna 新内核（目标 RISC-V）。
 
 代码使用 MPL-2.0。模型、动作和贴图保留各自授权，不因为放进仓库就自动变成 MPL-2.0。
 
-> Aevum is an open-source runtime for 3D characters and worlds. The current repository focuses on two tracks: a WebGL2 render engine, and a kernel effort that includes a runnable 32-bit x86 bare-metal kernel plus the Fortuna kernel skeleton. Code is MPL-2.0; models, motions and textures keep their own licenses.
+> Aevum is an open-source runtime for 3D characters and worlds. The current repository focuses on two tracks: a WebGL2 render engine, and a kernel effort that includes a runnable 32-bit x86 bare-metal kernel plus the from-scratch Fortuna RISC-V kernel. Code is MPL-2.0; models, motions and textures keep their own licenses.
 
 ![晴天草地和湖](docs/assets/readme/world-clear-day.png)
 
@@ -20,14 +20,14 @@ Aevum 是一个开源 3D 角色与世界运行时。当前仓库的重点是两�
 | 部分 | 路径 | 当前状态 |
 | --- | --- | --- |
 | 渲染引擎 | `engine/` | 可运行；`validate.html` 是主要验证入口 |
-| 32 位裸机内核 | `src/kernel/host/console/robot/` | 可在 QEMU 运行；已推进到 P13.14，接入 3R 控制、Forge 状态回传和 VGA 方向可视化；此前已完成 ring3、独立 CR3、`int 0x80`、VMA/brk/guard/copyin-copyout、COW fork、同步异常默认信号、用户 handler/signal frame/`sigreturn`、SIGCHLD/wait status、exec/fd/pipe、12 槽内核栈池、P5.3 的 100 轮 fork/wait 压测、不经过 fork 的 `spawn`、`clone/thread_exit/gettid/thread_join` 最小线程组、detach、主线程先退、主线程不 join 的整组回收、用户态与内核态 `#PF` 故障边界，以及 `V` 页 4 页观测面（槽/树/地址/fd）。P13.10 已复核 P13.9 修复后的 P5.3 与全部 RT/锁矩阵；P13.11 已补有竞争、跨优先级的两层锁矩阵，PI/立即天花板在 1000 轮真实等待下保持成立；P13.12 已把 RT 锁等待队列改为按有效优先级选序，RT2→RT1→RT0 逆序排队时 FIFO 得 `3,2,1`、优先级模式得 `1,2,3`；P13.13 已让内层 B 产生 1000 轮真实等待，`chain=0` 只提升直接 owner（`med_p=1`），`chain=1` 传播到内层 owner（`med_p=0`），六次矩阵一致；P13.14 已把持锁栈扩到 3 层，单任务可依次持 A/B/C、第 4 把锁返回 -1，`chain=0/1` 各 1000 轮验证 `high -> low(A) -> med(B) -> c(C)`，六次 `err=0`、`a_boost=1000/3000`、`b_boost=1000/2000`、三层深度均为 1 |
+| 32 位裸机内核（旧 x86） | `src/kernel/host/console/robot/` | 原位保留，作为 Fortuna 的行为和测试对照，不再扩展功能 |
 | Forge 工作台 | `interface/web/forge/` | 3D 机械臂结构树、视口、Inspector、身体描述下发、手动目标、GRAB/SWEEP 演示；车辆作为 3R avatar，带四轮关节反馈和四态车相机 |
-| Fortuna 内核骨架 | `src/kernel/fortuna/` | 有 boot/mm/sched/fs/net/sandbox 等模块；设计验证阶段，没有稳定 CLI |
+| Fortuna 内核（目标 RISC-V） | `src/kernel/fortuna/` | 从零实现的新内核；F001 已完成架构无关的进程描述符、静态存放、进程状态和当前进程状态，host 单测通过；RISC-V 启动尚未接入 |
 | 串口桥 | `src/kernel/host/bridge/` | 把内核 COM1 差量帧/状态帧转为 WebSocket，并下发 `B/J/R` 命令 |
 | Web / 桌面呈现层 | `interface/` | world、desktop、console；不属于引擎核心 |
 | 控制平面 | `control/` | 运行时登记、进程启停、状态汇总、纯内存中继 |
 
-> The repository separates the render engine, the runnable bare-metal kernel, the Fortuna kernel skeleton, the serial bridge and the presentation layer. The engine and the robot kernel are the two parts with runnable entry points today.
+> The repository separates the render engine, the runnable bare-metal kernel, the Fortuna kernel under development, the serial bridge and the presentation layer. The engine and the robot kernel are the two parts with runnable entry points today.
 
 ## 测试记录 / Testing Log
 
@@ -166,9 +166,9 @@ http://127.0.0.1:8766/interface/web/world.html
 仓库里的“内核”分两条线，不能混为一谈：
 
 1. **可运行的裸机内核**：`src/kernel/host/console/robot/`，NASM + C，32 位 x86，当前在 QEMU 中启动。
-2. **Fortuna 内核骨架**：`src/kernel/fortuna/`，按 boot、内存、调度、文件系统、网络、沙箱拆模块，用于设计验证，不是当前 Web 主链路的运行依赖。
+2. **Fortuna 新内核**：`src/kernel/fortuna/`，从零实现，目标 RISC-V。F001 只有架构无关的进程层，文件平铺；不是当前 Web 主链路的运行依赖。
 
-> The repository contains two kernel tracks: a runnable 32-bit x86 bare-metal kernel under `host/console/robot`, and the Fortuna kernel skeleton under `fortuna`. Fortuna is a design-validation track, not a runtime dependency of the Web application.
+> The repository contains two kernel tracks: a runnable 32-bit x86 bare-metal kernel under `host/console/robot`, and the from-scratch Fortuna kernel under `fortuna`. Fortuna is a design-validation track, not a runtime dependency of the Web application.
 
 > 本节保留 P8 及更早的历史记录；最新状态见上面的“当前状态”。
 
@@ -423,18 +423,26 @@ make debug
 
 > Single-core, flat segments and a fixed 255-page physical pool. No filesystem, path-based `open` or ELF loader; the fd table binds console 0/1 and anonymous pipes. An embedded flat-image `exec`, `argv/envp` (up to four entries, 31 characters each), user handlers, signal frames and `sigreturn` exist, along with `kill(pid,sig)` and asynchronous delivery before returning to ring 3; `wait` and `thread_join` block instead of polling with `task_yield()`. There are no queued/realtime signals, per-thread pending masks, process groups, sessions, job control or user `sigprocmask`, and `SA_RESTART` only covers a user handler returning through `int 0x80`. `TASK_MAX=16`, `PROC_MAX=12`, twelve address-space slots and twelve 4 KB kernel-stack slots are the hard limits; the stack pool cannot grow and has no guard page. D runs four fork/wait rounds, and `Y` forks eight live children and proves two rounds of PID/AS/stack reuse. Legacy `read`/`write` remain non-blocking: an empty read with a live writer returns `-1`, a read after all writers close returns `0`, and a full write returns `-1`; `read_block`/`write_block` (`eax=28/29`) provide the blocking path with `ticks=0` as non-blocking and `ticks>0` returning -2 on timeout or -3 on EINTR. `fork` copies and acquires endpoints, `exec` preserves the table, and exit/signal termination/reap close every fd. `fork` is copy-on-write: writable user pages are shared, an already-COW page keeps its COW bit across a second fork, and the faulting writer gets a private copy; the user-read-only control page is split before the kernel writes its stop word. `family.c` still owns only the kernel-task tree; the user-process tree lives in `process.c`. Kernel-mode page faults are captured and rendered with a full register dump. Only the controlled `K` probe can recover: `R` installs a temporary PDE 1, lets the faulting store complete, returns through `iret`, then unmaps. Unexpected kernel faults remain terminal; double faults and stack overflow still halt. Process context is closed within this boundary: GPR/iret, FPU/SSE, CR3, the kernel stack, fork/exec/signals and reap are implemented, while general x86 FS/GS/TLS, AVX/XSAVE and FPU state in signal frames are not. `S` and `Y` share one pool-page shell and are mutually exclusive; after stopping `S`, `Y` still enters but is noticeably slower, currently kept as an observation item rather than a code change. This is a teaching and validation kernel, not a production kernel.
 
-### 2. Fortuna 内核骨架 / Fortuna kernel skeleton
+### 2. Fortuna 新内核 / Fortuna kernel
 
-`src/kernel/fortuna/` 按职责拆成 `arch/`、`boot/`、`core/`、`mm/`、`sched/`、`fs/`、`net/`、`sandbox/`、`security/`、`drivers/`、`irq/`、`ipc/` 等目录。目标是先把启动、内存、调度、文件系统、网络和沙箱的边界拆清楚，再逐块补实现和测试。
+`src/kernel/fortuna/` 从零实现，目标 RISC-V。F001 文件全部平铺：
+
+```text
+types.h / process.h / process.c / test_process.c
+```
+
+F001 只做 16 槽静态进程表、分配/回收/查找、状态迁移和当前进程状态，host 单测通过。
+RISC-V 启动、trap、UART、链接脚本、上下文和家族树都还没接。
 
 现状：
 
-- 有模块和目录，不是完整可用的操作系统。
-- 没有稳定的命令行入口；开发时通过 Python 导入模块并跑局部测试。
+- 不是可启动的 RISC-V 内核，目前只有架构无关的 host 单测。
 - 不是 Web 主链路的运行依赖。
 - 设计说明见 `docs/fortuna/design.md`，使用说明见 `docs/fortuna/usage.md`。
 
-> Fortuna is split by kernel responsibility into architecture, boot, core, memory, scheduler, filesystem, network, sandbox, security, drivers, IRQ and IPC modules. It is a design and validation skeleton, not a complete OS; there is no stable CLI yet and it is not a runtime dependency of the Web application.
+> Fortuna is a from-scratch RISC-V kernel. F001 is an architecture-independent process layer
+> with 16 static descriptor slots, allocation, lookup, state transitions and current-process
+> state. RISC-V boot, trap, UART and context switching are not connected yet.
 
 ### 3. 串口桥 / Serial bridge
 
