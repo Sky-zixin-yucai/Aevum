@@ -100,6 +100,57 @@ user hello
 
 随后持续看到 `H/L`；输入字符回显 `[x]`。
 
+## P2.1 TTY 行规程与内核 shell
+
+状态：已完成（QEMU `virt` + OpenSBI）。
+
+实现：
+
+- `tty.c` / `tty.h`
+- `shell.c` / `shell.h`
+- `drivers/uart.c` 改为把 RX 字符交给 `tty_input()`
+- `sched.c` 增加 `sched_ticks()`、`sched_thread_capacity()`、
+  `sched_thread_info()`、`sched_state_name()`
+- `main.c` 建立 shell 线程，H/L 演示线程退出启动路径
+
+范围：
+
+- TTY 编辑行 128 字节，4 行输入队列；支持回显、退格、Ctrl-C。
+- UART IRQ 只收字符，不在中断里回显方括号。
+- shell 是内核线程，优先级 4；提示符 `fortuna> `。
+- 命令：`help`、`echo`、`uptime`、`ps`、`clear`；未知命令报 not found。
+- `ps` 显示调度器槽的 ID、优先级和状态，不读 F001 进程表。
+- 启动顺序：`user hello` → U-mode 线程退出 → shell 提示符。
+
+不在 P2.1：
+
+- U-mode shell、`SYS_READ`、`exec`、用户库。
+- 重定向、管道、作业控制、信号、前后台。
+- 阻塞等待队列（当前每 10 ms 轮询）。
+- 文件系统和按进程页表。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make
+timeout 8s qemu-system-riscv32 -machine virt -m 128M -nographic \
+  -bios default -kernel build/rv32/kernel.elf
+```
+
+输出开头：
+
+```text
+Fortuna S-mode boot
+shell ready
+user hello
+Fortuna shell
+fortuna>
+```
+
+输入 `help`、`echo hi there`、`ps`、`uptime`、`nosuch`，分别看到命令表、
+`hi there`、线程槽、tick 数、`sh: nosuch: not found`。
+退格后命令结果正确；Ctrl-C 丢弃当前行并回到提示符；连续两行能按队列顺序执行。
 
 ## F001 进程描述符、存放、状态、当前进程状态
 
@@ -142,5 +193,6 @@ fortuna process tests: OK
 - F002 进程上下文：把 F001 描述符和内核线程合并，补切换入口。
 - F003 进程家族树：parent/children、init、回收关系。
 - 按进程页表、页错误处理、ELF 加载、`fork/exec`。
-- P2 TTY + POSIX-like shell。
+- P2.2 U-mode shell：`SYS_READ`、最小用户库、`exec`。
 - P3 VFS + ramfs；P4 virtio-blk 持久文件系统。
+- P5 重定向、管道、信号、作业控制。

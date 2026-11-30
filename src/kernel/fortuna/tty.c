@@ -1,0 +1,106 @@
+#include "tty.h"
+
+#include "drivers/uart.h"
+#include "sched.h"
+
+#define TTY_LINE_MAX 128u
+#define TTY_QUEUE_LINES 4u
+
+static char edit_buf[TTY_LINE_MAX];
+static u32 edit_len;
+
+static volatile char lines[TTY_QUEUE_LINES][TTY_LINE_MAX];
+static volatile u32 line_lens[TTY_QUEUE_LINES];
+static volatile u32 head;
+static volatile u32 tail;
+static volatile int interrupted;
+
+void tty_init(void)
+{
+    edit_len = 0;
+    head = 0;
+    tail = 0;
+    interrupted = 0;
+}
+
+static void queue_line(void)
+{
+    u32 next = (tail + 1u) % TTY_QUEUE_LINES;
+    u32 i;
+
+    if (next == head) {
+        uart_putc('\a');
+        return;
+    }
+
+    for (i = 0; i < edit_len; i++)
+        lines[tail][i] = edit_buf[i];
+    lines[tail][edit_len] = '\0';
+    line_lens[tail] = edit_len;
+    tail = next;
+}
+
+void tty_input(char c)
+{
+    if (c == '\r' || c == '\n') {
+        uart_puts("\r\n");
+        queue_line();
+        edit_len = 0;
+        return;
+    }
+
+    if (c == 0x7f || c == 0x08) {
+        if (edit_len != 0) {
+            edit_len--;
+            uart_puts("\b \b");
+        }
+        return;
+    }
+
+    if (c == 0x03) {
+        edit_len = 0;
+        interrupted = 1;
+        uart_puts("^C\r\n");
+        return;
+    }
+
+    if (c < 0x20 || c > 0x7e)
+        return;
+
+    if (edit_len < TTY_LINE_MAX - 1u) {
+        edit_buf[edit_len++] = c;
+        uart_putc(c);
+    } else {
+        uart_putc('\a');
+    }
+}
+
+int tty_read_line(char *buf, u32 cap)
+{
+    u32 i;
+
+    for (;;) {
+        if (interrupted) {
+            interrupted = 0;
+            return -1;
+        }
+
+        if (head != tail) {
+            u32 count = line_lens[head];
+
+            if (count >= cap)
+                count = cap - 1u;
+            for (i = 0; i < count; i++)
+                buf[i] = lines[head][i];
+            buf[count] = '\0';
+            head = (head + 1u) % TTY_QUEUE_LINES;
+            return (int)count;
+        }
+
+        /*
+         * 当前还没有等待队列，shell 每 10 ms 轮询一次。
+         * 这个延迟是 P2 的临时边界，后续接阻塞 read 时再换。
+         */
+        thread_sleep(1);
+    }
+}

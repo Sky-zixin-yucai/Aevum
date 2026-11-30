@@ -1,17 +1,16 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P1：在 P0 的 S-mode 调度器上接通
-Sv32 页表、第一个 U-mode 程序和 `ecall` 系统调用。
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.1：在 P1 的 Sv32 + U-mode 基础上，
+接上 UART 行规程和最小内核 shell。
 
-## P1 已接通
+## 已接通
 
-- OpenSBI 引导，内核在 S-mode、`0x80200000`。
+- OpenSBI 引导，内核在 S-mode、`0x80200000`；Sv32 + 一个 U-mode 程序可用。
 - `trap.S` 保存 `x1..x31 / sepc / sstatus`；定时器、软件中断、PLIC 外部中断可用。
 - `sched.c` 提供 32 级优先级、10 ms 定时抢占、定时阻塞和 idle。
-- `vm.c` 建 Sv32 页表：内核 4 MiB 大页、PLIC/UART、用户代码页和用户栈页。
-- `user/init.S` 链接在 `0x81000000`，在 U-mode 通过 `SYS_WRITE` 输出 `user hello`，
-  再用 `SYS_EXIT` 退出。
-- `syscall.c` 处理 `ecall from U-mode`，当前只有 write/exit。
+- `user/init.S` 启动时通过 `SYS_WRITE` 输出 `user hello`，再用 `SYS_EXIT` 退出。
+- `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C。
+- `shell.c` 是内核线程，提供 `help / echo / uptime / ps / clear` 五个命令。
 
 ## 构建
 
@@ -32,11 +31,14 @@ qemu-system-riscv32 -machine virt -m 128M -nographic -bios default \
 
 ```text
 Fortuna S-mode boot
-threads ready
+shell ready
 user hello
+Fortuna shell
+fortuna>
 ```
 
-随后持续输出 `H`、`L`；输入字符回显成 `[x]`。
+随后可以在 `fortuna>` 后输入命令。`echo hi` 输出 `hi`，`ps` 列出调度器槽，
+`uptime` 打印 10 ms tick，`clear` 发送 ANSI 清屏，`help` 列出命令。
 
 ## 目录
 
@@ -48,6 +50,8 @@ fortuna/
 ├─ sbi.h
 ├─ vm.c / vm.h
 ├─ syscall.c / syscall.h
+├─ tty.c / tty.h
+├─ shell.c / shell.h
 ├─ process.c / process.h        # F001，仅 host 单测
 ├─ test_process.c
 ├─ Makefile
@@ -70,14 +74,15 @@ fortuna/
 
 ## 当前边界
 
-- 只有一个固定地址的 U-mode 程序，没有 ELF 加载和 `fork/exec`。
-- syscall 只有 `write/exit`，用户指针范围写死为 `0x81000000..0x81002000`。
-- U-mode trap frame 目前落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问；
-  还没有 `sscratch` 内核 trap 栈。
-- 没有页错误处理、按进程页表、F001 进程合并、TTY、文件系统、shell。
+- shell 是内核线程，不是 U-mode 用户进程；还没有 `SYS_READ` 和 `exec`。
+- 没有重定向、管道、作业控制、信号和前后台；Ctrl-C 只丢弃当前编辑行。
+- `tty_read_line` 每 10 ms 轮询，不是阻塞等待队列。
+- 只有一个固定地址的 U-mode 程序；syscall 只有 `write/exit`。
+- U-mode trap frame 仍在用户栈上，靠 `sstatus.SUM` 访问。
+- 没有文件系统、页错误处理、按进程页表、ELF 加载。
 - 没有优先级继承和硬实时最坏延迟统计。
 
 ## 下一步
 
-F002 把内核线程和 F001 进程描述符合并，再做按进程页表和 ELF 加载；
-之后接 TTY shell 和 VFS。
+把 shell 迁到 U-mode：补 `SYS_READ`、最小用户库和 `SYS_EXEC`；
+再接 VFS/ramfs，最后做重定向、管道和作业控制。

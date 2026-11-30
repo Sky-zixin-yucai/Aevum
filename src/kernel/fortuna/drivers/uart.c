@@ -1,5 +1,7 @@
 #include "uart.h"
 
+#include "tty.h"
+
 #define UART0_BASE 0x10000000u
 #define UART_THR 0u
 #define UART_IER 1u
@@ -53,8 +55,6 @@ void uart_handle_irq(void)
     while ((uart0[UART_LSR] & UART_LSR_DR) != 0) {
         char c = (char)uart0[UART_THR];
 
-        uart_putc('[');
-        uart_putc(c);
-        uart_putc(']');
+        tty_input(c);
     }
 }

@@ -16,6 +16,8 @@ SCHED_OBJ := $(BUILD)/sched.o
 TRAP_C_OBJ := $(BUILD)/trap.o
 VM_OBJ := $(BUILD)/vm.o
 SYSCALL_OBJ := $(BUILD)/syscall.o
+TTY_OBJ := $(BUILD)/tty.o
+SHELL_OBJ := $(BUILD)/shell.o
 USER_OBJ := $(BUILD)/user_init.o
 MAIN_OBJ := $(BUILD)/main.o
 KERNEL := $(BUILD)/kernel.elf
@@ -38,7 +40,7 @@ $(START_OBJ): arch/riscv/start.S | $(BUILD)
 $(TRAP_OBJ): arch/riscv/trap.S | $(BUILD)
 	$(CC) $(CFLAGS) -c arch/riscv/trap.S -o $(TRAP_OBJ)
 
-$(UART_OBJ): drivers/uart.c drivers/uart.h types.h | $(BUILD)
+$(UART_OBJ): drivers/uart.c drivers/uart.h tty.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c drivers/uart.c -o $(UART_OBJ)
 
 $(PLIC_OBJ): drivers/plic.c drivers/plic.h drivers/uart.h types.h | $(BUILD)
@@ -56,19 +58,25 @@ $(VM_OBJ): vm.c vm.h types.h | $(BUILD)
 $(SYSCALL_OBJ): syscall.c syscall.h trap.h sched.h drivers/uart.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c syscall.c -o $(SYSCALL_OBJ)
 
+$(TTY_OBJ): tty.c tty.h sched.h drivers/uart.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c tty.c -o $(TTY_OBJ)
+
+$(SHELL_OBJ): shell.c shell.h tty.h sched.h drivers/uart.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c shell.c -o $(SHELL_OBJ)
+
 $(USER_OBJ): user/init.S | $(BUILD)
 	$(CC) $(CFLAGS) -c user/init.S -o $(USER_OBJ)
 
-$(MAIN_OBJ): main.c drivers/plic.h drivers/uart.h sched.h trap.h vm.h types.h | $(BUILD)
+$(MAIN_OBJ): main.c drivers/plic.h drivers/uart.h sched.h shell.h trap.h tty.h vm.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c main.c -o $(MAIN_OBJ)
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-           $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) $(USER_OBJ) \
-           arch/riscv/linker.ld
+           $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
+           $(TTY_OBJ) $(SHELL_OBJ) $(USER_OBJ) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-		$(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) $(USER_OBJ) \
-		-o $(KERNEL)
+		$(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
+		$(TTY_OBJ) $(SHELL_OBJ) $(USER_OBJ) -o $(KERNEL)
 
 run: $(KERNEL)
 	qemu-system-riscv32 -machine virt -m 128M -nographic -bios default \

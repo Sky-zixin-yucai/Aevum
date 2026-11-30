@@ -3,16 +3,18 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P1 是 S-mode 内核 + 第一个 U-mode 程序 + Sv32：
+当前 P2.1 是 S-mode 内核 + 第一个 U-mode 程序 + 串口 shell：
 
 ```text
 src/kernel/fortuna/
-├─ main.c            # 建立 idle/L/H 内核线程和第一个用户线程
+├─ main.c            # 建立 idle/shell 内核线程和第一个用户线程
 ├─ sched.c / sched.h  # 静态线程表、32 级优先级、抢占、阻塞唤醒
 ├─ trap.c / trap.h    # trap 分派、SBI 定时器、PLIC、U-mode ecall
 ├─ sbi.h              # SBI time 调用、rdtime
 ├─ vm.c / vm.h        # Sv32 根页表、用户页表项、satp
 ├─ syscall.c / .h      # SYS_WRITE / SYS_EXIT
+├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列
+├─ shell.c / shell.h  # 内核 shell 线程
 ├─ process.c / .h      # F001，host 单测，不链接内核
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
@@ -20,7 +22,7 @@ src/kernel/fortuna/
 │  ├─ linker.ld       # 内核 0x80200000，用户代码 0x81000000，用户栈 0x81001000
 │  └─ README.md
 ├─ drivers/
-│  ├─ uart.c / .h      # 16550 输出 + RX 中断回显
+│  ├─ uart.c / .h      # 16550 输出；RX 交给 tty
 │  ├─ plic.c / .h      # PLIC context 1，UART0 IRQ 10
 │  └─ README.md
 └─ user/
@@ -32,11 +34,12 @@ src/kernel/fortuna/
 
 1. OpenSBI 在 M-mode 初始化，跳到 `0x80200000` 的 S-mode `_start`。
 2. `_start` 设置 `sp=stack_top`，清 BSS，`call main`。
-3. `main` 初始化线程表、Sv32 页表、`stvec`、PLIC、UART RX。
-4. 建立 idle/L/H 内核线程和 `0x81000000` 的 U-mode 线程，启用 `satp`。
-5. 主线程 `thread_exit()`，调度器先跑 U-mode 线程。
-6. U-mode 线程 `ecall` 进 `trap_handler()`，`SYS_WRITE` 打印 `user hello`，
-   `SYS_EXIT` 把线程置 ZOMBIE，调度器回到 H/L 内核线程。
+3. `main` 初始化线程表、Sv32 页表、`stvec`、PLIC、TTY、UART RX。
+4. 建立 idle、shell（优先级 4）和 `0x81000000` 的 U-mode 线程（优先级 7），
+   启用 `satp`。
+5. 主线程 `thread_exit()`，调度器先跑 U-mode 程序。
+6. U-mode 程序 `SYS_WRITE` 输出 `user hello`，`SYS_EXIT` 转 ZOMBIE。
+7. shell 线程拿到 CPU，打印提示符并轮询 `tty_read_line()`。
 
 ## Sv32
 
@@ -58,17 +61,28 @@ src/kernel/fortuna/
 U-mode trap frame 当前落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问；
 还没有用 `sscratch` 切换到内核 trap 栈。
 
+## 终端
+
+- UART RX 中断读空 FIFO，每个字符交给 `tty_input()`。
+- `tty_input()` 维护当前编辑行：可打印字符回显，退格发 `\b \b`，
+  Ctrl-C 丢弃编辑行并置中断标志。
+- 回车把编辑行拷进 4 行环形队列；队列满时响铃并丢弃这一行。
+- `tty_read_line()` 由 shell 线程调用，队列空时 `thread_sleep(1)`，每 10 ms 轮询。
+- shell 是内核线程，解析 `help / echo / uptime / ps / clear`。
+
 ## 中断
 
 - 定时器用 SBI `set_timer`，QEMU `virt` 时基 10 MHz，10 ms 一次。
 - PLIC 用 S-mode context 1，UART0 IRQ 10。
-- UART RX 在 IRQ 中读空并回显；TTY 线路规程留到 shell 阶段。
+- UART RX 只做输入，不再直接回显方括号。
 
 ## 还没接
 
+- shell 迁到 U-mode：`SYS_READ`、最小用户库、`exec`。
 - F001 进程描述符与内核线程统一，按进程页表。
-- 页错误处理、ELF 加载、`fork/exec`、多用户进程。
-- TTY、shell、文件系统、管道、信号、作业控制。
+- 页错误处理、ELF 加载、多用户进程。
+- 重定向、管道、信号、作业控制。
+- 文件系统。
 - 优先级继承、硬实时最坏延迟测量。
 
 Fortuna 不参与 Web 展示和订阅链路。旧 x86 内核仍是另一条独立内核线。

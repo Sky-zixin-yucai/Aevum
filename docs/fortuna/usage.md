@@ -1,6 +1,7 @@
 # Fortuna 使用
 
-P1 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动，内核 S-mode，第一个程序 U-mode。
+P2.1 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，启动时跑一个
+U-mode 程序，然后进入串口 shell。
 
 ## 构建与启动
 
@@ -21,12 +22,27 @@ qemu-system-riscv32 -machine virt -m 128M -nographic -bios default \
 
 ```text
 Fortuna S-mode boot
-threads ready
+shell ready
 user hello
+Fortuna shell
+fortuna>
 ```
 
-`user hello` 来自 U-mode 程序的 `SYS_WRITE`。随后持续输出 `H` 和 `L`，
-表示高、低优先级内核线程在定时抢占下交替运行。终端输入字符会回显 `[x]`。
+`user hello` 来自 U-mode 程序的 `SYS_WRITE`，随后用户线程退出，调度器进入
+`fortuna>`。
+
+## shell 命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `help` | 列出命令 |
+| `echo ...` | 原样打印参数 |
+| `uptime` | 打印 10 ms tick 和整秒 |
+| `ps` | 列出调度器槽、优先级和状态 |
+| `clear` | 发送 ANSI 清屏 |
+
+终端支持退格和 Ctrl-C：退格删除当前字符，Ctrl-C 丢弃当前编辑行并回到提示符。
+输入行进入 4 行队列，shell 每 10 ms 取一行；目前还没有管道、重定向和作业控制。
 
 `make run` 会一直运行，用 `Ctrl-A X` 或外部 `timeout` 退出。
 
@@ -53,8 +69,8 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 ## 边界
 
 - 只有 QEMU `virt` 这一条验收路径，没有实体 RV32 板。
+- shell 是内核线程，不是 U-mode 用户进程；没有 `SYS_READ`、`exec`、管道和重定向。
+- `tty_read_line` 每 10 ms 轮询，不是阻塞等待队列。
 - 只有一个地址固定的 U-mode 程序；syscall 只有 `write/exit`。
-- U-mode trap frame 落在用户栈上，靠 `sstatus.SUM` 访问。
 - 调度器用内核线程描述符，还不是 F001 进程描述符；没有按进程页表。
-- 没有页错误处理、ELF 加载、TTY、文件系统、shell。
-- 没有优先级继承和硬实时最坏延迟统计。
+- 没有文件系统、页错误处理、ELF 加载、优先级继承和硬实时最坏延迟统计。

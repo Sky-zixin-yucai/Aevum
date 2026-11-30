@@ -1,6 +1,6 @@
 # Fortuna API
 
-Fortuna 目前没有 HTTP API。syscall ABI 只有最小两项，仍是内部试验契约。
+Fortuna 目前没有 HTTP API。syscall ABI 只有最小两项，shell 是内核内部试验接口。
 
 ## 调度接口
 
@@ -17,6 +17,10 @@ Fortuna 目前没有 HTTP API。syscall ABI 只有最小两项，仍是内部试
 | `sched_exit_current()` | trap 内把当前线程置 ZOMBIE 并请求重调度 |
 | `sched_tick()` | 定时器 tick，推进时钟并唤醒到期线程 |
 | `sched_on_trap(frame)` | trap 返回前决定是否换 frame |
+| `sched_ticks()` | 返回累计 10 ms tick |
+| `sched_thread_capacity()` | 返回静态线程槽数量 |
+| `sched_thread_info(i, &prio, &state)` | 读取槽的优先级和状态；未使用返回 0 |
+| `sched_state_name(state)` | 返回状态名 |
 
 优先级范围 0..31，数值越大越高；idle 固定 0。线程状态是
 `UNUSED / READY / RUNNING / BLOCKED / ZOMBIE`。
@@ -41,12 +45,29 @@ Fortuna 目前没有 HTTP API。syscall ABI 只有最小两项，仍是内部试
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
 `0x81000000..0x81002000`，当前只支持一个固定地址的程序。
 
+## TTY 接口
+
+定义在 `src/kernel/fortuna/tty.h`：
+
+- `tty_init()`：清编辑行、输入队列和中断标志。
+- `tty_input(c)`：UART IRQ 调用；处理回显、退格、Ctrl-C、回车入队。
+- `tty_read_line(buf, cap)`：shell 线程调用；返回行长度，Ctrl-C 返回 `-1`。
+  队列空时 `thread_sleep(1)`，当前是 10 ms 轮询，不是阻塞等待队列。
+
+TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成。
+
+## shell
+
+`shell_main()` 是内核线程入口，不是 syscall。内建命令：
+
+`help`、`echo`、`uptime`、`ps`、`clear`。`ps` 读调度器槽，不读 F001 进程表。
+
 ## 中断接口
 
 - `trap_init()`：设置 `stvec`。
 - `timer_start()`：设置首个 SBI 定时器并打开 `sie.SSIE/STIE/SEIE`。
 - `plic_init()` / `plic_handle()`：PLIC UART0 IRQ 10。
-- `uart_enable_rx_irq()` / `uart_handle_irq()`：UART RX 中断和当前回显。
+- `uart_enable_rx_irq()` / `uart_handle_irq()`：UART RX 中断，字符交给 `tty_input()`。
 
 ## F001 进程接口
 

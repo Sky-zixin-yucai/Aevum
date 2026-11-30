@@ -170,6 +170,45 @@ void sched_exit_current(void)
     need_resched = 1;
 }
 
+u32 sched_ticks(void)
+{
+    return ticks;
+}
+
+u32 sched_thread_capacity(void)
+{
+    return FORTUNA_MAX_THREADS;
+}
+
+int sched_thread_info(u32 index, u8 *priority, u8 *state)
+{
+    if (index >= FORTUNA_MAX_THREADS)
+        return 0;
+    if (threads[index].state == THREAD_UNUSED)
+        return 0;
+    if (priority != 0)
+        *priority = threads[index].priority;
+    if (state != 0)
+        *state = threads[index].state;
+    return 1;
+}
+
+const char *sched_state_name(u8 state)
+{
+    switch (state) {
+    case THREAD_READY:
+        return "READY";
+    case THREAD_RUNNING:
+        return "RUNNING";
+    case THREAD_BLOCKED:
+        return "BLOCKED";
+    case THREAD_ZOMBIE:
+        return "ZOMBIE";
+    default:
+        return "UNUSED";
+    }
+}
+
 void sched_tick(void)
 {
     u32 i;

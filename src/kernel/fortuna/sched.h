@@ -29,6 +29,11 @@ struct thread *thread_create(void (*fn)(void *), void *arg, u8 priority);
 struct thread *thread_create_user(u32 entry, u32 user_sp, u8 priority);
 void sched_exit_current(void);
 
+u32 sched_ticks(void);
+u32 sched_thread_capacity(void);
+int sched_thread_info(u32 index, u8 *priority, u8 *state);
+const char *sched_state_name(u8 state);
+
 void sched_tick(void);
 void sched_request(void);
 void sched_mark_resched(void);
