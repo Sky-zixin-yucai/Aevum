@@ -16,6 +16,9 @@
 #define SYS_EXEC 11u
 #define SYS_VFS_WRITE 12u
 #define SYS_BLOCK_STAT 13u
+#define SYS_VFS_CREATE 14u
+#define SYS_VFS_APPEND 15u
+#define SYS_VFS_TRUNCATE 16u
 
 static inline long syscall4(long number, long a0, long a1, long a2, long a3)
 {
@@ -84,6 +87,21 @@ static inline long user_vfs_write(long index, long offset, const void *buf,
 static inline long user_block_stat(long which)
 {
     return syscall3(SYS_BLOCK_STAT, which, 0, 0);
+}
+
+static inline long user_vfs_create(const char *path)
+{
+    return syscall3(SYS_VFS_CREATE, (long)path, 0, 0);
+}
+
+static inline long user_vfs_append(long index, const void *buf, u32 len)
+{
+    return syscall4(SYS_VFS_APPEND, index, (long)buf, (long)len, 0);
+}
+
+static inline long user_vfs_truncate(long index, u32 size)
+{
+    return syscall3(SYS_VFS_TRUNCATE, index, (long)size, 0);
 }
 
 #endif

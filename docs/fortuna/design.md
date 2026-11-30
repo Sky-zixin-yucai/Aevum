@@ -1,11 +1,12 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2 + P4.3：shell 在 U-mode，补了 `SYS_READ`、VFS syscall、
+当前完成 P2.2.2 + P4.4：shell 在 U-mode，补了 `SYS_READ`、VFS syscall、
 最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
 P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘；
 P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
-P4.3 增加单扇区写、8 槽写穿块缓存和既有文件覆盖写。
+P4.3 增加单扇区写、8 槽写穿块缓存和既有文件覆盖写；
+P4.4 增加创建空文件、追加/扩展、截断，以及 inode 和根目录回写。
 
 ## P2.2.2 边界
 
@@ -23,7 +24,7 @@ P2.2.2 不做：
 - 重定向、管道、信号、作业控制。
 - 独立内核 trap 栈；U-mode trap frame 仍在用户栈。
 - P2.2.2 当时不做 virtio-blk 持久文件系统和可写 VFS；只读 FFS1 在 P4.2 接入，
-  覆盖写在 P4.3 补上。
+  覆盖写在 P4.3 补上，创建/扩展/截断在 P4.4 补上。
 
 ## U-mode shell 与用户库
 
@@ -33,7 +34,7 @@ P2.2.2 不做：
   `0x81002000..0x81002fff`，4 KiB。
 - `user/lib.h` 提供 `syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec`。
 - shell 只使用栈上 `line[128]`、`name[24]`、`buf[128]`。
-- 命令：`help/echo/uptime/ps/ls/cat/write/cache/exec/clear`。
+- 命令：`help/echo/uptime/ps/ls/cat/write/cache/touch/append/truncate/exec/clear`。
 
 ## 阻塞 read
 
@@ -105,7 +106,7 @@ P2.2.2 不做：
 - `SYS_BLOCK_STAT` 和 shell `cache` 读取三个计数；写穿保证重启后数据已在
   设备侧，不依赖缓存落盘。
 
-## FortunaFS（P4.2 / P4.3）
+## FortunaFS（P4.2 / P4.3 / P4.4）
 
 `fortunafs.c` + `mkffs.c` 是第二层 VFS 的最小持久后端。磁盘格式固定为：
 
@@ -121,20 +122,22 @@ sector 3..       文件数据块
 - inode 32 字节：mode（目录/文件）、size、块数、4 个直接块指针。
   单文件最多 4×512 = 2 KiB，没有间接块。
 - 目录项 32 字节：inode、名字长度、24 字节名字。
-- 根目录只占一个块，最多 16 项；当前镜像有 `hello.txt`（991 B，2 块）、
-  `long.txt`（1520 B，3 块）、`README`（480 B，1 块）、`scratch.txt`
-  （128 B，1 块，供覆盖写测试）。
+- 根目录只占一个块，最多 16 项；`mkffs` 生成的干净镜像有 `hello.txt`
+  （991 B，2 块）、`long.txt`（1520 B，3 块）、`README`（480 B，1 块）、
+  `scratch.txt`（128 B，1 块，供覆盖写测试）。P4.4 可在这 4 个文件之外创建
+  空文件，但受 VFS 节点数和根目录容量限制。
 - `mkffs.c` 是 host 端生成器，生成 1 MiB `build/rv32/disk.img`；不链接内核。
 
 挂载流程：
 
 1. `main.c` 在 `vm_enable()` 前初始化 virtio-blk 和块缓存，调用
    `fortunafs_mount("disk")`。
-2. 读 sector 0 校验 superblock；读 root inode 和根目录块。
+2. 读 sector 0 校验 superblock；读 root inode 和根目录块，保存全局
+   `root_inode`。
 3. 遍历目录项，校验 inode 的 mode、size、4 个直接块范围。
-4. 用 `disk/<name>` 前缀注册 `vfs_register_file()`；读写回调分别是
-   `fortunafs` 的 `read_file` 和 `write_file`。
-5. 无设备或镜像无效时不注册，ramfs 仍然可用。
+4. 用 `disk/<name>` 前缀注册 `vfs_register_file(name, size, inode, read,
+   write, truncate)`；读写/截断回调分别是 `read_file/write_file/truncate_file`。
+5. 全部成功后置 `fs_mounted=1`；无设备或镜像无效时不注册，ramfs 仍然可用。
 
 读取路径：
 
@@ -145,20 +148,50 @@ sector 3..       文件数据块
   用户 shell 的 `cat` 循环推进 offset，所以 991 B 和 1520 B 的文件都能读完。
 - `SYS_EXEC` 也通过 `vfs_read_node()` 读文件，ramfs 的 `/exec` 行为不变。
 
-覆盖写路径：
+覆盖写与追加（P4.3 / P4.4）：
 
 - `SYS_VFS_WRITE` 参数是 `a0=槽/a1=offset/a2=缓冲/a3=长度`；
   `vfs_write_node()` 先检查 `offset <= size` 且 `len <= size-offset`，再查
-  `node->write` 回调。ramfs 没有写回调，返回 -1。
-- `fortunafs.write_file()` 重新读 inode，按 `offset/512` 分块；每次
-  `block_read()` 读出整块、改目标字节、`block_write()` 写穿。跨块时循环。
-- 只改文件数据块，不写 inode、目录或 superblock；size 和 blocks 保持不变。
+  `node->write` 回调。ramfs 没有写回调，返回 -1。这个旧接口只覆盖已有字节，
+  不扩展文件。
+- `fortunafs.write_file()` 重新读 inode，按 `offset/512` 分块；只有
+  `offset == inode.size` 才进入扩展路径。扩展时按新大小计算块数，缺块用
+  `alloc_blocks()` 从 `data_start..total_blocks-1` 找未被任何 inode 直接块
+  引用的最低块；新块先清零，最后一块写完后清零块尾，数据写入成功后再
+  `save_inode()` 更新 size/blocks/direct。
+- 覆盖写路径不改 inode；跨块时逐块 `block_read()` 读整块、改目标字节、
+  `block_write()` 写穿。
+- `SYS_VFS_APPEND` 参数是 `a0=槽/a1=缓冲/a2=长度`；`vfs_append_node()` 以
+  `offset=node->size` 调用同一个写回调，成功后 `vfs_set_size()` 更新 VFS 节点。
+  这条路径绕过 `vfs_write_node()` 的“不得超过已有 size”检查。
 - shell `write <path> [@offset] <text>` 是单次覆盖写的入口；
-  `write /disk/long.txt @500 ...` 可验证跨 512 B 块边界。
+  `write /disk/long.txt @500 ...` 可验证跨 512 B 块边界。`append <path> <text>`
+  是追加入口，单次命令行文本受 128 字节输入行限制。
 
-边界：不能创建、扩展、截断、删除文件；没有间接块、块分配器、权限和 fsck；
-VFS 仍是平铺名字表，`/disk` 只是前缀挂载，不是目录树。写失败可能已经写入了
-前面的块，当前没有事务或回滚。
+创建与截断（P4.4）：
+
+- `SYS_VFS_CREATE` 参数是 `a0=路径`，返回 0/-1；只接受
+  `disk/<name>` 或 `/disk/<name>`，拒绝嵌套 `/`、空名字、超长名字。
+- `fortunafs_create()` 先检查 `fs_mounted`、路径、重名和 VFS 空槽；再检查
+  根目录是否还能放一个 32 B 项。然后 `find_free_inode()` 从 inode 1 起跳过
+  root，找 mode/size/blocks/direct 全零的空 inode。
+- 创建顺序是：写空 inode → 写根目录项 → 更新 root inode 的 size → 注册 VFS。
+  `save_inode()` 读整个 inode 表扇区、修改目标 32 B、再整扇区写穿。
+- `SYS_VFS_TRUNCATE` 参数是 `a0=槽/a1=新大小`，返回 0/-1；只允许收缩。
+  `truncate_file()` 把 size 改成新值，重算 blocks，清掉超出新大小的 direct
+  引用并 `save_inode()`；不清零被释放块的数据，也不删除目录项。
+- shell 新增 `touch <path>`、`append <path> <text>`、
+  `truncate <path> <size>`；`touch` 只用于 `/disk` 下的一层文件。
+
+边界：没有删除、重命名、嵌套目录、权限、fsck 和块位图；块分配靠扫描所有
+inode 的 4 个直接块引用，单核且没有并发保护。VFS 仍是平铺名字表，`/disk`
+只是前缀挂载，不是目录树。根目录最多 16 项，VFS 最多 12 个节点，创建会先受
+这两个容量限制；`VFS_NAME_MAX=24` 也限制路径长度，`/disk/<name>` 最多 24 个
+字符（带前导斜杠时 name 最多 18 个字符），更长的会在 `build_path` 前失败。
+创建/追加的元数据写入不是事务：创建可能在写目录项或 root
+inode 时失败，追加可能在新块写入后、save_inode 前失败；这些路径可能留下
+孤儿 inode、不可见目录项或已写但未计入 size 的数据。`truncate` 只收缩，
+不扩展；`write` 失败也可能已经写入了前面的块。
 
 ## syscall ABI
 
@@ -177,8 +210,14 @@ VFS 仍是平铺名字表，`/disk` 只是前缀挂载，不是目录树。写�
 | 11 | `SYS_EXEC` | `a0=路径` | 成功不返回；失败 -1 |
 | 12 | `SYS_VFS_WRITE` | `a0=槽`，`a1=offset`，`a2=缓冲`，`a3=长度` | 写入字节数；只读/越界 -1 |
 | 13 | `SYS_BLOCK_STAT` | `a0=0 命中 / 1 缺失 / 2 写穿` | 计数；其他 -1 |
+| 14 | `SYS_VFS_CREATE` | `a0=路径` | 0/-1 |
+| 15 | `SYS_VFS_APPEND` | `a0=槽`，`a1=缓冲`，`a2=长度` | 追加字节数；只读/满 -1 |
+| 16 | `SYS_VFS_TRUNCATE` | `a0=槽`，`a1=新大小` | 0/-1；只允许收缩 |
 
 所有用户指针限定在 `0x81000000..0x81002fff`；路径扫描也在同一范围。
+`SYS_VFS_CREATE` 只接受 `/disk/<name>` 或 `disk/<name>`，名字不能含 `/`。
+`SYS_VFS_APPEND` 由 VFS 以当前 node size 作为 offset 调写回调；
+`SYS_VFS_TRUNCATE` 只把文件缩短到新大小，不能扩大。
 
 
 ## trap 与调度
@@ -205,6 +244,6 @@ U-mode trap frame 落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问；内
 ## 后续
 
 F002 合并进程描述符与内核线程，补按进程页表；F003 家族树。
-P4.4 可补 FortunaFS 的块分配、创建/扩展/截断和 inode/目录回写；
-P5 做重定向、管道、信号、作业控制。`exec` 仍从 VFS 的 `/exec` 装入，
-shell 退出后不会重启。
+P4.4 已补 FortunaFS 的创建、追加/扩展、截断和 inode/目录回写；
+下一步可做删除/重命名、块位图和 fsck，或转向 P5 重定向、管道、信号和
+作业控制。`exec` 仍从 VFS 的 `/exec` 装入，shell 退出后不会重启。

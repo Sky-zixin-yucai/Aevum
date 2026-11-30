@@ -67,7 +67,7 @@ static int parse_u32(char **s, u32 *out)
         value = value * 10u + digit;
         p++;
     }
-    if (*p != ' ' && *p != '\t')
+    if (*p != '\0' && *p != ' ' && *p != '\t')
         return 0;
     *s = p;
     *out = value;
@@ -95,6 +95,9 @@ static void cmd_help(void)
     write_str("cat     print a file\n");
     write_str("write   overwrite bytes: write <path> [@offset] <text>\n");
     write_str("cache   print block cache counters\n");
+    write_str("touch   create an empty disk file: touch <path>\n");
+    write_str("append  append text: append <path> <text>\n");
+    write_str("truncate shrink a disk file: truncate <path> <size>\n");
     write_str("exec    replace this image with a raw user program\n");
     write_str("clear   clear the terminal\n");
 }
@@ -246,6 +249,116 @@ static void cmd_cache(void)
     write_char('\n');
 }
 
+static void cmd_touch(char *arg)
+{
+    long result;
+
+    if (arg == 0 || *arg == '\0') {
+        write_str("touch: usage: touch <path>\n");
+        return;
+    }
+    trim_tail(arg);
+    if (*arg == '\0') {
+        write_str("touch: usage: touch <path>\n");
+        return;
+    }
+    result = user_vfs_create(arg);
+    if (result < 0) {
+        write_str("touch: failed (existing, full, or read-only)\n");
+        return;
+    }
+    write_str("touch: created ");
+    write_str(arg);
+    write_char('\n');
+}
+
+static void cmd_append(char *arg)
+{
+    char *path;
+    char *text;
+    char *p;
+    long index;
+    long n;
+
+    if (arg == 0 || *arg == '\0') {
+        write_str("append: usage: append <path> <text>\n");
+        return;
+    }
+    path = arg;
+    for (p = path; *p != '\0' && *p != ' ' && *p != '\t'; p++)
+        ;
+    if (*p == '\0') {
+        write_str("append: missing text\n");
+        return;
+    }
+    *p = '\0';
+    text = skip_spaces(p + 1);
+    trim_tail(text);
+    if (*text == '\0') {
+        write_str("append: missing text\n");
+        return;
+    }
+    index = syscall3(SYS_VFS_OPEN, (long)path, 0, 0);
+    if (index < 0) {
+        write_str("append: no such file: ");
+        write_str(path);
+        write_char('\n');
+        return;
+    }
+    n = user_vfs_append(index, text, str_len(text));
+    if (n < 0) {
+        write_str("append: failed (read-only or size limit)\n");
+        return;
+    }
+    write_str("append: ");
+    write_u32((u32)n);
+    write_str(" bytes\n");
+}
+
+static void cmd_truncate(char *arg)
+{
+    char *path;
+    char *text;
+    char *p;
+    long index;
+    long n;
+    u32 size;
+
+    if (arg == 0 || *arg == '\0') {
+        write_str("truncate: usage: truncate <path> <size>\n");
+        return;
+    }
+    path = arg;
+    for (p = path; *p != '\0' && *p != ' ' && *p != '\t'; p++)
+        ;
+    if (*p == '\0') {
+        write_str("truncate: missing size\n");
+        return;
+    }
+    *p = '\0';
+    text = skip_spaces(p + 1);
+    trim_tail(text);
+    if (!parse_u32(&text, &size) || *skip_spaces(text) != '\0') {
+        write_str("truncate: bad size\n");
+        return;
+    }
+    index = syscall3(SYS_VFS_OPEN, (long)path, 0, 0);
+    if (index < 0) {
+        write_str("truncate: no such file: ");
+        write_str(path);
+        write_char('\n');
+        return;
+    }
+    n = user_vfs_truncate(index, size);
+    if (n < 0) {
+        write_str("truncate: failed (larger than file or read-only)\n");
+        return;
+    }
+    write_str("truncate: ");
+    write_u32(size);
+    write_str(" bytes\n");
+}
+
 static void cmd_exec(const char *path)
 {
     if (path == 0 || *path == '\0') {
@@ -354,6 +467,12 @@ static void user_main(void)
             cmd_write(arg);
         } else if (streq(cmd, "cache")) {
             cmd_cache();
+        } else if (streq(cmd, "touch")) {
+            cmd_touch(arg);
+        } else if (streq(cmd, "append")) {
+            cmd_append(arg);
+        } else if (streq(cmd, "truncate")) {
+            cmd_truncate(arg);
         } else if (streq(cmd, "exec")) {
             cmd_exec(arg);
         } else if (streq(cmd, "clear")) {

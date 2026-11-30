@@ -1,7 +1,7 @@
 # Fortuna 示例
 
-当前最小端到端示例是 P2.2.2 的 U-mode shell、`exec`，以及 P4.3 的
-FortunaFS 挂载、覆盖写和写穿块缓存：
+当前最小端到端示例是 P2.2.2 的 U-mode shell、`exec`，以及 P4.3/P4.4 的
+FortunaFS 挂载、覆盖写、创建、追加/截断和写穿块缓存：
 
 ```bash
 cd src/kernel/fortuna
@@ -20,6 +20,8 @@ shell ready
 Fortuna user shell (U-mode)
 fortuna>
 ```
+
+`files 4` 是 `make disk` 干净镜像；P4.4 `touch` 后会增长。
 
 `v1` 是 QEMU 默认 legacy MMIO；`-global virtio-mmio.force-legacy=false`
 会打印 `v2`。两种路径都能挂载同一个 FFS1 镜像。
@@ -87,6 +89,27 @@ cache hits ... misses ... writes 3
 `block_write()` 写穿设备，再更新缓存。退出 QEMU 后不重新生成镜像，第二次
 启动 `cat /disk/scratch.txt` 仍能看到上次写的内容。
 
+创建、追加和截断：
+
+```text
+fortuna> touch /disk/demo.txt
+touch: created /disk/demo.txt
+fortuna> append /disk/demo.txt hello
+append: 5 bytes
+fortuna> cat /disk/demo.txt
+hello
+fortuna> truncate /disk/demo.txt 3
+truncate: 3 bytes
+fortuna> cat /disk/demo.txt
+hel
+```
+
+`touch` 写空 inode、根目录项和 root inode size；`append` 缺块时扫描所有
+inode 的直接块引用找空闲块，写数据后再写 inode；`truncate` 只收缩，清掉
+超出新 size 的 direct 引用，不清零被释放块。退出 QEMU 后不重做镜像，第二次
+启动的输出从 `fortunafs: mounted /disk, files 4` 变成 `files 5`，
+`cat /disk/demo.txt` 仍是 `hel`。单文件最大 2048 B，追加超过上限返回失败。
+
 `exec /exec` 先把 `/exec` 的 `FEXE` 正文复制到 `0x81000004`，把代码页从
 U|RW 切回 U|RX，执行 `sfence.vma` 和 `fence.i`，然后清零 trap frame 并
 `sret` 到第二个程序。成功后 shell 已被替换，第二个程序调用 `SYS_EXIT`，
@@ -113,6 +136,6 @@ make test
 fortuna process tests: OK
 ```
 
-`SYS_EXEC` 只支持 `FEXE` 平铺镜像；P4.3 的 FortunaFS 只能覆盖已有文件
-大小内的数据，不能创建/扩展/截断；重定向、管道、作业控制和完整 POSIX
-文件语义要等后续阶段。
+`SYS_EXEC` 只支持 `FEXE` 平铺镜像；FortunaFS 已支持覆盖写、创建、追加/扩展
+和收缩，但仍没有删除、重命名、嵌套目录、块位图、fsck 和事务回滚；重定向、
+管道、作业控制和完整 POSIX 文件语义要等后续阶段。

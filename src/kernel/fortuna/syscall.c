@@ -2,6 +2,7 @@
 
 #include "block_cache.h"
 #include "drivers/uart.h"
+#include "fortunafs.h"
 #include "sched.h"
 #include "tty.h"
 #include "types.h"
@@ -37,6 +38,25 @@ static int user_string_ok(u32 ptr)
             return 1;
     }
     return 0;
+}
+
+static int copy_user_string(u32 ptr, char *out, u32 cap)
+{
+    u32 i;
+
+    if (out == 0 || cap == 0 || !user_string_ok(ptr))
+        return -1;
+    for (i = 0; i < cap; i++) {
+        u8 c = ((volatile u8 *)ptr)[i];
+
+        if (c == 0) {
+            out[i] = '\0';
+            return 0;
+        }
+        out[i] = (char)c;
+    }
+    out[cap - 1u] = '\0';
+    return -1;
 }
 
 static void sys_write(struct trap_frame *frame)
@@ -175,6 +195,54 @@ static void sys_block_stat(struct trap_frame *frame)
     }
 }
 
+static void sys_vfs_create(struct trap_frame *frame)
+{
+    u32 ptr = frame->regs[9];
+    char path[VFS_NAME_MAX + 1];
+
+    if (copy_user_string(ptr, path, sizeof(path)) != 0 ||
+        fortunafs_create(path) != 0) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    frame->regs[9] = 0;
+}
+
+static void sys_vfs_append(struct trap_frame *frame)
+{
+    u32 index = frame->regs[9];
+    u32 ptr = frame->regs[10];
+    u32 len = frame->regs[11];
+    const struct vfs_node *node = vfs_at(index);
+    int count;
+
+    if (node == 0 || !user_range_ok(ptr, len)) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+
+    count = vfs_append_node(node, (const void *)ptr, len);
+    if (count > 0) {
+        if (vfs_set_size(index, node->size + (u32)count) != 0)
+            count = -1;
+    }
+    frame->regs[9] = (u32)count;
+}
+
+static void sys_vfs_truncate(struct trap_frame *frame)
+{
+    u32 index = frame->regs[9];
+    u32 size = frame->regs[10];
+    const struct vfs_node *node = vfs_at(index);
+
+    if (node == 0 || vfs_truncate_node(node, size) != 0 ||
+        vfs_set_size(index, size) != 0) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    frame->regs[9] = 0;
+}
+
 static void sys_exec(struct trap_frame *frame)
 {
     u32 path = frame->regs[9];
@@ -263,6 +331,15 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_BLOCK_STAT:
         sys_block_stat(frame);
+        break;
+    case SYS_VFS_CREATE:
+        sys_vfs_create(frame);
+        break;
+    case SYS_VFS_APPEND:
+        sys_vfs_append(frame);
+        break;
+    case SYS_VFS_TRUNCATE:
+        sys_vfs_truncate(frame);
         break;
     case SYS_TICKS:
         frame->regs[9] = sched_ticks();

@@ -16,6 +16,9 @@
 #define SYS_EXEC 11u
 #define SYS_VFS_WRITE 12u
 #define SYS_BLOCK_STAT 13u
+#define SYS_VFS_CREATE 14u
+#define SYS_VFS_APPEND 15u
+#define SYS_VFS_TRUNCATE 16u
 
 void syscall_dispatch(struct trap_frame *frame);
 

@@ -1,9 +1,9 @@
 # Fortuna 使用
 
-P2.2.2 + P4.3 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
-支持已有文件内容覆盖写，中间隔一层 8 槽写穿块缓存。
+支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
 
 ## 构建与启动
 
@@ -33,7 +33,7 @@ fortuna>
 
 `Fortuna user shell (U-mode)` 由用户程序输出，说明 U-mode 和 `SYS_WRITE` 已工作。
 
-## FortunaFS 挂载与覆盖写
+## FortunaFS 挂载、覆盖写与创建
 
 `make disk` 用 host 端 `mkffs.c` 生成 1 MiB 的 `build/rv32/disk.img`：
 
@@ -55,14 +55,15 @@ virtio-blk: base 0x10008000 v1 sectors 2048
 fortunafs: mounted /disk, files 4
 ```
 
+`files 4` 是 `make disk` 干净镜像的计数；P4.4 `touch` 后会增长。
+
 QEMU 默认走 legacy MMIO，打印 `v1`；加
 `-global virtio-mmio.force-legacy=false` 走 modern，打印 `v2`。两种路径都
-读同一份 FortunaFS，`ls` 都能看到 `/disk/...`，覆盖写也验证过。
+读同一份 FortunaFS，`ls` 都能看到 `/disk/...`；覆盖写、创建、追加和截断
+也都验证过。
 
-无盘启动时 virtio-blk 初始化失败，内核不打印 `virtio-blk/fortunafs`，
-ramfs 仍正常；镜像 magic 不对时打印 `fortunafs: no valid image (n)`。
-
-覆盖写只允许落在已有文件大小内，不创建、不扩展、不截断、不修改 inode：
+`write` 覆盖写只允许落在已有文件大小内，不创建、不扩展、不截断、不修改
+inode；创建/追加/截断走 P4.4 的三个新命令：
 
 ```text
 fortuna> write /disk/scratch.txt P4.3 persistent write
@@ -77,6 +78,33 @@ cache hits 9 misses 4 writes 1
 后重启 QEMU，`cat /disk/scratch.txt` 仍能看到新内容。`cache` 打印块缓存命中、
 缺失和写穿次数；无盘时计数为 0。
 
+P4.4 增加 `touch`、`append` 和 `truncate`。`touch` 只创建 `/disk/<name>` 下
+一层空文件；`append` 从当前 size 扩展，缺块时扫描 inode 直接块引用找空闲
+块；`truncate` 只允许收缩，重写 inode 的 size/blocks/direct，不清零被释放块。
+
+```text
+fortuna> touch /disk/demo.txt
+touch: created /disk/demo.txt
+fortuna> append /disk/demo.txt hello
+append: 5 bytes
+fortuna> cat /disk/demo.txt
+hello
+fortuna> cache
+cache hits 64 misses 3 writes 5
+fortuna> truncate /disk/demo.txt 3
+truncate: 3 bytes
+fortuna> cat /disk/demo.txt
+hel
+fortuna> cache
+cache hits 68 misses 3 writes 6
+```
+
+创建会写空 inode、根目录项和 root inode size；追加写数据块后再写 inode。
+退出 QEMU 后不重新生成镜像，再次启动 `cat /disk/demo.txt` 仍是 `hel`，
+`fortunafs: mounted /disk, files 5`，说明目录项和截断后的 inode 都已持久。
+单文件最大 2048 B；追加超过上限返回失败，原文件大小不变。`touch` 遇到重名、
+VFS 节点满、根目录满或无盘时返回 `touch: failed (...)`。
+
 ## shell 命令
 
 | 命令 | 作用 |
@@ -88,6 +116,9 @@ cache hits 9 misses 4 writes 1
 | `ls` | 列出 ramfs 和已挂载磁盘文件 |
 | `cat <path>` | 分块打印文件，例如 `cat /motd`、`cat /disk/hello.txt` |
 | `write <path> [@offset] <text>` | 覆盖写已有磁盘文件的字节 |
+| `touch <path>` | 创建空磁盘文件，只支持 `/disk/<name>` |
+| `append <path> <text>` | 从文件末尾追加文本，必要时分配块 |
+| `truncate <path> <size>` | 把磁盘文件缩短到指定大小 |
 | `cache` | 打印块缓存命中、缺失、写穿计数 |
 | `exec <path>` | 用 `FEXE` 镜像替换当前 shell，例如 `exec /exec` |
 | `clear` | 发送 ANSI 清屏 |
@@ -95,9 +126,11 @@ cache hits 9 misses 4 writes 1
 终端支持退格和 Ctrl-C：退格删除当前字符，Ctrl-C 丢弃当前编辑行并回到提示符。
 输入行进入 4 行队列；`SYS_READ` 阻塞等待，队列空时每 10 ms 轮询一次。
 `ls` 的 ramfs 文件是 `/motd`、`/README`、`/hello.txt`、`/exec`；带盘时还列出
-`/disk/hello.txt`、`/disk/long.txt`、`/disk/README`、`/disk/scratch.txt`。
-`cat` 每次 syscall 读 128 字节，由 shell 循环推进 offset，所以多块文件也能完整
-输出。`write` 同样用 `SYS_VFS_WRITE`，但只允许覆盖已有文件大小内的字节。
+`/disk/hello.txt`、`/disk/long.txt`、`/disk/README`、`/disk/scratch.txt`；
+`touch` 成功后会多出对应 `/disk/<name>`。`cat` 每次 syscall 读 128 字节，
+由 shell 循环推进 offset，所以多块文件也能完整输出。`write` 同样用
+`SYS_VFS_WRITE`，只允许覆盖已有文件大小内的字节；`append` 用
+`SYS_VFS_APPEND` 扩展，`truncate` 用 `SYS_VFS_TRUNCATE` 收缩。
 
 `exec /exec` 会跳到第二个 U-mode 程序；它打印
 
@@ -138,9 +171,13 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - 没有 `fork`、`wait`、文件描述符、信号和作业控制。
 - `SYS_READ` 用 10 ms 轮询实现阻塞，不是等待队列。
 - VFS 是平铺名字表，12 个静态节点；没有目录对象、fd、权限和动态挂载。
-- FortunaFS 只能覆盖写已有文件大小内的数据：16 个固定 inode、单块根目录、
-  4 个直接块指针，单文件最大 2 KiB；不能创建/扩展/截断/删除，不写 inode
-  或目录，也没有间接块、分配器、权限和 fsck。
+- FortunaFS 支持创建空文件、追加/扩展和收缩；16 个固定 inode、单块根目录
+  （最多 16 项）、4 个直接块指针，单文件最大 2 KiB；没有间接块、块位图和
+  fsck。不能删除、重命名或创建嵌套目录；块分配靠扫描所有 inode，创建/追加
+  的元数据写入没有事务，失败可能留下孤儿 inode 或未计入 size 的数据。
+  `truncate` 不清零被释放块，也不删除目录项；VFS 节点满时创建会在写盘前
+  被拒绝。`VFS_NAME_MAX=24` 限制路径：`/disk/<name>` 最多 24 个字符，
+  带前导斜杠时 name 最多 18 个字符。
 - 块缓存 8 槽、写穿、轮询块设备；没有 dirty 回写、预读和并发一致性。
 - virtio-blk 只做单扇区读/写和轮询完成，没有批量请求和分区扫描。
 - 没有重定向、管道、作业控制、信号和前后台。

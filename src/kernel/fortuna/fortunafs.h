@@ -6,4 +6,7 @@
 /* Mount an FFS image under prefix; returns file count or a negative error. */
 int fortunafs_mount(const char *prefix);
 
+/* Create an empty file at disk/<name>; returns 0 or a negative error. */
+int fortunafs_create(const char *path);
+
 #endif

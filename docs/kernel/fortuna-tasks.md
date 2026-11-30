@@ -544,6 +544,127 @@ cache
 历史说明：P4.2 记录里的 `files 3` 和三个文件是 P4.2 当时的镜像；P4.3 起
 `mkffs` 增加 `scratch.txt`，当前输出是 `files 4`。
 
+## P4.4 创建、追加、截断与 inode/目录回写
+
+状态：已完成（QEMU RV32 `virt`，legacy 和 modern MMIO、无盘回归都验过）。
+
+实现：
+
+- `fortunafs.c`：新增 `put16/put32`、`save_inode()`；创建时写空 inode、
+  根目录项和 root inode size；`find_free_inode()` 从 inode 1 起跳过 root；
+  `block_in_use()`/`alloc_blocks()` 扫描所有 inode 的 4 个直接块引用，分配
+  最低空闲块，没有持久块位图。
+- `fortunafs.c`：`write_file()` 支持覆盖和 `offset == inode.size` 的追加/扩展；
+  缺块先分配并清零，末尾块写后清零块尾，数据成功后再 `save_inode()`。
+  `truncate_file()` 只允许收缩，更新 size/blocks 并清掉超出范围的 direct 引用，
+  不清零被释放块。
+- `fortunafs.c`：`parse_disk_name()`、`dir_has_name()`、`create_file()` 和导出
+  `fortunafs_create()`；只接受 `disk/<name>` 或 `/disk/<name>`，拒绝嵌套 `/`；
+  创建前检查重名、根目录容量和 VFS 空槽，避免 VFS 满时先写盘再注册失败。
+- `vfs.h/vfs.c`：`vfs_node` 增加 `truncate`；`vfs_register_file()` 变为
+  `(name,size,inode,read,write,truncate)`；新增 `vfs_append_node()`、
+  `vfs_truncate_node()`、`vfs_set_size()`、`vfs_has_free_slot()`。
+- `syscall.c/h`：新增 `SYS_VFS_CREATE=14`（`a0=路径`）、
+  `SYS_VFS_APPEND=15`（`a0=槽/a1=缓冲/a2=长度`）、
+  `SYS_VFS_TRUNCATE=16`（`a0=槽/a1=新大小`）；`copy_user_string()` 校验路径。
+- `user/lib.h`：新增 `user_vfs_create/user_vfs_append/user_vfs_truncate`。
+- `user/shell.c`：新增 `touch/append/truncate`，同步 `help`；`parse_u32`
+  支持字符串结束，`truncate` 拒绝数字后的多余参数；`touch` 失败提示覆盖重名、
+  容量和无盘。
+
+范围：
+
+- 创建只做空文件，不写初始内容；单文件最大 2048 B，根目录最多 16 项，
+  VFS 最多 12 个节点。
+- 追加只在 EOF 扩展；覆盖仍只允许已有 size 内的字节，旧 `SYS_VFS_WRITE`
+  不扩展。
+- 截断只收缩；释放块只清 direct 引用，不清零数据，也不删除目录项。
+- 没有删除、重命名、嵌套目录、间接块、块位图、权限、fsck 和事务回滚。
+- 创建顺序 inode → 目录项 → root inode size；追加先写数据块后写 inode；
+  任一步失败可能留下孤儿 inode、不可见目录项或未计入 size 的数据。
+- 单核，没有并发写者协议；块分配是 O(inode 数 × 4) 扫描。
+
+不在 P4.4：
+
+- 删除/重命名、嵌套目录、块位图、fsck、事务。
+- fd、POSIX open/read/write、重定向、管道、信号、作业控制。
+- 多进程页表、页错误处理、独立内核 trap 栈。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make clean
+make
+make test
+make disk
+```
+
+`make clean && make` 无 `-Werror` 警告；`make test` 输出
+`fortuna process tests: OK`（只覆盖 host process）；`.user` 为 `0x1990`
+（6544 B），linker 断言仍在两页 8 KiB 内。
+
+legacy 带盘启动后 `fortunafs: mounted /disk, files 4`。创建/追加/截断：
+
+```text
+touch /disk/demo.txt
+append /disk/demo.txt hello
+cat /disk/demo.txt
+cache
+truncate /disk/demo.txt 3
+cat /disk/demo.txt
+cache
+ls
+```
+
+观察：
+
+- `touch: created /disk/demo.txt`；`append: 5 bytes`；`cat` 为 `hello`；
+  `cache hits 64 misses 3 writes 5`。
+- `truncate: 3 bytes`；`cat` 为 `hel`；`cache hits 68 misses 3 writes 6`；
+  `ls` 显示 `/disk/demo.txt  3 bytes`。
+- 不重做镜像，重启后 `fortunafs: mounted /disk, files 5`，
+  `cat /disk/demo.txt` 仍为 `hel`，`cache hits 6 misses 4 writes 0`，说明
+  目录项、inode size/blocks/direct 都已写穿持久。
+
+跨块追加和截断矩阵：
+
+- 新建 `new.txt`，连续 6 次 `append` 90 B，共 540 B；`cat` 输出 540 个 A，
+  跨 512 B 块边界。
+- `truncate 3` 后 `cat` 为 `AAA`；再 `append XYZ` 后为 `AAAXYZ`；
+  `truncate 0` 后 `cat` 为空；`truncate 2000` 返回
+  `truncate: failed (larger than file or read-only)`，文件仍为 0。
+- 另一轮 `trace.txt` 6 次追加 90 B 后 `cache hits 131 misses 3 writes 16`；
+  `truncate 3` 后 `cache hits 135 misses 3 writes 17`，重启后 `files 5`、
+  `cat` 为 `AAA`。
+
+上限和容量：
+
+- `long.txt` 1520 B，连续 `append` 90 B 五次到 1970 B；第六次返回
+  `append: failed (read-only or size limit)`，`ls` 仍为 1970 B，说明 2048 B
+  上限在写 inode 前被拒绝。
+- 在 VFS 已有 10 个节点时连续 `touch /disk/cap1.txt`、`cap2.txt`，第 11/12
+  个槽成功；第三个 `touch /disk/cap3.txt` 返回
+  `touch: failed (existing, full, or read-only)`，`ls` 没有 `cap3.txt`。
+  重启后 `fortunafs: mounted /disk, files 8`，仍没有 `cap3.txt`，说明 VFS
+  空槽检查发生在写盘前，没有留下孤儿 inode/目录项。
+- `touch /disk/abcdefghijklmnopqr`（name 18，带前导斜杠的路径 24 字符）
+  成功，`ls` 显示 0 B；再加一个字符的 19 字符名字失败，验证
+  `SYS_VFS_CREATE` 的路径缓冲为 `VFS_NAME_MAX + 1` 且 VFS 平铺名字上限生效。
+
+modern 和回归：
+
+- modern 加 `-global virtio-mmio.force-legacy=false` 打印 `v2`；
+  `touch /disk/m.txt` → `append modern` 6 B → `cat` 为 `modern` →
+  `truncate 3` → `cat` 为 `mod`，`cache hits 77 misses 3 writes 6`。
+- 无盘 `make run` 不打印 `virtio-blk/fortunafs`；`touch /disk/a.txt`、
+  `append /motd hi`、`truncate /README 10` 都返回失败，`cache` 为
+  `hits 0 misses 0 writes 0`。
+- `exec /exec` 仍输出 `exec: U-mode program from ramfs`，ramfs exec 回归通过。
+
+历史说明：P4.3 记录里的 `files 4` 和四个文件仍是 `mkffs` 初始镜像；P4.4
+创建后计数会增长，运行测试时不要假定固定为 4。
+
 ## F001 进程描述符、存放、状态、当前进程状态
 
 状态：已恢复；当前仅 host 单测，不链接进内核。
@@ -585,5 +706,5 @@ fortuna process tests: OK
 - F002 进程上下文：把 F001 描述符和内核线程合并，补切换入口。
 - F003 进程家族树：parent/children、init、回收关系。
 - 按进程页表、页错误处理、ELF 加载、`fork/wait`。
-- P4.4 FortunaFS 块分配、创建/扩展/截断、inode/目录回写；P5 重定向、管道、
-  信号、作业控制。
+- P4.4 已完成；下一步可做 FortunaFS 删除/重命名、块位图和 fsck，或转向 P5
+  重定向、管道、信号、作业控制。

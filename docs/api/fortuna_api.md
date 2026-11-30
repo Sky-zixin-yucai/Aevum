@@ -3,7 +3,8 @@
 Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell 在 U-mode，
 `SYS_EXEC` 能从 VFS 装入第二个 U-mode 程序。P4.1 另有内部 virtio-blk
 块设备接口，P4.2 增加 FortunaFS 读，P4.3 增加单扇区写、块缓存和
-`SYS_VFS_WRITE` 覆盖写。
+`SYS_VFS_WRITE` 覆盖写，P4.4 增加 `SYS_VFS_CREATE/APPEND/TRUNCATE` 和
+FortunaFS 的 inode/目录回写。
 
 ## 调度接口
 
@@ -60,12 +61,20 @@ Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell �
 | 11 | `SYS_EXEC` | `a0=路径` | 成功不返回；失败 -1 |
 | 12 | `SYS_VFS_WRITE` | `a0=槽`，`a1=offset`，`a2=缓冲`，`a3=长度` | 写入字节数；只读/越界 -1 |
 | 13 | `SYS_BLOCK_STAT` | `a0=0 命中 / 1 缺失 / 2 写穿` | 计数；其他 -1 |
+| 14 | `SYS_VFS_CREATE` | `a0=路径` | 0/-1 |
+| 15 | `SYS_VFS_APPEND` | `a0=槽`，`a1=缓冲`，`a2=长度` | 追加字节数；只读/满 -1 |
+| 16 | `SYS_VFS_TRUNCATE` | `a0=槽`，`a1=新大小` | 0/-1；只允许收缩 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
 `0x81000000..0x81002fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
 `SYS_VFS_READ` 的 `a1` 是文件偏移，shell 用 `syscall4` 循环读到 EOF。
 `SYS_VFS_WRITE` 只覆盖已有文件大小内的字节，`a1 + a3` 不能超过文件大小；
 它不改变 inode 的 size/blocks。`SYS_BLOCK_STAT` 用于 `cache` 命令。
+`SYS_VFS_CREATE` 只接受 `/disk/<name>` 或 `disk/<name>`，名字不能含 `/`；
+路径受 `VFS_NAME_MAX=24` 限制，`/disk/<name>` 最多 24 个字符（带前导斜杠时
+name 最多 18 个字符）。
+`SYS_VFS_APPEND` 从当前 node size 追加，单文件上限 2048 B；
+`SYS_VFS_TRUNCATE` 只允许把文件缩短到新大小，不能扩大。
 
 `SYS_EXEC` 只接受 `FEXE` 头 + 平铺 RV32 正文，正文最多 4092 字节；
 入口是 `0x81000004`。它清空代码页、写入正文、切换 PTE 权限、清零 trap frame，
@@ -77,9 +86,9 @@ Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell �
 `src/kernel/fortuna/user/lib.h` 是 header-only 用户库，不链接 libc：
 
 - `syscall3(a7, a0, a1, a2)` / `syscall4(a7, a0, a1, a2, a3)`：`ecall` 包装。
-- `user_write/user_puts/user_read/user_exit/user_exec/user_vfs_write/user_block_stat`：
-  最小包装。
-- `SYS_WRITE..SYS_BLOCK_STAT` 常量。
+- `user_write/user_puts/user_read/user_exit/user_exec/user_vfs_write/user_block_stat/
+  user_vfs_create/user_vfs_append/user_vfs_truncate`：最小包装。
+- `SYS_WRITE..SYS_VFS_TRUNCATE` 常量。
 
 shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件。
 
@@ -101,18 +110,25 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 - `vfs_init()`：清空 12 个静态节点。
 - `vfs_register(name, data, size)`：注册一个 ramfs 平铺节点；去前导 `/`，
   拒绝重名、超长和表满。
-- `vfs_register_file(name, size, inode, read, write)`：注册磁盘节点，
-  `read/write` 都是 `(inode, offset, buf, len)` 回调；`write` 可为 0。
+- `vfs_register_file(name, size, inode, read, write, truncate)`：注册磁盘节点，
+  `read/write` 都是 `(inode, offset, buf, len)` 回调，`truncate` 是
+  `(inode, size)`；`write`/`truncate` 可为 0。
 - `vfs_lookup(path)`：精确查找，返回节点或 `0`；`/motd` 和 `motd` 等价。
-- `vfs_at(index)`：按槽取已用节点；`vfs_capacity()` 返回 12。
+- `vfs_at(index)`：按槽取已用节点；`vfs_capacity()` 返回 12；
+  `vfs_has_free_slot()` 供创建前检查是否有空槽。
 - `vfs_read_node(node, offset, buf, len)`：统一按 offset 读取；ramfs 复制
   `.rodata`，磁盘节点调用回调。返回字节数或负错误。
 - `vfs_write_node(node, offset, buf, len)`：先检查 `offset <= size` 且
   `len <= size-offset`，再调写回调；ramfs 无回调返回 -1。
+- `vfs_append_node(node, buf, len)`：以 `node->size` 为 offset 调写回调；
+  `vfs_truncate_node(node, size)`：只允许收缩；两者成功后由 syscall 调
+  `vfs_set_size()`。
+- `vfs_set_size(index, size)`：只更新带写回调的节点 size。
 
-`struct vfs_node` 有 `name/data/size/inode/read/write/used`；没有目录对象、
-fd、权限和动态 inode。`ramfs_init()` 注册 `/motd`、`/README`、`/hello.txt`、
-`/exec`。`fortunafs_mount("disk")` 把 FFS 根目录条目注册成 `/disk/<name>`。
+`struct vfs_node` 有 `name/data/size/inode/read/write/truncate/used`；没有
+目录对象、fd、权限和动态 inode。`ramfs_init()` 注册 `/motd`、`/README`、
+`/hello.txt`、`/exec`。`fortunafs_mount("disk")` 把 FFS 根目录条目注册成
+`/disk/<name>`；`SYS_VFS_CREATE` 成功后追加注册新节点。
 
 ## FortunaFS 接口
 
@@ -120,12 +136,15 @@ fd、权限和动态 inode。`ramfs_init()` 注册 `/motd`、`/README`、`/hello
 
 - `fortunafs_mount(prefix)`：读 sector 0 的 FFS1 superblock，校验 root inode
   和根目录，注册文件；返回文件数，失败返回负错误码。
-- 磁盘节点读回调按 512 字节块、4 个直接块指针读取；写回调在既有 size 内
-  读-改-写，按 offset 跨块循环。
+- `fortunafs_create(path)`：只接受 `/disk/<name>` 或 `disk/<name>`，创建空
+  文件并注册 VFS；返回 0 或负错误。
+- 磁盘节点读回调按 512 字节块、4 个直接块指针读取；写回调支持已有 size 内
+  覆盖和 `offset == size` 的追加/扩展；截断回调只允许收缩。
 
 FFS1 格式：sector 0 superblock，sector 1 是 16 个 32 字节 inode，sector 2
-是根目录块，sector 3 起是文件数据。单文件最大 2 KiB；没有间接块、块位图、
-创建/扩展/截断、权限和 fsck。`mkffs.c` 是 host 端镜像生成器。
+是根目录块，sector 3 起是文件数据。单文件最多 2 KiB；块分配靠扫描所有 inode
+的直接块引用，没有块位图；根目录最多 16 项。没有删除、重命名、嵌套目录、
+权限、fsck 和事务回滚。`mkffs.c` 是 host 端镜像生成器。
 
 ## 块缓存接口
 

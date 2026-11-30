@@ -22,7 +22,7 @@ Aevum 是一个开源 3D 角色与世界运行时。当前仓库的重点是两�
 | 渲染引擎 | `engine/` | 可运行；`validate.html` 是主要验证入口 |
 | 32 位裸机内核（旧 x86） | `src/kernel/host/console/robot/` | 原位保留，作为 Fortuna 的行为和测试对照，不再扩展功能 |
 | Forge 工作台 | `interface/web/forge/` | 3D 机械臂结构树、视口、Inspector、身体描述下发、手动目标、GRAB/SWEEP 演示；车辆作为 3R avatar，带四轮关节反馈和四态车相机 |
-| Fortuna 内核（目标 RISC-V） | `src/kernel/fortuna/` | 从零实现；P2.2.2 已在 QEMU RV32 `virt` 上跑通 S-mode、U-mode shell、阻塞 read、只读 ramfs 和最小 `exec`；P4.1 接通 virtio-blk legacy/modern MMIO 的 512B 扇区读；P4.3 增加单扇区写、8 槽写穿缓存和 FortunaFS 既有文件覆盖写；F001 进程描述符仍只做 host 单测 |
+| Fortuna 内核（目标 RISC-V） | `src/kernel/fortuna/` | 从零实现；P2.2.2 已在 QEMU RV32 `virt` 上跑通 S-mode、U-mode shell、阻塞 read、只读 ramfs 和最小 `exec`；P4.1 接通 virtio-blk legacy/modern MMIO 的 512B 扇区读；P4.3 增加单扇区写、8 槽写穿缓存和 FortunaFS 既有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；F001 进程描述符仍只做 host 单测 |
 | 串口桥 | `src/kernel/host/bridge/` | 把内核 COM1 差量帧/状态帧转为 WebSocket，并下发 `B/J/R` 命令 |
 | Web / 桌面呈现层 | `interface/` | world、desktop、console；不属于引擎核心 |
 | 控制平面 | `control/` | 运行时登记、进程启停、状态汇总、纯内存中继 |
@@ -166,7 +166,7 @@ http://127.0.0.1:8766/interface/web/world.html
 仓库里的“内核”分两条线，不能混为一谈：
 
 1. **可运行的裸机内核**：`src/kernel/host/console/robot/`，NASM + C，32 位 x86，当前在 QEMU 中启动。
-2. **Fortuna 新内核**：`src/kernel/fortuna/`，从零实现，目标 RISC-V。P2.2.2 已在 QEMU RV32 `virt` 跑通 S-mode + U-mode shell、阻塞 read 和最小 `exec`；P4.3 在 virtio-blk 上挂 FortunaFS，支持单扇区写、写穿块缓存和已有文件覆盖写；F001 进程层仍只做 host 单测。不是当前 Web 主链路的运行依赖。
+2. **Fortuna 新内核**：`src/kernel/fortuna/`，从零实现，目标 RISC-V。P2.2.2 已在 QEMU RV32 `virt` 跑通 S-mode + U-mode shell、阻塞 read 和最小 `exec`；P4.3 在 virtio-blk 上挂 FortunaFS，支持单扇区写、写穿块缓存和已有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；F001 进程层仍只做 host 单测。不是当前 Web 主链路的运行依赖。
 
 > The repository contains two kernel tracks: a runnable 32-bit x86 bare-metal kernel under `host/console/robot`, and the from-scratch Fortuna kernel under `fortuna`. Fortuna is a design-validation track, not a runtime dependency of the Web application.
 
@@ -425,17 +425,18 @@ make debug
 
 ### 2. Fortuna 新内核 / Fortuna kernel
 
-`src/kernel/fortuna/` 从零实现，目标 RV32。P2.2.2 + P4.3 当前状态：
+`src/kernel/fortuna/` 从零实现，目标 RV32。P2.2.2 + P4.4 当前状态：
 
 - OpenSBI 引导，内核 S-mode `0x80200000`；Sv32 页表，shell 在 U-mode `0x81000000`。
-- U-mode shell：`help/echo/uptime/ps/ls/cat/write/cache/exec/clear`，提示符 `fortuna> `。
+- U-mode shell：`help/echo/uptime/ps/ls/cat/write/cache/touch/append/truncate/exec/clear`，提示符 `fortuna> `。
 - `SYS_READ` 阻塞读终端；`SYS_WRITE` 输出；`SYS_EXIT` 退出。
 - `SYS_EXEC` 从 VFS 装入 `FEXE` 平铺镜像，跳到 `0x81000004` 的第二个程序。
 - 只读 ramfs 注册 `/motd`、`/README`、`/hello.txt`、`/exec`。
 - `drivers/virtio_blk.c` 支持 QEMU virtio-blk legacy/modern MMIO，单次读写
   512 字节扇区；`block_cache.c` 提供 8 槽写穿缓存；`fortunafs.c` 挂
   FortunaFS v1，文件出现在 `/disk/hello.txt`、`/disk/long.txt`、
-  `/disk/README`、`/disk/scratch.txt`，已有文件可在 size 内覆盖写。
+  `/disk/README`、`/disk/scratch.txt`，支持覆盖写、`touch` 创建、`append`
+  追加/扩展和 `truncate` 收缩，并回写 inode/根目录。
 - F001 进程描述符只在 host 单测，不链接内核。
 
 构建与验收：
@@ -453,17 +454,21 @@ QEMU 预期开头是 `Fortuna S-mode boot`、`shell ready`、
 `Fortuna user shell (U-mode)`、`fortuna>`；`exec /exec` 输出
 `exec: U-mode program from ramfs` 后只剩余 idle。`make run-disk` 额外输出
 `virtio-blk: base ... sectors 2048` 和 `fortunafs: mounted /disk, files 4`，
-`ls` 能看到四个 `/disk` 文件。`write /disk/scratch.txt ...` 覆盖后，`cache`
-显示命中/缺失/写穿计数；重启 QEMU 不重做镜像，内容仍在。`make test` 输出
-`fortuna process tests: OK`。详细边界见 `docs/fortuna/usage.md`。
+初始 `ls` 能看到四个 `/disk` 文件。`write /disk/scratch.txt ...` 覆盖后，
+`cache` 显示命中/缺失/写穿计数；重启 QEMU 不重做镜像，内容仍在。`touch /disk/demo.txt`
+后 `append` 写入、`truncate` 收缩，重启后 `files` 变成 5，`cat` 仍是截断后的
+内容。`make test` 输出 `fortuna process tests: OK`。详细边界见
+`docs/fortuna/usage.md`。
 
 > Fortuna is a from-scratch RV32 kernel. P2.2.2 runs an S-mode kernel with an
 > Sv32 U-mode shell, blocking `SYS_READ`, a read-only ramfs and a minimal
 > `FEXE` loader for `SYS_EXEC`. P4.1 adds a virtio-blk MMIO driver (legacy and
 > modern) that reads one 512-byte sector. P4.3 adds single-sector writes, an
 > 8-slot write-through block cache and in-place overwrite of existing FortunaFS
-> files; the image still cannot create, extend, truncate or delete files.
-> There is no ELF loader, `fork`, pipes or job control yet.
+> files. P4.4 adds empty-file creation, append/extend, shrink-only truncate and
+> inode/root-directory writeback. The image still cannot delete, rename or
+> create nested directories; there is no ELF loader, `fork`, pipes or job
+> control yet.
 
 ### 3. 串口桥 / Serial bridge
 

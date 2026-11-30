@@ -1,9 +1,9 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.3：shell 在 U-mode，
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4：shell 在 U-mode，
 `SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs 仍是第一层，
-virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持已有文件内容的覆盖写，
-中间隔一层 8 槽写穿块缓存。
+virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、创建空文件、
+追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
 
 ## 已接通
 
@@ -15,12 +15,14 @@ virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持已有文件�
 - `SYS_EXEC` 接受 `FEXE` 头的平铺镜像，把正文拷到用户代码页 `0x81000004`，
   重新设置 trap frame 后返回 U-mode。
 - `user/lib.h` 是最小用户库，只含 syscall 包装，不链接 libc。
-- syscall 还提供 VFS 枚举/读取/覆盖写、块缓存计数、tick 和线程槽查询。
+- syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断、块缓存计数、tick 和
+  线程槽查询。
 - `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C。
 - `vfs.c` + `ramfs.c`：12 个静态节点；ramfs 注册四个 `.rodata` 文件。
 - `fortunafs.c`：解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录条目
   以 `disk/<name>` 形式注册到 VFS；文件按 512 字节块从磁盘按需读取，
-  允许在既有文件大小内按 offset 覆盖写，不能创建或扩展文件。
+  允许在既有文件大小内按 offset 覆盖写；P4.4 增加空文件创建、追加/扩展、
+  截断，以及 inode 和根目录回写。
 - `block_cache.c`：8 个 512 字节槽，读缓存、写穿；`cache` 命令读命中/缺失/
   写次数，块大小固定 512 B。
 - `drivers/virtio_blk.c`：扫描 `0x10001000 + i*0x1000` 的 MMIO 槽，兼容
@@ -67,6 +69,8 @@ virtio-blk: base 0x10008000 v1 sectors 2048
 fortunafs: mounted /disk, files 4
 ```
 
+这里 `files 4` 是 `make disk` 生成的干净镜像；`touch` 创建后会增长。
+
 `v1` 是 QEMU 默认 legacy MMIO；加 `-global virtio-mmio.force-legacy=false`
 会走 modern 路径并打印 `v2`，两种都验证过 FortunaFS 挂载、读取和写穿。
 
@@ -81,6 +85,9 @@ ls      list ramfs and disk files
 cat     print a file
 write   overwrite bytes: write <path> [@offset] <text>
 cache   print block cache counters
+touch   create an empty disk file: touch <path>
+append  append text: append <path> <text>
+truncate shrink a disk file: truncate <path> <size>
 exec    replace this image with a raw user program
 clear   clear the terminal
 ```
@@ -90,9 +97,28 @@ clear   clear the terminal
 （128 B，供覆盖写测试）。`cat /disk/hello.txt` 会分块读完整个文件，不是只读
 前 128 字节。`write /disk/scratch.txt P4.3` 从 offset 0 覆盖写；`write
 /disk/long.txt @500 P4.3` 从 offset 500 开始覆盖，跨 512 B 块边界。写只允许
-落在已有文件大小内，不改变 inode 的 size/blocks。`cache` 打印块缓存命中、
-缺失和写穿次数。`ps` 列出调度器槽；`uptime` 打印 10 ms tick。`exec /exec`
-会用 `/exec` 替换当前 shell，第二个程序打印
+落在已有文件大小内，不改变 inode 的 size/blocks。
+
+P4.4 的创建、追加和截断：
+
+```text
+fortuna> touch /disk/demo.txt
+touch: created /disk/demo.txt
+fortuna> append /disk/demo.txt hello
+append: 5 bytes
+fortuna> cat /disk/demo.txt
+hello
+fortuna> truncate /disk/demo.txt 3
+truncate: 3 bytes
+fortuna> cat /disk/demo.txt
+hel
+```
+
+创建写空 inode、根目录项和 root inode size；追加缺块时扫描所有 inode 的
+直接块引用找空闲块，写数据后再写 inode；截断只收缩，清掉超出新 size 的
+direct 引用，不清零被释放块。重启后 `files` 从 4 变 5，`cat` 仍是 `hel`。
+`cache` 打印块缓存命中、缺失和写穿次数。`ps` 列出调度器槽；`uptime` 打印
+10 ms tick。`exec /exec` 会用 `/exec` 替换当前 shell，第二个程序打印
 `exec: U-mode program from ramfs` 后调用 `SYS_EXIT`，之后只剩 idle。
 `SYS_EXEC` 成功时不返回；路径不存在或没有 `FEXE` 头时返回 -1，shell 打印
 `exec: failed: <path>`。
@@ -137,8 +163,8 @@ fortuna/
 汇编用 GNU as / clang 的 `.S`，不是 NASM；工具链是
 `clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`。
 用户 shell 先编译成对象，再由 `llvm-objcopy` 把 `.text/.rodata` 改名为
-`.user.text/.user.rodata`，链接进内核的 `.user` 段。P4.3 的 shell 超过 4 KiB，
-所以 `.user` 占 `0x81000000..0x81001fff` 两个代码页，用户栈移到
+`.user.text/.user.rodata`，链接进内核的 `.user` 段。P4.4 的 shell `.user` 为
+`0x1990`（6544 B），仍占 `0x81000000..0x81001fff` 两个代码页，用户栈在
 `0x81002000..0x81002fff`；syscall 用户指针范围相应扩到
 `0x81000000..0x81002fff`。`exec.c` 单独链接成 `0x81000004` 的 ELF，
 `llvm-objcopy -O binary` 得到正文，前面加 4 字节 `FEXE` 头，再用 `xxd -i`
@@ -151,9 +177,12 @@ fortuna/
 - 没有 `fork`、`wait`、文件描述符、信号和作业控制。
 - `SYS_READ` 通过 TTY 每 10 ms 轮询实现阻塞，不是真正的等待队列。
 - VFS 是平铺路径表，不是树；`/disk` 是前缀挂载，也没有目录对象和嵌套目录。
-- FortunaFS 只能在已有文件大小内覆盖写：不能创建、扩展、截断、删除，也不写
-  inode/superblock；superblock + 16 个固定 inode + 单块根目录 + 4 个直接块指针，
-  单文件最大 2 KiB；没有间接块、分配器、权限和 fsck。
+- FortunaFS 支持创建空文件、追加/扩展和截断：16 个固定 inode、单块根目录
+  （最多 16 项）、4 个直接块指针，单文件最大 2 KiB；没有间接块、块位图、
+  权限和 fsck。不能删除、重命名或创建嵌套目录；块分配靠扫描所有 inode 的
+  直接块引用。创建/追加的元数据写入不是事务，失败可能留下孤儿 inode、
+  不可见目录项或已写但未计入 size 的数据；`truncate` 不清零被释放块。
+  VFS 只有 12 个节点，创建会在写盘前检查空槽。
 - 块缓存 8 槽、写穿、无预读、无回写、无淘汰脏块处理；缓存只按扇区号索引，
   单核且没有并发写者，未实现一致性协议。
 - `cat` 每次 syscall 读 128 字节，由 shell 循环推进 offset；没有 fd、seek 或
@@ -168,6 +197,6 @@ fortuna/
 
 ## 下一步
 
-P4.3 已经打通单扇区写、写穿块缓存和既有文件覆盖写；下一步可以补 FortunaFS
-的块分配、创建/扩展/截断和 inode/目录回写，或者转向 P5 重定向、管道和作业
-控制。P5 才真正需要 `fork/wait`、fd 和每进程页表。
+P4.4 已经打通 FortunaFS 的创建、追加/扩展、截断和 inode/目录回写；下一步可以
+做删除/重命名、块位图和 fsck，或者转向 P5 重定向、管道和作业控制。P5 才真正
+需要 `fork/wait`、fd 和每进程页表。

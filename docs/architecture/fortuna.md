@@ -3,8 +3,9 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.3 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
-并已接通 virtio-blk 单扇区读写、8 槽写穿缓存和既有文件覆盖写：
+当前 P2.2.2 + P4.4 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，以及空文件
+创建、追加/扩展和截断：
 
 ```text
 src/kernel/fortuna/
@@ -13,11 +14,11 @@ src/kernel/fortuna/
 ├─ trap.c / trap.h    # trap 分派、SBI 定时器、PLIC、U-mode ecall
 ├─ sbi.h              # SBI time 调用、rdtime
 ├─ vm.c / vm.h        # Sv32 页表、用户代码页权限切换
-├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/SYS_VFS_WRITE
+├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS 写/创建/追加/截断
 ├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列
 ├─ vfs.c / vfs.h      # 12 个静态节点，ramfs/磁盘文件统一读写
 ├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec
-├─ fortunafs.c / .h    # FFS1：superblock/inode/根目录/直接块，覆盖写
+├─ fortunafs.c / .h    # FFS1：superblock/inode/根目录/直接块，覆盖/创建/追加/截断
 ├─ block_cache.c / .h  # 8 槽、512B、写穿块缓存
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
 ├─ process.c / .h      # F001，host 单测，不链接内核
@@ -82,8 +83,8 @@ U-mode trap frame 当前落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问
   Ctrl-C 丢弃编辑行并置中断标志。
 - 回车把编辑行拷进 4 行环形队列；队列满时响铃并丢弃这一行。
 - `tty_read_line()` 由 `SYS_READ` 调用，队列空时 `thread_sleep(1)`，每 10 ms 轮询。
-- 用户 shell 通过 `ecall` 调 `SYS_WRITE/SYS_READ/SYS_EXIT`、VFS 枚举/读取/覆盖写、
-  块缓存计数、tick、线程槽查询和 `SYS_EXEC`。
+- 用户 shell 通过 `ecall` 调 `SYS_WRITE/SYS_READ/SYS_EXIT`、VFS 枚举/读取/
+  覆盖写/创建/追加/截断、块缓存计数、tick、线程槽查询和 `SYS_EXEC`。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到 `0x81000004`，
   清零通用寄存器，设置 `sepc/sstatus` 后 `sret`。成功后不返回；失败返回 -1。
   第二个程序退出后只剩 idle，没有 shell 重启。
@@ -91,20 +92,27 @@ U-mode trap frame 当前落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问
 ## VFS 与两层文件
 
 - `vfs.c` 维护 12 个静态 `vfs_node`，节点名不超过 24 字节，不分配堆。
-- 节点有两种后端：ramfs 的 `.rodata` 指针，或 FortunaFS 的 inode + 读写回调。
-- `vfs_register()` 注册 ramfs 内存节点；`vfs_register_file()` 注册磁盘节点。
+- 节点有两种后端：ramfs 的 `.rodata` 指针，或 FortunaFS 的 inode + 读写/
+  截断回调。
+- `vfs_register()` 注册 ramfs 内存节点；`vfs_register_file(name, size, inode,
+  read, write, truncate)` 注册磁盘节点；`vfs_has_free_slot()` 供创建前检查容量。
 - `vfs_lookup()` 只做平铺精确匹配；没有目录对象、fd、权限和动态挂载。
 - `vfs_read_node(node, offset, buf, len)` 统一按 offset 读取，ramfs 直接复制，
   磁盘节点调用 `fortunafs` 的块读取。
 - `vfs_write_node(node, offset, buf, len)` 只允许已有文件大小内覆盖；ramfs
   没有写回调，磁盘节点调用 `fortunafs.write_file()`。
+- `vfs_append_node(node, buf, len)` 以 `node->size` 为 offset 调写回调，成功后
+  `vfs_set_size()` 更新节点；`vfs_truncate_node(node, size)` 只允许收缩。
 - `ramfs_init()` 注册 `/motd`、`/README`、`/hello.txt`、`/exec`，内容在内核 `.rodata`。
 - `fortunafs_mount("disk")` 读 FFS1 superblock、根 inode 和根目录块，把条目
-  注册成 `/disk/<name>`；当前是 `hello.txt`、`long.txt`、`README`、`scratch.txt`。
+  注册成 `/disk/<name>`；干净镜像初始是 `hello.txt`、`long.txt`、`README`、
+  `scratch.txt`，之后可由 `touch` 增加。
 - `SYS_VFS_READ` 用 `a0=槽/a1=offset/a2=缓冲/a3=容量`；shell 的 `cat` 循环读，
   不再受单次 128 字节限制。
 - `SYS_VFS_WRITE` 用同样四参数，只覆盖已有 size 内的字节；shell `write`
   从 offset 0 或 `@offset` 写入。
+- `SYS_VFS_CREATE` 用 `a0=路径`，只接受 `/disk/<name>`；`SYS_VFS_APPEND` 用
+  `a0=槽/a1=缓冲/a2=长度`；`SYS_VFS_TRUNCATE` 用 `a0=槽/a1=新大小`，只收缩。
 - `/exec` 是 4 字节 `FEXE` 头 + `user/exec.c` 的平铺正文，由 `xxd -i` 嵌进内核。
 
 FortunaFS v1 的磁盘布局：
@@ -115,10 +123,14 @@ FortunaFS v1 的磁盘布局：
 - sector 2 根目录：每项 32 字节（inode + 名字长度 + 24 字节名字），最多 16 项。
 - sector 3 起文件数据；单文件最多 2 KiB，没有间接块。
 
-`mkffs.c` 在 host 上生成 1 MiB 镜像；内核端 `fortunafs.c` 解析并做
-已有文件大小内的覆盖写。覆盖写按 512 B 块读-改-写，经 `block_cache` 写穿；
-不写 inode、目录或 superblock，所以不能创建/扩展/截断/删除。
-挂载是前缀式的：根目录项展开为 `/disk/<name>`，不是 VFS 目录树。
+`mkffs.c` 在 host 上生成 1 MiB 镜像；内核端 `fortunafs.c` 解析并支持三种写：
+已有字节覆盖、从 EOF 追加/扩展、只收缩的截断。覆盖写按 512 B 块读-改-写，
+经 `block_cache` 写穿；追加缺块时扫描所有 inode 的 4 个直接块引用找空闲块，
+新块先清零，数据落盘后再 `save_inode()`；创建写空 inode、根目录项和 root
+inode size；截断重写 size/blocks/direct，不清零被释放块。没有删除、重命名、
+嵌套目录、块位图、权限、fsck 和事务；创建/追加失败可能留下孤儿 inode、
+不可见目录项或未计入 size 的数据。挂载是前缀式的：根目录项展开为
+`/disk/<name>`，不是 VFS 目录树。
 
 ## 块缓存
 
@@ -138,7 +150,7 @@ FortunaFS v1 的磁盘布局：
   读用 `T_IN` 且数据描述符可写，写用 `T_OUT` 且数据描述符只读；
   `fence` 后 `QueueNotify`，轮询 used ring，超时 2,000,000 个 `rdtime`。
 - 启动时打印 `virtio-blk: base ... v1/v2 sectors ...` 和
-  `fortunafs: mounted /disk, files 4`；无设备时静默。
+  `fortunafs: mounted /disk, files 4`（干净镜像）；`touch` 增加文件后计数变大。
 - 没有批量请求、中断完成、分区和 DMA 缓存维护；每次一个 512 B 读或写。
 
 ## 中断
@@ -152,7 +164,7 @@ FortunaFS v1 的磁盘布局：
 - ELF 加载、`fork`、`wait`、参数/环境、第二个进程。
 - 页错误处理、按进程页表、独立内核 trap 栈。
 - 重定向、管道、信号、作业控制。
-- FortunaFS 的块分配、创建/扩展/截断、inode/目录回写和 fsck。
+- FortunaFS 的删除/重命名、嵌套目录、块位图、fsck 和事务回滚。
 - 优先级继承、硬实时最坏延迟测量。
 
 Fortuna 不参与 Web 展示和订阅链路。旧 x86 内核仍是另一条独立内核线。

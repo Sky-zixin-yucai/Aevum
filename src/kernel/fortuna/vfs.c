@@ -20,7 +20,8 @@ void vfs_init(void)
 }
 
 static int add_node(const char *name, const char *data, u32 size, u32 inode,
-                    vfs_read_fn read, vfs_write_fn write)
+                    vfs_read_fn read, vfs_write_fn write,
+                    vfs_truncate_fn truncate)
 {
     u32 i;
     u32 n;
@@ -58,6 +59,7 @@ static int add_node(const char *name, const char *data, u32 size, u32 inode,
         nodes[i].inode = inode;
         nodes[i].read = read;
         nodes[i].write = write;
+        nodes[i].truncate = truncate;
         nodes[i].used = 1;
         return 0;
     }
@@ -67,13 +69,13 @@ static int add_node(const char *name, const char *data, u32 size, u32 inode,
 
 int vfs_register(const char *name, const char *data, u32 size)
 {
-    return add_node(name, data, size, 0, 0, 0);
+    return add_node(name, data, size, 0, 0, 0, 0);
 }
 
 int vfs_register_file(const char *name, u32 size, u32 inode, vfs_read_fn read,
-                      vfs_write_fn write)
+                      vfs_write_fn write, vfs_truncate_fn truncate)
 {
-    return add_node(name, 0, size, inode, read, write);
+    return add_node(name, 0, size, inode, read, write, truncate);
 }
 
 const struct vfs_node *vfs_lookup(const char *path)
@@ -147,7 +149,47 @@ int vfs_write_node(const struct vfs_node *node, u32 offset, const void *buf,
     return node->write(node->inode, offset, buf, len);
 }
 
+int vfs_append_node(const struct vfs_node *node, const void *buf, u32 len)
+{
+    if (node == 0 || !node->used)
+        return -1;
+    if (len == 0)
+        return 0;
+    if (buf == 0 || node->write == 0)
+        return -1;
+    return node->write(node->inode, node->size, buf, len);
+}
+
+int vfs_truncate_node(const struct vfs_node *node, u32 size)
+{
+    if (node == 0 || !node->used)
+        return -1;
+    if (node->truncate == 0 || size > node->size)
+        return -1;
+    return node->truncate(node->inode, size);
+}
+
+int vfs_set_size(u32 index, u32 size)
+{
+    if (index >= VFS_MAX_NODES || !nodes[index].used ||
+        nodes[index].write == 0)
+        return -1;
+    nodes[index].size = size;
+    return 0;
+}
+
 u32 vfs_capacity(void)
 {
     return VFS_MAX_NODES;
+}
+
+int vfs_has_free_slot(void)
+{
+    u32 i;
+
+    for (i = 0; i < VFS_MAX_NODES; i++) {
+        if (!nodes[i].used)
+            return 1;
+    }
+    return 0;
 }
