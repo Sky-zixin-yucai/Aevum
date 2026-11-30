@@ -70,33 +70,62 @@ static struct thread *pick_next(void)
     return best;
 }
 
+static void set_thread_state(struct thread *t, u8 state)
+{
+    enum process_state pstate;
+
+    if (t == 0)
+        return;
+
+    t->state = state;
+    if (t->process == 0)
+        return;
+
+    switch (state) {
+    case THREAD_READY:
+        pstate = PROCESS_READY;
+        break;
+    case THREAD_RUNNING:
+        pstate = PROCESS_RUNNING;
+        break;
+    case THREAD_BLOCKED:
+        pstate = PROCESS_BLOCKED;
+        break;
+    case THREAD_ZOMBIE:
+        pstate = PROCESS_ZOMBIE;
+        break;
+    default:
+        return;
+    }
+
+    if (t->process->state != pstate)
+        (void)process_set_state(t->process, pstate);
+}
+
 static struct trap_frame *sched_switch(struct trap_frame *frame)
 {
     struct thread *prev = current_thread;
     struct thread *next;
 
     if (prev != 0 && prev->state == THREAD_RUNNING)
-        prev->state = THREAD_READY;
+        set_thread_state(prev, THREAD_READY);
 
     next = pick_next();
     if (next == prev) {
         if (prev != 0)
-            prev->state = THREAD_RUNNING;
+            set_thread_state(prev, THREAD_RUNNING);
         return frame;
     }
 
     if (prev != 0)
         prev->sp = (u32 *)frame;
 
-    if (next->process != 0) {
-        if (next->process->state == PROCESS_READY)
-            (void)process_set_state(next->process, PROCESS_RUNNING);
+    if (next->process != 0)
         (void)process_set_current(next->process);
-    } else {
+    else
         (void)process_set_current(0);
-    }
 
-    next->state = THREAD_RUNNING;
+    set_thread_state(next, THREAD_RUNNING);
     current_thread = next;
     return (struct trap_frame *)next->sp;
 }
@@ -157,7 +186,7 @@ struct thread *thread_create(void (*fn)(void *), void *arg, u8 priority)
     t->wake_tick = 0;
     t->process = 0;
     t->priority = priority;
-    t->state = THREAD_READY;
+    set_thread_state(t, THREAD_READY);
     return t;
 }
 
@@ -193,13 +222,13 @@ struct thread *thread_create_user(u32 entry, u32 user_sp, u8 priority,
     t->wake_tick = 0;
     t->process = process;
     t->priority = priority;
-    t->state = THREAD_READY;
+    set_thread_state(t, THREAD_READY);
     return t;
 }
 
 void sched_exit_current(void)
 {
-    current_thread->state = THREAD_ZOMBIE;
+    set_thread_state(current_thread, THREAD_ZOMBIE);
     need_resched = 1;
 }
 
@@ -235,6 +264,24 @@ u32 sched_thread_pid(u32 index)
     return threads[index].process->pid;
 }
 
+u8 sched_thread_proc_state(u32 index)
+{
+    if (index >= FORTUNA_MAX_THREADS ||
+        threads[index].state == THREAD_UNUSED ||
+        threads[index].process == 0)
+        return PROCESS_UNUSED;
+    return threads[index].process->state;
+}
+
+u32 sched_thread_proc_blocks(u32 index)
+{
+    if (index >= FORTUNA_MAX_THREADS ||
+        threads[index].state == THREAD_UNUSED ||
+        threads[index].process == 0)
+        return 0;
+    return threads[index].process->blocks;
+}
+
 const char *sched_state_name(u8 state)
 {
     switch (state) {
@@ -261,7 +308,7 @@ void sched_tick(void)
 
         if (t->state == THREAD_BLOCKED &&
             (s32)(t->wake_tick - ticks) <= 0)
-            t->state = THREAD_READY;
+            set_thread_state(t, THREAD_READY);
     }
     need_resched = 1;
 }
@@ -288,7 +335,7 @@ struct trap_frame *sched_on_trap(struct trap_frame *frame)
 void thread_yield(void)
 {
     if (current_thread->state == THREAD_RUNNING)
-        current_thread->state = THREAD_READY;
+        set_thread_state(current_thread, THREAD_READY);
     sched_request();
     wait_interrupt();
 }
@@ -301,14 +348,14 @@ void thread_sleep(u32 sleep_ticks)
     }
 
     current_thread->wake_tick = ticks + sleep_ticks;
-    current_thread->state = THREAD_BLOCKED;
+    set_thread_state(current_thread, THREAD_BLOCKED);
     sched_request();
     wait_interrupt();
 }
 
 void thread_exit(void)
 {
-    current_thread->state = THREAD_ZOMBIE;
+    set_thread_state(current_thread, THREAD_ZOMBIE);
     sched_request();
     for (;;)
         wait_interrupt();

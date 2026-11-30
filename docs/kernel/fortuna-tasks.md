@@ -823,9 +823,62 @@ fortuna fd tests: OK
 下不打印 virtio/fortunafs，`ps`、`pid`、`cat /README`、`cat /missing`、`exec`
 正常。
 
+## F002.2 进程状态跟随线程
+
+状态：已完成；Windows host 测试、WSL 构建、QEMU RV32 `virt` 无盘/legacy 带盘/
+modern 带盘回归通过。
+
+实现：
+
+- `process.h/.c`：`struct process` 增加 `u32 blocks`；`process_set_state()` 在
+  进入 `PROCESS_BLOCKED` 时递增，释放时清零。
+- `sched.c`：新增 `set_thread_state()`，所有线程状态写入集中到这里；
+  READY/RUNNING/BLOCKED/ZOMBIE 同步映射到进程状态，`sched_switch()`、
+  `thread_yield()`、`thread_sleep()`、`sched_tick()`、`thread_exit()`、
+  `sched_exit_current()` 都改走它。
+- `sched.h/.c`：新增 `sched_thread_proc_state(i)` 和
+  `sched_thread_proc_blocks(i)`；无进程返回 `PROCESS_UNUSED`/0。
+- `syscall.h/.c`：新增 `SYS_PROC_STATE=24`、`SYS_PROC_BLOCKS=25`，参数是线程槽。
+- `user/lib.h`：新增 `user_proc_state/user_proc_blocks`。
+- `user/shell.c`：`ps` 改为 `PID TID PRI TSTATE PSTATE BLK`，打印进程状态和
+  阻塞计数；`help` 同步描述。
+- `test_process.c`：覆盖 READY 不能直接 BLOCKED、RUNNING→BLOCKED 时 blocks
+  递增、READY/RUNNING 往返不重复递增、释放后清零。
+
+范围：
+
+- 只有 PID 1 一个用户进程，进程状态只从绑定线程推导；没有独立的进程阻塞源、
+  父子关系或 `wait`。
+- BLK 是进入 BLOCKED 的累计次数。TTY 空队列每 10 ms 轮询 sleep，所以一次
+  输入等待也会产生很多次计数，不是“逻辑等待次数”。
+- 没有 `fork`、pipe、重定向、`dup2`、按进程页表、信号和进程家族树。
+- `ps` 的 TSTATE 仍是线程状态；PSTATE 来自进程描述符。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make
+make test
+```
+
+`make test` 输出：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+`.user` 为 `0x1bf0`（7152 B），8 KiB 链接断言通过。`kernel.elf` 41,960 B，
+`llvm-size` text 26,796 / data 80 / bss 66,624 / dec 93,500。无盘 QEMU 中
+首次 `ps` 为 idle `0 0 0 READY UNUSED 0`、shell `1 1 7 RUNNING RUNNING 42`；
+执行 `uptime` 后再 `ps`，shell 的 BLK 增至 141，证明进程在两次命令之间进入过
+BLOCKED 并回到 RUNNING。legacy 带盘 `ps` 为 `... RUNNING RUNNING 47`，
+`cat`/`write` 错误边界和 `exec` 回归通过；modern 带盘同样通过。
+
 ## 后续
 
-- F002 剩余：让进程状态跟随线程 BLOCKED/ZOMBIE，补 `fork/wait` 和按进程页表。
+- F002 剩余：`fork/wait` 和按进程页表。
 - F003 进程家族树：parent/children、init、回收关系。
 - pipe、重定向、`dup2`、ELF 加载。
 - FortunaFS 的删除/重命名、块位图和 fsck 可以独立推进。

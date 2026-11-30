@@ -29,6 +29,7 @@ static void test_alloc_and_lookup(void)
     CHECK(a != 0);
     CHECK(a->pid == 1);
     CHECK(a->state == PROCESS_NEW);
+    CHECK(a->blocks == 0);
     CHECK(a->slot == 0);
     CHECK(a->thread == 0);
     CHECK(a->fds.entries[0].used && a->fds.entries[0].readable);
@@ -65,7 +66,9 @@ static void test_state_machine(void)
 
     CHECK(process_set_state(p, PROCESS_READY) == 0);
     CHECK(p->state == PROCESS_READY);
+    CHECK(p->blocks == 0);
     CHECK(process_set_state(p, PROCESS_BLOCKED) == -1);
+    CHECK(p->blocks == 0);
     CHECK(process_set_state(p, PROCESS_ZOMBIE) == 0);
     CHECK(process_set_state(p, PROCESS_READY) == -1);
     CHECK(process_set_state(p, PROCESS_UNUSED) == -1);
@@ -84,8 +87,14 @@ static void test_state_machine(void)
     CHECK(process_current_set_state(PROCESS_RUNNING) == 0);
     CHECK(process_current_set_state(PROCESS_BLOCKED) == 0);
     CHECK(p->state == PROCESS_BLOCKED);
+    CHECK(p->blocks == 1);
     CHECK(process_current_set_state(PROCESS_READY) == 0);
     CHECK(p->state == PROCESS_READY);
+    CHECK(p->blocks == 1);
+    CHECK(process_current_set_state(PROCESS_RUNNING) == 0);
+    CHECK(process_current_set_state(PROCESS_BLOCKED) == 0);
+    CHECK(p->blocks == 2);
+    CHECK(process_current_set_state(PROCESS_READY) == 0);
     CHECK(process_current_set_state(PROCESS_ZOMBIE) == 0);
     CHECK(p->state == PROCESS_ZOMBIE);
     CHECK(process_set_current(p) == -1);

@@ -381,6 +381,16 @@ static void sys_thread_pid(struct trap_frame *frame)
     frame->regs[9] = sched_thread_pid(frame->regs[9]);
 }
 
+static void sys_proc_state(struct trap_frame *frame)
+{
+    frame->regs[9] = sched_thread_proc_state(frame->regs[9]);
+}
+
+static void sys_proc_blocks(struct trap_frame *frame)
+{
+    frame->regs[9] = sched_thread_proc_blocks(frame->regs[9]);
+}
+
 void syscall_dispatch(struct trap_frame *frame)
 {
     u32 number = frame->regs[16]; /* a7 = x17 */
@@ -415,6 +425,12 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_THREAD_PID:
         sys_thread_pid(frame);
+        break;
+    case SYS_PROC_STATE:
+        sys_proc_state(frame);
+        break;
+    case SYS_PROC_BLOCKS:
+        sys_proc_blocks(frame);
         break;
     case SYS_VFS_COUNT:
         frame->regs[9] = vfs_capacity();

@@ -26,6 +26,8 @@
 #define SYS_FD_SEEK 21u
 #define SYS_GETPID 22u
 #define SYS_THREAD_PID 23u
+#define SYS_PROC_STATE 24u
+#define SYS_PROC_BLOCKS 25u
 
 #define FD_RDONLY 0u
 #define FD_WRONLY 1u
@@ -148,6 +150,16 @@ static inline long user_getpid(void)
 static inline long user_thread_pid(long index)
 {
     return syscall3(SYS_THREAD_PID, index, 0, 0);
+}
+
+static inline long user_proc_state(long index)
+{
+    return syscall3(SYS_PROC_STATE, index, 0, 0);
+}
+
+static inline long user_proc_blocks(long index)
+{
+    return syscall3(SYS_PROC_BLOCKS, index, 0, 0);
 }
 
 #endif

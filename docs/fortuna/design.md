@@ -8,7 +8,8 @@ P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
 P4.3 增加单扇区写、8 槽写穿块缓存和既有文件覆盖写；
 P4.4 增加创建空文件、追加/扩展、截断，以及 inode 和根目录回写；
 P5.0 增加 8 槽 fd 表和 `open/read/write/close`，`cat`/`write` 改为 fd 路径；
-F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1，调度切换同步 current process。
+F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1，调度切换同步 current process；
+F002.2 在调度器的线程状态切换点同步进程状态，并记录进入 BLOCKED 的次数。
 
 ## P2.2.2 边界
 
@@ -222,6 +223,8 @@ inode 时失败，追加可能在新块写入后、save_inode 前失败；这些
 | 21 | `SYS_FD_SEEK` | `a0=fd`，`a1=offset` | 0/-1；不能越过文件大小 |
 | 22 | `SYS_GETPID` | 无 | 当前进程 PID；无进程 -1 |
 | 23 | `SYS_THREAD_PID` | `a0=线程槽` | 绑定 PID；idle/无效槽 0 |
+| 24 | `SYS_PROC_STATE` | `a0=线程槽` | 进程状态；无进程 0 |
+| 25 | `SYS_PROC_BLOCKS` | `a0=线程槽` | 进入 BLOCKED 的累计次数 |
 
 所有用户指针限定在 `0x81000000..0x81002fff`；路径扫描也在同一范围。
 `SYS_VFS_CREATE` 只接受 `/disk/<name>` 或 `disk/<name>`，名字不能含 `/`。
@@ -243,7 +246,7 @@ P5.0 + F002.1 的 fd 语义：
   共享槽位和 offset；当前只有 shell 一个用户进程，`exec` 不换进程，所以
   exec 后 PID 和 fd 表都保留。
 - `SYS_GETPID` 返回当前进程 PID；`SYS_THREAD_PID` 按线程槽返回绑定的 PID，
-  idle 是 0。`ps` 打印 `PID TID PRI STATE`，`pid` 打印当前 PID。
+  idle 是 0。`ps` 打印 `PID TID PRI TSTATE PSTATE BLK`，`pid` 打印当前 PID。
 - `cat` 改为 `open → read 循环 → close`，`write` 改为 `open → seek → write →
   close`；旧的 `SYS_VFS_OPEN/READ/WRITE` 仍保留给 `ls`、`append`、`truncate`，
   不是新代码的推荐入口。
@@ -257,6 +260,11 @@ P5.0 + F002.1 的 fd 语义：
 
 U-mode trap frame 落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问；内核线程
 初始 frame 也带 SUM，避免切到 idle 后 SUM 丢失。后续换 `sscratch` 内核 trap 栈。
+
+F002.2 把所有线程状态写入集中到 `set_thread_state()`：线程进入 READY/RUNNING/
+BLOCKED/ZOMBIE 时，同时把绑定进程置为对应状态；进入 BLOCKED 时递增
+`process->blocks`。`ps` 通过 `SYS_PROC_STATE` 和 `SYS_PROC_BLOCKS` 读取。
+TTY 的空队列轮询每 10 ms 阻塞一次，因此 BLK 是 sleep 次数，不是逻辑等待次数。
 
 ## 中断
 
@@ -272,7 +280,7 @@ U-mode trap frame 落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问；内
 
 ## 后续
 
-F002.1 已把 fd 表搬进进程描述符，进程和线程做了最小绑定；F002 剩余部分是
-进程状态与线程状态同步、`fork/wait`、按进程页表。F003 做家族树。
+F002.1/F002.2 已把 fd 表和进程状态挂进进程描述符，进程和线程做了最小绑定；
+F002 剩余部分是 `fork/wait` 和按进程页表。F003 做家族树。
 下一步在 fd 读写上做 pipe 和重定向；FortunaFS 的删除、块位图和 fsck 可以
 独立推进。`exec` 仍从 VFS 的 `/exec` 装入，shell 退出后不会重启。

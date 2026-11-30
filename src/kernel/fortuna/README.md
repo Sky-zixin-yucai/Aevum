@@ -1,12 +1,13 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
 文件描述符表，`cat` 和 `write` 改走 `open/read/write/close`；F002.1 把 fd 表
 搬进进程描述符，16 个静态进程槽各自持有 fd 表，U-mode shell 绑定 PID 1，
-调度切换时同步当前进程。
+调度切换时同步当前进程；F002.2 让进程状态跟随线程 READY/RUNNING/BLOCKED/
+ZOMBIE，并记录进入 BLOCKED 的累计次数。
 
 ## 已接通
 
@@ -26,7 +27,9 @@ shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-
 - `process.c` 提供 16 个静态进程描述符；每个进程持有 `struct fd_table` 和
   绑定线程。U-mode shell 启动时分配 PID 1、置 READY 并绑定线程；
   `sched_switch()` 切到带进程的线程时更新 current process，切到 idle 时清空。
-  `SYS_GETPID` 返回当前 PID，`SYS_THREAD_PID` 返回线程槽绑定的 PID。
+  F002.2 在调度器的线程状态切换点同步进程状态，`blocks` 记录进入 BLOCKED 的
+  累计次数；`SYS_GETPID` 返回当前 PID，`SYS_THREAD_PID` 返回线程槽绑定的 PID，
+  `SYS_PROC_STATE/SYS_PROC_BLOCKS` 读进程状态和阻塞计数。
 - `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C。
 - `vfs.c` + `ramfs.c`：12 个静态节点；ramfs 注册四个 `.rodata` 文件。
 - `fortunafs.c`：解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录条目
@@ -43,7 +46,7 @@ shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-
 
 ```bash
 make          # RV32 S-mode + U-mode 内核
-make test     # F001/F002.1 进程单测 + P5.0 fd 单测
+make test     # F001/F002.1/F002.2 进程单测 + P5.0 fd 单测
 make run      # OpenSBI + QEMU virt，无块设备
 make disk     # mkffs 生成 1 MiB FortunaFS build/rv32/disk.img
 make run-disk # QEMU + virtio-blk，挂上面的 disk.img
@@ -90,7 +93,7 @@ shell 内建命令：
 help    show this list
 echo    print arguments
 uptime  print scheduler ticks
-ps      list process/thread slots
+ps      list slots, process state and block count
 pid     print current process id
 ls      list ramfs and disk files
 cat     print a file
@@ -176,8 +179,8 @@ fortuna/
 汇编用 GNU as / clang 的 `.S`，不是 NASM；工具链是
 `clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`。
 用户 shell 先编译成对象，再由 `llvm-objcopy` 把 `.text/.rodata` 改名为
-`.user.text/.user.rodata`，链接进内核的 `.user` 段。F002.1 的 shell `.user` 为
-`0x1ae0`（6880 B），仍占 `0x81000000..0x81001fff` 两个代码页，用户栈在
+`.user.text/.user.rodata`，链接进内核的 `.user` 段。F002.2 的 shell `.user` 为
+`0x1bf0`（7152 B），仍占 `0x81000000..0x81001fff` 两个代码页，用户栈在
 `0x81002000..0x81002fff`；syscall 用户指针范围相应扩到
 `0x81000000..0x81002fff`。`exec.c` 单独链接成 `0x81000004` 的 ELF，
 `llvm-objcopy -O binary` 得到正文，前面加 4 字节 `FEXE` 头，再用 `xxd -i`
@@ -187,9 +190,9 @@ fortuna/
 
 - `SYS_EXEC` 只认 `FEXE` + 平铺 RV32 镜像，不是 ELF 加载器；没有参数和环境。
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
-- 只有 U-mode shell 一个用户进程；没有 `fork/wait`、信号和作业控制。每进程
-  fd 表已经接入，但进程状态还没有跟线程 BLOCKED/ZOMBIE 自动同步，也没有
-  按进程页表。
+- 只有 U-mode shell 一个用户进程；没有 `fork/wait`、信号和作业控制。进程状态
+  已跟随线程 READY/RUNNING/BLOCKED/ZOMBIE，`blocks` 统计每次进入 BLOCKED；
+  没有按进程页表。
 - `SYS_READ` 通过 TTY 每 10 ms 轮询实现阻塞，不是真正的等待队列。
 - VFS 是平铺路径表，不是树；`/disk` 是前缀挂载，也没有目录对象和嵌套目录。
 - FortunaFS 支持创建空文件、追加/扩展和截断：16 个固定 inode、单块根目录
@@ -212,7 +215,7 @@ fortuna/
 
 ## 下一步
 
-F002.1 已经把 fd 表搬进进程描述符，并让 U-mode shell 拿到 PID 1；同一份
-`fd_open/read/write/seek/close` ABI 现在按当前进程取表，host 测试覆盖两个 fd 表
-互不共享 offset 和槽位。下一步是补进程状态与线程状态同步、`fork/wait` 和按进程
-页表，再做 pipe/重定向；FortunaFS 的删除、块位图和 fsck 可以独立推进。
+F002.2 已经把进程状态接到调度器的线程切换点：shell 阻塞读终端时进程转
+BLOCKED，唤醒后经 READY 回到 RUNNING，`ps` 的 BLK 列能看到计数增长。下一步
+补 `fork/wait` 和按进程页表，再做 pipe/重定向；FortunaFS 的删除、块位图和 fsck
+可以独立推进。

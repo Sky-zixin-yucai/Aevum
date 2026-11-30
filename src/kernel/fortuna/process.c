@@ -21,6 +21,7 @@ static int process_valid(const struct process *p)
 static void process_clear(struct process *p)
 {
     p->pid = FORTUNA_PID_NONE;
+    p->blocks = 0;
     p->thread = 0;
     fd_table_init(&p->fds);
     p->state = PROCESS_UNUSED;
@@ -73,6 +74,7 @@ struct process *process_alloc(void)
         if (next_pid == FORTUNA_PID_NONE)
             next_pid = 1u;
 
+        p->blocks = 0;
         p->thread = 0;
         fd_table_init(&p->fds);
         p->state = PROCESS_NEW;
@@ -193,6 +195,8 @@ int process_set_state(struct process *p, enum process_state state)
     if (!process_transition_allowed(from, state))
         return -1;
 
+    if (state == PROCESS_BLOCKED)
+        p->blocks++;
     p->state = (u8)state;
     return 0;
 }

@@ -5,7 +5,8 @@ Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell �
 块设备接口，P4.2 增加 FortunaFS 读，P4.3 增加单扇区写、块缓存和
 `SYS_VFS_WRITE` 覆盖写，P4.4 增加 `SYS_VFS_CREATE/APPEND/TRUNCATE` 和
 FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进进程并
-增加 `SYS_GETPID/SYS_THREAD_PID`。
+增加 `SYS_GETPID/SYS_THREAD_PID`，F002.2 同步进程状态并增加
+`SYS_PROC_STATE/SYS_PROC_BLOCKS`。
 
 ## 调度接口
 
@@ -26,6 +27,8 @@ FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进�
 | `sched_thread_capacity()` | 返回静态线程槽数量 |
 | `sched_thread_info(i, &prio, &state)` | 读取槽的优先级和状态；未使用返回 0 |
 | `sched_thread_pid(i)` | 返回线程槽绑定的 PID；idle/未绑定返回 0 |
+| `sched_thread_proc_state(i)` | 返回线程槽绑定进程的状态；无进程返回 `PROCESS_UNUSED` |
+| `sched_thread_proc_blocks(i)` | 返回进程进入 BLOCKED 的累计次数；无进程返回 0 |
 | `sched_state_name(state)` | 返回状态名 |
 
 优先级范围 0..31，数值越大越高；idle 固定 0。线程状态是
@@ -73,6 +76,8 @@ FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进�
 | 21 | `SYS_FD_SEEK` | `a0=fd`，`a1=offset` | 0/-1；不能越过文件大小 |
 | 22 | `SYS_GETPID` | 无 | 当前进程 PID；无进程 -1 |
 | 23 | `SYS_THREAD_PID` | `a0=线程槽` | 绑定 PID；idle/无效槽 0 |
+| 24 | `SYS_PROC_STATE` | `a0=线程槽` | 进程状态；无进程 0 |
+| 25 | `SYS_PROC_BLOCKS` | `a0=线程槽` | 进入 BLOCKED 的累计次数 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
 `0x81000000..0x81002fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
@@ -93,7 +98,9 @@ name 最多 18 个字符）。
 时这些调用返回 -1。
 
 `SYS_GETPID` 返回当前进程 PID；`SYS_THREAD_PID` 返回线程槽绑定的 PID，
-idle 线程没有进程返回 0。
+idle 线程没有进程返回 0。`SYS_PROC_STATE` 返回绑定进程的状态，
+`SYS_PROC_BLOCKS` 返回进入 BLOCKED 的累计次数；两者对 idle/无效槽返回 0。
+TTY 轮询每 10 ms 阻塞一次，所以 `SYS_PROC_BLOCKS` 统计的是 sleep 次数。
 
 `SYS_EXEC` 只接受 `FEXE` 头 + 平铺 RV32 正文，正文最多 4092 字节；
 入口是 `0x81000004`。它清空代码页、写入正文、切换 PTE 权限、清零 trap frame，
@@ -108,8 +115,9 @@ idle 线程没有进程返回 0。
 - `user_write/user_puts/user_read/user_exit/user_exec/user_vfs_write/user_block_stat/
   user_vfs_create/user_vfs_append/user_vfs_truncate`：最小包装。
 - `user_open/user_close/user_fd_read/user_fd_write/user_fd_seek`：P5.0 fd 包装。
-- `user_getpid/user_thread_pid`：F002.1 PID 包装。
-- `SYS_WRITE..SYS_THREAD_PID` 常量；`FD_RDONLY/FD_WRONLY/FD_RDWR` flags。
+- `user_getpid/user_thread_pid/user_proc_state/user_proc_blocks`：F002.1/F002.2 PID
+  与进程状态包装。
+- `SYS_WRITE..SYS_PROC_BLOCKS` 常量；`FD_RDONLY/FD_WRONLY/FD_RDWR` flags。
 
 shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件。
 
@@ -218,7 +226,7 @@ FFS1 格式：sector 0 superblock，sector 1 是 16 个 32 字节 inode，sector
 - `plic_init()` / `plic_handle()`：PLIC UART0 IRQ 10。
 - `uart_enable_rx_irq()` / `uart_handle_irq()`：UART RX 中断，字符交给 `tty_input()`。
 
-## F001/F002.1 进程接口
+## F001/F002.1/F002.2 进程接口
 
 定义在 `src/kernel/fortuna/process.h`，已链接进内核：
 
@@ -230,7 +238,8 @@ FFS1 格式：sector 0 superblock，sector 1 是 16 个 32 字节 inode，sector
 `process_alloc()` 初始化独立 fd 表，`process_bind_thread(p, t)` 建立线程绑定；
 `t=0` 是解绑，但只有已绑定时才成功。`process_release()` 拒绝释放仍绑定线程的
 进程。`sched_switch()` 切到带进程的线程时同步 current process，切到 idle 时
-清空。进程状态和线程状态还没有完全同步，`process_set_current()` 仍不做上下文
-切换，也没有 `fork/wait`。
+清空。F002.2 的 `sched.c` 在线程状态切换点同步进程状态；`process->blocks`
+在进入 BLOCKED 时递增。`process_set_current()` 仍不做上下文切换，也没有
+`fork/wait`。
 
 这些接口都是内核内部契约，不对外暴露。

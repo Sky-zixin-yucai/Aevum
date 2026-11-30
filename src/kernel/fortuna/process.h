@@ -24,6 +24,7 @@ enum process_state {
  */
 struct process {
     u32 pid;
+    u32 blocks;             /* 进入 BLOCKED 的累计次数 */
     struct fd_table fds;
     struct thread *thread;
     u8 state;

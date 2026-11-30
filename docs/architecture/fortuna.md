@@ -3,7 +3,7 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 + P5.0 + F002.1 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
 并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
 追加/扩展/截断，以及按进程 fd 表上的 `open/read/write/close`：
 
@@ -24,7 +24,7 @@ src/kernel/fortuna/
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
 ├─ process.c / .h      # 16 个进程槽、每进程 fd、线程绑定；已链接
 ├─ test_fd.c          # P5.0/F002.1 fd host 单测
-├─ test_process.c     # F001/F002.1 进程 host 单测
+├─ test_process.c     # F001/F002.1/F002.2 进程 host 单测
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
 │  ├─ trap.S          # 保存 x1..x31/sepc/sstatus，支持换栈
@@ -88,14 +88,17 @@ U-mode trap frame 当前落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问
 - `tty_read_line()` 由 `SYS_READ` 调用，队列空时 `thread_sleep(1)`，每 10 ms 轮询。
 - `SYS_READ/SYS_WRITE/SYS_EXIT`、VFS 枚举/读取/覆盖写/创建/追加/截断、fd
   打开/读写/定位/关闭、块缓存计数、tick、线程槽查询、`SYS_GETPID`、
-  `SYS_THREAD_PID` 和 `SYS_EXEC`。
+  `SYS_THREAD_PID`、`SYS_PROC_STATE`、`SYS_PROC_BLOCKS` 和 `SYS_EXEC`。
 - 每个进程有 8 槽 fd 表；`fd_table_init()` 预置 TTY stdin/stdout/stderr，
   `SYS_OPEN` 把 VFS 节点绑到最小空槽，`SYS_FD_READ/WRITE` 用每个 fd 自己的
   offset 推进，`SYS_FD_SEEK` 只允许文件大小内，`SYS_CLOSE` 释放槽。syscall
   从 `process_current()->fds` 取表；没有当前进程时返回 -1。
 - `process.c` 有 16 个静态进程槽，每个进程持有 fd 表和绑定线程。shell 启动时
   分配 PID 1、置 READY、绑定 U-mode 线程；`sched_switch()` 切换时同步
-  current process，切到 idle 清空。`ps` 显示 `PID TID PRI STATE`。
+  current process，切到 idle 清空。`ps` 显示 `PID TID PRI TSTATE PSTATE BLK`。
+- F002.2 在 `set_thread_state()` 里统一写线程状态，并把 READY/RUNNING/
+  BLOCKED/ZOMBIE 映射到进程状态；进入 BLOCKED 时递增 `process->blocks`。
+  `ps` 的 BLK 列来自 `SYS_PROC_BLOCKS`，统计 TTY 每 10 ms 轮询产生的 sleep。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到 `0x81000004`，
   清零通用寄存器，设置 `sepc/sstatus` 后 `sret`。成功后不返回；失败返回 -1。
   第二个程序退出后只剩 idle，没有 shell 重启。

@@ -37,6 +37,8 @@ u32 sched_ticks(void);
 u32 sched_thread_capacity(void);
 int sched_thread_info(u32 index, u8 *priority, u8 *state);
 u32 sched_thread_pid(u32 index);
+u8 sched_thread_proc_state(u32 index);
+u32 sched_thread_proc_blocks(u32 index);
 const char *sched_state_name(u8 state);
 
 void sched_tick(void);

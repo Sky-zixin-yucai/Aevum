@@ -26,6 +26,8 @@
 #define SYS_FD_SEEK 21u
 #define SYS_GETPID 22u
 #define SYS_THREAD_PID 23u
+#define SYS_PROC_STATE 24u
+#define SYS_PROC_BLOCKS 25u
 
 void syscall_dispatch(struct trap_frame *frame);
 

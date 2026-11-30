@@ -90,7 +90,7 @@ static void cmd_help(void)
     write_str("help    show this list\n");
     write_str("echo    print arguments\n");
     write_str("uptime  print scheduler ticks\n");
-    write_str("ps      list process/thread slots\n");
+    write_str("ps      list slots, process state and block count\n");
     write_str("pid     print current process id\n");
     write_str("ls      list ramfs and disk files\n");
     write_str("cat     print a file\n");
@@ -372,12 +372,30 @@ static const char *state_name(long state)
     }
 }
 
+static const char *proc_state_name(long state)
+{
+    switch (state) {
+    case 1:
+        return "NEW";
+    case 2:
+        return "READY";
+    case 3:
+        return "RUNNING";
+    case 4:
+        return "BLOCKED";
+    case 5:
+        return "ZOMBIE";
+    default:
+        return "UNUSED";
+    }
+}
+
 static void cmd_ps(void)
 {
     long count = syscall3(SYS_THREAD_COUNT, 0, 0, 0);
     long i;
 
-    write_str("PID TID PRI STATE\n");
+    write_str("PID TID PRI TSTATE PSTATE BLK\n");
     for (i = 0; i < count; i++) {
         long stat = syscall3(SYS_THREAD_STAT, i, 0, 0);
         long pid = user_thread_pid(i);
@@ -391,6 +409,10 @@ static void cmd_ps(void)
         write_u32((u32)(stat >> 8));
         write_char(' ');
         write_str(state_name(stat & 0xff));
+        write_char(' ');
+        write_str(proc_state_name(user_proc_state(i)));
+        write_char(' ');
+        write_u32((u32)user_proc_blocks(i));
         write_char('\n');
     }
 }
