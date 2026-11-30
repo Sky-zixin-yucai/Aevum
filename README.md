@@ -22,7 +22,7 @@ Aevum 是一个开源 3D 角色与世界运行时。当前仓库的重点是两�
 | 渲染引擎 | `engine/` | 可运行；`validate.html` 是主要验证入口 |
 | 32 位裸机内核（旧 x86） | `src/kernel/host/console/robot/` | 原位保留，作为 Fortuna 的行为和测试对照，不再扩展功能 |
 | Forge 工作台 | `interface/web/forge/` | 3D 机械臂结构树、视口、Inspector、身体描述下发、手动目标、GRAB/SWEEP 演示；车辆作为 3R avatar，带四轮关节反馈和四态车相机 |
-| Fortuna 内核（目标 RISC-V） | `src/kernel/fortuna/` | 从零实现；P2.2.2 已在 QEMU RV32 `virt` 上跑通 S-mode、U-mode shell、阻塞 read、只读 ramfs 和最小 `exec`；P4.1 接通 virtio-blk legacy/modern MMIO 的 512B 扇区读；P4.3 增加单扇区写、8 槽写穿缓存和 FortunaFS 既有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；F001 进程描述符仍只做 host 单测 |
+| Fortuna 内核（目标 RISC-V） | `src/kernel/fortuna/` | 从零实现；P2.2.2 已在 QEMU RV32 `virt` 上跑通 S-mode、U-mode shell、阻塞 read、只读 ramfs 和最小 `exec`；P4.1 接通 virtio-blk legacy/modern MMIO 的 512B 扇区读；P4.3 增加单扇区写、8 槽写穿缓存和 FortunaFS 既有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`；F001 进程描述符仍只做 host 单测 |
 | 串口桥 | `src/kernel/host/bridge/` | 把内核 COM1 差量帧/状态帧转为 WebSocket，并下发 `B/J/R` 命令 |
 | Web / 桌面呈现层 | `interface/` | world、desktop、console；不属于引擎核心 |
 | 控制平面 | `control/` | 运行时登记、进程启停、状态汇总、纯内存中继 |
@@ -166,9 +166,9 @@ http://127.0.0.1:8766/interface/web/world.html
 仓库里的“内核”分两条线，不能混为一谈：
 
 1. **可运行的裸机内核**：`src/kernel/host/console/robot/`，NASM + C，32 位 x86，当前在 QEMU 中启动。
-2. **Fortuna 新内核**：`src/kernel/fortuna/`，从零实现，目标 RISC-V。P2.2.2 已在 QEMU RV32 `virt` 跑通 S-mode + U-mode shell、阻塞 read 和最小 `exec`；P4.3 在 virtio-blk 上挂 FortunaFS，支持单扇区写、写穿块缓存和已有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；F001 进程层仍只做 host 单测。不是当前 Web 主链路的运行依赖。
+2. **Fortuna 新内核**：`src/kernel/fortuna/`，从零实现，目标 RISC-V。P2.2.2 已在 QEMU RV32 `virt` 跑通 S-mode + U-mode shell、阻塞 read 和最小 `exec`；P4.3 在 virtio-blk 上挂 FortunaFS，支持单扇区写、写穿块缓存和已有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`，`cat/write` 已改为 fd 路径；F001 进程层仍只做 host 单测。不是当前 Web 主链路的运行依赖。
 
-> The repository contains two kernel tracks: a runnable 32-bit x86 bare-metal kernel under `host/console/robot`, and the from-scratch Fortuna kernel under `fortuna`. Fortuna is a design-validation track, not a runtime dependency of the Web application.
+> The repository contains two kernel tracks: a runnable 32-bit x86 bare-metal kernel under `host/console/robot`, and the from-scratch Fortuna kernel under `fortuna`. Fortuna is a target RISC-V development track, not a runtime dependency of the Web application.
 
 > 本节保留 P8 及更早的历史记录；最新状态见上面的“当前状态”。
 
@@ -501,13 +501,27 @@ http://127.0.0.1:8766/engine/validate.html
 http://127.0.0.1:8766/interface/web/world.html
 ```
 
-内核：
+旧 x86 内核：
 
 ```bash
 cd src/kernel/host/console/robot
 make clean && make all
 make run
 ```
+
+Fortuna（RISC-V，QEMU `virt`）：
+
+```bash
+cd src/kernel/fortuna
+make
+make test
+make disk
+make run-disk
+```
+
+Fortuna 的 `make test` 应同时输出 `fortuna process tests: OK` 和
+`fortuna fd tests: OK`；`make run-disk` 启动后应看到
+`fortunafs: mounted /disk, files 4` 和 `fortuna>`。无盘路径用 `make run`。
 
 模型、动作、贴图和内核构建产物按各自目录规则管理；不要把本地资产或生成物直接提交到 Git。
 
@@ -525,10 +539,13 @@ make run
 
 - 引擎架构：`engine/ARCHITECTURE.md`
 - 引擎逐文件清单：`engine/JS-MODULES.md`
-- 裸机内核说明：`src/kernel/host/console/robot/README.md`
-- 裸机内核施工说明：`src/kernel/host/console/robot/CONSTRUCTION.md`
-- 内核构建说明：`src/kernel/host/console/robot/INTRO.md`
+- 旧 x86 裸机内核说明：`src/kernel/host/console/robot/README.md`
+- 旧 x86 裸机内核施工说明：`src/kernel/host/console/robot/CONSTRUCTION.md`
+- 旧 x86 内核构建说明：`src/kernel/host/console/robot/INTRO.md`
+- Fortuna 目录说明：`src/kernel/fortuna/README.md`
 - Fortuna 设计：`docs/fortuna/design.md`
+- Fortuna 使用与 P5.0 验收：`docs/fortuna/usage.md`
+- Fortuna 任务记录：`docs/kernel/fortuna-tasks.md`
 - 目录边界：`STRUCTURE.md`
 
 
