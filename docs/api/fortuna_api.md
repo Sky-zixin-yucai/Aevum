@@ -2,7 +2,8 @@
 
 Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell 在 U-mode，
 `SYS_EXEC` 能从 VFS 装入第二个 U-mode 程序。P4.1 另有内部 virtio-blk
-块设备接口，P4.2 在它上面加只读 FortunaFS；都尚未暴露新的持久写 syscall。
+块设备接口，P4.2 增加 FortunaFS 读，P4.3 增加单扇区写、块缓存和
+`SYS_VFS_WRITE` 覆盖写。
 
 ## 调度接口
 
@@ -34,10 +35,11 @@ Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell �
 
 定义在 `src/kernel/fortuna/vm.h`：
 
-- `vm_init()`：建根页表和用户二级表。
+- `vm_init()`：建根页表和用户二级表；用户代码两页 `0x81000000..0x81001fff`，
+  用户栈一页 `0x81002000..0x81002fff`。
 - `vm_enable()`：写 `satp`、`sfence.vma`，并设置 `sstatus.SUM`。
-- `vm_user_code_writable()`：把 `0x81000000` 代码页临时改成 U|RW。
-- `vm_user_code_executable()`：把代码页改回 U|RX，执行 `sfence.vma` 和 `fence.i`。
+- `vm_user_code_writable()`：把第一页代码临时改成 U|RW。
+- `vm_user_code_executable()`：把第一页代码改回 U|RX，执行 `sfence.vma` 和 `fence.i`。
 
 当前映射固定在 `vm.c`，没有 `vm_map()`、`vm_unmap()` 和页错误处理。
 
@@ -56,10 +58,14 @@ Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell �
 | 9 | `SYS_THREAD_COUNT` | 无 | 线程槽数 |
 | 10 | `SYS_THREAD_STAT` | `a0=槽` | `prio << 8 \| state`；未用 -1 |
 | 11 | `SYS_EXEC` | `a0=路径` | 成功不返回；失败 -1 |
+| 12 | `SYS_VFS_WRITE` | `a0=槽`，`a1=offset`，`a2=缓冲`，`a3=长度` | 写入字节数；只读/越界 -1 |
+| 13 | `SYS_BLOCK_STAT` | `a0=0 命中 / 1 缺失 / 2 写穿` | 计数；其他 -1 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
-`0x81000000..0x81002000`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
+`0x81000000..0x81002fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
 `SYS_VFS_READ` 的 `a1` 是文件偏移，shell 用 `syscall4` 循环读到 EOF。
+`SYS_VFS_WRITE` 只覆盖已有文件大小内的字节，`a1 + a3` 不能超过文件大小；
+它不改变 inode 的 size/blocks。`SYS_BLOCK_STAT` 用于 `cache` 命令。
 
 `SYS_EXEC` 只接受 `FEXE` 头 + 平铺 RV32 正文，正文最多 4092 字节；
 入口是 `0x81000004`。它清空代码页、写入正文、切换 PTE 权限、清零 trap frame，
@@ -71,8 +77,9 @@ Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell �
 `src/kernel/fortuna/user/lib.h` 是 header-only 用户库，不链接 libc：
 
 - `syscall3(a7, a0, a1, a2)` / `syscall4(a7, a0, a1, a2, a3)`：`ecall` 包装。
-- `user_write/user_puts/user_read/user_exit/user_exec`：最小包装。
-- `SYS_WRITE..SYS_EXEC` 常量。
+- `user_write/user_puts/user_read/user_exit/user_exec/user_vfs_write/user_block_stat`：
+  最小包装。
+- `SYS_WRITE..SYS_BLOCK_STAT` 常量。
 
 shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件。
 
@@ -94,16 +101,18 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 - `vfs_init()`：清空 12 个静态节点。
 - `vfs_register(name, data, size)`：注册一个 ramfs 平铺节点；去前导 `/`，
   拒绝重名、超长和表满。
-- `vfs_register_file(name, size, inode, read)`：注册磁盘节点，`read` 是
-  `(inode, offset, buf, len)` 回调。
+- `vfs_register_file(name, size, inode, read, write)`：注册磁盘节点，
+  `read/write` 都是 `(inode, offset, buf, len)` 回调；`write` 可为 0。
 - `vfs_lookup(path)`：精确查找，返回节点或 `0`；`/motd` 和 `motd` 等价。
 - `vfs_at(index)`：按槽取已用节点；`vfs_capacity()` 返回 12。
 - `vfs_read_node(node, offset, buf, len)`：统一按 offset 读取；ramfs 复制
   `.rodata`，磁盘节点调用回调。返回字节数或负错误。
+- `vfs_write_node(node, offset, buf, len)`：先检查 `offset <= size` 且
+  `len <= size-offset`，再调写回调；ramfs 无回调返回 -1。
 
-`struct vfs_node` 有 `name/data/size/inode/read/used`；没有目录对象、fd、
-权限和写。`ramfs_init()` 注册 `/motd`、`/README`、`/hello.txt`、`/exec`。
-`fortunafs_mount("disk")` 把 FFS 根目录条目注册成 `/disk/<name>`。
+`struct vfs_node` 有 `name/data/size/inode/read/write/used`；没有目录对象、
+fd、权限和动态 inode。`ramfs_init()` 注册 `/motd`、`/README`、`/hello.txt`、
+`/exec`。`fortunafs_mount("disk")` 把 FFS 根目录条目注册成 `/disk/<name>`。
 
 ## FortunaFS 接口
 
@@ -111,11 +120,25 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 
 - `fortunafs_mount(prefix)`：读 sector 0 的 FFS1 superblock，校验 root inode
   和根目录，注册文件；返回文件数，失败返回负错误码。
-- 磁盘节点读取回调内部按 512 字节块、4 个直接块指针读取；不暴露写接口。
+- 磁盘节点读回调按 512 字节块、4 个直接块指针读取；写回调在既有 size 内
+  读-改-写，按 offset 跨块循环。
 
 FFS1 格式：sector 0 superblock，sector 1 是 16 个 32 字节 inode，sector 2
 是根目录块，sector 3 起是文件数据。单文件最大 2 KiB；没有间接块、块位图、
-写回、块缓存、权限和 fsck。`mkffs.c` 是 host 端镜像生成器。
+创建/扩展/截断、权限和 fsck。`mkffs.c` 是 host 端镜像生成器。
+
+## 块缓存接口
+
+定义在 `src/kernel/fortuna/block_cache.h`：
+
+- `block_cache_init()`：清空 8 个槽和命中/缺失/写穿计数。
+- `block_read(sector, buf)`：命中复制；缺失调用 `virtio_blk_read()` 并填槽。
+- `block_write(sector, buf)`：先写穿到设备，成功后更新/填充缓存槽；
+  设备失败时失效该槽并返回 -2。
+- `block_cache_hits()` / `block_cache_misses()` / `block_cache_writes()`：
+  返回计数，供 `SYS_BLOCK_STAT` 使用。
+
+缓存 8 槽、512 B、round-robin 替换；没有 dirty 位、回写、预读或并发一致性。
 
 ## virtio-blk 接口
 
@@ -125,11 +148,12 @@ FFS1 格式：sector 0 superblock，sector 1 是 16 个 32 字节 inode，sector
   legacy/modern 队列；找不到块设备或初始化失败返回 `-1`。
 - `virtio_blk_read(sector, buf)`：读一个 512 字节扇区到 `buf`；成功 0，
   `-1` 参数/无设备，`-2` used ring 超时，`-3` used id 或设备状态错误。
+- `virtio_blk_write(sector, buf)`：写一个 512 字节扇区；错误码同上。
 - `virtio_blk_capacity()`：返回设备报告的 512 字节扇区数。
 - `virtio_blk_base()` / `virtio_blk_version()`：返回 MMIO 基址和 version。
 
-这是块设备内部接口，没有用户 syscall；FortunaFS 在它上面做只读解析。
-当前只读、轮询、单扇区。
+这是块设备内部接口，没有直接对用户的 syscall；FortunaFS 和块缓存
+在它上面做单扇区读写。当前轮询、同步、单扇区。
 
 ## 中断接口
 

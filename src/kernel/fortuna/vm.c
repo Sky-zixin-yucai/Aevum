@@ -19,13 +19,13 @@
 #define SSTATUS_SUM (1u << 18)
 
 #define USER_CODE 0x81000000u
-#define USER_STACK 0x81001000u
+#define USER_STACK 0x81002000u
 
 /*
  * Sv32 页表：
  * - 0x0c000000 / 0x10000000：PLIC、UART，S-mode 可访问。
  * - 0x80000000：内核 4 MiB 大页。
- * - 0x81000000：二级页表，用户代码页和用户栈页。
+ * - 0x81000000：二级页表，两页用户代码和一页用户栈。
  * 其余内核用不到的地址不映射。
  */
 static u32 root_pt[1024] __attribute__((aligned(4096)));
@@ -57,7 +57,8 @@ void vm_init(void)
     root_pt[0x81000000u >> 22] =
         ((u32)user_l1 >> 12) << 10 | PTE_V;
     user_l1[0] = pte_page(USER_CODE, PTE_U_RX);
-    user_l1[1] = pte_page(USER_STACK, PTE_U_RW);
+    user_l1[1] = pte_page(USER_CODE + 0x1000u, PTE_U_RX);
+    user_l1[2] = pte_page(USER_STACK, PTE_U_RW);
 }
 
 void vm_enable(void)

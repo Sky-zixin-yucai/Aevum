@@ -203,7 +203,7 @@ fail:
     return -1;
 }
 
-int virtio_blk_read(u32 sector, void *buf)
+static int blk_request(u32 sector, int write)
 {
     u32 *hdr = (u32 *)request;
     u32 *desc = (u32 *)queue_mem;
@@ -213,12 +213,11 @@ int virtio_blk_read(u32 sector, void *buf)
     volatile u32 *used_id;
     u32 index;
     u64 deadline;
-    u32 i;
 
-    if (dev_base == 0 || buf == 0)
+    if (dev_base == 0)
         return -1;
 
-    hdr[0] = 0; /* VIRTIO_BLK_T_IN */
+    hdr[0] = write ? 1u : 0u; /* VIRTIO_BLK_T_OUT / VIRTIO_BLK_T_IN */
     hdr[1] = 0;
     hdr[2] = sector;
     hdr[3] = 0;
@@ -231,7 +230,8 @@ int virtio_blk_read(u32 sector, void *buf)
     desc[4] = (u32)data;
     desc[5] = 0;
     desc[6] = 512;
-    desc[7] = VRING_DESC_F_NEXT | VRING_DESC_F_WRITE | (2u << 16);
+    desc[7] = VRING_DESC_F_NEXT | (write ? 0u : VRING_DESC_F_WRITE) |
+              (2u << 16);
     desc[8] = (u32)&status_byte;
     desc[9] = 0;
     desc[10] = 1;
@@ -259,10 +259,34 @@ int virtio_blk_read(u32 sector, void *buf)
 
     if (used_id[0] != 0 || status_byte != 0)
         return -3;
+    return 0;
+}
+
+int virtio_blk_read(u32 sector, void *buf)
+{
+    int result;
+    u32 i;
+
+    if (buf == 0)
+        return -1;
+    result = blk_request(sector, 0);
+    if (result != 0)
+        return result;
 
     for (i = 0; i < 512u; i++)
         ((u8 *)buf)[i] = data[i];
     return 0;
+}
+
+int virtio_blk_write(u32 sector, const void *buf)
+{
+    u32 i;
+
+    if (buf == 0)
+        return -1;
+    for (i = 0; i < 512u; i++)
+        data[i] = ((const u8 *)buf)[i];
+    return blk_request(sector, 1);
 }
 
 u64 virtio_blk_capacity(void)

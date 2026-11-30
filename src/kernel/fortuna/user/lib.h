@@ -14,6 +14,8 @@
 #define SYS_THREAD_COUNT 9u
 #define SYS_THREAD_STAT 10u
 #define SYS_EXEC 11u
+#define SYS_VFS_WRITE 12u
+#define SYS_BLOCK_STAT 13u
 
 static inline long syscall4(long number, long a0, long a1, long a2, long a3)
 {
@@ -71,6 +73,17 @@ static inline void user_exit(long code)
 static inline long user_exec(const char *path)
 {
     return syscall3(SYS_EXEC, (long)path, 0, 0);
+}
+
+static inline long user_vfs_write(long index, long offset, const void *buf,
+                                  u32 len)
+{
+    return syscall4(SYS_VFS_WRITE, index, offset, (long)buf, (long)len);
+}
+
+static inline long user_block_stat(long which)
+{
+    return syscall3(SYS_BLOCK_STAT, which, 0, 0);
 }
 
 #endif

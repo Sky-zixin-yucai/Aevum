@@ -1,5 +1,6 @@
 #include "fortunafs.h"
 
+#include "block_cache.h"
 #include "drivers/virtio_blk.h"
 #include "vfs.h"
 
@@ -55,7 +56,7 @@ static int load_inode(u32 ino, struct ffs_inode *out)
 
     sector = inode_start + ino / FFS_INODES_PER_BLOCK;
     offset = (ino % FFS_INODES_PER_BLOCK) * FFS_INODE_SIZE;
-    if (virtio_blk_read(sector, inode_buf) != 0)
+    if (block_read(sector, inode_buf) != 0)
         return -2;
 
     p = inode_buf + offset;
@@ -112,10 +113,48 @@ static int read_file(u32 ino, u32 offset, void *buf, u32 len)
             return -1;
         if (chunk > len - done)
             chunk = len - done;
-        if (virtio_blk_read(inode.direct[block_index], data_buf) != 0)
+        if (block_read(inode.direct[block_index], data_buf) != 0)
             return -1;
         for (i = 0; i < chunk; i++)
             out[done + i] = data_buf[block_offset + i];
+        done += chunk;
+    }
+    return (int)done;
+}
+
+static int write_file(u32 ino, u32 offset, const void *buf, u32 len)
+{
+    struct ffs_inode inode;
+    const u8 *in = (const u8 *)buf;
+    u32 done = 0;
+
+    if (len == 0)
+        return 0;
+    if (buf == 0)
+        return -1;
+    if (load_inode(ino, &inode) != 0 || inode.mode != FFS_MODE_FILE ||
+        !inode_blocks_ok(&inode))
+        return -1;
+    if (offset > inode.size || len > inode.size - offset)
+        return -1;
+
+    while (done < len) {
+        u32 pos = offset + done;
+        u32 block_index = pos / FFS_BLOCK_SIZE;
+        u32 block_offset = pos % FFS_BLOCK_SIZE;
+        u32 chunk = FFS_BLOCK_SIZE - block_offset;
+        u32 i;
+
+        if (block_index >= inode.blocks)
+            return -1;
+        if (chunk > len - done)
+            chunk = len - done;
+        if (block_read(inode.direct[block_index], data_buf) != 0)
+            return -1;
+        for (i = 0; i < chunk; i++)
+            data_buf[block_offset + i] = in[done + i];
+        if (block_write(inode.direct[block_index], data_buf) != 0)
+            return -1;
         done += chunk;
     }
     return (int)done;
@@ -164,7 +203,7 @@ int fortunafs_mount(const char *prefix)
 
     if (prefix == 0)
         return -1;
-    if (virtio_blk_read(0, sb_buf) != 0)
+    if (block_read(0, sb_buf) != 0)
         return -2;
 
     if (get32(sb_buf) != FFS_MAGIC || get32(sb_buf + 4) != FFS_VERSION ||
@@ -191,7 +230,7 @@ int fortunafs_mount(const char *prefix)
         root.blocks != 1 || root.direct[0] < data_start ||
         root.direct[0] >= total_blocks)
         return -3;
-    if (virtio_blk_read(root.direct[0], dir_buf) != 0)
+    if (block_read(root.direct[0], dir_buf) != 0)
         return -2;
 
     for (offset = 0; offset < root.size; offset += FFS_DIR_ENTRY_SIZE) {
@@ -215,7 +254,8 @@ int fortunafs_mount(const char *prefix)
             return -3;
         if (build_path(prefix, name, path) < 0)
             return -3;
-        if (vfs_register_file(path, inode.size, ino, read_file) != 0)
+        if (vfs_register_file(path, inode.size, ino, read_file,
+                              write_file) != 0)
             return -4;
         mounted++;
     }

@@ -41,7 +41,9 @@ SECTIONS
         __user_end = .;
     } > RAM
 
-    .user_stack 0x81001000 (NOLOAD) : {
+    ASSERT(__user_end <= 0x81002000, "user code exceeds two 4 KiB pages")
+
+    .user_stack 0x81002000 (NOLOAD) : {
         __user_stack_bottom = .;
         . += 0x1000;
         __user_stack_top = .;

@@ -1,3 +1,4 @@
+#include "block_cache.h"
 #include "drivers/plic.h"
 #include "drivers/uart.h"
 #include "drivers/virtio_blk.h"
@@ -18,6 +19,7 @@ static void mount_block_device(void)
     if (virtio_blk_init() != 0)
         return;
 
+    block_cache_init();
     uart_puts("virtio-blk: base 0x");
     uart_put_hex(virtio_blk_base());
     uart_puts(" v");

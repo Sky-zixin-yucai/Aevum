@@ -1,7 +1,7 @@
 # Fortuna 示例
 
-当前最小端到端示例是 P2.2.2 的 U-mode shell、`exec`，以及 P4.2 的
-FortunaFS 只读挂载：
+当前最小端到端示例是 P2.2.2 的 U-mode shell、`exec`，以及 P4.3 的
+FortunaFS 挂载、覆盖写和写穿块缓存：
 
 ```bash
 cd src/kernel/fortuna
@@ -15,7 +15,7 @@ make run-disk
 ```text
 Fortuna S-mode boot
 virtio-blk: base 0x10008000 v1 sectors 2048
-fortunafs: mounted /disk, files 3
+fortunafs: mounted /disk, files 4
 shell ready
 Fortuna user shell (U-mode)
 fortuna>
@@ -42,6 +42,7 @@ fortuna> ls
 /disk/hello.txt  991 bytes
 /disk/long.txt  1520 bytes
 /disk/README  480 bytes
+/disk/scratch.txt  128 bytes
 fortuna> cat /motd
 Fortuna RV32
 P2.2 read-only ramfs
@@ -66,6 +67,25 @@ exec: U-mode program from ramfs
 `cat /disk/hello.txt` 每次都只向 `SYS_VFS_READ` 传 128 字节缓冲，但 shell
 用文件 offset 循环，所以 991 B（2 块）能完整输出；`cat /disk/long.txt` 的
 1520 B（3 块）同理。`cat /motd` 仍来自 ramfs。
+
+覆盖写：
+
+```text
+fortuna> write /disk/scratch.txt P4.3 persistent write
+write: 21 bytes
+fortuna> cat /disk/scratch.txt
+P4.3 persistent write
+fortuna> cache
+cache hits 9 misses 4 writes 1
+fortuna> write /disk/long.txt @500 P4.3 cross-block write boundary test
+write: 36 bytes
+fortuna> cache
+cache hits ... misses ... writes 3
+```
+
+`write` 只改已有文件大小内的字节；`@offset` 可以跨 512 B 块。每次写都先
+`block_write()` 写穿设备，再更新缓存。退出 QEMU 后不重新生成镜像，第二次
+启动 `cat /disk/scratch.txt` 仍能看到上次写的内容。
 
 `exec /exec` 先把 `/exec` 的 `FEXE` 正文复制到 `0x81000004`，把代码页从
 U|RW 切回 U|RX，执行 `sfence.vma` 和 `fence.i`，然后清零 trap frame 并
@@ -93,5 +113,6 @@ make test
 fortuna process tests: OK
 ```
 
-`SYS_EXEC` 只支持 `FEXE` 平铺镜像；P4.2 的 FortunaFS 只读，重定向、管道、
-作业控制和写回要等后续阶段。
+`SYS_EXEC` 只支持 `FEXE` 平铺镜像；P4.3 的 FortunaFS 只能覆盖已有文件
+大小内的数据，不能创建/扩展/截断；重定向、管道、作业控制和完整 POSIX
+文件语义要等后续阶段。

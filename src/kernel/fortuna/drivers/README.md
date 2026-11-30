@@ -11,10 +11,12 @@ QEMU `virt` 的 16550 UART、PLIC 和 virtio-blk MMIO。
   `0x74726976`、device id 2；兼容 legacy version 1 和 modern version 2。
 - 队列 8 项，4 KiB 对齐；legacy 用 `QueuePFN + GuestPageSize`，modern 用
   desc/avail/used 三个 64 位地址和 `QueueReady`。
-- `virtio_blk_read()` 构造 16 字节请求头 + 512 字节数据 + 1 字节状态，
-  轮询 used ring，超时 2,000,000 个 `rdtime` 单位；`capacity()` 读配置扇区数。
+- `virtio_blk_read()` / `virtio_blk_write()` 构造 16 字节请求头 + 512 字节数据 +
+  1 字节状态；读用 `T_IN`，写用 `T_OUT`，轮询 used ring，超时 2,000,000 个
+  `rdtime` 单位；`capacity()` 读配置扇区数。
 - 请求完成用 `InterruptACK` 清 `InterruptStatus`，但不等中断。
 
 不负责波特率配置、FIFO 和真实板卡探测；行规程在 `tty.c`。
-块设备只做单扇区读，没有写、散列描述符链和文件系统格式。
-FortunaFS 的 superblock/inode/目录解析在 `fortunafs.c`，不属于驱动。
+块设备只做单扇区同步读写，没有批量、散列描述符链、DMA 缓存维护和文件系统格式。
+FortunaFS 的 superblock/inode/目录解析在 `fortunafs.c`，块缓存在
+`block_cache.c`，都不属于驱动。

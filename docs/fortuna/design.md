@@ -1,10 +1,11 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2 + P4.2：shell 在 U-mode，补了 `SYS_READ`、只读 VFS syscall、
+当前完成 P2.2.2 + P4.3：shell 在 U-mode，补了 `SYS_READ`、VFS syscall、
 最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
 P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘；
-P4.2 在 `fortunafs.c` 上实现只读 FortunaFS v1，挂到 `/disk`。
+P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
+P4.3 增加单扇区写、8 槽写穿块缓存和既有文件覆盖写。
 
 ## P2.2.2 边界
 
@@ -21,16 +22,18 @@ P2.2.2 不做：
 - ELF 加载器、参数/环境、`fork`、`wait`、文件描述符。
 - 重定向、管道、信号、作业控制。
 - 独立内核 trap 栈；U-mode trap frame 仍在用户栈。
-- P2.2.2 当时不做 virtio-blk 持久文件系统和可写 VFS；只读 FFS1 在 P4.2 才接入。
+- P2.2.2 当时不做 virtio-blk 持久文件系统和可写 VFS；只读 FFS1 在 P4.2 接入，
+  覆盖写在 P4.3 补上。
 
 ## U-mode shell 与用户库
 
 - 编译 `user/shell.c`，用 `llvm-objcopy` 把 `.text/.rodata` 改名为
   `.user.text/.user.rodata`，链接到 `.user` 段 `0x81000000`。
-- 用户栈 `0x81001000..0x81002000`，4 KiB。
+- 用户代码占 `0x81000000..0x81001fff` 两个 4 KiB 页；用户栈
+  `0x81002000..0x81002fff`，4 KiB。
 - `user/lib.h` 提供 `syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec`。
 - shell 只使用栈上 `line[128]`、`name[24]`、`buf[128]`。
-- 命令：`help/echo/uptime/ps/ls/cat/exec/clear`。
+- 命令：`help/echo/uptime/ps/ls/cat/write/cache/exec/clear`。
 
 ## 阻塞 read
 
@@ -79,16 +82,30 @@ P2.2.2 不做：
   used `0x0a0/0x0a4`；协商高 32 位的 `VIRTIO_F_VERSION_1`。
 - 两种路径都是 8 项 split queue、4 KiB 对齐；请求是 16 字节头 + 512 字节
   数据 + 1 字节状态，共 3 个描述符，`fence` 后写 `QueueNotify`。
+- 读请求用 `VIRTIO_BLK_T_IN`，数据描述符带 `VIRTIO_DESC_F_WRITE`；写请求用
+  `VIRTIO_BLK_T_OUT`，数据描述符不带写标志，设备从内存读。
 - 完成靠轮询 used ring，超时 2,000,000 个 `rdtime` 单位；收到 used 后写
   `InterruptACK`，不依赖设备中断。
-- `main.c` 在 `vm_enable()` 前初始化 virtio-blk，然后调用
+- `main.c` 在 `vm_enable()` 前初始化 virtio-blk 和块缓存，然后调用
   `fortunafs_mount("disk")`；无设备时静默跳过。`make disk` 生成 1 MiB
   FortunaFS 测试盘，`make run-disk` 挂载。
 
-这是最小读路径：没有写请求、散列描述符链、DMA 缓存维护、块缓存和分区扫描；
-P4.2 的 FortunaFS 只在它上面做单扇区读。
+这是最小同步块路径：每次一个 512 B 读或写，没有散列描述符链、DMA 缓存维护、
+批量请求和分区扫描。P4.3 的块缓存只在这一层上缓存扇区。
 
-## FortunaFS（P4.2）
+## 块缓存（P4.3）
+
+`block_cache.c` 位于 virtio-blk 和 FortunaFS 之间，固定 8 个槽：
+
+- 每个槽保存 sector 号、512 B 数据和 valid 位；按 sector 线性查找。
+- `block_read()` 命中直接复制；缺失时调用 `virtio_blk_read()` 并填槽。
+- `block_write()` 先写穿到设备，成功后再更新已有槽或填入空槽；失败时
+  失效对应槽。没有 dirty 位、回写或预读。
+- 替换用 round-robin，`block_cache_init()` 清空槽和命中/缺失/写穿计数。
+- `SYS_BLOCK_STAT` 和 shell `cache` 读取三个计数；写穿保证重启后数据已在
+  设备侧，不依赖缓存落盘。
+
+## FortunaFS（P4.2 / P4.3）
 
 `fortunafs.c` + `mkffs.c` 是第二层 VFS 的最小持久后端。磁盘格式固定为：
 
@@ -105,17 +122,18 @@ sector 3..       文件数据块
   单文件最多 4×512 = 2 KiB，没有间接块。
 - 目录项 32 字节：inode、名字长度、24 字节名字。
 - 根目录只占一个块，最多 16 项；当前镜像有 `hello.txt`（991 B，2 块）、
-  `long.txt`（1520 B，3 块）、`README`（480 B，1 块）。
+  `long.txt`（1520 B，3 块）、`README`（480 B，1 块）、`scratch.txt`
+  （128 B，1 块，供覆盖写测试）。
 - `mkffs.c` 是 host 端生成器，生成 1 MiB `build/rv32/disk.img`；不链接内核。
 
 挂载流程：
 
-1. `main.c` 在 `vm_enable()` 前初始化 virtio-blk，调用
+1. `main.c` 在 `vm_enable()` 前初始化 virtio-blk 和块缓存，调用
    `fortunafs_mount("disk")`。
 2. 读 sector 0 校验 superblock；读 root inode 和根目录块。
 3. 遍历目录项，校验 inode 的 mode、size、4 个直接块范围。
-4. 用 `disk/<name>` 前缀注册 `vfs_register_file()`；文件读取回调是
-   `fortunafs` 的 `read_file`。
+4. 用 `disk/<name>` 前缀注册 `vfs_register_file()`；读写回调分别是
+   `fortunafs` 的 `read_file` 和 `write_file`。
 5. 无设备或镜像无效时不注册，ramfs 仍然可用。
 
 读取路径：
@@ -123,12 +141,24 @@ sector 3..       文件数据块
 - `vfs_read_node(node, offset, buf, len)` 对 ramfs 直接复制 `.rodata`；
   对 FortunaFS 调用回调。
 - 回调按 `offset/512` 找块、按 `direct[]` 读扇区、再拷需要的字节。
-- `SYS_VFS_READ` 的参数扩为 `a0=槽/a1=offset/a2=缓冲/a3=容量`；
+- `SYS_VFS_READ` 的参数是 `a0=槽/a1=offset/a2=缓冲/a3=容量`；
   用户 shell 的 `cat` 循环推进 offset，所以 991 B 和 1520 B 的文件都能读完。
-- `SYS_EXEC` 也改为通过 `vfs_read_node()` 读文件，ramfs 的 `/exec` 行为不变。
+- `SYS_EXEC` 也通过 `vfs_read_node()` 读文件，ramfs 的 `/exec` 行为不变。
 
-边界：只读、无写回、无块缓存、无间接块、无嵌套目录、无权限、无 fsck；
-VFS 仍是平铺名字表，`/disk` 只是前缀挂载，不是目录树。
+覆盖写路径：
+
+- `SYS_VFS_WRITE` 参数是 `a0=槽/a1=offset/a2=缓冲/a3=长度`；
+  `vfs_write_node()` 先检查 `offset <= size` 且 `len <= size-offset`，再查
+  `node->write` 回调。ramfs 没有写回调，返回 -1。
+- `fortunafs.write_file()` 重新读 inode，按 `offset/512` 分块；每次
+  `block_read()` 读出整块、改目标字节、`block_write()` 写穿。跨块时循环。
+- 只改文件数据块，不写 inode、目录或 superblock；size 和 blocks 保持不变。
+- shell `write <path> [@offset] <text>` 是单次覆盖写的入口；
+  `write /disk/long.txt @500 ...` 可验证跨 512 B 块边界。
+
+边界：不能创建、扩展、截断、删除文件；没有间接块、块分配器、权限和 fsck；
+VFS 仍是平铺名字表，`/disk` 只是前缀挂载，不是目录树。写失败可能已经写入了
+前面的块，当前没有事务或回滚。
 
 ## syscall ABI
 
@@ -145,8 +175,10 @@ VFS 仍是平铺名字表，`/disk` 只是前缀挂载，不是目录树。
 | 9 | `SYS_THREAD_COUNT` | 无 | 线程槽数 |
 | 10 | `SYS_THREAD_STAT` | `a0=槽` | `prio << 8 \| state`；未用 -1 |
 | 11 | `SYS_EXEC` | `a0=路径` | 成功不返回；失败 -1 |
+| 12 | `SYS_VFS_WRITE` | `a0=槽`，`a1=offset`，`a2=缓冲`，`a3=长度` | 写入字节数；只读/越界 -1 |
+| 13 | `SYS_BLOCK_STAT` | `a0=0 命中 / 1 缺失 / 2 写穿` | 计数；其他 -1 |
 
-所有用户指针限定在 `0x81000000..0x81002000`；路径扫描也在同一范围。
+所有用户指针限定在 `0x81000000..0x81002fff`；路径扫描也在同一范围。
 
 
 ## trap 与调度
@@ -166,12 +198,13 @@ U-mode trap frame 落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问；内
 
 ## 目录原则
 
-`sched`、`trap`、`vm`、`syscall`、`tty`、`vfs`、`ramfs`、`fortunafs` 文件平铺；
-`arch/riscv/`、`drivers/`、`user/` 承载明确边界，各带 README。
-`mkffs.c` 是 host 生成器，也不新建目录。VFS 目录文件超过三个再拆。
+`sched`、`trap`、`vm`、`syscall`、`tty`、`vfs`、`ramfs`、`fortunafs`、
+`block_cache` 文件平铺；`arch/riscv/`、`drivers/`、`user/` 承载明确边界，
+各带 README。`mkffs.c` 是 host 生成器，也不新建目录。VFS 目录文件超过三个再拆。
 
 ## 后续
 
 F002 合并进程描述符与内核线程，补按进程页表；F003 家族树。
-P4.3 写路径和块缓存；P5 重定向、管道、信号、作业控制。
-`exec` 仍从 VFS 的 `/exec` 装入，shell 退出后不会重启。
+P4.4 可补 FortunaFS 的块分配、创建/扩展/截断和 inode/目录回写；
+P5 做重定向、管道、信号、作业控制。`exec` 仍从 VFS 的 `/exec` 装入，
+shell 退出后不会重启。

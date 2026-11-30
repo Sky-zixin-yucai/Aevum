@@ -20,7 +20,7 @@ void vfs_init(void)
 }
 
 static int add_node(const char *name, const char *data, u32 size, u32 inode,
-                    vfs_read_fn read)
+                    vfs_read_fn read, vfs_write_fn write)
 {
     u32 i;
     u32 n;
@@ -57,6 +57,7 @@ static int add_node(const char *name, const char *data, u32 size, u32 inode,
         nodes[i].size = size;
         nodes[i].inode = inode;
         nodes[i].read = read;
+        nodes[i].write = write;
         nodes[i].used = 1;
         return 0;
     }
@@ -66,12 +67,13 @@ static int add_node(const char *name, const char *data, u32 size, u32 inode,
 
 int vfs_register(const char *name, const char *data, u32 size)
 {
-    return add_node(name, data, size, 0, 0);
+    return add_node(name, data, size, 0, 0, 0);
 }
 
-int vfs_register_file(const char *name, u32 size, u32 inode, vfs_read_fn read)
+int vfs_register_file(const char *name, u32 size, u32 inode, vfs_read_fn read,
+                      vfs_write_fn write)
 {
-    return add_node(name, 0, size, inode, read);
+    return add_node(name, 0, size, inode, read, write);
 }
 
 const struct vfs_node *vfs_lookup(const char *path)
@@ -128,6 +130,21 @@ int vfs_read_node(const struct vfs_node *node, u32 offset, void *buf, u32 len)
     if (node->read == 0)
         return -1;
     return node->read(node->inode, offset, buf, count);
+}
+
+int vfs_write_node(const struct vfs_node *node, u32 offset, const void *buf,
+                   u32 len)
+{
+    if (node == 0 || !node->used)
+        return -1;
+    if (len == 0)
+        return 0;
+    if (buf == 0)
+        return -1;
+    if (node->write == 0 || offset > node->size ||
+        len > node->size - offset)
+        return -1;
+    return node->write(node->inode, offset, buf, len);
 }
 
 u32 vfs_capacity(void)

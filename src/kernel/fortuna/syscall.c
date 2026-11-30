@@ -1,5 +1,6 @@
 #include "syscall.h"
 
+#include "block_cache.h"
 #include "drivers/uart.h"
 #include "sched.h"
 #include "tty.h"
@@ -8,7 +9,7 @@
 #include "vm.h"
 
 #define USER_BASE 0x81000000u
-#define USER_END 0x81002000u
+#define USER_END 0x81003000u
 #define USER_CODE 0x81000000u
 #define USER_CODE_PAGE 4096u
 #define USER_EXEC_HEADER 4u
@@ -136,6 +137,44 @@ static void sys_vfs_read(struct trap_frame *frame)
     frame->regs[9] = (u32)count;
 }
 
+static void sys_vfs_write(struct trap_frame *frame)
+{
+    u32 index = frame->regs[9];
+    u32 offset = frame->regs[10];
+    u32 ptr = frame->regs[11];
+    u32 len = frame->regs[12];
+    const struct vfs_node *node = vfs_at(index);
+    int count;
+
+    if (node == 0 || !user_range_ok(ptr, len)) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+
+    count = vfs_write_node(node, offset, (const void *)ptr, len);
+    frame->regs[9] = (u32)count;
+}
+
+static void sys_block_stat(struct trap_frame *frame)
+{
+    u32 which = frame->regs[9];
+
+    switch (which) {
+    case 0:
+        frame->regs[9] = block_cache_hits();
+        break;
+    case 1:
+        frame->regs[9] = block_cache_misses();
+        break;
+    case 2:
+        frame->regs[9] = block_cache_writes();
+        break;
+    default:
+        frame->regs[9] = (u32)-1;
+        break;
+    }
+}
+
 static void sys_exec(struct trap_frame *frame)
 {
     u32 path = frame->regs[9];
@@ -218,6 +257,12 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_VFS_READ:
         sys_vfs_read(frame);
+        break;
+    case SYS_VFS_WRITE:
+        sys_vfs_write(frame);
+        break;
+    case SYS_BLOCK_STAT:
+        sys_block_stat(frame);
         break;
     case SYS_TICKS:
         frame->regs[9] = sched_ticks();

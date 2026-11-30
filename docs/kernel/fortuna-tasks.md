@@ -454,6 +454,96 @@ cat /disk/long.txt
 无盘 `make run` 不打印 `virtio-blk/fortunafs`，ramfs 的 `ls` 仍正常；
 `make test` 输出 `fortuna process tests: OK`。
 
+## P4.3 块设备写、写穿缓存与覆盖写
+
+状态：已完成（QEMU RV32 `virt`，legacy 和 modern MMIO 都验收）。
+
+实现：
+
+- `drivers/virtio_blk.c`：把读写合并到 `blk_request()`；读用 `T_IN` 且数据
+  描述符带 `VIRTIO_DESC_F_WRITE`，写用 `T_OUT` 且数据描述符不带写标志。
+  新增 `virtio_blk_write(sector, buf)`，仍单扇区同步轮询。
+- `block_cache.c/h`：8 槽、512 B、读缓存、写穿；缺失/写后填槽，失败失效槽；
+  计数命中/缺失/写穿。
+- `vfs.h/vfs.c`：`vfs_node` 增加 `write` 回调；`vfs_register_file()` 增加
+  write 参数；新增 `vfs_write_node()`，只允许已有 size 内覆盖。
+- `fortunafs.c`：新增 `write_file()`；按 `offset/512` 读整块、改字节、写穿，
+  跨块循环；不写 inode/目录/superblock。
+- `syscall.c/h`：新增 `SYS_VFS_WRITE=12`（`a0=槽/a1=offset/a2=缓冲/a3=长度`）
+  和 `SYS_BLOCK_STAT=13`（0 命中/1 缺失/2 写穿）。
+- `user/lib.h`：新增 `user_vfs_write()`、`user_block_stat()` 和常量。
+- `user/shell.c`：新增 `write <path> [@offset] <text>` 和 `cache`；带 `@offset`
+  可测试跨块写；`help` 同步。
+- `mkffs.c`：根目录增加 `scratch.txt`（128 B，1 块），镜像从 3 个文件变 4 个。
+- `vm.c`、`arch/riscv/linker.ld`、`syscall.c`：shell 代码超过 4 KiB，用户代码
+  扩为两页 `0x81000000..0x81001fff`，用户栈移到 `0x81002000..0x81002fff`，
+  用户指针范围扩到 `0x81000000..0x81002fff`。
+- `Makefile`：新增 `BLOCK_CACHE_OBJ`，链接进内核。
+
+范围：
+
+- 写只覆盖已有文件大小内的字节，不创建、不扩展、不截断、不删除。
+- 先写设备再更新缓存；写穿成功后才算完成，失败返回 -2 并失效对应缓存槽。
+- 单扇区同步请求；没有批量、DMA 缓存维护、分区和中断完成。
+- 缓存 8 槽、round-robin，单核无并发；没有 dirty 回写、预读和一致性协议。
+- shell `write` 是单次覆盖，不是 POSIX 重定向；`cache` 是内部计数查询。
+
+不在 P4.3：
+
+- 块分配、inode/目录回写、创建/扩展/截断、fsck。
+- fd、POSIX open/read/write、重定向、管道、信号、作业控制。
+- 多进程页表、页错误处理、独立内核 trap 栈。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make clean
+make
+make test
+make disk
+make run-disk
+```
+
+带盘输出包含：
+
+```text
+virtio-blk: base 0x10008000 v1 sectors 2048
+fortunafs: mounted /disk, files 4
+```
+
+输入：
+
+```text
+ls
+cat /disk/scratch.txt
+write /disk/scratch.txt P4.3 persistent write
+cat /disk/scratch.txt
+cache
+write /disk/long.txt @500 P4.3 cross-block write boundary test
+cat /disk/long.txt
+cache
+```
+
+观察：
+
+- `ls` 多出 `/disk/scratch.txt  128 bytes`。
+- 第一次 `cat` 是 `scratch: initial`；覆盖后变成 `P4.3 persistent write`，
+  `cache` 出现 `writes 1`。
+- `write /disk/long.txt @500 ...` 跨 512 B 块边界，`cache` 显示累计 `writes 3`
+  （scratch 1 次加 long 两个块各 1 次）。
+- 退出 QEMU 后不重新 `make disk`，再启动并 `cat /disk/scratch.txt`，内容仍是
+  上次写入，证明写穿持久。
+- modern 加 `-global virtio-mmio.force-legacy=false` 打印 `v2`，同样可写可读。
+- 无盘 `make run` 不打印 `virtio-blk/fortunafs`，`cache` 为 0，ramfs 正常；
+  `write /motd hi` 返回失败，说明 ramfs 无写回调。
+
+`make test` 仍输出 `fortuna process tests: OK`，但只覆盖 host process，
+不覆盖 FortunaFS 写路径。
+
+历史说明：P4.2 记录里的 `files 3` 和三个文件是 P4.2 当时的镜像；P4.3 起
+`mkffs` 增加 `scratch.txt`，当前输出是 `files 4`。
+
 ## F001 进程描述符、存放、状态、当前进程状态
 
 状态：已恢复；当前仅 host 单测，不链接进内核。
@@ -495,4 +585,5 @@ fortuna process tests: OK
 - F002 进程上下文：把 F001 描述符和内核线程合并，补切换入口。
 - F003 进程家族树：parent/children、init、回收关系。
 - 按进程页表、页错误处理、ELF 加载、`fork/wait`。
-- P4.3 FortunaFS 写路径和块缓存；P5 重定向、管道、信号、作业控制。
+- P4.4 FortunaFS 块分配、创建/扩展/截断、inode/目录回写；P5 重定向、管道、
+  信号、作业控制。

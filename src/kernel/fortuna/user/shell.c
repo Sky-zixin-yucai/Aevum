@@ -43,6 +43,37 @@ static char *skip_spaces(char *s)
     return s;
 }
 
+static u32 str_len(const char *s)
+{
+    u32 n = 0;
+
+    while (s[n] != '\0')
+        n++;
+    return n;
+}
+
+static int parse_u32(char **s, u32 *out)
+{
+    char *p = *s;
+    u32 value = 0;
+
+    if (*p < '0' || *p > '9')
+        return 0;
+    while (*p >= '0' && *p <= '9') {
+        u32 digit = (u32)(*p - '0');
+
+        if (value > (0xffffffffu - digit) / 10u)
+            return 0;
+        value = value * 10u + digit;
+        p++;
+    }
+    if (*p != ' ' && *p != '\t')
+        return 0;
+    *s = p;
+    *out = value;
+    return 1;
+}
+
 static void trim_tail(char *s)
 {
     u32 n = 0;
@@ -62,6 +93,8 @@ static void cmd_help(void)
     write_str("ps      list scheduler slots\n");
     write_str("ls      list ramfs and disk files\n");
     write_str("cat     print a file\n");
+    write_str("write   overwrite bytes: write <path> [@offset] <text>\n");
+    write_str("cache   print block cache counters\n");
     write_str("exec    replace this image with a raw user program\n");
     write_str("clear   clear the terminal\n");
 }
@@ -132,6 +165,85 @@ static void cmd_cat(const char *path)
 
     if (last != '\n')
         write_char('\n');
+}
+
+static void cmd_write(char *arg)
+{
+    char name[24];
+    char *path;
+    char *text;
+    char *p;
+    long index;
+    long size;
+    long n;
+    u32 len;
+    u32 offset = 0;
+
+    if (arg == 0 || *arg == '\0') {
+        write_str("write: usage: write <path> [@offset] <text>\n");
+        return;
+    }
+    path = arg;
+    for (p = path; *p != '\0' && *p != ' ' && *p != '\t'; p++)
+        ;
+    if (*p == '\0') {
+        write_str("write: missing text\n");
+        return;
+    }
+    *p = '\0';
+    text = skip_spaces(p + 1);
+    trim_tail(text);
+    if (*text == '@') {
+        text++;
+        if (!parse_u32(&text, &offset)) {
+            write_str("write: bad offset\n");
+            return;
+        }
+        text = skip_spaces(text);
+    }
+    if (*text == '\0') {
+        write_str("write: missing text\n");
+        return;
+    }
+
+    index = syscall3(SYS_VFS_OPEN, (long)path, 0, 0);
+    if (index < 0) {
+        write_str("write: no such file: ");
+        write_str(path);
+        write_char('\n');
+        return;
+    }
+    size = syscall3(SYS_VFS_INFO, index, (long)name, (long)sizeof(name));
+    if (size < 0) {
+        write_str("write: read failed\n");
+        return;
+    }
+
+    len = str_len(text);
+    if ((long)offset > size || (long)len > size - (long)offset) {
+        write_str("write: text exceeds file size\n");
+        return;
+    }
+
+    n = user_vfs_write(index, (long)offset, text, len);
+    if (n < 0) {
+        write_str("write: failed (read-only or out of range)\n");
+        return;
+    }
+    write_str("write: ");
+    write_u32((u32)n);
+    write_str(" bytes\n");
+}
+
+static void cmd_cache(void)
+{
+    write_str("cache hits ");
+    write_u32((u32)user_block_stat(0));
+    write_str(" misses ");
+    write_u32((u32)user_block_stat(1));
+    write_str(" writes ");
+    write_u32((u32)user_block_stat(2));
+    write_char('\n');
 }
 
 static void cmd_exec(const char *path)
@@ -238,6 +350,10 @@ static void user_main(void)
             cmd_ls();
         } else if (streq(cmd, "cat")) {
             cmd_cat(arg);
+        } else if (streq(cmd, "write")) {
+            cmd_write(arg);
+        } else if (streq(cmd, "cache")) {
+            cmd_cache();
         } else if (streq(cmd, "exec")) {
             cmd_exec(arg);
         } else if (streq(cmd, "clear")) {

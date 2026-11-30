@@ -102,6 +102,18 @@ static uint32_t build_readme(unsigned char *buf, uint32_t cap)
     return n;
 }
 
+static uint32_t build_scratch(unsigned char *buf, uint32_t cap)
+{
+    static const char *text = "scratch: initial\n";
+    uint32_t len = (uint32_t)strlen(text);
+    uint32_t n;
+
+    memcpy(buf, text, len);
+    for (n = len; n < cap; n++)
+        buf[n] = ' ';
+    return cap;
+}
+
 static void write_data(unsigned char *disk, uint32_t first_block,
                        const unsigned char *buf, uint32_t size)
 {
@@ -115,16 +127,20 @@ int main(int argc, char **argv)
     unsigned char hello[1024];
     unsigned char long_file[1536];
     unsigned char readme[512];
+    unsigned char scratch[128];
     uint32_t hello_size;
     uint32_t long_size;
     uint32_t readme_size;
+    uint32_t scratch_size;
     uint32_t root_block = 2;
     uint32_t hello_block;
     uint32_t long_block;
     uint32_t readme_block;
+    uint32_t scratch_block;
     uint32_t hello_blocks;
     uint32_t long_blocks;
     uint32_t readme_blocks;
+    uint32_t scratch_blocks;
     uint32_t direct[4];
     unsigned char *dir;
     FILE *file;
@@ -138,7 +154,9 @@ int main(int argc, char **argv)
     hello_size = build_hello(hello, sizeof(hello));
     long_size = build_long(long_file, sizeof(long_file));
     readme_size = build_readme(readme, sizeof(readme));
-    if (hello_size == 0 || long_size == 0 || readme_size == 0) {
+    scratch_size = build_scratch(scratch, sizeof(scratch));
+    if (hello_size == 0 || long_size == 0 || readme_size == 0 ||
+        scratch_size == 0) {
         fprintf(stderr, "mkffs: empty content\n");
         return 1;
     }
@@ -146,10 +164,12 @@ int main(int argc, char **argv)
     hello_blocks = (hello_size + FFS_BLOCK_SIZE - 1u) / FFS_BLOCK_SIZE;
     long_blocks = (long_size + FFS_BLOCK_SIZE - 1u) / FFS_BLOCK_SIZE;
     readme_blocks = (readme_size + FFS_BLOCK_SIZE - 1u) / FFS_BLOCK_SIZE;
+    scratch_blocks = (scratch_size + FFS_BLOCK_SIZE - 1u) / FFS_BLOCK_SIZE;
     hello_block = root_block + 1u;
     long_block = hello_block + hello_blocks;
     readme_block = long_block + long_blocks;
-    if (readme_block + readme_blocks > DISK_BLOCKS) {
+    scratch_block = readme_block + readme_blocks;
+    if (scratch_block + scratch_blocks > DISK_BLOCKS) {
         fprintf(stderr, "mkffs: content does not fit\n");
         return 1;
     }
@@ -168,7 +188,7 @@ int main(int argc, char **argv)
     direct[1] = 0;
     direct[2] = 0;
     direct[3] = 0;
-    write_inode(inode_table, 1, FFS_MODE_DIR, 3u * FFS_DIR_ENTRY_SIZE, 1,
+    write_inode(inode_table, 1, FFS_MODE_DIR, 4u * FFS_DIR_ENTRY_SIZE, 1,
                 direct);
 
     direct[0] = hello_block;
@@ -190,6 +210,13 @@ int main(int argc, char **argv)
     write_inode(inode_table, 4, FFS_MODE_FILE, readme_size, readme_blocks,
                 direct);
 
+    direct[0] = scratch_block;
+    direct[1] = 0;
+    direct[2] = 0;
+    direct[3] = 0;
+    write_inode(inode_table, 5, FFS_MODE_FILE, scratch_size, scratch_blocks,
+                direct);
+
     dir = image + root_block * FFS_BLOCK_SIZE;
     put32(dir, 2);
     put16(dir + 4, (uint16_t)strlen("hello.txt"));
@@ -200,10 +227,15 @@ int main(int argc, char **argv)
     put32(dir + 2u * FFS_DIR_ENTRY_SIZE, 4);
     put16(dir + 2u * FFS_DIR_ENTRY_SIZE + 4, (uint16_t)strlen("README"));
     memcpy(dir + 2u * FFS_DIR_ENTRY_SIZE + 8, "README", strlen("README"));
+    put32(dir + 3u * FFS_DIR_ENTRY_SIZE, 5);
+    put16(dir + 3u * FFS_DIR_ENTRY_SIZE + 4, (uint16_t)strlen("scratch.txt"));
+    memcpy(dir + 3u * FFS_DIR_ENTRY_SIZE + 8, "scratch.txt",
+           strlen("scratch.txt"));
 
     write_data(image, hello_block, hello, hello_size);
     write_data(image, long_block, long_file, long_size);
     write_data(image, readme_block, readme, readme_size);
+    write_data(image, scratch_block, scratch, scratch_size);
 
     file = fopen(argv[1], "wb");
     if (file == NULL) {

@@ -13,6 +13,7 @@ TRAP_OBJ := $(BUILD)/trap_entry.o
 UART_OBJ := $(BUILD)/uart.o
 PLIC_OBJ := $(BUILD)/plic.o
 VIRTIO_BLK_OBJ := $(BUILD)/virtio_blk.o
+BLOCK_CACHE_OBJ := $(BUILD)/block_cache.o
 SCHED_OBJ := $(BUILD)/sched.o
 TRAP_C_OBJ := $(BUILD)/trap.o
 VM_OBJ := $(BUILD)/vm.o
@@ -60,6 +61,9 @@ $(PLIC_OBJ): drivers/plic.c drivers/plic.h drivers/uart.h types.h | $(BUILD)
 $(VIRTIO_BLK_OBJ): drivers/virtio_blk.c drivers/virtio_blk.h sbi.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c drivers/virtio_blk.c -o $(VIRTIO_BLK_OBJ)
 
+$(BLOCK_CACHE_OBJ): block_cache.c block_cache.h drivers/virtio_blk.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c block_cache.c -o $(BLOCK_CACHE_OBJ)
+
 $(SCHED_OBJ): sched.c sched.h trap.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c sched.c -o $(SCHED_OBJ)
 
@@ -69,7 +73,7 @@ $(TRAP_C_OBJ): trap.c trap.h sbi.h sched.h syscall.h drivers/plic.h drivers/uart
 $(VM_OBJ): vm.c vm.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c vm.c -o $(VM_OBJ)
 
-$(SYSCALL_OBJ): syscall.c syscall.h trap.h sched.h tty.h vfs.h drivers/uart.h types.h | $(BUILD)
+$(SYSCALL_OBJ): syscall.c syscall.h trap.h sched.h tty.h vfs.h block_cache.h drivers/uart.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c syscall.c -o $(SYSCALL_OBJ)
 
 $(TTY_OBJ): tty.c tty.h sched.h drivers/uart.h types.h | $(BUILD)
@@ -81,7 +85,7 @@ $(VFS_OBJ): vfs.c vfs.h types.h | $(BUILD)
 $(RAMFS_OBJ): ramfs.c ramfs.h vfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c ramfs.c -o $(RAMFS_OBJ)
 
-$(FORTUNAFS_OBJ): fortunafs.c fortunafs.h vfs.h drivers/virtio_blk.h types.h | $(BUILD)
+$(FORTUNAFS_OBJ): fortunafs.c fortunafs.h vfs.h block_cache.h drivers/virtio_blk.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c fortunafs.c -o $(FORTUNAFS_OBJ)
 
 $(USER_RAW_OBJ): user/shell.c user/lib.h types.h | $(BUILD)
@@ -113,16 +117,16 @@ $(EXEC_BLOB_C): $(EXEC_BIN)
 $(EXEC_BLOB_OBJ): $(EXEC_BLOB_C)
 	$(CC) $(CFLAGS) -c $(EXEC_BLOB_C) -o $(EXEC_BLOB_OBJ)
 
-$(MAIN_OBJ): main.c drivers/plic.h drivers/uart.h drivers/virtio_blk.h fortunafs.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
+$(MAIN_OBJ): main.c block_cache.h drivers/plic.h drivers/uart.h drivers/virtio_blk.h fortunafs.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c main.c -o $(MAIN_OBJ)
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-           $(VIRTIO_BLK_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
+           $(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
            $(EXEC_BLOB_OBJ) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-		$(VIRTIO_BLK_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
+		$(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
 		$(EXEC_BLOB_OBJ) -o $(KERNEL)
 
