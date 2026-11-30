@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AEVUM WIRING — 3D 接线检查</title>
+<link rel="stylesheet" href="css/wiring.css">
+</head>
+<body>
+<aside class="panel">
+  <div class="brand"><span class="brand-mark">AEVUM</span><span class="brand-sub">WIRING / 3D</span></div>
+  <p class="eyebrow">ACTUATOR NODE v1 / ESP32-C3</p>
+  <h1>接线检查</h1>
+  <p class="lede">3D 线束按网络着色。点左侧任一网络，只高亮那组导线和端点；检查 VM、5V、3V3、GND、STBY、编码器 strapping 和 UART 交叉。</p>
+
+  <section class="group">
+    <div class="group-title"><span>VIEW</span><i></i></div>
+    <div class="button-row view-row">
+      <button type="button" data-view="hero" class="active">HERO</button>
+      <button type="button" data-view="power">POWER</button>
+      <button type="button" data-view="signal">SIGNAL</button>
+      <button type="button" data-view="top">TOP</button>
+      <button type="button" data-view="rear">REAR</button>
+    </div>
+    <div class="check-grid">
+      <label class="check"><span>接口标签</span><input id="optLabels" type="checkbox" checked></label>
+      <label class="check"><span>地面网格</span><input id="optGrid" type="checkbox" checked></label>
+      <label class="check"><span>导线</span><input id="optWires" type="checkbox" checked></label>
+    </div>
+  </section>
+
+  <section class="group">
+    <div class="group-title"><span>NETS</span><i></i></div>
+    <div class="net-list" id="netList"></div>
+    <div class="net-actions">
+      <button type="button" id="btnAll">全部</button>
+      <button type="button" id="btnOnly">只显示选中</button>
+    </div>
+    <div class="net-info">
+      <b id="netTitle">全部网络</b>
+      <em id="netCount">14 个网络</em>
+      <p id="netDesc">点左侧任一网络，高亮对应导线和端点；再点一次取消。</p>
+    </div>
+  </section>
+
+  <section class="group">
+    <div class="group-title"><span>BEFORE POWER</span><i></i></div>
+    <ol class="check-list" id="checkList"></ol>
+  </section>
+
+  <p class="panel-note">参考接线，不是制造图。ESP32-C3 SuperMini 的 13 个 GPIO 已全部用满；GPIO2/8/9 是 strapping，复位时必须为高。急停是硬件常闭，切断 VM 与 BEC 输入。</p>
+</aside>
+
+<main class="stage" id="stage">
+  <canvas id="gl"></canvas>
+  <div class="labels" id="labels"></div>
+
+  <div class="hud">
+    <div class="hud-kicker">AEVUM / EXTERNAL ACTUATOR NODE</div>
+    <div class="hud-title">3D WIRING <span>v1</span></div>
+    <div class="hud-line">ESP32-C3 · AT8236 · MG995 · 25GA370 · 3S · 5V BEC</div>
+  </div>
+
+  <div class="top-actions">
+    <button type="button" id="btnShot">截图</button>
+    <button type="button" id="btnFull">全屏</button>
+  </div>
+
+  <div class="status-strip"><span>RENDER <b id="stat">--</b></span><span>BADGE <b id="badge">WEBGL / 3D WIRING INSPECTOR</b></span></div>
+  <div class="footer">CONCEPT WIRING / NOT A MANUFACTURING DRAWING / VERIFY WITH A METER BEFORE POWER</div>
+  <div class="toast" id="toast"></div>
+</main>
+
+<script src="../forge/js/core/namespace.js"></script>
+<script src="../forge/js/core/math.js"></script>
+<script src="../forge/js/render/gl/shaders.js"></script>
+<script src="../forge/js/render/gl/meshes.js"></script>
+<script src="../forge/js/render/gl/context.js"></script>
+<script src="../forge/js/render/gl/buffers.js"></script>
+
+<script src="../cad/js/cad/namespace.js"></script>
+<script src="../cad/js/cad/palette.js"></script>
+<script src="../cad/js/cad/render/studio-shaders.js"></script>
+<script src="../cad/js/cad/model/parts.js"></script>
+<script src="../cad/js/cad/render/studio-renderer.js"></script>
+
+<script src="js/wiring/namespace.js"></script>
+<script src="js/wiring/scene.js"></script>
+<script src="js/wiring/main.js"></script>
+</body>
+</html>

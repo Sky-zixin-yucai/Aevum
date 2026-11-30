@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AEVUM CAT CHASER — 3D STUDIO v1</title>
+<link rel="stylesheet" href="css/studio.css">
+</head>
+<body>
+<aside class="panel">
+  <div class="brand">
+    <span class="brand-mark">AEVUM</span>
+    <span class="brand-sub">CAD / STUDIO</span>
+  </div>
+
+  <p class="eyebrow">AUTO CAT CHASER / v1</p>
+  <h1>追猫车 3D 演示</h1>
+  <p class="lede">0.4 米级木制底盘，后驱差速，前轮舵机转向，前向双轴视觉云台。所有几何、材质、灯光、相机和后处理均为程序化实时渲染。</p>
+
+  <div class="metric-grid">
+    <div><span>总长</span><b>400 mm</b></div>
+    <div><span>总宽</span><b>260 mm</b></div>
+    <div><span>总高</span><b>200 mm</b></div>
+    <div><span>轴距</span><b>250 mm</b></div>
+    <div><span>轮距</span><b>190 mm</b></div>
+    <div><span>车轮</span><b>Ø100 mm</b></div>
+  </div>
+
+  <section class="group">
+    <div class="group-title"><span>CAMERA</span><i></i></div>
+    <div class="button-row">
+      <button type="button" data-view="hero">HERO</button>
+      <button type="button" data-view="front">FRONT</button>
+      <button type="button" data-view="top">TOP</button>
+      <button type="button" data-view="side">SIDE</button>
+      <button type="button" data-view="chase">CHASE</button>
+    </div>
+    <label class="check"><span>自动环绕</span><input id="optAutoRotate" type="checkbox"></label>
+    <label class="range"><span>视野 FOV <b id="fovValue">42°</b></span><input id="optFov" type="range" min="26" max="62" step="1" value="42"></label>
+  </section>
+
+  <section class="group">
+    <div class="group-title"><span>RENDER</span><i></i></div>
+    <label class="select-row"><span>渲染模式</span>
+      <select id="optRenderMode">
+        <option value="solid">实体 / PBR-Lite</option>
+        <option value="blueprint">蓝图 / 线框</option>
+        <option value="normals">法线可视化</option>
+        <option value="depth">深度可视化</option>
+      </select>
+    </label>
+    <div class="check-grid">
+      <label class="check"><span>接触阴影</span><input id="optShadow" type="checkbox" checked></label>
+      <label class="check"><span>泛光 Bloom</span><input id="optBloom" type="checkbox" checked></label>
+      <label class="check"><span>体积雾</span><input id="optFog" type="checkbox" checked></label>
+      <label class="check"><span>地面网格</span><input id="optGrid" type="checkbox" checked></label>
+      <label class="check"><span>接口标签</span><input id="optLabels" type="checkbox" checked></label>
+      <label class="check"><span>尺寸线</span><input id="optDimensions" type="checkbox" checked></label>
+      <label class="check"><span>线框叠加</span><input id="optWire" type="checkbox"></label>
+      <label class="check"><span>X-Ray</span><input id="optXray" type="checkbox"></label>
+    </div>
+    <label class="range"><span>泛光强度 <b id="bloomValue">0.55</b></span><input id="optBloomStrength" type="range" min="0" max="1.5" step="0.01" value="0.55"></label>
+    <label class="range"><span>雾浓度 <b id="fogValue">0.18</b></span><input id="optFogDensity" type="range" min="0" max="0.6" step="0.01" value="0.18"></label>
+  </section>
+
+  <section class="group">
+    <div class="group-title"><span>ASSEMBLY</span><i></i></div>
+    <label class="range"><span>爆炸视图 <b id="explodeValue">0%</b></span><input id="optExplode" type="range" min="0" max="1" step="0.01" value="0"></label>
+    <label class="range"><span>演示速度 <b id="speedValue">1.0×</b></span><input id="optSpeed" type="range" min="0" max="2" step="0.05" value="1"></label>
+    <div class="check-grid">
+      <label class="check"><span>车轮转动</span><input id="optWheels" type="checkbox" checked></label>
+      <label class="check"><span>云台追踪</span><input id="optGimbal" type="checkbox" checked></label>
+      <label class="check"><span>目标信标</span><input id="optTarget" type="checkbox" checked></label>
+      <label class="check"><span>车灯</span><input id="optLights" type="checkbox" checked></label>
+    </div>
+  </section>
+
+  <section class="group">
+    <div class="group-title"><span>HARDWARE INTERFACES</span><i></i></div>
+    <div class="interface-list" id="interfaceList"></div>
+  </section>
+
+  <p class="panel-note">概念模型，不是制造图。尺寸为 v1 追猫版；座椅/方向盘已移除，改为电池、控制器和视觉云台舱。</p>
+</aside>
+
+<main class="stage" id="stage">
+  <canvas id="gl"></canvas>
+  <div class="labels" id="labels"></div>
+
+  <div class="hud">
+    <div class="hud-kicker">AEVUM / AUTONOMOUS CHASE DEMO</div>
+    <div class="hud-title">CAT CHASER <span>v1</span></div>
+    <div class="hud-line">0.4 m WOODEN CHASSIS · REAR DRIVE · FRONT STEER · 2-AXIS VISION</div>
+  </div>
+
+  <div class="lock-card" id="lockCard">
+    <div class="lock-top"><span class="dot"></span><span id="lockState">SEARCHING</span><b id="lockConfidence">--%</b></div>
+    <div class="lock-bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <div class="lock-meta"><span>RANGE <b id="lockRange">-- m</b></span><span>BEARING <b id="lockBearing">--°</b></span></div>
+  </div>
+
+  <div class="top-actions">
+    <button type="button" id="btnDemo">演示</button>
+    <button type="button" id="btnPause">暂停</button>
+    <button type="button" id="btnShot">截图</button>
+    <button type="button" id="btnFull">全屏</button>
+  </div>
+
+  <div class="transport">
+    <button type="button" id="btnPlay">▶</button>
+    <div class="timeline"><div class="timeline-fill" id="timelineFill"></div></div>
+    <span class="timeline-label" id="timelineLabel">CHASE / 00:00</span>
+  </div>
+
+  <div class="status-strip">
+    <span>FPS <b id="statFps">--</b></span>
+    <span>TRIS <b id="statTris">--</b></span>
+    <span>PARTS <b id="statParts">--</b></span>
+    <span>STEER <b id="statSteer">--°</b></span>
+    <span>SPEED <b id="statSpeed">--</b></span>
+    <span>MODE <b id="statMode">SOLID</b></span>
+  </div>
+
+  <div class="footer">CONCEPT ONLY / NOT A MANUFACTURING DRAWING / NO HUMAN-RATED SAFETY CLAIM</div>
+  <div class="badge" id="badge">WEBGL / FORGE + STUDIO MODULES</div>
+  <div class="toast" id="toast"></div>
+</main>
+
+<script src="../forge/js/core/namespace.js"></script>
+<script src="../forge/js/core/math.js"></script>
+<script src="../forge/js/render/gl/shaders.js"></script>
+<script src="../forge/js/render/gl/meshes.js"></script>
+<script src="../forge/js/render/gl/context.js"></script>
+<script src="../forge/js/render/gl/buffers.js"></script>
+
+<script src="js/cad/namespace.js"></script>
+<script src="js/cad/config.js"></script>
+<script src="js/cad/palette.js"></script>
+<script src="js/cad/render/studio-shaders.js"></script>
+<script src="js/cad/render/studio-renderer.js"></script>
+<script src="js/cad/render/postfx.js"></script>
+<script src="js/cad/render/annotations.js"></script>
+<script src="js/cad/model/parts.js"></script>
+<script src="js/cad/model/toy-car.js"></script>
+<script src="js/cad/camera/orbit-camera.js"></script>
+<script src="js/cad/anim/demo.js"></script>
+<script src="js/cad/ui/labels.js"></script>
+<script src="js/cad/ui/panel.js"></script>
+<script src="js/cad/main.js"></script>
+</body>
+</html>
