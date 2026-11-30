@@ -1,0 +1,199 @@
+#include "sched.h"
+
+/* 单核 P0：静态线程表和栈，不做堆分配。 */
+static u8 stacks[FORTUNA_MAX_THREADS][FORTUNA_STACK_SIZE]
+    __attribute__((aligned(16)));
+static struct thread threads[FORTUNA_MAX_THREADS];
+static struct thread boot_thread;
+static struct thread *current_thread;
+static struct thread *idle_thread;
+static volatile u32 ticks;
+static volatile int need_resched;
+
+#define SSTATUS_SPP (1u << 8)
+#define SSTATUS_SPIE (1u << 5)
+#define SIP_SSIP (1u << 1)
+
+static void idle_main(void *arg)
+{
+    (void)arg;
+    for (;;)
+        __asm__ volatile("wfi");
+}
+
+static void thread_trampoline(void (*fn)(void *), void *arg)
+{
+    fn(arg);
+    thread_exit();
+}
+
+static void memzero(void *ptr, u32 size)
+{
+    u8 *p = (u8 *)ptr;
+
+    while (size != 0) {
+        *p++ = 0;
+        size--;
+    }
+}
+
+static struct thread *pick_next(void)
+{
+    struct thread *best = 0;
+    u32 i;
+
+    for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
+        struct thread *t = &threads[i];
+
+        if (t->state != THREAD_READY)
+            continue;
+        if (best == 0 || t->priority > best->priority)
+            best = t;
+    }
+
+    if (best == 0)
+        best = idle_thread;
+    return best;
+}
+
+static struct trap_frame *sched_switch(struct trap_frame *frame)
+{
+    struct thread *prev = current_thread;
+    struct thread *next;
+
+    if (prev != 0 && prev->state == THREAD_RUNNING)
+        prev->state = THREAD_READY;
+
+    next = pick_next();
+    if (next == prev) {
+        if (prev != 0)
+            prev->state = THREAD_RUNNING;
+        return frame;
+    }
+
+    if (prev != 0)
+        prev->sp = (u32 *)frame;
+
+    next->state = THREAD_RUNNING;
+    current_thread = next;
+    return (struct trap_frame *)next->sp;
+}
+
+void sched_init(void)
+{
+    u32 i;
+
+    for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
+        threads[i].sp = 0;
+        threads[i].wake_tick = 0;
+        threads[i].id = (u8)i;
+        threads[i].priority = 0;
+        threads[i].state = THREAD_UNUSED;
+        threads[i].reserved = 0;
+    }
+
+    boot_thread.sp = 0;
+    boot_thread.id = 0;
+    boot_thread.priority = 0;
+    boot_thread.state = THREAD_RUNNING;
+    current_thread = &boot_thread;
+    ticks = 0;
+    need_resched = 0;
+
+    idle_thread = thread_create(idle_main, 0, 0);
+}
+
+struct thread *thread_create(void (*fn)(void *), void *arg, u8 priority)
+{
+    struct thread *t = 0;
+    struct trap_frame *frame;
+    u32 *stack_top;
+    u32 i;
+
+    for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
+        if (threads[i].state == THREAD_UNUSED) {
+            t = &threads[i];
+            break;
+        }
+    }
+    if (t == 0 || priority > 31)
+        return 0;
+
+    stack_top = (u32 *)(stacks[t->id] + FORTUNA_STACK_SIZE);
+    frame = (struct trap_frame *)((u8 *)stack_top - sizeof(struct trap_frame));
+    memzero(frame, sizeof(struct trap_frame));
+
+    frame->regs[9] = (u32)fn;
+    frame->regs[10] = (u32)arg;
+    frame->sepc = (u32)thread_trampoline;
+    frame->sstatus = SSTATUS_SPP | SSTATUS_SPIE;
+
+    t->sp = (u32 *)frame;
+    t->wake_tick = 0;
+    t->priority = priority;
+    t->state = THREAD_READY;
+    return t;
+}
+
+void sched_tick(void)
+{
+    u32 i;
+
+    ticks++;
+    for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
+        struct thread *t = &threads[i];
+
+        if (t->state == THREAD_BLOCKED &&
+            (s32)(t->wake_tick - ticks) <= 0)
+            t->state = THREAD_READY;
+    }
+    need_resched = 1;
+}
+
+void sched_request(void)
+{
+    need_resched = 1;
+    __asm__ volatile("csrs sip, %0" : : "r"(SIP_SSIP) : "memory");
+}
+
+void sched_mark_resched(void)
+{
+    need_resched = 1;
+}
+
+struct trap_frame *sched_on_trap(struct trap_frame *frame)
+{
+    if (!need_resched)
+        return frame;
+    need_resched = 0;
+    return sched_switch(frame);
+}
+
+void thread_yield(void)
+{
+    if (current_thread->state == THREAD_RUNNING)
+        current_thread->state = THREAD_READY;
+    sched_request();
+    __asm__ volatile("wfi");
+}
+
+void thread_sleep(u32 sleep_ticks)
+{
+    if (sleep_ticks == 0) {
+        thread_yield();
+        return;
+    }
+
+    current_thread->wake_tick = ticks + sleep_ticks;
+    current_thread->state = THREAD_BLOCKED;
+    sched_request();
+    __asm__ volatile("wfi");
+}
+
+void thread_exit(void)
+{
+    current_thread->state = THREAD_ZOMBIE;
+    sched_request();
+    for (;;)
+        __asm__ volatile("wfi");
+}

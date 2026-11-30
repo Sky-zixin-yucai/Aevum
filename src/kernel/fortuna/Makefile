@@ -1,25 +1,70 @@
-CC ?= cc
-CFLAGS ?= -std=c11 -Wall -Wextra -Werror -pedantic -O2 -I.
-BUILD ?= build/host
+CC := clang
+LD := ld.lld
+HOSTCC ?= cc
+CFLAGS ?= --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
+          -ffreestanding -fno-builtin -nostdlib -O2 -Wall -Wextra -Werror -I.
+HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I.
+LDFLAGS ?= -m elf32lriscv
+BUILD ?= build/rv32
+HOST_BUILD ?= build/host
 
-PROCESS_OBJ := $(BUILD)/process.o
-TEST_BIN := $(BUILD)/test_process
+START_OBJ := $(BUILD)/start.o
+TRAP_OBJ := $(BUILD)/trap_entry.o
+UART_OBJ := $(BUILD)/uart.o
+PLIC_OBJ := $(BUILD)/plic.o
+SCHED_OBJ := $(BUILD)/sched.o
+TRAP_C_OBJ := $(BUILD)/trap.o
+MAIN_OBJ := $(BUILD)/main.o
+KERNEL := $(BUILD)/kernel.elf
 
-.PHONY: all test clean
+HOST_TEST := $(HOST_BUILD)/test_process
 
-all: $(TEST_BIN)
+.PHONY: all run test clean
+
+all: $(KERNEL)
 
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(PROCESS_OBJ): process.c process.h types.h | $(BUILD)
-	$(CC) $(CFLAGS) -c process.c -o $(PROCESS_OBJ)
+$(HOST_BUILD):
+	mkdir -p $(HOST_BUILD)
 
-$(TEST_BIN): test_process.c $(PROCESS_OBJ) process.h types.h | $(BUILD)
-	$(CC) $(CFLAGS) test_process.c $(PROCESS_OBJ) -o $(TEST_BIN)
+$(START_OBJ): arch/riscv/start.S | $(BUILD)
+	$(CC) $(CFLAGS) -c arch/riscv/start.S -o $(START_OBJ)
 
-test: $(TEST_BIN)
-	./$(TEST_BIN)
+$(TRAP_OBJ): arch/riscv/trap.S | $(BUILD)
+	$(CC) $(CFLAGS) -c arch/riscv/trap.S -o $(TRAP_OBJ)
+
+$(UART_OBJ): drivers/uart.c drivers/uart.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c drivers/uart.c -o $(UART_OBJ)
+
+$(PLIC_OBJ): drivers/plic.c drivers/plic.h drivers/uart.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c drivers/plic.c -o $(PLIC_OBJ)
+
+$(SCHED_OBJ): sched.c sched.h trap.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c sched.c -o $(SCHED_OBJ)
+
+$(TRAP_C_OBJ): trap.c trap.h sbi.h sched.h drivers/plic.h drivers/uart.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c trap.c -o $(TRAP_C_OBJ)
+
+$(MAIN_OBJ): main.c drivers/plic.h drivers/uart.h sched.h trap.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c main.c -o $(MAIN_OBJ)
+
+$(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
+           $(SCHED_OBJ) $(TRAP_C_OBJ) arch/riscv/linker.ld
+	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
+		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
+		$(SCHED_OBJ) $(TRAP_C_OBJ) -o $(KERNEL)
+
+run: $(KERNEL)
+	qemu-system-riscv32 -machine virt -m 128M -nographic -bios default \
+		-kernel $(KERNEL)
+
+$(HOST_TEST): process.c process.h types.h test_process.c | $(HOST_BUILD)
+	$(HOSTCC) $(HOSTCFLAGS) process.c test_process.c -o $(HOST_TEST)
+
+test: $(HOST_TEST)
+	./$(HOST_TEST)
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf build
