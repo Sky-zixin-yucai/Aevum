@@ -1,0 +1,11 @@
+idf_component_register(
+    SRCS
+        "src/ae_link.c"
+        "src/ae_devices.c"
+        "src/ae_vehicle.c"
+        "src/ae_node.c"
+        "ports/esp32c3/ae_hal_esp32c3.c"
+    INCLUDE_DIRS
+        "include"
+        "ports/esp32c3"
+)
