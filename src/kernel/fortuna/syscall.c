@@ -121,23 +121,19 @@ static void sys_vfs_open(struct trap_frame *frame)
 static void sys_vfs_read(struct trap_frame *frame)
 {
     u32 index = frame->regs[9];
-    u32 ptr = frame->regs[10];
-    u32 cap = frame->regs[11];
+    u32 offset = frame->regs[10];
+    u32 ptr = frame->regs[11];
+    u32 cap = frame->regs[12];
     const struct vfs_node *node = vfs_at(index);
-    u32 count;
-    u32 i;
+    int count;
 
     if (node == 0 || !user_range_ok(ptr, cap)) {
         frame->regs[9] = (u32)-1;
         return;
     }
 
-    count = node->size;
-    if (count > cap)
-        count = cap;
-    for (i = 0; i < count; i++)
-        ((volatile u8 *)ptr)[i] = (u8)node->data[i];
-    frame->regs[9] = count;
+    count = vfs_read_node(node, offset, (void *)ptr, cap);
+    frame->regs[9] = (u32)count;
 }
 
 static void sys_exec(struct trap_frame *frame)
@@ -145,6 +141,8 @@ static void sys_exec(struct trap_frame *frame)
     u32 path = frame->regs[9];
     const struct vfs_node *node;
     u8 *code = (u8 *)USER_CODE;
+    static u8 image[USER_CODE_PAGE];
+    int count;
     u32 i;
 
     if (!user_string_ok(path)) {
@@ -158,8 +156,14 @@ static void sys_exec(struct trap_frame *frame)
         frame->regs[9] = (u32)-1;
         return;
     }
-    if (node->data[0] != 'F' || node->data[1] != 'E' ||
-        node->data[2] != 'X' || node->data[3] != 'E') {
+
+    count = vfs_read_node(node, 0, image, node->size);
+    if (count != (int)node->size) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    if (image[0] != 'F' || image[1] != 'E' ||
+        image[2] != 'X' || image[3] != 'E') {
         frame->regs[9] = (u32)-1;
         return;
     }
@@ -168,7 +172,7 @@ static void sys_exec(struct trap_frame *frame)
     for (i = 0; i < USER_CODE_PAGE; i++)
         code[i] = 0;
     for (i = USER_EXEC_HEADER; i < node->size; i++)
-        code[i] = (u8)node->data[i];
+        code[i] = image[i];
     vm_user_code_executable();
 
     for (i = 0; i < sizeof(frame->regs) / sizeof(frame->regs[0]); i++)

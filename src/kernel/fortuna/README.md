@@ -1,8 +1,8 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.1：shell 在 U-mode，
-`SYS_READ` 阻塞读终端，`SYS_EXEC` 能从 ramfs 装入第二个 U-mode 程序；
-virtio-blk 已能按 512 字节扇区读盘，文件系统还没接。
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.2：shell 在 U-mode，
+`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs 仍是第一层，
+virtio-blk 上的 FortunaFS 只读镜像作为第二层挂到 `/disk`。
 
 ## 已接通
 
@@ -16,7 +16,9 @@ virtio-blk 已能按 512 字节扇区读盘，文件系统还没接。
 - `user/lib.h` 是最小用户库，只含 syscall 包装，不链接 libc。
 - syscall 还提供 VFS 枚举/读取、tick 和线程槽查询。
 - `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C。
-- `vfs.c` + `ramfs.c`：四个只读 `.rodata` 文件，没有目录和可写节点。
+- `vfs.c` + `ramfs.c`：12 个静态节点；ramfs 注册四个 `.rodata` 文件。
+- `fortunafs.c`：解析 virtio-blk 上的只读 FortunaFS v1 镜像，把根目录条目
+  以 `disk/<name>` 形式注册到 VFS；文件按 512 字节块从磁盘按需读取。
 - `drivers/virtio_blk.c`：扫描 `0x10001000 + i*0x1000` 的 MMIO 槽，兼容
   legacy（version 1）和 modern（version 2）；8 项 split queue，轮询 used ring，
   单次读 512 字节扇区，超时返回错误。
@@ -27,7 +29,7 @@ virtio-blk 已能按 512 字节扇区读盘，文件系统还没接。
 make          # RV32 S-mode + U-mode 内核
 make test     # F001 host 单测
 make run      # OpenSBI + QEMU virt，无块设备
-make disk     # 生成 1 MiB build/rv32/disk.img
+make disk     # mkffs 生成 1 MiB FortunaFS build/rv32/disk.img
 make run-disk # QEMU + virtio-blk，挂上面的 disk.img
 ```
 
@@ -58,11 +60,11 @@ fortuna>
 
 ```text
 virtio-blk: base 0x10008000 v1 sectors 2048
-virtio-blk: sector 0: FORTUNA-P4 sector 0
+fortunafs: mounted /disk, files 3
 ```
 
 `v1` 是 QEMU 默认 legacy MMIO；加 `-global virtio-mmio.force-legacy=false`
-会走 modern 路径并打印 `v2`，两种都验证过扇区 0 读取。
+会走 modern 路径并打印 `v2`，两种都验证过 FortunaFS 挂载和文件读取。
 
 shell 内建命令：
 
@@ -71,17 +73,19 @@ help    show this list
 echo    print arguments
 uptime  print scheduler ticks
 ps      list scheduler slots
-ls      list ramfs files
-cat     print a ramfs file
+ls      list ramfs and disk files
+cat     print a file
 exec    replace this image with a raw user program
 clear   clear the terminal
 ```
 
-`ls` 列出 `/motd`、`/README`、`/hello.txt`、`/exec`；`cat /motd` 打印文件内容；
-`ps` 列出调度器槽；`uptime` 打印 10 ms tick。`exec /exec` 会用
-`/exec` 替换当前 shell，第二个程序打印 `exec: U-mode program from ramfs`
-后调用 `SYS_EXIT`，之后只剩 idle。`SYS_EXEC` 成功时不返回；路径不存在或
-没有 `FEXE` 头时返回 -1，shell 打印 `exec: failed: <path>`。
+`ls` 列出 `/motd`、`/README`、`/hello.txt`、`/exec`，带盘时还有
+`/disk/hello.txt`、`/disk/long.txt`、`/disk/README`。`cat /disk/hello.txt`
+会分块读完整个文件，不是只读前 128 字节。`ps` 列出调度器槽；`uptime`
+打印 10 ms tick。`exec /exec` 会用 `/exec` 替换当前 shell，第二个程序打印
+`exec: U-mode program from ramfs` 后调用 `SYS_EXIT`，之后只剩 idle。
+`SYS_EXEC` 成功时不返回；路径不存在或没有 `FEXE` 头时返回 -1，shell 打印
+`exec: failed: <path>`。
 
 ## 目录
 
@@ -96,7 +100,9 @@ fortuna/
 ├─ tty.c / tty.h
 ├─ vfs.c / vfs.h
 ├─ ramfs.c / ramfs.h
-├─ process.c / process.h        # F001，仅 host 单测
+├─ fortunafs.c / fortunafs.h
+├─ mkffs.c                    # host 端镜像生成器，不链接内核
+├─ process.c / process.h      # F001，仅 host 单测
 ├─ test_process.c
 ├─ Makefile
 ├─ arch/riscv/
@@ -130,10 +136,12 @@ fortuna/
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
 - 没有 `fork`、`wait`、文件描述符、信号和作业控制。
 - `SYS_READ` 通过 TTY 每 10 ms 轮询实现阻塞，不是真正的等待队列。
-- `cat` 单次最多读 128 字节；当前 ramfs 文件都小于这个上限。
-- VFS 是平铺只读节点，没有目录、inode、fd、写和权限。
-- 文件内容仍在 `.rodata`；virtio-blk 只做了扇区读和启动探针，没有
-  superblock、inode、块分配或持久文件系统。
+- VFS 是平铺路径表，不是树；`/disk` 是前缀挂载，也没有目录对象和嵌套目录。
+- FortunaFS 只读：superblock + 16 个固定 inode + 单块根目录 + 4 个直接块指针，
+  单文件最大 2 KiB；没有间接块、写回、块缓存、权限和 fsck。
+- `cat` 每次 syscall 读 128 字节，由 shell 循环推进 offset；没有 fd、seek 或
+  页缓存。
+- 文件内容在 `.rodata`（ramfs）或 virtio-blk 扇区（FortunaFS）；没有持久写。
 - 块设备用轮询等待 used ring，没有中断、DMA 描述符链扩展和写请求。
 - U-mode trap frame 仍在用户栈上，靠 `sstatus.SUM`；没有独立内核 trap 栈。
 - exec 会在内核态把用户代码页临时改成 RW，再改回 RX；没有 per-process 页表。
@@ -141,6 +149,5 @@ fortuna/
 
 ## 下一步
 
-接 P4.2 持久文件系统：superblock/inode/目录/块映射，先把只读文件从
-virtio-blk 挂到 VFS，再考虑写回；之后做重定向、管道、信号和作业控制。
-届时才需要 `fork/wait` 和每进程页表。
+P4.2 已经把只读文件从 virtio-blk 挂进 VFS；下一步可以做 P4.3 写路径和块缓存，
+或者先做 P5 重定向、管道和作业控制。届时才需要 `fork/wait` 和每进程页表。

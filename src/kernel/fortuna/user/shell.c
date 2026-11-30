@@ -60,8 +60,8 @@ static void cmd_help(void)
     write_str("echo    print arguments\n");
     write_str("uptime  print scheduler ticks\n");
     write_str("ps      list scheduler slots\n");
-    write_str("ls      list ramfs files\n");
-    write_str("cat     print a ramfs file\n");
+    write_str("ls      list ramfs and disk files\n");
+    write_str("cat     print a file\n");
     write_str("exec    replace this image with a raw user program\n");
     write_str("clear   clear the terminal\n");
 }
@@ -89,8 +89,11 @@ static void cmd_ls(void)
 static void cmd_cat(const char *path)
 {
     char buf[128];
+    char name[24];
     long index;
     long size;
+    long offset = 0;
+    char last = '\0';
 
     if (path == 0 || *path == '\0') {
         write_str("cat: missing path\n");
@@ -105,14 +108,29 @@ static void cmd_cat(const char *path)
         return;
     }
 
-    size = syscall3(SYS_VFS_READ, index, (long)buf, (long)sizeof(buf));
+    size = syscall3(SYS_VFS_INFO, index, (long)name, (long)sizeof(name));
     if (size < 0) {
         write_str("cat: read failed\n");
         return;
     }
-    for (long i = 0; i < size; i++)
-        write_char(buf[i]);
-    if (size == 0 || buf[size - 1] != '\n')
+
+    while (offset < size) {
+        long n = syscall4(SYS_VFS_READ, index, offset, (long)buf,
+                          (long)sizeof(buf));
+
+        if (n < 0) {
+            write_str("cat: read failed\n");
+            return;
+        }
+        if (n == 0)
+            break;
+        for (long i = 0; i < n; i++)
+            write_char(buf[i]);
+        last = buf[n - 1];
+        offset += n;
+    }
+
+    if (last != '\n')
         write_char('\n');
 }
 

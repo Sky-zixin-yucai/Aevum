@@ -15,6 +15,21 @@
 #define SYS_THREAD_STAT 10u
 #define SYS_EXEC 11u
 
+static inline long syscall4(long number, long a0, long a1, long a2, long a3)
+{
+    register long r_a0 __asm__("a0") = a0;
+    register long r_a1 __asm__("a1") = a1;
+    register long r_a2 __asm__("a2") = a2;
+    register long r_a3 __asm__("a3") = a3;
+    register long r_a7 __asm__("a7") = number;
+
+    __asm__ volatile("ecall"
+                     : "+r"(r_a0)
+                     : "r"(r_a1), "r"(r_a2), "r"(r_a3), "r"(r_a7)
+                     : "memory");
+    return r_a0;
+}
+
 static inline long syscall3(long number, long a0, long a1, long a2)
 {
     register long r_a0 __asm__("a0") = a0;

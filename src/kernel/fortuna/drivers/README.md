@@ -17,3 +17,4 @@ QEMU `virt` 的 16550 UART、PLIC 和 virtio-blk MMIO。
 
 不负责波特率配置、FIFO 和真实板卡探测；行规程在 `tty.c`。
 块设备只做单扇区读，没有写、散列描述符链和文件系统格式。
+FortunaFS 的 superblock/inode/目录解析在 `fortunafs.c`，不属于驱动。

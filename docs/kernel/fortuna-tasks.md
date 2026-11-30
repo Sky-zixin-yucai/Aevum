@@ -307,6 +307,9 @@ exec /exec
 
 状态：已完成（QEMU RV32 `virt`，legacy 和 modern MMIO 都验收）。
 
+> 历史记录：P4.2 起 `make disk` 改为生成 FortunaFS 镜像，下面“文本扇区 0”
+> 的命令和输出只对应 P4.1 当时的测试盘，不再适用于当前代码。
+
 实现：
 
 - `drivers/virtio_blk.h`：`virtio_blk_init()`、`virtio_blk_read(sector, buf)`、
@@ -369,6 +372,88 @@ timeout 5s qemu-system-riscv32 -machine virt -m 128M -nographic \
 `virtio-blk`，shell 和 `ls` 仍正常；`make test` 仍输出
 `fortuna process tests: OK`。
 
+## P4.2 只读 FortunaFS 与 VFS 磁盘挂载
+
+状态：已完成（QEMU RV32 `virt`，legacy 和 modern MMIO 都验收）。
+
+实现：
+
+- `fortunafs.h` / `fortunafs.c`：只读 FFS1 解析器，读 superblock、inode 表、
+  根目录和文件数据块，把根目录条目注册到 VFS。
+- `mkffs.c`：host 端镜像生成器，输出 1 MiB `build/rv32/disk.img`，不链接内核。
+- `vfs.h` / `vfs.c`：节点扩到 12 个；新增 `vfs_register_file()` 和
+  `vfs_read_node()`，ramfs 节点走 `.rodata`，磁盘节点走 inode 读取回调。
+- `syscall.c`：`SYS_VFS_READ` 改为 `a0=槽/a1=offset/a2=缓冲/a3=容量`；
+  `SYS_EXEC` 改为通过 `vfs_read_node()` 读文件，不再直接解引用 `node->data`。
+- `user/lib.h`：新增 `syscall4`；`user/shell.c` 的 `cat` 循环读 128 字节块，
+  可以完整打印多块文件。
+- `main.c`：`mount_block_device()` 初始化 virtio-blk 后调用
+  `fortunafs_mount("disk")`，打印基址、版本、容量和挂载文件数。
+- `Makefile`：新增 `FORTUNAFS_OBJ` 和 host `mkffs`；`make disk` 生成 FFS 镜像，
+  `make run-disk` 挂载。
+
+磁盘格式：
+
+- sector 0：superblock，magic `FFS1`、version 1、block size 512、total blocks、
+  inode start/count、root inode、data start。
+- sector 1：16 个 32 字节 inode；mode、size、块数、4 个直接块指针。
+- sector 2：根目录块；每项 32 字节，inode + 名字长度 + 24 字节名字。
+- sector 3 起：文件数据。
+- 单文件最多 4×512 = 2 KiB；没有间接块、双间接块和块位图。
+
+当前镜像：
+
+- `hello.txt` 991 B，2 个数据块。
+- `long.txt` 1520 B，3 个数据块。
+- `README` 480 B，1 个数据块。
+
+范围：
+
+- 只读挂载，路径前缀 `/disk`；VFS 仍是平铺名字表，没有目录对象和嵌套目录。
+- `fortunafs` 只读，不写回、不分配块、不做权限和 fsck。
+- `SYS_VFS_READ` 支持 offset，但仍按 128 字节用户缓冲循环；没有 fd 和 seek。
+- 无盘或 magic 不对时 ramfs 仍可用；无效镜像打印 `fortunafs: no valid image`。
+- `virtio_blk_read()` 仍是单扇区、轮询完成；FortunaFS 每次按块读，没有缓存。
+
+不在 P4.2：
+
+- 写请求、块分配、间接块、块缓存、目录创建和多级目录。
+- 分区表、挂载表、umount 和权限。
+- fd 层、open/read/write 的 POSIX 语义。
+- 重定向、管道、信号、作业控制。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make clean
+make
+make disk
+make run-disk
+```
+
+带盘输出包含：
+
+```text
+virtio-blk: base 0x10008000 v1 sectors 2048
+fortunafs: mounted /disk, files 3
+```
+
+输入：
+
+```text
+ls
+cat /disk/hello.txt
+cat /disk/long.txt
+```
+
+`ls` 多出 `/disk/hello.txt  991 bytes`、`/disk/long.txt  1520 bytes`、
+`/disk/README  480 bytes`；`cat` 完整输出 991 B 和 1520 B 文件，证明按 offset
+跨多个 512 字节块读取。modern 加
+`-global virtio-mmio.force-legacy=false` 打印 `v2`，同样挂载并读出文件。
+无盘 `make run` 不打印 `virtio-blk/fortunafs`，ramfs 的 `ls` 仍正常；
+`make test` 输出 `fortuna process tests: OK`。
+
 ## F001 进程描述符、存放、状态、当前进程状态
 
 状态：已恢复；当前仅 host 单测，不链接进内核。
@@ -410,4 +495,4 @@ fortuna process tests: OK
 - F002 进程上下文：把 F001 描述符和内核线程合并，补切换入口。
 - F003 进程家族树：parent/children、init、回收关系。
 - 按进程页表、页错误处理、ELF 加载、`fork/wait`。
-- P4 virtio-blk 持久文件系统；P5 重定向、管道、信号、作业控制。
+- P4.3 FortunaFS 写路径和块缓存；P5 重定向、管道、信号、作业控制。

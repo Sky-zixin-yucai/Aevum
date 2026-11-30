@@ -1,6 +1,7 @@
 #include "drivers/plic.h"
 #include "drivers/uart.h"
 #include "drivers/virtio_blk.h"
+#include "fortunafs.h"
 #include "ramfs.h"
 #include "sched.h"
 #include "trap.h"
@@ -10,11 +11,9 @@
 extern char user_entry[];
 extern char __user_stack_top[];
 
-static u8 block_sector[512];
-
-static void probe_block_device(void)
+static void mount_block_device(void)
 {
-    u32 i;
+    int files;
 
     if (virtio_blk_init() != 0)
         return;
@@ -27,14 +26,16 @@ static void probe_block_device(void)
     uart_put_u32((u32)virtio_blk_capacity());
     uart_puts("\n");
 
-    if (virtio_blk_read(0, block_sector) != 0) {
-        uart_puts("virtio-blk: sector 0 read failed\n");
+    files = fortunafs_mount("disk");
+    if (files < 0) {
+        uart_puts("fortunafs: no valid image (");
+        uart_put_u32((u32)(-files));
+        uart_puts(")\n");
         return;
     }
-    uart_puts("virtio-blk: sector 0: ");
-    for (i = 0; i < 32u && block_sector[i] != '\0' &&
-                block_sector[i] != '\n'; i++)
-        uart_putc((char)block_sector[i]);
+
+    uart_puts("fortunafs: mounted /disk, files ");
+    uart_put_u32((u32)files);
     uart_puts("\n");
 }
 
@@ -48,7 +49,7 @@ int main(void)
     plic_init();
     tty_init();
     ramfs_init();
-    probe_block_device();
+    mount_block_device();
     uart_enable_rx_irq();
 
     if (thread_create_user((u32)user_entry, (u32)__user_stack_top, 7) == 0) {

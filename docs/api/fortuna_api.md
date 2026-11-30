@@ -1,8 +1,8 @@
 # Fortuna API
 
 Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell 在 U-mode，
-`SYS_EXEC` 能从 ramfs 装入第二个 U-mode 程序。P4.1 另有内部 virtio-blk
-块设备接口，尚未暴露 syscall。
+`SYS_EXEC` 能从 VFS 装入第二个 U-mode 程序。P4.1 另有内部 virtio-blk
+块设备接口，P4.2 在它上面加只读 FortunaFS；都尚未暴露新的持久写 syscall。
 
 ## 调度接口
 
@@ -51,7 +51,7 @@ Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell �
 | 4 | `SYS_VFS_COUNT` | 无 | 节点槽数 |
 | 5 | `SYS_VFS_INFO` | `a0=槽`，`a1=名字缓冲`，`a2=容量` | 文件大小；失败 -1 |
 | 6 | `SYS_VFS_OPEN` | `a0=路径` | 节点槽；失败 -1 |
-| 7 | `SYS_VFS_READ` | `a0=槽`，`a1=缓冲`，`a2=容量` | 读取字节数 |
+| 7 | `SYS_VFS_READ` | `a0=槽`，`a1=offset`，`a2=缓冲`，`a3=容量` | 读取字节数 |
 | 8 | `SYS_TICKS` | 无 | 10 ms tick |
 | 9 | `SYS_THREAD_COUNT` | 无 | 线程槽数 |
 | 10 | `SYS_THREAD_STAT` | `a0=槽` | `prio << 8 \| state`；未用 -1 |
@@ -59,6 +59,7 @@ Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell �
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
 `0x81000000..0x81002000`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
+`SYS_VFS_READ` 的 `a1` 是文件偏移，shell 用 `syscall4` 循环读到 EOF。
 
 `SYS_EXEC` 只接受 `FEXE` 头 + 平铺 RV32 正文，正文最多 4092 字节；
 入口是 `0x81000004`。它清空代码页、写入正文、切换 PTE 权限、清零 trap frame，
@@ -69,7 +70,7 @@ Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell �
 
 `src/kernel/fortuna/user/lib.h` 是 header-only 用户库，不链接 libc：
 
-- `syscall3(a7, a0, a1, a2)`：`ecall` 包装。
+- `syscall3(a7, a0, a1, a2)` / `syscall4(a7, a0, a1, a2, a3)`：`ecall` 包装。
 - `user_write/user_puts/user_read/user_exit/user_exec`：最小包装。
 - `SYS_WRITE..SYS_EXEC` 常量。
 
@@ -86,18 +87,35 @@ shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件�
 
 TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成。
 
-## VFS/ramfs 接口
+## VFS/ramfs/FortunaFS 接口
 
 定义在 `src/kernel/fortuna/vfs.h`：
 
-- `vfs_init()`：清空 8 个静态节点。
-- `vfs_register(name, data, size)`：注册一个平铺节点；去前导 `/`，拒绝重名、
-  超长和表满。
+- `vfs_init()`：清空 12 个静态节点。
+- `vfs_register(name, data, size)`：注册一个 ramfs 平铺节点；去前导 `/`，
+  拒绝重名、超长和表满。
+- `vfs_register_file(name, size, inode, read)`：注册磁盘节点，`read` 是
+  `(inode, offset, buf, len)` 回调。
 - `vfs_lookup(path)`：精确查找，返回节点或 `0`；`/motd` 和 `motd` 等价。
-- `vfs_at(index)`：按槽取已用节点；`vfs_capacity()` 返回槽数。
+- `vfs_at(index)`：按槽取已用节点；`vfs_capacity()` 返回 12。
+- `vfs_read_node(node, offset, buf, len)`：统一按 offset 读取；ramfs 复制
+  `.rodata`，磁盘节点调用回调。返回字节数或负错误。
 
-`struct vfs_node` 只有 `name/data/size/used`；没有目录、inode、fd、权限和写。
-`ramfs_init()` 注册 `/motd`、`/README`、`/hello.txt`、`/exec`，内容是静态 `.rodata`。
+`struct vfs_node` 有 `name/data/size/inode/read/used`；没有目录对象、fd、
+权限和写。`ramfs_init()` 注册 `/motd`、`/README`、`/hello.txt`、`/exec`。
+`fortunafs_mount("disk")` 把 FFS 根目录条目注册成 `/disk/<name>`。
+
+## FortunaFS 接口
+
+定义在 `src/kernel/fortuna/fortunafs.h`：
+
+- `fortunafs_mount(prefix)`：读 sector 0 的 FFS1 superblock，校验 root inode
+  和根目录，注册文件；返回文件数，失败返回负错误码。
+- 磁盘节点读取回调内部按 512 字节块、4 个直接块指针读取；不暴露写接口。
+
+FFS1 格式：sector 0 superblock，sector 1 是 16 个 32 字节 inode，sector 2
+是根目录块，sector 3 起是文件数据。单文件最大 2 KiB；没有间接块、块位图、
+写回、块缓存、权限和 fsck。`mkffs.c` 是 host 端镜像生成器。
 
 ## virtio-blk 接口
 
@@ -110,7 +128,8 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 - `virtio_blk_capacity()`：返回设备报告的 512 字节扇区数。
 - `virtio_blk_base()` / `virtio_blk_version()`：返回 MMIO 基址和 version。
 
-这是内核内部接口，没有用户 syscall。当前只读、轮询、单扇区，不是文件系统 API。
+这是块设备内部接口，没有用户 syscall；FortunaFS 在它上面做只读解析。
+当前只读、轮询、单扇区。
 
 ## 中断接口
 
