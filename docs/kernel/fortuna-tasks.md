@@ -152,6 +152,53 @@ fortuna>
 `hi there`、线程槽、tick 数、`sh: nosuch: not found`。
 退格后命令结果正确；Ctrl-C 丢弃当前行并回到提示符；连续两行能按队列顺序执行。
 
+## P3.1 只读 VFS 与 ramfs
+
+状态：已完成（QEMU `virt` + OpenSBI）。
+
+实现：
+
+- `vfs.c` / `vfs.h`
+- `ramfs.c` / `ramfs.h`
+- `shell.c` 增加 `ls` 和 `cat`
+- `main.c` 启动时 `ramfs_init()`
+
+范围：
+
+- 8 个静态 `vfs_node`；名称去前导 `/`，最长 23 字节；平铺精确匹配。
+- 注册 `/motd`（34 B）、`/README`（76 B）、`/hello.txt`（17 B）。
+- `vfs_lookup()` 支持 `motd` 和 `/motd`；没有目录、inode、fd、写和权限。
+- `ls` 打印路径和字节数；`cat` 按 size 输出，未知路径报错。
+- VFS 是两层设计的第一层，内容在 `.rodata`，不接块设备。
+
+不在 P3.1：
+
+- 可写文件、目录、fd、open/read/write、权限。
+- virtio-blk 和持久化格式。
+- U-mode shell、`SYS_READ/exec`、重定向、管道、作业控制。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make
+timeout 7s qemu-system-riscv32 -machine virt -m 128M -nographic \
+  -bios default -kernel build/rv32/kernel.elf
+```
+
+输入：
+
+```text
+ls
+cat /motd
+cat /nope
+cat
+```
+
+分别看到三个文件及大小、motd 内容、`cat: no such file: /nope`、
+`cat: missing path`。
+
+
 ## F001 进程描述符、存放、状态、当前进程状态
 
 状态：已恢复；当前仅 host 单测，不链接进内核。
@@ -194,5 +241,4 @@ fortuna process tests: OK
 - F003 进程家族树：parent/children、init、回收关系。
 - 按进程页表、页错误处理、ELF 加载、`fork/exec`。
 - P2.2 U-mode shell：`SYS_READ`、最小用户库、`exec`。
-- P3 VFS + ramfs；P4 virtio-blk 持久文件系统。
-- P5 重定向、管道、信号、作业控制。
+- P4 virtio-blk 持久文件系统；P5 重定向、管道、信号、作业控制。

@@ -56,11 +56,25 @@ Fortuna 目前没有 HTTP API。syscall ABI 只有最小两项，shell 是内核
 
 TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成。
 
+## VFS/ramfs 接口
+
+定义在 `src/kernel/fortuna/vfs.h`：
+
+- `vfs_init()`：清空 8 个静态节点。
+- `vfs_register(name, data, size)`：注册一个平铺节点；去前导 `/`，拒绝重名、
+  超长和表满。
+- `vfs_lookup(path)`：精确查找，返回节点或 `0`；`/motd` 和 `motd` 等价。
+- `vfs_at(index)`：按槽取已用节点；`vfs_capacity()` 返回槽数。
+
+`struct vfs_node` 只有 `name/data/size/used`；没有目录、inode、fd、权限和写。
+`ramfs_init()` 注册 `/motd`、`/README`、`/hello.txt`，内容是静态 `.rodata`。
+
 ## shell
 
 `shell_main()` 是内核线程入口，不是 syscall。内建命令：
 
-`help`、`echo`、`uptime`、`ps`、`clear`。`ps` 读调度器槽，不读 F001 进程表。
+`help`、`echo`、`uptime`、`ps`、`ls`、`cat`、`clear`。`ls` 遍历 VFS 节点，
+`cat` 按 size 输出；`ps` 读调度器槽，不读 F001 进程表。
 
 ## 中断接口
 

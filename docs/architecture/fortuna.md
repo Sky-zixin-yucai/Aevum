@@ -3,7 +3,7 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.1 是 S-mode 内核 + 第一个 U-mode 程序 + 串口 shell：
+当前 P3.1 是 S-mode 内核 + 第一个 U-mode 程序 + 串口 shell + 只读 ramfs：
 
 ```text
 src/kernel/fortuna/
@@ -15,6 +15,8 @@ src/kernel/fortuna/
 ├─ syscall.c / .h      # SYS_WRITE / SYS_EXIT
 ├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列
 ├─ shell.c / shell.h  # 内核 shell 线程
+├─ vfs.c / vfs.h      # 平铺只读节点表
+├─ ramfs.c / ramfs.h  # .rodata 文件注册
 ├─ process.c / .h      # F001，host 单测，不链接内核
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
@@ -34,7 +36,7 @@ src/kernel/fortuna/
 
 1. OpenSBI 在 M-mode 初始化，跳到 `0x80200000` 的 S-mode `_start`。
 2. `_start` 设置 `sp=stack_top`，清 BSS，`call main`。
-3. `main` 初始化线程表、Sv32 页表、`stvec`、PLIC、TTY、UART RX。
+3. `main` 初始化线程表、Sv32 页表、`stvec`、PLIC、TTY、ramfs、UART RX。
 4. 建立 idle、shell（优先级 4）和 `0x81000000` 的 U-mode 线程（优先级 7），
    启用 `satp`。
 5. 主线程 `thread_exit()`，调度器先跑 U-mode 程序。
@@ -68,7 +70,16 @@ U-mode trap frame 当前落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问
   Ctrl-C 丢弃编辑行并置中断标志。
 - 回车把编辑行拷进 4 行环形队列；队列满时响铃并丢弃这一行。
 - `tty_read_line()` 由 shell 线程调用，队列空时 `thread_sleep(1)`，每 10 ms 轮询。
-- shell 是内核线程，解析 `help / echo / uptime / ps / clear`。
+- shell 是内核线程，解析 `help / echo / uptime / ps / ls / cat / clear`。
+
+## VFS 与 ramfs
+
+- `vfs.c` 维护 8 个静态 `vfs_node`，节点名不超过 24 字节，不分配堆。
+- `vfs_register()` 去掉前导 `/`，拒绝重名和超长名字。
+- `vfs_lookup()` 只做平铺精确匹配；没有目录、inode、fd、权限和写。
+- `ramfs_init()` 注册 `/motd`、`/README`、`/hello.txt`，内容在内核 `.rodata`。
+- `ls` 遍历节点表；`cat <path>` 把节点数据按 size 输出。
+- 这一层是 VFS 的第一层；virtio-blk 持久层还没接。
 
 ## 中断
 
@@ -82,7 +93,7 @@ U-mode trap frame 当前落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问
 - F001 进程描述符与内核线程统一，按进程页表。
 - 页错误处理、ELF 加载、多用户进程。
 - 重定向、管道、信号、作业控制。
-- 文件系统。
+- virtio-blk 持久文件系统和可写 VFS。
 - 优先级继承、硬实时最坏延迟测量。
 
 Fortuna 不参与 Web 展示和订阅链路。旧 x86 内核仍是另一条独立内核线。

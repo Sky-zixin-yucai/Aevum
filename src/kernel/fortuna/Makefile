@@ -18,6 +18,8 @@ VM_OBJ := $(BUILD)/vm.o
 SYSCALL_OBJ := $(BUILD)/syscall.o
 TTY_OBJ := $(BUILD)/tty.o
 SHELL_OBJ := $(BUILD)/shell.o
+VFS_OBJ := $(BUILD)/vfs.o
+RAMFS_OBJ := $(BUILD)/ramfs.o
 USER_OBJ := $(BUILD)/user_init.o
 MAIN_OBJ := $(BUILD)/main.o
 KERNEL := $(BUILD)/kernel.elf
@@ -61,22 +63,30 @@ $(SYSCALL_OBJ): syscall.c syscall.h trap.h sched.h drivers/uart.h types.h | $(BU
 $(TTY_OBJ): tty.c tty.h sched.h drivers/uart.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c tty.c -o $(TTY_OBJ)
 
-$(SHELL_OBJ): shell.c shell.h tty.h sched.h drivers/uart.h types.h | $(BUILD)
+$(SHELL_OBJ): shell.c shell.h tty.h sched.h drivers/uart.h types.h vfs.h ramfs.h | $(BUILD)
 	$(CC) $(CFLAGS) -c shell.c -o $(SHELL_OBJ)
+
+$(VFS_OBJ): vfs.c vfs.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c vfs.c -o $(VFS_OBJ)
+
+$(RAMFS_OBJ): ramfs.c ramfs.h vfs.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c ramfs.c -o $(RAMFS_OBJ)
 
 $(USER_OBJ): user/init.S | $(BUILD)
 	$(CC) $(CFLAGS) -c user/init.S -o $(USER_OBJ)
 
-$(MAIN_OBJ): main.c drivers/plic.h drivers/uart.h sched.h shell.h trap.h tty.h vm.h types.h | $(BUILD)
+$(MAIN_OBJ): main.c drivers/plic.h drivers/uart.h sched.h shell.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c main.c -o $(MAIN_OBJ)
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
            $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
-           $(TTY_OBJ) $(SHELL_OBJ) $(USER_OBJ) arch/riscv/linker.ld
+           $(TTY_OBJ) $(SHELL_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(USER_OBJ) \
+           arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
-		$(TTY_OBJ) $(SHELL_OBJ) $(USER_OBJ) -o $(KERNEL)
+		$(TTY_OBJ) $(SHELL_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(USER_OBJ) \
+		-o $(KERNEL)
 
 run: $(KERNEL)
 	qemu-system-riscv32 -machine virt -m 128M -nographic -bios default \

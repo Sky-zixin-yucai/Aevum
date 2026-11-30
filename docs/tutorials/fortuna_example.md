@@ -1,6 +1,6 @@
 # Fortuna 示例
 
-当前最小端到端示例是 P2.1 的串口 shell：
+当前最小端到端示例是 P3.1 的串口 shell + 只读 ramfs：
 
 ```bash
 cd src/kernel/fortuna
@@ -36,10 +36,18 @@ ID PRI STATE
 2 7 ZOMBIE
 fortuna> uptime
 ticks 207 (2 s)
+fortuna> ls
+/motd  34 bytes
+/README  76 bytes
+/hello.txt  17 bytes
+fortuna> cat /motd
+Fortuna RV32
+P3.1 read-only ramfs
 fortuna> nosuch
 sh: nosuch: not found
 ```
 
+`ls` 和 `cat` 读的是内核 `.rodata` 里的只读 ramfs，不是磁盘。
 `ps` 里 0 是 idle，1 是 shell，2 是已退出的 U-mode 测试线程。终端支持退格；
 Ctrl-C 丢弃当前编辑行并回到提示符，例如输入 `echo xx` 后按 Ctrl-C。
 
@@ -59,4 +67,4 @@ make test
 fortuna process tests: OK
 ```
 
-U-mode shell、文件系统、重定向、管道和作业控制要等后续阶段。
+U-mode shell、virtio 持久文件系统、重定向、管道和作业控制要等后续阶段。

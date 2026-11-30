@@ -1,5 +1,6 @@
 #include "drivers/plic.h"
 #include "drivers/uart.h"
+#include "ramfs.h"
 #include "sched.h"
 #include "shell.h"
 #include "trap.h"
@@ -18,6 +19,7 @@ int main(void)
     trap_init();
     plic_init();
     tty_init();
+    ramfs_init();
     uart_enable_rx_irq();
 
     if (thread_create(shell_main, 0, 4) == 0 ||

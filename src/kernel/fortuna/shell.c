@@ -1,9 +1,11 @@
 #include "shell.h"
 
 #include "drivers/uart.h"
+#include "ramfs.h"
 #include "sched.h"
 #include "tty.h"
 #include "types.h"
+#include "vfs.h"
 
 static int streq(const char *a, const char *b)
 {
@@ -38,6 +40,8 @@ static void cmd_help(void)
     uart_puts("echo    print arguments\n");
     uart_puts("uptime  print scheduler ticks\n");
     uart_puts("ps      list scheduler slots\n");
+    uart_puts("ls      list ramfs files\n");
+    uart_puts("cat     print a ramfs file\n");
     uart_puts("clear   clear the terminal\n");
 }
 
@@ -59,6 +63,47 @@ static void cmd_ps(void)
         uart_puts(sched_state_name(state));
         uart_putc('\n');
     }
+}
+
+static void cmd_ls(void)
+{
+    u32 i;
+
+    for (i = 0; i < vfs_capacity(); i++) {
+        const struct vfs_node *node = vfs_at(i);
+
+        if (node == 0)
+            continue;
+        uart_putc('/');
+        uart_puts(node->name);
+        uart_puts("  ");
+        uart_put_u32(node->size);
+        uart_puts(" bytes\n");
+    }
+}
+
+static void cmd_cat(const char *path)
+{
+    const struct vfs_node *node;
+    u32 i;
+
+    if (path == 0 || *path == '\0') {
+        uart_puts("cat: missing path\n");
+        return;
+    }
+
+    node = vfs_lookup(path);
+    if (node == 0) {
+        uart_puts("cat: no such file: ");
+        uart_puts(path);
+        uart_putc('\n');
+        return;
+    }
+
+    for (i = 0; i < node->size; i++)
+        uart_putc(node->data[i]);
+    if (node->size == 0 || node->data[node->size - 1u] != '\n')
+        uart_putc('\n');
 }
 
 void shell_main(void *arg)
@@ -88,6 +133,7 @@ void shell_main(void *arg)
             if (*p == ' ' || *p == '\t') {
                 *p = '\0';
                 cmd_arg = skip_spaces(p + 1);
+                trim_tail(cmd_arg);
                 break;
             }
         }
@@ -105,6 +151,10 @@ void shell_main(void *arg)
             uart_puts(" s)\n");
         } else if (streq(cmd, "ps")) {
             cmd_ps();
+        } else if (streq(cmd, "ls")) {
+            cmd_ls();
+        } else if (streq(cmd, "cat")) {
+            cmd_cat(cmd_arg);
         } else if (streq(cmd, "clear")) {
             uart_puts("\033[2J\033[H");
         } else {
