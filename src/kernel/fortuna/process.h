@@ -1,10 +1,13 @@
 #ifndef FORTUNA_PROCESS_H
 #define FORTUNA_PROCESS_H
 
+#include "fd.h"
 #include "types.h"
 
 #define FORTUNA_MAX_PROCESSES 16u
 #define FORTUNA_PID_NONE 0u
+
+struct thread;
 
 enum process_state {
     PROCESS_UNUSED = 0,
@@ -16,11 +19,13 @@ enum process_state {
 };
 
 /*
- * F001 只放进程身份和状态。
- * 上下文、父子关系、优先级、地址空间都留到后续任务，避免现在塞半成品字段。
+ * F002.1：进程描述符持有身份、每进程 fd 表和绑定线程。
+ * 地址空间、父子关系和阻塞状态同步留到后续任务。
  */
 struct process {
     u32 pid;
+    struct fd_table fds;
+    struct thread *thread;
     u8 state;
     u8 slot;
     u16 reserved;
@@ -30,6 +35,7 @@ void process_system_init(void);
 
 struct process *process_alloc(void);
 int process_release(struct process *p);
+int process_bind_thread(struct process *p, struct thread *t);
 
 struct process *process_find(u32 pid);
 struct process *process_at(u32 index);

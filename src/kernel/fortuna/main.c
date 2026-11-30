@@ -2,8 +2,8 @@
 #include "drivers/plic.h"
 #include "drivers/uart.h"
 #include "drivers/virtio_blk.h"
-#include "fd.h"
 #include "fortunafs.h"
+#include "process.h"
 #include "ramfs.h"
 #include "sched.h"
 #include "trap.h"
@@ -44,19 +44,24 @@ static void mount_block_device(void)
 
 int main(void)
 {
+    struct process *shell;
+
     uart_puts("Fortuna S-mode boot\n");
 
+    process_system_init();
     sched_init();
     vm_init();
     trap_init();
     plic_init();
     tty_init();
-    fd_init();
     ramfs_init();
     mount_block_device();
     uart_enable_rx_irq();
 
-    if (thread_create_user((u32)user_entry, (u32)__user_stack_top, 7) == 0) {
+    shell = process_alloc();
+    if (shell == 0 || process_set_state(shell, PROCESS_READY) != 0 ||
+        thread_create_user((u32)user_entry, (u32)__user_stack_top, 7,
+                           shell) == 0) {
         uart_puts("Fortuna: user shell create failed\n");
     }
 

@@ -97,66 +97,102 @@ void uart_putc(char c)
 
 void test_default_fds(void)
 {
+    struct fd_table table;
     char buf[4];
 
-    fd_init();
-    CHECK(fd_read(0, buf, 2) == 2);
+    fd_table_init(&table);
+    CHECK(table.entries[0].used && table.entries[0].readable);
+    CHECK(table.entries[0].type == FD_TYPE_TTY);
+    CHECK(table.entries[1].used && table.entries[1].writable);
+    CHECK(table.entries[2].used && table.entries[2].writable);
+    CHECK(table.entries[3].used == 0);
+    CHECK(fd_read(&table, 0, buf, 2) == 2);
     CHECK(buf[0] == 'T' && buf[1] == 'T');
-    CHECK(fd_write(1, "A", 1) == 1);
-    CHECK(fd_close(0) == 0);
-    CHECK(fd_close(0) == -1);
-    CHECK(fd_read(0, buf, 2) == -1);
+    CHECK(fd_write(&table, 1, "A", 1) == 1);
+    CHECK(fd_close(&table, 0) == 0);
+    CHECK(fd_close(&table, 0) == -1);
+    CHECK(fd_read(&table, 0, buf, 2) == -1);
 }
 
 void test_open_read(void)
 {
+    struct fd_table table;
     char buf[4];
     long fd;
 
-    fd_init();
-    fd = fd_open("/ro", FD_RDONLY);
+    fd_table_init(&table);
+    fd = fd_open(&table, "/ro", FD_RDONLY);
     CHECK(fd == 3);
-    CHECK(fd_open("/missing", FD_RDONLY) == -1);
-    CHECK(fd_open("/ro", FD_WRONLY) == -1);
-    CHECK(fd_seek(fd, 2) == 0);
-    CHECK(fd_read(fd, buf, 2) == 2);
+    CHECK(fd_open(&table, "/missing", FD_RDONLY) == -1);
+    CHECK(fd_open(&table, "/ro", FD_WRONLY) == -1);
+    CHECK(fd_seek(&table, fd, 2) == 0);
+    CHECK(fd_read(&table, fd, buf, 2) == 2);
     CHECK(buf[0] == 'C' && buf[1] == 'D');
-    CHECK(fd_read(fd, buf, 1) == 0);
-    CHECK(fd_seek(fd, 99) == -1);
-    CHECK(fd_write(fd, "x", 1) == -1);
-    CHECK(fd_close(fd) == 0);
-    CHECK(fd_close(fd) == -1);
-    CHECK(fd_read(fd, buf, 1) == -1);
+    CHECK(fd_read(&table, fd, buf, 1) == 0);
+    CHECK(fd_seek(&table, fd, 99) == -1);
+    CHECK(fd_write(&table, fd, "x", 1) == -1);
+    CHECK(fd_close(&table, fd) == 0);
+    CHECK(fd_close(&table, fd) == -1);
+    CHECK(fd_read(&table, fd, buf, 1) == -1);
 }
 
 void test_open_write(void)
 {
+    struct fd_table table;
     long fd;
 
-    fd_init();
-    fd = fd_open("/rw", FD_WRONLY);
+    fd_table_init(&table);
+    fd = fd_open(&table, "/rw", FD_WRONLY);
     CHECK(fd == 3);
-    CHECK(fd_seek(fd, 1) == 0);
-    CHECK(fd_write(fd, "XY", 2) == 2);
+    CHECK(fd_seek(&table, fd, 1) == 0);
+    CHECK(fd_write(&table, fd, "XY", 2) == 2);
     CHECK(rw_data[0] == 'W' && rw_data[1] == 'X' && rw_data[2] == 'Y');
-    CHECK(fd_write(fd, "Z", 1) == 1);
-    CHECK(fd_write(fd, "Q", 1) == -1);
-    CHECK(fd_close(fd) == 0);
+    CHECK(fd_write(&table, fd, "Z", 1) == 1);
+    CHECK(fd_write(&table, fd, "Q", 1) == -1);
+    CHECK(fd_close(&table, fd) == 0);
 }
 
 void test_table_limit(void)
 {
+    struct fd_table table;
     long fd;
     long i;
 
-    fd_init();
+    fd_table_init(&table);
     for (i = 3; i < (long)FD_MAX; i++) {
-        fd = fd_open("/ro", FD_RDONLY);
+        fd = fd_open(&table, "/ro", FD_RDONLY);
         CHECK(fd == i);
     }
-    CHECK(fd_open("/ro", FD_RDONLY) == -1);
-    CHECK(fd_close(3) == 0);
-    CHECK(fd_open("/ro", FD_RDONLY) == 3);
+    CHECK(fd_open(&table, "/ro", FD_RDONLY) == -1);
+    CHECK(fd_close(&table, 3) == 0);
+    CHECK(fd_open(&table, "/ro", FD_RDONLY) == 3);
+}
+
+void test_tables_isolated(void)
+{
+    struct fd_table a;
+    struct fd_table b;
+    char buf[4];
+    long fd_a;
+    long fd_b;
+
+    fd_table_init(&a);
+    fd_table_init(&b);
+    fd_a = fd_open(&a, "/ro", FD_RDONLY);
+    fd_b = fd_open(&b, "/ro", FD_RDONLY);
+    CHECK(fd_a == 3 && fd_b == 3);
+
+    CHECK(fd_seek(&a, fd_a, 2) == 0);
+    CHECK(fd_read(&a, fd_a, buf, 2) == 2);
+    CHECK(buf[0] == 'C' && buf[1] == 'D');
+    CHECK(fd_read(&b, fd_b, buf, 1) == 1);
+    CHECK(buf[0] == 'A');
+
+    CHECK(fd_close(&a, fd_a) == 0);
+    CHECK(fd_read(&a, fd_a, buf, 1) == -1);
+    CHECK(fd_read(&b, fd_b, buf, 1) == 1);
+    CHECK(buf[0] == 'B');
+    CHECK(fd_close(&b, fd_b) == 0);
 }
 
 int main(void)
@@ -165,6 +201,7 @@ int main(void)
     test_open_read();
     test_open_write();
     test_table_limit();
+    test_tables_isolated();
 
     if (failures == 0)
         puts("fortuna fd tests: OK");

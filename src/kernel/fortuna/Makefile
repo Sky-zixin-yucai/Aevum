@@ -17,6 +17,7 @@ BLOCK_CACHE_OBJ := $(BUILD)/block_cache.o
 SCHED_OBJ := $(BUILD)/sched.o
 TRAP_C_OBJ := $(BUILD)/trap.o
 VM_OBJ := $(BUILD)/vm.o
+PROCESS_OBJ := $(BUILD)/process.o
 SYSCALL_OBJ := $(BUILD)/syscall.o
 TTY_OBJ := $(BUILD)/tty.o
 FD_OBJ := $(BUILD)/fd.o
@@ -37,6 +38,15 @@ KERNEL := $(BUILD)/kernel.elf
 HOST_TEST := $(HOST_BUILD)/test_process
 FD_TEST := $(HOST_BUILD)/test_fd
 MKFFS := $(HOST_BUILD)/mkffs
+
+ifeq ($(OS),Windows_NT)
+HOST_EXE := .exe
+HOST_TEST := $(HOST_TEST)$(HOST_EXE)
+FD_TEST := $(FD_TEST)$(HOST_EXE)
+MKFFS := $(MKFFS)$(HOST_EXE)
+else
+HOST_EXE :=
+endif
 
 .PHONY: all run run-disk disk test clean
 
@@ -66,8 +76,11 @@ $(VIRTIO_BLK_OBJ): drivers/virtio_blk.c drivers/virtio_blk.h sbi.h types.h | $(B
 $(BLOCK_CACHE_OBJ): block_cache.c block_cache.h drivers/virtio_blk.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c block_cache.c -o $(BLOCK_CACHE_OBJ)
 
-$(SCHED_OBJ): sched.c sched.h trap.h types.h | $(BUILD)
+$(SCHED_OBJ): sched.c sched.h process.h trap.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c sched.c -o $(SCHED_OBJ)
+
+$(PROCESS_OBJ): process.c process.h fd.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c process.c -o $(PROCESS_OBJ)
 
 $(TRAP_C_OBJ): trap.c trap.h sbi.h sched.h syscall.h drivers/plic.h drivers/uart.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c trap.c -o $(TRAP_C_OBJ)
@@ -75,7 +88,7 @@ $(TRAP_C_OBJ): trap.c trap.h sbi.h sched.h syscall.h drivers/plic.h drivers/uart
 $(VM_OBJ): vm.c vm.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c vm.c -o $(VM_OBJ)
 
-$(SYSCALL_OBJ): syscall.c syscall.h trap.h sched.h tty.h vfs.h fd.h block_cache.h drivers/uart.h types.h | $(BUILD)
+$(SYSCALL_OBJ): syscall.c syscall.h trap.h sched.h tty.h vfs.h fd.h process.h block_cache.h drivers/uart.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c syscall.c -o $(SYSCALL_OBJ)
 
 $(TTY_OBJ): tty.c tty.h sched.h drivers/uart.h types.h | $(BUILD)
@@ -122,16 +135,16 @@ $(EXEC_BLOB_C): $(EXEC_BIN)
 $(EXEC_BLOB_OBJ): $(EXEC_BLOB_C)
 	$(CC) $(CFLAGS) -c $(EXEC_BLOB_C) -o $(EXEC_BLOB_OBJ)
 
-$(MAIN_OBJ): main.c block_cache.h drivers/plic.h drivers/uart.h drivers/virtio_blk.h fd.h fortunafs.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
+$(MAIN_OBJ): main.c block_cache.h drivers/plic.h drivers/uart.h drivers/virtio_blk.h process.h fortunafs.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c main.c -o $(MAIN_OBJ)
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-           $(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
+           $(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
            $(FD_OBJ) $(EXEC_BLOB_OBJ) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-		$(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
+		$(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
 		$(FD_OBJ) $(EXEC_BLOB_OBJ) -o $(KERNEL)
 
@@ -153,7 +166,7 @@ run-disk: $(KERNEL) disk
 		-drive file=$(DISK),if=none,format=raw,id=hd0 \
 		-device virtio-blk-device,drive=hd0
 
-$(HOST_TEST): process.c process.h types.h test_process.c | $(HOST_BUILD)
+$(HOST_TEST): process.c process.h fd.h types.h test_process.c | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) process.c test_process.c -o $(HOST_TEST)
 
 $(FD_TEST): fd.c fd.h test_fd.c tty.h vfs.h drivers/uart.h types.h | $(HOST_BUILD)

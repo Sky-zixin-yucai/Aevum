@@ -1,9 +1,10 @@
 # Fortuna 使用
 
-P2.2.2 + P4.4 + P5.0 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 + P5.0 + F002.1 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
 支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
+F002.1 之后 shell 绑定 PID 1，fd 表属于进程而不是内核全局单表。
 
 ## 构建与启动
 
@@ -121,8 +122,22 @@ EOF；`write` 走 `SYS_OPEN`、`SYS_FD_SEEK`、`SYS_FD_WRITE`、`SYS_CLOSE`。
 `write /disk/scratch.txt @128 Z` 在文件末尾之外返回失败，`write /README x`
 在只读 ramfs 上返回失败，`cat /missing` 返回 no such file。无盘时
 `cat /README`、`cat /missing` 和 `ps` 仍正常，不会进入 fd 空指针路径。
-`make test` 除 F001 进程单测外，还会跑 `fortuna fd tests: OK`，覆盖 fd 分配、
-越界、重复关闭和关闭后读。
+`make test` 除 F001/F002.1 进程单测外，还会跑 `fortuna fd tests: OK`，覆盖 fd
+分配、越界、重复关闭、关闭后读，以及两个 fd 表互不共享 offset 和槽位。
+
+F002.1 的进程绑定可以直接看：
+
+```text
+fortuna> ps
+PID TID PRI STATE
+0 0 0 READY
+1 1 7 RUNNING
+fortuna> pid
+pid 1
+```
+
+`ps` 的 PID 来自线程槽绑定的进程；idle 线程没有进程，显示 0。shell 是唯一的
+用户进程，`exec /exec` 仍复用 PID 1 和原 fd 表，不创建新进程。
 
 ## shell 命令
 
@@ -131,7 +146,8 @@ EOF；`write` 走 `SYS_OPEN`、`SYS_FD_SEEK`、`SYS_FD_WRITE`、`SYS_CLOSE`。
 | `help` | 列出命令 |
 | `echo ...` | 原样打印参数 |
 | `uptime` | 打印 10 ms tick 和整秒 |
-| `ps` | 列出调度器槽、优先级和状态 |
+| `ps` | 列出 `PID TID PRI STATE`、进程/线程槽和状态 |
+| `pid` | 打印当前进程 PID |
 | `ls` | 列出 ramfs 和已挂载磁盘文件 |
 | `cat <path>` | `open → read → close`，分块打印文件 |
 | `write <path> [@offset] <text>` | `open → seek → write → close`，覆盖已有磁盘文件的字节 |
@@ -188,7 +204,8 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - 只有 QEMU `virt` 这一条验收路径，没有实体 RV32 板。
 - `SYS_EXEC` 只支持 `FEXE` + 平铺 RV32 镜像，不是 ELF 加载器；没有参数和环境。
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
-- 没有 `fork`、`wait`、信号和作业控制；fd 表仍是全局表，没有每进程文件表。
+- 只有 shell 一个用户进程；没有 `fork`、`wait`、信号和作业控制。fd 表已按
+  进程隔离，但进程状态还没跟线程 BLOCKED/ZOMBIE 自动同步。
 - `SYS_READ` 用 10 ms 轮询实现阻塞，不是等待队列。
 - VFS 是平铺名字表，12 个静态节点；没有目录对象、权限和动态挂载。
 - FortunaFS 支持创建空文件、追加/扩展和收缩；16 个固定 inode、单块根目录

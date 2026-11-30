@@ -90,7 +90,8 @@ static void cmd_help(void)
     write_str("help    show this list\n");
     write_str("echo    print arguments\n");
     write_str("uptime  print scheduler ticks\n");
-    write_str("ps      list scheduler slots\n");
+    write_str("ps      list process/thread slots\n");
+    write_str("pid     print current process id\n");
     write_str("ls      list ramfs and disk files\n");
     write_str("cat     print a file\n");
     write_str("write   overwrite bytes: write <path> [@offset] <text>\n");
@@ -376,12 +377,15 @@ static void cmd_ps(void)
     long count = syscall3(SYS_THREAD_COUNT, 0, 0, 0);
     long i;
 
-    write_str("ID PRI STATE\n");
+    write_str("PID TID PRI STATE\n");
     for (i = 0; i < count; i++) {
         long stat = syscall3(SYS_THREAD_STAT, i, 0, 0);
+        long pid = user_thread_pid(i);
 
         if (stat < 0)
             continue;
+        write_u32((u32)pid);
+        write_char(' ');
         write_u32((u32)i);
         write_char(' ');
         write_u32((u32)(stat >> 8));
@@ -389,6 +393,13 @@ static void cmd_ps(void)
         write_str(state_name(stat & 0xff));
         write_char('\n');
     }
+}
+
+static void cmd_pid(void)
+{
+    write_str("pid ");
+    write_u32((u32)user_getpid());
+    write_char('\n');
 }
 
 static void cmd_uptime(void)
@@ -442,6 +453,8 @@ static void user_main(void)
             cmd_uptime();
         } else if (streq(cmd, "ps")) {
             cmd_ps();
+        } else if (streq(cmd, "pid")) {
+            cmd_pid();
         } else if (streq(cmd, "ls")) {
             cmd_ls();
         } else if (streq(cmd, "cat")) {

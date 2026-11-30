@@ -4,6 +4,7 @@
 #include "drivers/uart.h"
 #include "fd.h"
 #include "fortunafs.h"
+#include "process.h"
 #include "sched.h"
 #include "tty.h"
 #include "types.h"
@@ -60,6 +61,13 @@ static int copy_user_string(u32 ptr, char *out, u32 cap)
     return -1;
 }
 
+static struct fd_table *current_fd_table(void)
+{
+    struct process *p = process_current();
+
+    return p != 0 ? &p->fds : 0;
+}
+
 static void sys_write(struct trap_frame *frame)
 {
     u32 ptr = frame->regs[9];
@@ -96,18 +104,22 @@ static void sys_open(struct trap_frame *frame)
 {
     u32 ptr = frame->regs[9];
     u32 flags = frame->regs[10];
+    struct fd_table *fds = current_fd_table();
     char path[VFS_NAME_MAX + 1];
 
-    if (copy_user_string(ptr, path, sizeof(path)) != 0) {
+    if (fds == 0 || copy_user_string(ptr, path, sizeof(path)) != 0) {
         frame->regs[9] = (u32)-1;
         return;
     }
-    frame->regs[9] = (u32)fd_open(path, flags);
+    frame->regs[9] = (u32)fd_open(fds, path, flags);
 }
 
 static void sys_close(struct trap_frame *frame)
 {
-    frame->regs[9] = (u32)fd_close((int)frame->regs[9]);
+    struct fd_table *fds = current_fd_table();
+
+    frame->regs[9] = fds != 0 ? (u32)fd_close(fds, (int)frame->regs[9]) :
+                                (u32)-1;
 }
 
 static void sys_fd_read(struct trap_frame *frame)
@@ -115,12 +127,13 @@ static void sys_fd_read(struct trap_frame *frame)
     u32 fd = frame->regs[9];
     u32 ptr = frame->regs[10];
     u32 len = frame->regs[11];
+    struct fd_table *fds = current_fd_table();
 
-    if (!user_range_ok(ptr, len)) {
+    if (fds == 0 || !user_range_ok(ptr, len)) {
         frame->regs[9] = (u32)-1;
         return;
     }
-    frame->regs[9] = (u32)fd_read((int)fd, (void *)ptr, len);
+    frame->regs[9] = (u32)fd_read(fds, (int)fd, (void *)ptr, len);
 }
 
 static void sys_fd_write(struct trap_frame *frame)
@@ -128,20 +141,23 @@ static void sys_fd_write(struct trap_frame *frame)
     u32 fd = frame->regs[9];
     u32 ptr = frame->regs[10];
     u32 len = frame->regs[11];
+    struct fd_table *fds = current_fd_table();
 
-    if (!user_range_ok(ptr, len)) {
+    if (fds == 0 || !user_range_ok(ptr, len)) {
         frame->regs[9] = (u32)-1;
         return;
     }
-    frame->regs[9] = (u32)fd_write((int)fd, (const void *)ptr, len);
+    frame->regs[9] = (u32)fd_write(fds, (int)fd, (const void *)ptr, len);
 }
 
 static void sys_fd_seek(struct trap_frame *frame)
 {
     u32 fd = frame->regs[9];
     u32 offset = frame->regs[10];
+    struct fd_table *fds = current_fd_table();
 
-    frame->regs[9] = (u32)fd_seek((int)fd, offset);
+    frame->regs[9] = fds != 0 ? (u32)fd_seek(fds, (int)fd, offset) :
+                                (u32)-1;
 }
 
 static void sys_vfs_info(struct trap_frame *frame)
@@ -353,6 +369,18 @@ static void sys_thread_stat(struct trap_frame *frame){
     frame->regs[9] = ((u32)priority << 8) | state;
 }
 
+static void sys_getpid(struct trap_frame *frame)
+{
+    struct process *p = process_current();
+
+    frame->regs[9] = p != 0 ? p->pid : (u32)-1;
+}
+
+static void sys_thread_pid(struct trap_frame *frame)
+{
+    frame->regs[9] = sched_thread_pid(frame->regs[9]);
+}
+
 void syscall_dispatch(struct trap_frame *frame)
 {
     u32 number = frame->regs[16]; /* a7 = x17 */
@@ -381,6 +409,12 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_FD_SEEK:
         sys_fd_seek(frame);
+        break;
+    case SYS_GETPID:
+        sys_getpid(frame);
+        break;
+    case SYS_THREAD_PID:
+        sys_thread_pid(frame);
         break;
     case SYS_VFS_COUNT:
         frame->regs[9] = vfs_capacity();

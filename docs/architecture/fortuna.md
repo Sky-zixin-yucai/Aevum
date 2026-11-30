@@ -3,27 +3,28 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 + P5.0 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+当前 P2.2.2 + P4.4 + P5.0 + F002.1 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
 并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
-追加/扩展/截断，以及 8 槽 fd 表上的 `open/read/write/close`：
+追加/扩展/截断，以及按进程 fd 表上的 `open/read/write/close`：
 
 ```text
 src/kernel/fortuna/
-├─ main.c            # 建立 idle 内核线程和 U-mode shell，初始化 fd 表
-├─ sched.c / sched.h  # 静态线程表、32 级优先级、抢占、阻塞唤醒
+├─ main.c            # 建立 idle 内核线程、shell 进程 PID 1 和 U-mode 线程
+├─ sched.c / sched.h  # 静态线程表、32 级优先级、抢占、阻塞唤醒、current process
 ├─ trap.c / trap.h    # trap 分派、SBI 定时器、PLIC、U-mode ecall
 ├─ sbi.h              # SBI time 调用、rdtime
 ├─ vm.c / vm.h        # Sv32 页表、用户代码页权限切换
-├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS/fd
-├─ fd.c / fd.h        # 8 槽文件描述符表，0/1/2 预置 TTY
+├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS/fd/PID
+├─ fd.c / fd.h        # 8 槽 fd 表对象，每个进程一份
 ├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列
 ├─ vfs.c / vfs.h      # 12 个静态节点，ramfs/磁盘文件统一读写
 ├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec
 ├─ fortunafs.c / .h    # FFS1：superblock/inode/根目录/直接块，覆盖/创建/追加/截断
 ├─ block_cache.c / .h  # 8 槽、512B、写穿块缓存
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
-├─ process.c / .h      # F001，host 单测，不链接内核
-├─ test_fd.c          # P5.0 fd host 单测
+├─ process.c / .h      # 16 个进程槽、每进程 fd、线程绑定；已链接
+├─ test_fd.c          # P5.0/F002.1 fd host 单测
+├─ test_process.c     # F001/F002.1 进程 host 单测
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
 │  ├─ trap.S          # 保存 x1..x31/sepc/sstatus，支持换栈
@@ -85,13 +86,16 @@ U-mode trap frame 当前落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问
   Ctrl-C 丢弃编辑行并置中断标志。
 - 回车把编辑行拷进 4 行环形队列；队列满时响铃并丢弃这一行。
 - `tty_read_line()` 由 `SYS_READ` 调用，队列空时 `thread_sleep(1)`，每 10 ms 轮询。
-- 用户 shell 通过 `ecall` 调 `SYS_WRITE/SYS_READ/SYS_EXIT`、VFS 枚举/读取/
-  覆盖写/创建/追加/截断、fd 打开/读写/定位/关闭、块缓存计数、tick、线程槽
-  查询和 `SYS_EXEC`。
-- P5.0 的 `fd.c` 固定 8 槽；`0/1/2` 预置 TTY stdin/stdout/stderr，
+- `SYS_READ/SYS_WRITE/SYS_EXIT`、VFS 枚举/读取/覆盖写/创建/追加/截断、fd
+  打开/读写/定位/关闭、块缓存计数、tick、线程槽查询、`SYS_GETPID`、
+  `SYS_THREAD_PID` 和 `SYS_EXEC`。
+- 每个进程有 8 槽 fd 表；`fd_table_init()` 预置 TTY stdin/stdout/stderr，
   `SYS_OPEN` 把 VFS 节点绑到最小空槽，`SYS_FD_READ/WRITE` 用每个 fd 自己的
-  offset 推进，`SYS_FD_SEEK` 只允许文件大小内，`SYS_CLOSE` 释放槽。fd 表
-  当前是全局表，只服务唯一用户上下文；F002 落地后再搬进进程描述符。
+  offset 推进，`SYS_FD_SEEK` 只允许文件大小内，`SYS_CLOSE` 释放槽。syscall
+  从 `process_current()->fds` 取表；没有当前进程时返回 -1。
+- `process.c` 有 16 个静态进程槽，每个进程持有 fd 表和绑定线程。shell 启动时
+  分配 PID 1、置 READY、绑定 U-mode 线程；`sched_switch()` 切换时同步
+  current process，切到 idle 清空。`ps` 显示 `PID TID PRI STATE`。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到 `0x81000004`，
   清零通用寄存器，设置 `sepc/sstatus` 后 `sret`。成功后不返回；失败返回 -1。
   第二个程序退出后只剩 idle，没有 shell 重启。
@@ -114,7 +118,7 @@ U-mode trap frame 当前落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问
 - `fortunafs_mount("disk")` 读 FFS1 superblock、根 inode 和根目录块，把条目
   注册成 `/disk/<name>`；干净镜像初始是 `hello.txt`、`long.txt`、`README`、
   `scratch.txt`，之后可由 `touch` 增加。
-- P5.0 的 `fd.c` 在上层加 `struct file`：节点、offset、readable/writable、
+- F002.1 的 `fd.c` 按 `struct fd_table` 操作：节点、offset、readable/writable、
   TTY/VFS 类型；`cat` 走 `SYS_OPEN → SYS_FD_READ → SYS_CLOSE`，`write` 走
   `SYS_OPEN → SYS_FD_SEEK → SYS_FD_WRITE → SYS_CLOSE`。旧
   `SYS_VFS_OPEN/READ/WRITE` 仍给 `append/truncate/ls` 使用。

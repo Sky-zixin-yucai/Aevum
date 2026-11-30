@@ -2,6 +2,10 @@
 
 #include "process.h"
 
+struct thread {
+    u32 marker;
+};
+
 static int failures;
 
 #define CHECK(cond)                                                         \
@@ -26,6 +30,11 @@ static void test_alloc_and_lookup(void)
     CHECK(a->pid == 1);
     CHECK(a->state == PROCESS_NEW);
     CHECK(a->slot == 0);
+    CHECK(a->thread == 0);
+    CHECK(a->fds.entries[0].used && a->fds.entries[0].readable);
+    CHECK(a->fds.entries[1].used && a->fds.entries[1].writable);
+    CHECK(a->fds.entries[2].used && a->fds.entries[2].writable);
+    CHECK(a->fds.entries[3].used == 0);
 
     b = process_alloc();
     CHECK(b != 0);
@@ -153,6 +162,27 @@ static void test_full_table(void)
     CHECK(process_count() == 0);
 }
 
+static void test_thread_binding(void)
+{
+    struct process *p;
+    struct thread t;
+    struct thread other;
+
+    process_system_init();
+    p = process_alloc();
+    CHECK(p != 0);
+    CHECK(process_bind_thread(p, 0) == -1);
+    CHECK(process_set_state(p, PROCESS_READY) == 0);
+    CHECK(process_bind_thread(p, &t) == 0);
+    CHECK(p->thread == &t);
+    CHECK(process_bind_thread(p, &other) == -1);
+    CHECK(p->thread == &t);
+    CHECK(process_release(p) == -1);
+    CHECK(process_bind_thread(p, 0) == 0);
+    CHECK(p->thread == 0);
+    CHECK(process_release(p) == 0);
+}
+
 static void test_state_names(void)
 {
     CHECK(process_state_name(PROCESS_UNUSED)[0] == 'u');
@@ -170,6 +200,7 @@ int main(void)
     test_state_machine();
     test_release_and_reuse();
     test_full_table();
+    test_thread_binding();
     test_state_names();
 
     if (failures != 0) {

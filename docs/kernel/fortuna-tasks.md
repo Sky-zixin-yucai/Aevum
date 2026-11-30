@@ -667,7 +667,7 @@ modern 和回归：
 
 ## F001 进程描述符、存放、状态、当前进程状态
 
-状态：已恢复；当前仅 host 单测，不链接进内核。
+状态：F001 接口保留；F002.1 已把 `process.c` 链接进内核，并给进程加 fd 表和线程绑定。
 
 实现：
 
@@ -704,6 +704,7 @@ fortuna process tests: OK
 ## P5.0 文件描述符 ABI
 
 状态：已完成（QEMU RV32 `virt`，legacy、modern 和无盘回归都验过）。
+F002.1 已把这里的 `fd_init()` 和全局表替换为每进程 `fd_table`。
 
 实现：
 
@@ -758,11 +759,73 @@ cat`、`exec /exec`：长文件完整输出，scratch 在 offset 64 出现 `AB`�
 无盘下 `cat /README`、`cat /missing`、`ps` 正常。完整记录见
 `docs/fortuna/usage.md` 的 P5.0 段。
 
+## F002.1 每进程 fd 与进程/线程绑定
+
+状态：代码、host 单测、QEMU RV32 `virt` 的 legacy 带盘、modern 带盘和无盘
+回归均完成；文档已同步。
+
+实现：
+
+- `fd.h/fd.c` 从全局表改成显式 `struct fd_table`：`struct fd_entry` 保存
+  `node/offset/used/type/readable/writable`，`fd_table_init()` 清空 8 槽并预置
+  `0=TTY stdin`、`1=TTY stdout`、`2=TTY stderr`。`fd_open/fd_close/fd_read/
+  fd_write/fd_seek` 都接收表指针。
+- `process.h/.c`：`struct process` 增加 `u32 pid`、`struct fd_table fds` 和
+  `struct thread *thread`；`process_alloc()` 初始化独立 fd 表，
+  `process_bind_thread(p, t)` 绑定/解绑线程，`process_release()` 拒绝释放仍
+  绑定线程的进程。
+- `sched.h/.c`：`struct thread` 增加 `struct process *process`；
+  `thread_create_user(entry, user_sp, priority, process)` 改为 4 参数并强制
+  非空进程；`sched_switch()` 同步 `process_set_current()`，切到 idle 清空；
+  新增 `sched_thread_pid(i)`。
+- `main.c`：启动顺序改为 `process_system_init()` → `sched_init()` → `tty_init()`；
+  shell 先分配进程、置 `PROCESS_READY`，再创建绑定该进程的 U-mode 线程，
+  得到 PID 1；删除 `fd_init()`。
+- `syscall.h/.c`：新增 `SYS_GETPID=22`、`SYS_THREAD_PID=23`；fd syscall 从
+  `process_current()->fds` 取表，没有当前进程返回 -1。
+- `user/lib.h`、`user/shell.c`：新增 `user_getpid/user_thread_pid`；`ps` 改为
+  `PID TID PRI STATE`，新增 `pid` 命令。
+- `Makefile`：链接 `process.o`，补 `process.h` 依赖；Windows host 目标使用
+  `.exe` 后缀，避免 MSYS2 产物无后缀执行失败。
+- `test_fd.c`：改为显式 fd 表，新增双表隔离测试（同节点、同 fd 槽，offset
+  和关闭互不影响）。`test_process.c`：断言新进程 fd 0/1/2 已占用、fd 3 空闲，
+  覆盖 READY 前绑定失败、重复绑定失败、绑定中释放失败、解绑后可释放。
+
+范围：
+
+- 没有 `fork`，运行时只有 PID 1 一个用户进程；双表隔离只有 host 单测证据。
+- 进程状态没有完全镜像线程的 BLOCKED/ZOMBIE；shell 阻塞到 idle 时进程状态
+  可能仍是 RUNNING，当前保证的是 `current_process()` 和 fd 表正确。
+- 没有 pipe、重定向、`dup2`、按进程页表、`wait`、信号和进程家族树。
+- `exec` 保留当前进程和 fd 表，没有换进程。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make
+make test
+```
+
+`make test` 输出：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+`.user` 为 `0x1ae0`（6880 B），8 KiB 链接断言通过。`kernel.elf` 41,392 B，
+`llvm-size` text 26,090 / data 80 / bss 66,560 / dec 92,730。`make disk` 生成
+干净 1 MiB 镜像，`files 4`。legacy 带盘 QEMU 中 `ps` 显示 idle `0 0 0 READY`
+和 shell `1 1 7 RUNNING`，`pid` 输出 `pid 1`；`cat /README`、`cat
+/disk/hello.txt`、`cat /disk/long.txt`、`write /disk/scratch.txt @64 AB` 和
+越界/只读/缺失文件错误都通过，`exec /exec` 正常。modern 带盘同样通过；无盘
+下不打印 virtio/fortunafs，`ps`、`pid`、`cat /README`、`cat /missing`、`exec`
+正常。
+
 ## 后续
 
-- F002 进程上下文：把 F001 描述符和内核线程合并，补切换入口；同时把 fd 表
-  搬进进程描述符。
+- F002 剩余：让进程状态跟随线程 BLOCKED/ZOMBIE，补 `fork/wait` 和按进程页表。
 - F003 进程家族树：parent/children、init、回收关系。
-- 按进程页表、页错误处理、ELF 加载、`fork/wait`。
-- P5.0 已完成；下一步做 pipe/重定向和每进程 fd，FortunaFS 的删除/重命名、
-  块位图和 fsck 可以独立推进。
+- pipe、重定向、`dup2`、ELF 加载。
+- FortunaFS 的删除/重命名、块位图和 fsck 可以独立推进。

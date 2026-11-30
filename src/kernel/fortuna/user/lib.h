@@ -24,6 +24,8 @@
 #define SYS_FD_READ 19u
 #define SYS_FD_WRITE 20u
 #define SYS_FD_SEEK 21u
+#define SYS_GETPID 22u
+#define SYS_THREAD_PID 23u
 
 #define FD_RDONLY 0u
 #define FD_WRONLY 1u
@@ -136,6 +138,16 @@ static inline long user_fd_write(long fd, const void *buf, u32 len)
 static inline long user_fd_seek(long fd, u32 offset)
 {
     return syscall3(SYS_FD_SEEK, fd, (long)offset, 0);
+}
+
+static inline long user_getpid(void)
+{
+    return syscall3(SYS_GETPID, 0, 0, 0);
+}
+
+static inline long user_thread_pid(long index)
+{
+    return syscall3(SYS_THREAD_PID, index, 0, 0);
 }
 
 #endif

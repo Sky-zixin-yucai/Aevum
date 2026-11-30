@@ -21,6 +21,8 @@ static int process_valid(const struct process *p)
 static void process_clear(struct process *p)
 {
     p->pid = FORTUNA_PID_NONE;
+    p->thread = 0;
+    fd_table_init(&p->fds);
     p->state = PROCESS_UNUSED;
     p->reserved = 0;
 }
@@ -49,10 +51,8 @@ void process_system_init(void)
     u32 i;
 
     for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
-        process_table[i].pid = FORTUNA_PID_NONE;
-        process_table[i].state = PROCESS_UNUSED;
+        process_clear(&process_table[i]);
         process_table[i].slot = (u8)i;
-        process_table[i].reserved = 0;
     }
 
     current_process = 0;
@@ -73,6 +73,8 @@ struct process *process_alloc(void)
         if (next_pid == FORTUNA_PID_NONE)
             next_pid = 1u;
 
+        p->thread = 0;
+        fd_table_init(&p->fds);
         p->state = PROCESS_NEW;
         p->slot = (u8)i;
         p->reserved = 0;
@@ -86,10 +88,30 @@ int process_release(struct process *p)
 {
     if (!process_valid(p) || p->state == PROCESS_UNUSED)
         return -1;
-    if (p == current_process)
+    if (p == current_process || p->thread != 0)
         return -1;
 
     process_clear(p);
+    return 0;
+}
+
+int process_bind_thread(struct process *p, struct thread *t)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+        p->state == PROCESS_ZOMBIE)
+        return -1;
+    if (t == 0) {
+        if (p->thread == 0)
+            return -1;
+        p->thread = 0;
+        return 0;
+    }
+    if (p->state == PROCESS_NEW)
+        return -1;
+    if (p->thread != 0 && p->thread != t)
+        return -1;
+
+    p->thread = t;
     return 0;
 }
 

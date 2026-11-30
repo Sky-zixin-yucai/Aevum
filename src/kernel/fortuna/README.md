@@ -1,10 +1,12 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0：shell 在
-U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1：
+shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
-文件描述符表，`cat` 和 `write` 改走 `open/read/write/close`。
+文件描述符表，`cat` 和 `write` 改走 `open/read/write/close`；F002.1 把 fd 表
+搬进进程描述符，16 个静态进程槽各自持有 fd 表，U-mode shell 绑定 PID 1，
+调度切换时同步当前进程。
 
 ## 已接通
 
@@ -21,6 +23,10 @@ U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程�
 - `fd.c` 提供 8 槽文件描述符表：`0/1/2` 预置为 stdin/stdout/stderr，
   其余槽用 `SYS_OPEN` 绑定 VFS 节点；每个 fd 保存节点、offset、读写权限。
   `SYS_FD_READ/WRITE` 推进 offset，`SYS_FD_SEEK` 只允许在文件大小内定位。
+- `process.c` 提供 16 个静态进程描述符；每个进程持有 `struct fd_table` 和
+  绑定线程。U-mode shell 启动时分配 PID 1、置 READY 并绑定线程；
+  `sched_switch()` 切到带进程的线程时更新 current process，切到 idle 时清空。
+  `SYS_GETPID` 返回当前 PID，`SYS_THREAD_PID` 返回线程槽绑定的 PID。
 - `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C。
 - `vfs.c` + `ramfs.c`：12 个静态节点；ramfs 注册四个 `.rodata` 文件。
 - `fortunafs.c`：解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录条目
@@ -37,7 +43,7 @@ U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程�
 
 ```bash
 make          # RV32 S-mode + U-mode 内核
-make test     # F001 进程单测 + P5.0 fd 单测
+make test     # F001/F002.1 进程单测 + P5.0 fd 单测
 make run      # OpenSBI + QEMU virt，无块设备
 make disk     # mkffs 生成 1 MiB FortunaFS build/rv32/disk.img
 make run-disk # QEMU + virtio-blk，挂上面的 disk.img
@@ -84,7 +90,8 @@ shell 内建命令：
 help    show this list
 echo    print arguments
 uptime  print scheduler ticks
-ps      list scheduler slots
+ps      list process/thread slots
+pid     print current process id
 ls      list ramfs and disk files
 cat     print a file
 write   overwrite bytes: write <path> [@offset] <text>
@@ -144,9 +151,9 @@ fortuna/
 ├─ fortunafs.c / fortunafs.h
 ├─ block_cache.c / block_cache.h
 ├─ mkffs.c                    # host 端镜像生成器，不链接内核
-├─ process.c / process.h      # F001，仅 host 单测
+├─ process.c / process.h      # 16 个进程槽、每进程 fd、线程绑定；已链接内核
 ├─ test_process.c
-├─ test_fd.c                  # P5.0，仅 host 单测
+├─ test_fd.c                  # P5.0/F002.1 fd host 单测
 ├─ Makefile
 ├─ arch/riscv/
 │  ├─ start.S
@@ -169,8 +176,8 @@ fortuna/
 汇编用 GNU as / clang 的 `.S`，不是 NASM；工具链是
 `clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`。
 用户 shell 先编译成对象，再由 `llvm-objcopy` 把 `.text/.rodata` 改名为
-`.user.text/.user.rodata`，链接进内核的 `.user` 段。P5.0 的 shell `.user` 为
-`0x194d`（6477 B），仍占 `0x81000000..0x81001fff` 两个代码页，用户栈在
+`.user.text/.user.rodata`，链接进内核的 `.user` 段。F002.1 的 shell `.user` 为
+`0x1ae0`（6880 B），仍占 `0x81000000..0x81001fff` 两个代码页，用户栈在
 `0x81002000..0x81002fff`；syscall 用户指针范围相应扩到
 `0x81000000..0x81002fff`。`exec.c` 单独链接成 `0x81000004` 的 ELF，
 `llvm-objcopy -O binary` 得到正文，前面加 4 字节 `FEXE` 头，再用 `xxd -i`
@@ -180,8 +187,9 @@ fortuna/
 
 - `SYS_EXEC` 只认 `FEXE` + 平铺 RV32 镜像，不是 ELF 加载器；没有参数和环境。
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
-- 没有 `fork`、`wait`、信号和作业控制；fd 表是内核静态全局表，暂未挂到
-  `process_struct`，也没有每进程文件表。
+- 只有 U-mode shell 一个用户进程；没有 `fork/wait`、信号和作业控制。每进程
+  fd 表已经接入，但进程状态还没有跟线程 BLOCKED/ZOMBIE 自动同步，也没有
+  按进程页表。
 - `SYS_READ` 通过 TTY 每 10 ms 轮询实现阻塞，不是真正的等待队列。
 - VFS 是平铺路径表，不是树；`/disk` 是前缀挂载，也没有目录对象和嵌套目录。
 - FortunaFS 支持创建空文件、追加/扩展和截断：16 个固定 inode、单块根目录
@@ -204,7 +212,7 @@ fortuna/
 
 ## 下一步
 
-P5.0 已经建立 fd ABI：`cat` 和 `write` 不再自己拿路径查节点、传节点槽，而是
-先 `open` 再读写。下一步是把这个 fd 表搬进进程描述符，补 `fork/wait`，然后
-在 `SYS_FD_READ/WRITE` 上做 pipe 和重定向；FortunaFS 的删除、块位图和 fsck
-可以独立推进。
+F002.1 已经把 fd 表搬进进程描述符，并让 U-mode shell 拿到 PID 1；同一份
+`fd_open/read/write/seek/close` ABI 现在按当前进程取表，host 测试覆盖两个 fd 表
+互不共享 offset 和槽位。下一步是补进程状态与线程状态同步、`fork/wait` 和按进程
+页表，再做 pipe/重定向；FortunaFS 的删除、块位图和 fsck 可以独立推进。

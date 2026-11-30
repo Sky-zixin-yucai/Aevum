@@ -1,5 +1,7 @@
 #include "sched.h"
 
+#include "process.h"
+
 /* 单核 P0：静态线程表和栈，不做堆分配。 */
 static u8 stacks[FORTUNA_MAX_THREADS][FORTUNA_STACK_SIZE]
     __attribute__((aligned(16)));
@@ -86,6 +88,14 @@ static struct trap_frame *sched_switch(struct trap_frame *frame)
     if (prev != 0)
         prev->sp = (u32 *)frame;
 
+    if (next->process != 0) {
+        if (next->process->state == PROCESS_READY)
+            (void)process_set_state(next->process, PROCESS_RUNNING);
+        (void)process_set_current(next->process);
+    } else {
+        (void)process_set_current(0);
+    }
+
     next->state = THREAD_RUNNING;
     current_thread = next;
     return (struct trap_frame *)next->sp;
@@ -98,6 +108,7 @@ void sched_init(void)
     for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
         threads[i].sp = 0;
         threads[i].wake_tick = 0;
+        threads[i].process = 0;
         threads[i].id = (u8)i;
         threads[i].priority = 0;
         threads[i].state = THREAD_UNUSED;
@@ -105,6 +116,8 @@ void sched_init(void)
     }
 
     boot_thread.sp = 0;
+    boot_thread.wake_tick = 0;
+    boot_thread.process = 0;
     boot_thread.id = 0;
     boot_thread.priority = 0;
     boot_thread.state = THREAD_RUNNING;
@@ -142,16 +155,21 @@ struct thread *thread_create(void (*fn)(void *), void *arg, u8 priority)
 
     t->sp = (u32 *)frame;
     t->wake_tick = 0;
+    t->process = 0;
     t->priority = priority;
     t->state = THREAD_READY;
     return t;
 }
 
-struct thread *thread_create_user(u32 entry, u32 user_sp, u8 priority)
+struct thread *thread_create_user(u32 entry, u32 user_sp, u8 priority,
+                                 struct process *process)
 {
     struct thread *t = 0;
     struct trap_frame *frame;
     u32 i;
+
+    if (process == 0)
+        return 0;
 
     for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
         if (threads[i].state == THREAD_UNUSED) {
@@ -168,8 +186,12 @@ struct thread *thread_create_user(u32 entry, u32 user_sp, u8 priority)
     frame->sepc = entry;
     frame->sstatus = SSTATUS_SPIE | SSTATUS_SUM;
 
+    if (process_bind_thread(process, t) != 0)
+        return 0;
+
     t->sp = (u32 *)frame;
     t->wake_tick = 0;
+    t->process = process;
     t->priority = priority;
     t->state = THREAD_READY;
     return t;
@@ -202,6 +224,15 @@ int sched_thread_info(u32 index, u8 *priority, u8 *state)
     if (state != 0)
         *state = threads[index].state;
     return 1;
+}
+
+u32 sched_thread_pid(u32 index)
+{
+    if (index >= FORTUNA_MAX_THREADS ||
+        threads[index].state == THREAD_UNUSED ||
+        threads[index].process == 0)
+        return FORTUNA_PID_NONE;
+    return threads[index].process->pid;
 }
 
 const char *sched_state_name(u8 state)

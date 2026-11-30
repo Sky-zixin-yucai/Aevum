@@ -4,8 +4,8 @@ Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell �
 `SYS_EXEC` 能从 VFS 装入第二个 U-mode 程序。P4.1 另有内部 virtio-blk
 块设备接口，P4.2 增加 FortunaFS 读，P4.3 增加单扇区写、块缓存和
 `SYS_VFS_WRITE` 覆盖写，P4.4 增加 `SYS_VFS_CREATE/APPEND/TRUNCATE` 和
-FortunaFS 的 inode/目录回写，P5.0 增加 `SYS_OPEN/CLOSE/FD_READ/FD_WRITE/
-FD_SEEK` 与 8 槽 fd 表。
+FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进进程并
+增加 `SYS_GETPID/SYS_THREAD_PID`。
 
 ## 调度接口
 
@@ -15,7 +15,7 @@ FD_SEEK` 与 8 槽 fd 表。
 | --- | --- |
 | `sched_init()` | 清空线程表，建立 idle，当前线程设为 boot |
 | `thread_create(fn, arg, priority)` | 建立静态栈上的内核线程，返回指针或 `0` |
-| `thread_create_user(entry, stack_top, priority)` | 建立 U-mode 线程，初始 frame 在用户栈顶 |
+| `thread_create_user(entry, stack_top, priority, process)` | 建立 U-mode 线程并绑定进程；`process` 必须非空 |
 | `thread_yield()` | 主动让出 CPU |
 | `thread_sleep(ticks)` | 阻塞指定定时 tick |
 | `thread_exit()` | 当前线程转 ZOMBIE，不再返回 |
@@ -25,6 +25,7 @@ FD_SEEK` 与 8 槽 fd 表。
 | `sched_ticks()` | 返回累计 10 ms tick |
 | `sched_thread_capacity()` | 返回静态线程槽数量 |
 | `sched_thread_info(i, &prio, &state)` | 读取槽的优先级和状态；未使用返回 0 |
+| `sched_thread_pid(i)` | 返回线程槽绑定的 PID；idle/未绑定返回 0 |
 | `sched_state_name(state)` | 返回状态名 |
 
 优先级范围 0..31，数值越大越高；idle 固定 0。线程状态是
@@ -70,6 +71,8 @@ FD_SEEK` 与 8 槽 fd 表。
 | 19 | `SYS_FD_READ` | `a0=fd`，`a1=缓冲`，`a2=长度` | 读取字节数；失败 -1 |
 | 20 | `SYS_FD_WRITE` | `a0=fd`，`a1=缓冲`，`a2=长度` | 写入字节数；失败 -1 |
 | 21 | `SYS_FD_SEEK` | `a0=fd`，`a1=offset` | 0/-1；不能越过文件大小 |
+| 22 | `SYS_GETPID` | 无 | 当前进程 PID；无进程 -1 |
+| 23 | `SYS_THREAD_PID` | `a0=线程槽` | 绑定 PID；idle/无效槽 0 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
 `0x81000000..0x81002fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
@@ -82,12 +85,15 @@ name 最多 18 个字符）。
 `SYS_VFS_APPEND` 从当前 node size 追加，单文件上限 2048 B；
 `SYS_VFS_TRUNCATE` 只允许把文件缩短到新大小，不能扩大。
 
-`SYS_OPEN` 的 flags 是 `0=FD_RDONLY`、`1=FD_WRONLY`、`2=FD_RDWR`。fd 表固定
-8 槽，`0/1/2` 预置为 TTY stdin/stdout/stderr；打开成功返回最小空槽，失败 -1。
-`SYS_FD_READ/WRITE` 用 fd 自己的 offset，成功返回字节数，越界/权限不符返回 -1；
-`SYS_FD_SEEK` 只允许 `offset <= 文件大小`。`SYS_CLOSE` 关闭后，重复关闭和
-继续读写都返回 -1。fd 表目前是全局表，只服务当前唯一用户上下文，尚未挂到
-`process_struct`。
+`SYS_OPEN` 的 flags 是 `0=FD_RDONLY`、`1=FD_WRONLY`、`2=FD_RDWR`。每个进程有
+固定 8 槽 fd 表，`0/1/2` 在进程分配时预置为 TTY stdin/stdout/stderr；打开成功
+返回最小空槽，失败 -1。`SYS_FD_READ/WRITE` 用 fd 自己的 offset，成功返回字节数，
+越界/权限不符返回 -1；`SYS_FD_SEEK` 只允许 `offset <= 文件大小`。`SYS_CLOSE` 关闭后，
+重复关闭和继续读写都返回 -1。fd 表取自 `process_current()->fds`，没有当前进程
+时这些调用返回 -1。
+
+`SYS_GETPID` 返回当前进程 PID；`SYS_THREAD_PID` 返回线程槽绑定的 PID，
+idle 线程没有进程返回 0。
 
 `SYS_EXEC` 只接受 `FEXE` 头 + 平铺 RV32 正文，正文最多 4092 字节；
 入口是 `0x81000004`。它清空代码页、写入正文、切换 PTE 权限、清零 trap frame，
@@ -102,7 +108,8 @@ name 最多 18 个字符）。
 - `user_write/user_puts/user_read/user_exit/user_exec/user_vfs_write/user_block_stat/
   user_vfs_create/user_vfs_append/user_vfs_truncate`：最小包装。
 - `user_open/user_close/user_fd_read/user_fd_write/user_fd_seek`：P5.0 fd 包装。
-- `SYS_WRITE..SYS_FD_SEEK` 常量；`FD_RDONLY/FD_WRONLY/FD_RDWR` flags。
+- `user_getpid/user_thread_pid`：F002.1 PID 包装。
+- `SYS_WRITE..SYS_THREAD_PID` 常量；`FD_RDONLY/FD_WRONLY/FD_RDWR` flags。
 
 shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件。
 
@@ -148,16 +155,17 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 
 定义在 `src/kernel/fortuna/fd.h`：
 
-- `fd_init()`：清空 8 槽，预置 `0=stdin`、`1=stdout`、`2=stderr` 三个 TTY fd。
-- `fd_open(path, flags)`：查 VFS 节点，分配最小空槽；RDONLY/WRONLY/RDWR
+- `fd_table_init(table)`：清空 8 槽，预置 `0=stdin`、`1=stdout`、`2=stderr` 三个 TTY fd。
+- `fd_open(table, path, flags)`：查 VFS 节点，分配最小空槽；RDONLY/WRONLY/RDWR
   分别设置 readable/writable，带写权限时节点必须有写回调。
-- `fd_read(fd, buf, len)` / `fd_write(fd, buf, len)`：检查权限后读写，并推进
-  fd 的 offset；TTY fd 走 `tty_read_line` / `uart_putc`。
-- `fd_seek(fd, offset)`：只允许 VFS fd 且 `offset <= node->size`。
-- `fd_close(fd)`：释放槽；重复关闭或关闭后读写返回 -1。
+- `fd_read(table, fd, buf, len)` / `fd_write(table, fd, buf, len)`：检查权限后读写，
+  并推进 fd 的 offset；TTY fd 走 `tty_read_line` / `uart_putc`。
+- `fd_seek(table, fd, offset)`：只允许 VFS fd 且 `offset <= node->size`。
+- `fd_close(table, fd)`：释放槽；重复关闭或关闭后读写返回 -1。
 
-`struct file` 保存 `node/offset/used/type/readable/writable`，没有引用计数和
-`O_APPEND/O_CREAT/O_TRUNC`；当前是单用户上下文的全局表。
+`struct fd_entry` 保存 `node/offset/used/type/readable/writable`，进程持有
+`struct fd_table { struct fd_entry entries[FD_MAX]; }`。没有引用计数和
+`O_APPEND/O_CREAT/O_TRUNC`；每进程独立，当前只有 PID 1 一个用户进程。
 
 ## FortunaFS 接口
 
@@ -210,16 +218,19 @@ FFS1 格式：sector 0 superblock，sector 1 是 16 个 32 字节 inode，sector
 - `plic_init()` / `plic_handle()`：PLIC UART0 IRQ 10。
 - `uart_enable_rx_irq()` / `uart_handle_irq()`：UART RX 中断，字符交给 `tty_input()`。
 
-## F001 进程接口
+## F001/F002.1 进程接口
 
-定义在 `src/kernel/fortuna/process.h`，当前仅用于 host 单测：
+定义在 `src/kernel/fortuna/process.h`，已链接进内核：
 
 `process_system_init()`、`process_alloc()`、`process_release()`、`process_find()`、
 `process_at()`、`process_capacity()`、`process_count()`、`process_current()`、
 `process_set_current()`、`process_set_state()`、`process_current_set_state()`、
-`process_state_name()`。
+`process_state_name()`、`process_bind_thread()`。
 
-F001 的 `process_set_current()` 只改当前指针，不做上下文切换。它还没有和
-`sched.c` 合并，也不是 syscall ABI。
+`process_alloc()` 初始化独立 fd 表，`process_bind_thread(p, t)` 建立线程绑定；
+`t=0` 是解绑，但只有已绑定时才成功。`process_release()` 拒绝释放仍绑定线程的
+进程。`sched_switch()` 切到带进程的线程时同步 current process，切到 idle 时
+清空。进程状态和线程状态还没有完全同步，`process_set_current()` 仍不做上下文
+切换，也没有 `fork/wait`。
 
 这些接口都是内核内部契约，不对外暴露。
