@@ -1,37 +1,8 @@
-#include "types.h"
-
-#define SYS_WRITE 1u
-#define SYS_EXIT 2u
-#define SYS_READ 3u
-#define SYS_VFS_COUNT 4u
-#define SYS_VFS_INFO 5u
-#define SYS_VFS_OPEN 6u
-#define SYS_VFS_READ 7u
-#define SYS_TICKS 8u
-#define SYS_THREAD_COUNT 9u
-#define SYS_THREAD_STAT 10u
-
-static long syscall3(long number, long a0, long a1, long a2)
-{
-    register long r_a0 __asm__("a0") = a0;
-    register long r_a1 __asm__("a1") = a1;
-    register long r_a2 __asm__("a2") = a2;
-    register long r_a7 __asm__("a7") = number;
-
-    __asm__ volatile("ecall"
-                     : "+r"(r_a0)
-                     : "r"(r_a1), "r"(r_a2), "r"(r_a7)
-                     : "memory");
-    return r_a0;
-}
+#include "user/lib.h"
 
 static void write_str(const char *s)
 {
-    u32 n = 0;
-
-    while (s[n] != '\0')
-        n++;
-    syscall3(SYS_WRITE, (long)s, (long)n, 0);
+    user_puts(s);
 }
 
 static void write_char(char c)
@@ -91,6 +62,7 @@ static void cmd_help(void)
     write_str("ps      list scheduler slots\n");
     write_str("ls      list ramfs files\n");
     write_str("cat     print a ramfs file\n");
+    write_str("exec    replace this image with a raw user program\n");
     write_str("clear   clear the terminal\n");
 }
 
@@ -142,6 +114,19 @@ static void cmd_cat(const char *path)
         write_char(buf[i]);
     if (size == 0 || buf[size - 1] != '\n')
         write_char('\n');
+}
+
+static void cmd_exec(const char *path)
+{
+    if (path == 0 || *path == '\0') {
+        write_str("exec: missing path\n");
+        return;
+    }
+    if (user_exec(path) < 0) {
+        write_str("exec: failed: ");
+        write_str(path);
+        write_char('\n');
+    }
 }
 
 static const char *state_name(long state)
@@ -204,7 +189,7 @@ static void user_main(void)
         char *p;
 
         write_str("fortuna> ");
-        len = syscall3(SYS_READ, (long)line, (long)sizeof(line), 0);
+        len = user_read(line, sizeof(line));
         if (len < 0)
             continue;
 
@@ -235,6 +220,8 @@ static void user_main(void)
             cmd_ls();
         } else if (streq(cmd, "cat")) {
             cmd_cat(arg);
+        } else if (streq(cmd, "exec")) {
+            cmd_exec(arg);
         } else if (streq(cmd, "clear")) {
             write_str("\033[2J\033[H");
         } else {

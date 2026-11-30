@@ -68,3 +68,16 @@ void vm_enable(void)
     __asm__ volatile("sfence.vma zero, zero" : : : "memory");
     __asm__ volatile("csrs sstatus, %0" : : "r"(SSTATUS_SUM) : "memory");
 }
+
+void vm_user_code_writable(void)
+{
+    user_l1[0] = pte_page(USER_CODE, PTE_U_RW);
+    __asm__ volatile("sfence.vma zero, zero" : : : "memory");
+}
+
+void vm_user_code_executable(void)
+{
+    user_l1[0] = pte_page(USER_CODE, PTE_U_RX);
+    __asm__ volatile("sfence.vma zero, zero" : : : "memory");
+    __asm__ volatile("fence.i" : : : "memory");
+}

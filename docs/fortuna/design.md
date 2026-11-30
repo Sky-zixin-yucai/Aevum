@@ -1,32 +1,34 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.1：shell 从内核线程迁到 U-mode，补 `SYS_READ` 和只读 VFS syscall。
+当前完成 P2.2.2：shell 在 U-mode，补了 `SYS_READ`、只读 VFS syscall、
+最小用户库和 `SYS_EXEC`；`exec` 从 ramfs 装入第二个 U-mode 程序。
 
-## P2.2.1 边界
+## P2.2.2 边界
 
-P2.2.1 做四件事：
+P2.2.2 做五件事：
 
 - `user/shell.c` 是 U-mode shell，链接在 `0x81000000`，不链接 libc。
-- `SYS_READ` 阻塞读终端，返回一行；`SYS_WRITE` 输出；`SYS_EXIT` 退出。
-- syscall 增加 VFS 枚举/读取、tick 和线程槽查询。
-- `trap` 内的等待路径补 `sstatus.SIE`，让阻塞 syscall 能被定时器和 UART 唤醒。
+- `user/lib.h` 是 header-only 用户库，只有 syscall 包装。
+- `SYS_READ` 阻塞读终端；`SYS_WRITE` 输出；`SYS_EXIT` 退出。
+- `SYS_EXEC` 接受 `FEXE` + 平铺 RV32 正文，装入用户代码页并重设 trap frame。
+- 第二个用户程序 `user/exec.c` 链接在 `0x81000004`，编译成二进制后嵌进 ramfs。
 
-P2.2.1 不做：
+P2.2.2 不做：
 
-- `SYS_EXEC`、`fork`、ELF 加载、第二个用户程序。
-- 用户库、文件描述符、重定向、管道、信号、作业控制。
+- ELF 加载器、参数/环境、`fork`、`wait`、文件描述符。
+- 重定向、管道、信号、作业控制。
 - 独立内核 trap 栈；U-mode trap frame 仍在用户栈。
 - virtio-blk 持久文件系统和可写 VFS。
 
-## U-mode shell
+## U-mode shell 与用户库
 
 - 编译 `user/shell.c`，用 `llvm-objcopy` 把 `.text/.rodata` 改名为
   `.user.text/.user.rodata`，链接到 `.user` 段 `0x81000000`。
 - 用户栈 `0x81001000..0x81002000`，4 KiB。
-- 没有 libc；`syscall3()` 用 `a0/a1/a2/a7` 和 `ecall`。
+- `user/lib.h` 提供 `syscall3`、`user_write/user_puts/user_read/user_exit/user_exec`。
 - shell 只使用栈上 `line[128]`、`name[24]`、`buf[128]`。
-- 命令：`help/echo/uptime/ps/ls/cat/clear`。
+- 命令：`help/echo/uptime/ps/ls/cat/exec/clear`。
 
 ## 阻塞 read
 
@@ -39,7 +41,29 @@ P2.2.1 不做：
 `thread_sleep()` 在 `wait_interrupt()` 中重新打开 `sstatus.SIE`。trap 入口默认
 关闭 SIE，如果不打开，`wfi` 等不到定时器和 UART，shell 会永久卡住。
 阻塞期间调度器可切到 idle；定时器或 UART 到达后，用户线程恢复并继续原 syscall。
-这条路径仍把内核 C 栈放在用户栈上，是 P2.2.1 的临时边界，后续换独立内核 trap 栈。
+这条路径仍把内核 C 栈放在用户栈上，是 P2.2.2 的临时边界，后续换独立内核 trap 栈。
+
+## exec
+
+`user/exec.c` 用 `user.ld` 链接到 `0x81000004`，`user_entry` 放在 `.user_entry`
+第一段。构建时：
+
+1. 链接成 `exec.elf`，入口 `0x81000004`。
+2. `llvm-objcopy -O binary` 得到正文。
+3. 前面加 4 字节 `FEXE` 头。
+4. `xxd -i` 生成 C 数组，编进内核 `.rodata`，由 `ramfs_init()` 注册为 `/exec`。
+
+`SYS_EXEC`：
+
+- 校验路径和 `FEXE` 头；失败返回 -1。
+- 文件必须不大于 4 KiB 用户代码页。
+- `vm_user_code_writable()` 把代码页临时设为 U|RW，清页并把正文拷到 `0x81000004`。
+- `vm_user_code_executable()` 恢复 U|RX，执行 `sfence.vma` 和 `fence.i`。
+- 清零 trap frame 的通用寄存器，`sepc=0x81000004`，`sstatus=SPIE|SUM`。
+- `sret` 到新程序；成功不返回。第二个程序调用 `SYS_EXIT`，之后只剩 idle。
+
+这是最小加载器，不是 POSIX ELF `execve`：没有 argv/envp，没有新地址空间，
+没有 `fork`，也没有 shell 重新拉起。
 
 ## syscall ABI
 
@@ -55,8 +79,10 @@ P2.2.1 不做：
 | 8 | `SYS_TICKS` | 无 | 10 ms tick |
 | 9 | `SYS_THREAD_COUNT` | 无 | 线程槽数 |
 | 10 | `SYS_THREAD_STAT` | `a0=槽` | `prio << 8 \| state`；未用 -1 |
+| 11 | `SYS_EXEC` | `a0=路径` | 成功不返回；失败 -1 |
 
-所有用户指针限定在 `0x81000000..0x81002000`。
+所有用户指针限定在 `0x81000000..0x81002000`；路径扫描也在同一范围。
+
 
 ## trap 与调度
 
@@ -82,5 +108,5 @@ U-mode trap frame 落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问；内
 ## 后续
 
 F002 合并进程描述符与内核线程，补按进程页表；F003 家族树。
-P2.2.2 补 `SYS_EXEC` 和第二个用户程序。
 P4 virtio-blk 持久 FS；P5 重定向、管道、信号、作业控制。
+在持久 FS 之前，`exec` 仍从 `.rodata` 里的 `/exec` 装入，shell 退出后不会重启。

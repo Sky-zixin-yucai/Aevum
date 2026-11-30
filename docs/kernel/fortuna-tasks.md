@@ -249,7 +249,59 @@ fortuna>
 分别看到命令表、`hi`、三个文件、motd 内容、线程槽、tick 数、not found。
 退格后命令结果正确；Ctrl-C 丢弃当前行并回到提示符；连续两行按队列顺序执行。
 
+## P2.2.2 最小用户库与 SYS_EXEC
 
+状态：已完成（QEMU `virt` + OpenSBI）。
+
+实现：
+
+- `user/lib.h`：header-only syscall 包装，shell 和 exec 程序共用。
+- `user/exec.c`：第二个 U-mode 程序，链接 `0x81000004`，打印后 `SYS_EXIT`。
+- `user/user.ld`：exec 镜像链接脚本，`.user_entry` 固定在页内偏移 4。
+- `SYS_EXEC`（号 11）：校验 `FEXE` 头，复制正文到用户代码页，重设 trap frame。
+- `vm.c/h` 增加 `vm_user_code_writable/executable`，临时改 PTE 权限，
+  复制后恢复 U|RX 并执行 `fence.i`。
+- Makefile 链接 exec ELF、`llvm-objcopy -O binary`、加 `FEXE` 头、`xxd -i`
+  嵌入内核，`ramfs` 注册 `/exec`。
+- shell 增加 `exec <path>`；`ls` 显示 `/exec`。
+- 文档同步到 P2.2.2。
+
+范围：
+
+- `/exec` 是 4 字节 `FEXE` + 67 字节正文，共 71 字节。
+- `SYS_EXEC` 成功不返回；路径不存在、缺 `FEXE`、或文件超过 4 KiB 返回 -1。
+- 代码页复制期间 U|RW，执行前改回 U|RX；`sfence.vma` + `fence.i`。
+- 新 trap frame 清零通用寄存器，`sepc=0x81000004`，`sstatus=SPIE|SUM`。
+- 第二个程序退出后只剩 idle，不会回到 shell。
+
+不在 P2.2.2：
+
+- ELF 加载器、argv/envp、`fork/wait`、文件描述符。
+- 每进程页表、独立内核 trap 栈、页错误处理。
+- 重定向、管道、信号、作业控制。
+- 可写 VFS、virtio-blk 持久文件系统。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make
+timeout 7s qemu-system-riscv32 -machine virt -m 128M -nographic \
+  -bios default -kernel build/rv32/kernel.elf
+```
+
+输入：
+
+```text
+ls
+exec /nope
+exec /motd
+exec /exec
+```
+
+输出依次包含 `/exec  71 bytes`、`exec: failed: /nope`、
+`exec: failed: /motd`、`exec: U-mode program from ramfs`。
+`exec /motd` 因没有 `FEXE` 头被拒绝；`exec /exec` 后不再出现提示符。
 
 ## F001 进程描述符、存放、状态、当前进程状态
 
@@ -291,6 +343,5 @@ fortuna process tests: OK
 
 - F002 进程上下文：把 F001 描述符和内核线程合并，补切换入口。
 - F003 进程家族树：parent/children、init、回收关系。
-- 按进程页表、页错误处理、ELF 加载、`fork/exec`。
-- P2.2.2 U-mode 命令执行：`SYS_EXEC`、第二个用户程序、最小用户库。
+- 按进程页表、页错误处理、ELF 加载、`fork/wait`。
 - P4 virtio-blk 持久文件系统；P5 重定向、管道、信号、作业控制。

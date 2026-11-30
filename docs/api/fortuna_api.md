@@ -1,6 +1,7 @@
 # Fortuna API
 
-Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.1 的试验契约；shell 在 U-mode。
+Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell 在 U-mode，
+`SYS_EXEC` 能从 ramfs 装入第二个 U-mode 程序。
 
 ## 调度接口
 
@@ -34,7 +35,8 @@ Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.1 的试验契约；shell �
 
 - `vm_init()`：建根页表和用户二级表。
 - `vm_enable()`：写 `satp`、`sfence.vma`，并设置 `sstatus.SUM`。
-- `vm_satp()`：返回当前 `satp` 值，便于检查。
+- `vm_user_code_writable()`：把 `0x81000000` 代码页临时改成 U|RW。
+- `vm_user_code_executable()`：把代码页改回 U|RX，执行 `sfence.vma` 和 `fence.i`。
 
 当前映射固定在 `vm.c`，没有 `vm_map()`、`vm_unmap()` 和页错误处理。
 
@@ -52,9 +54,25 @@ Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.1 的试验契约；shell �
 | 8 | `SYS_TICKS` | 无 | 10 ms tick |
 | 9 | `SYS_THREAD_COUNT` | 无 | 线程槽数 |
 | 10 | `SYS_THREAD_STAT` | `a0=槽` | `prio << 8 \| state`；未用 -1 |
+| 11 | `SYS_EXEC` | `a0=路径` | 成功不返回；失败 -1 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
 `0x81000000..0x81002000`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
+
+`SYS_EXEC` 只接受 `FEXE` 头 + 平铺 RV32 正文，正文最多 4092 字节；
+入口是 `0x81000004`。它清空代码页、写入正文、切换 PTE 权限、清零 trap frame，
+然后返回用户态。成功 exec 不返回；路径不存在、文件太大或缺 `FEXE` 头返回 -1。
+没有 argv/envp，也没有 ELF 解析。
+
+## 用户库
+
+`src/kernel/fortuna/user/lib.h` 是 header-only 用户库，不链接 libc：
+
+- `syscall3(a7, a0, a1, a2)`：`ecall` 包装。
+- `user_write/user_puts/user_read/user_exit/user_exec`：最小包装。
+- `SYS_WRITE..SYS_EXEC` 常量。
+
+shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件。
 
 ## TTY 接口
 
@@ -78,7 +96,7 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 - `vfs_at(index)`：按槽取已用节点；`vfs_capacity()` 返回槽数。
 
 `struct vfs_node` 只有 `name/data/size/used`；没有目录、inode、fd、权限和写。
-`ramfs_init()` 注册 `/motd`、`/README`、`/hello.txt`，内容是静态 `.rodata`。
+`ramfs_init()` 注册 `/motd`、`/README`、`/hello.txt`、`/exec`，内容是静态 `.rodata`。
 
 ## 中断接口
 

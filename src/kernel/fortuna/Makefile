@@ -21,6 +21,12 @@ VFS_OBJ := $(BUILD)/vfs.o
 RAMFS_OBJ := $(BUILD)/ramfs.o
 USER_RAW_OBJ := $(BUILD)/user_shell_raw.o
 USER_OBJ := $(BUILD)/user_shell.o
+EXEC_RAW_OBJ := $(BUILD)/exec_raw.o
+EXEC_ELF := $(BUILD)/exec.elf
+EXEC_BODY := $(BUILD)/exec.body
+EXEC_BIN := $(BUILD)/exec.bin
+EXEC_BLOB_C := $(BUILD)/exec_blob.c
+EXEC_BLOB_OBJ := $(BUILD)/exec_blob.o
 MAIN_OBJ := $(BUILD)/main.o
 KERNEL := $(BUILD)/kernel.elf
 
@@ -69,7 +75,7 @@ $(VFS_OBJ): vfs.c vfs.h types.h | $(BUILD)
 $(RAMFS_OBJ): ramfs.c ramfs.h vfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c ramfs.c -o $(RAMFS_OBJ)
 
-$(USER_RAW_OBJ): user/shell.c types.h | $(BUILD)
+$(USER_RAW_OBJ): user/shell.c user/lib.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c user/shell.c -o $(USER_RAW_OBJ)
 
 $(USER_OBJ): $(USER_RAW_OBJ)
@@ -79,17 +85,37 @@ $(USER_OBJ): $(USER_RAW_OBJ)
 		--rename-section .data=.user.data \
 		$(USER_RAW_OBJ) $(USER_OBJ)
 
+$(EXEC_RAW_OBJ): user/exec.c user/lib.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c user/exec.c -o $(EXEC_RAW_OBJ)
+
+$(EXEC_ELF): $(EXEC_RAW_OBJ) user/user.ld
+	$(LD) $(LDFLAGS) -T user/user.ld $(EXEC_RAW_OBJ) -o $(EXEC_ELF)
+
+$(EXEC_BODY): $(EXEC_ELF)
+	llvm-objcopy -O binary $(EXEC_ELF) $(EXEC_BODY)
+
+$(EXEC_BIN): $(EXEC_BODY)
+	printf 'FEXE' > $(EXEC_BIN)
+	cat $(EXEC_BODY) >> $(EXEC_BIN)
+
+$(EXEC_BLOB_C): $(EXEC_BIN)
+	xxd -i -n exec_program_bin $(EXEC_BIN) > $(EXEC_BLOB_C)
+
+$(EXEC_BLOB_OBJ): $(EXEC_BLOB_C)
+	$(CC) $(CFLAGS) -c $(EXEC_BLOB_C) -o $(EXEC_BLOB_OBJ)
+
 $(MAIN_OBJ): main.c drivers/plic.h drivers/uart.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c main.c -o $(MAIN_OBJ)
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
            $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(USER_OBJ) \
-           arch/riscv/linker.ld
+           $(EXEC_BLOB_OBJ) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
-		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(USER_OBJ) -o $(KERNEL)
+		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(USER_OBJ) \
+		$(EXEC_BLOB_OBJ) -o $(KERNEL)
 
 run: $(KERNEL)
 	qemu-system-riscv32 -machine virt -m 128M -nographic -bios default \

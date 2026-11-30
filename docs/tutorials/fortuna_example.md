@@ -1,6 +1,6 @@
 # Fortuna 示例
 
-当前最小端到端示例是 P2.2.1 的 U-mode shell：
+当前最小端到端示例是 P2.2.2 的 U-mode shell 和 `exec`：
 
 ```bash
 cd src/kernel/fortuna
@@ -33,7 +33,7 @@ fortuna> ls
 /hello.txt  17 bytes
 fortuna> cat /motd
 Fortuna RV32
-P3.1 read-only ramfs
+P2.2 read-only ramfs
 fortuna> ps
 ID PRI STATE
 0 0 READY
@@ -42,7 +42,20 @@ fortuna> uptime
 ticks 250 (2 s)
 fortuna> nosuch
 sh: nosuch: not found
+fortuna> ls
+/motd  34 bytes
+/README  76 bytes
+/hello.txt  17 bytes
+/exec  71 bytes
+fortuna> exec /exec
+exec: U-mode program from ramfs
 ```
+
+`exec /exec` 先把 `/exec` 的 `FEXE` 正文复制到 `0x81000004`，把代码页从
+U|RW 切回 U|RX，执行 `sfence.vma` 和 `fence.i`，然后清零 trap frame 并
+`sret` 到第二个程序。成功后 shell 已被替换，第二个程序调用 `SYS_EXIT`，
+之后只剩 idle。`exec /nope` 和 `exec /motd` 会返回 -1，shell 打印
+`exec: failed: ...`，不会跳到错误地址。
 
 `SYS_READ` 阻塞等待终端行；没有输入时 shell 线程 BLOCKED，idle 运行。
 `ps` 显示 idle 和用户 shell；`ls/cat` 通过 VFS syscall 读取 `.rodata` 里的
@@ -50,7 +63,7 @@ sh: nosuch: not found
 
 启动路径：OpenSBI → `arch/riscv/start.S` → `main.c` → `vm.c` → `sched.c` →
 `trap.S` → `trap.c` / `syscall.c` / `drivers/uart.c` / `drivers/plic.c` →
-`tty.c` / `vfs.c` / `ramfs.c` → `user/shell.c`。
+`tty.c` / `vfs.c` / `ramfs.c` → `user/shell.c` →（可选）`user/exec.c`。
 
 F001 的 host 单测仍然保留：
 
@@ -64,4 +77,5 @@ make test
 fortuna process tests: OK
 ```
 
-`SYS_EXEC`、virtio 持久文件系统、重定向、管道和作业控制要等后续阶段。
+`SYS_EXEC` 只支持 `FEXE` 平铺镜像；virtio 持久文件系统、重定向、管道和
+作业控制要等后续阶段。

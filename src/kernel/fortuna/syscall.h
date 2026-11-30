@@ -13,6 +13,7 @@
 #define SYS_TICKS 8u
 #define SYS_THREAD_COUNT 9u
 #define SYS_THREAD_STAT 10u
+#define SYS_EXEC 11u
 
 void syscall_dispatch(struct trap_frame *frame);
 

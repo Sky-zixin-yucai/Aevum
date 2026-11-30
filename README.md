@@ -22,12 +22,12 @@ Aevum 是一个开源 3D 角色与世界运行时。当前仓库的重点是两�
 | 渲染引擎 | `engine/` | 可运行；`validate.html` 是主要验证入口 |
 | 32 位裸机内核（旧 x86） | `src/kernel/host/console/robot/` | 原位保留，作为 Fortuna 的行为和测试对照，不再扩展功能 |
 | Forge 工作台 | `interface/web/forge/` | 3D 机械臂结构树、视口、Inspector、身体描述下发、手动目标、GRAB/SWEEP 演示；车辆作为 3R avatar，带四轮关节反馈和四态车相机 |
-| Fortuna 内核（目标 RISC-V） | `src/kernel/fortuna/` | 从零实现的新内核；F001 已完成架构无关的进程描述符、静态存放、进程状态和当前进程状态，host 单测通过；RISC-V 启动尚未接入 |
+| Fortuna 内核（目标 RISC-V） | `src/kernel/fortuna/` | 从零实现；P2.2.2 已在 QEMU RV32 `virt` 上跑通 S-mode、U-mode shell、阻塞 read、只读 ramfs 和最小 `exec`；F001 进程描述符仍只做 host 单测 |
 | 串口桥 | `src/kernel/host/bridge/` | 把内核 COM1 差量帧/状态帧转为 WebSocket，并下发 `B/J/R` 命令 |
 | Web / 桌面呈现层 | `interface/` | world、desktop、console；不属于引擎核心 |
 | 控制平面 | `control/` | 运行时登记、进程启停、状态汇总、纯内存中继 |
 
-> The repository separates the render engine, the runnable bare-metal kernel, the Fortuna kernel under development, the serial bridge and the presentation layer. The engine and the robot kernel are the two parts with runnable entry points today.
+> The repository separates the render engine, the runnable bare-metal kernel, the Fortuna kernel under development, the serial bridge and the presentation layer. The engine, the robot kernel and Fortuna's QEMU RV32 path are the runnable parts today.
 
 ## 测试记录 / Testing Log
 
@@ -166,7 +166,7 @@ http://127.0.0.1:8766/interface/web/world.html
 仓库里的“内核”分两条线，不能混为一谈：
 
 1. **可运行的裸机内核**：`src/kernel/host/console/robot/`，NASM + C，32 位 x86，当前在 QEMU 中启动。
-2. **Fortuna 新内核**：`src/kernel/fortuna/`，从零实现，目标 RISC-V。F001 只有架构无关的进程层，文件平铺；不是当前 Web 主链路的运行依赖。
+2. **Fortuna 新内核**：`src/kernel/fortuna/`，从零实现，目标 RISC-V。P2.2.2 已在 QEMU RV32 `virt` 跑通 S-mode + U-mode shell、阻塞 read 和最小 `exec`；F001 进程层仍只做 host 单测。不是当前 Web 主链路的运行依赖。
 
 > The repository contains two kernel tracks: a runnable 32-bit x86 bare-metal kernel under `host/console/robot`, and the from-scratch Fortuna kernel under `fortuna`. Fortuna is a design-validation track, not a runtime dependency of the Web application.
 
@@ -425,24 +425,33 @@ make debug
 
 ### 2. Fortuna 新内核 / Fortuna kernel
 
-`src/kernel/fortuna/` 从零实现，目标 RISC-V。F001 文件全部平铺：
+`src/kernel/fortuna/` 从零实现，目标 RV32。P2.2.2 当前状态：
 
-```text
-types.h / process.h / process.c / test_process.c
+- OpenSBI 引导，内核 S-mode `0x80200000`；Sv32 页表，shell 在 U-mode `0x81000000`。
+- U-mode shell：`help/echo/uptime/ps/ls/cat/exec/clear`，提示符 `fortuna> `。
+- `SYS_READ` 阻塞读终端；`SYS_WRITE` 输出；`SYS_EXIT` 退出。
+- `SYS_EXEC` 从 ramfs 装入 `FEXE` 平铺镜像，跳到 `0x81000004` 的第二个程序。
+- 只读 ramfs 注册 `/motd`、`/README`、`/hello.txt`、`/exec`，没有块设备。
+- F001 进程描述符只在 host 单测，不链接内核。
+
+构建与验收：
+
+```bash
+cd src/kernel/fortuna
+make
+make test
+make run
 ```
 
-F001 只做 16 槽静态进程表、分配/回收/查找、状态迁移和当前进程状态，host 单测通过。
-RISC-V 启动、trap、UART、链接脚本、上下文和家族树都还没接。
+QEMU 预期开头是 `Fortuna S-mode boot`、`shell ready`、
+`Fortuna user shell (U-mode)`、`fortuna>`；`exec /exec` 输出
+`exec: U-mode program from ramfs` 后只剩余 idle。`make test` 输出
+`fortuna process tests: OK`。详细边界见 `docs/fortuna/usage.md`。
 
-现状：
-
-- 不是可启动的 RISC-V 内核，目前只有架构无关的 host 单测。
-- 不是 Web 主链路的运行依赖。
-- 设计说明见 `docs/fortuna/design.md`，使用说明见 `docs/fortuna/usage.md`。
-
-> Fortuna is a from-scratch RISC-V kernel. F001 is an architecture-independent process layer
-> with 16 static descriptor slots, allocation, lookup, state transitions and current-process
-> state. RISC-V boot, trap, UART and context switching are not connected yet.
+> Fortuna is a from-scratch RV32 kernel. P2.2.2 runs an S-mode kernel with an
+> Sv32 U-mode shell, blocking `SYS_READ`, a read-only ramfs and a minimal
+> `FEXE` loader for `SYS_EXEC`. It is not an ELF loader and has no `fork`,
+> pipes, job control or persistent block filesystem yet.
 
 ### 3. 串口桥 / Serial bridge
 

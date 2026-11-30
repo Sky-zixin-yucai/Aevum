@@ -1,0 +1,61 @@
+#ifndef FORTUNA_USER_LIB_H
+#define FORTUNA_USER_LIB_H
+
+#include "types.h"
+
+#define SYS_WRITE 1u
+#define SYS_EXIT 2u
+#define SYS_READ 3u
+#define SYS_VFS_COUNT 4u
+#define SYS_VFS_INFO 5u
+#define SYS_VFS_OPEN 6u
+#define SYS_VFS_READ 7u
+#define SYS_TICKS 8u
+#define SYS_THREAD_COUNT 9u
+#define SYS_THREAD_STAT 10u
+#define SYS_EXEC 11u
+
+static inline long syscall3(long number, long a0, long a1, long a2)
+{
+    register long r_a0 __asm__("a0") = a0;
+    register long r_a1 __asm__("a1") = a1;
+    register long r_a2 __asm__("a2") = a2;
+    register long r_a7 __asm__("a7") = number;
+
+    __asm__ volatile("ecall"
+                     : "+r"(r_a0)
+                     : "r"(r_a1), "r"(r_a2), "r"(r_a7)
+                     : "memory");
+    return r_a0;
+}
+
+static inline void user_write(const char *s, u32 len)
+{
+    syscall3(SYS_WRITE, (long)s, (long)len, 0);
+}
+
+static inline void user_puts(const char *s)
+{
+    u32 n = 0;
+
+    while (s[n] != '\0')
+        n++;
+    user_write(s, n);
+}
+
+static inline long user_read(char *buf, u32 cap)
+{
+    return syscall3(SYS_READ, (long)buf, (long)cap, 0);
+}
+
+static inline void user_exit(long code)
+{
+    syscall3(SYS_EXIT, code, 0, 0);
+}
+
+static inline long user_exec(const char *path)
+{
+    return syscall3(SYS_EXEC, (long)path, 0, 0);
+}
+
+#endif

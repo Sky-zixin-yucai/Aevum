@@ -3,5 +3,7 @@
 
 void vm_init(void);
 void vm_enable(void);
+void vm_user_code_writable(void);
+void vm_user_code_executable(void);
 
 #endif

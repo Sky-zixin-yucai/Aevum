@@ -5,9 +5,16 @@
 #include "tty.h"
 #include "types.h"
 #include "vfs.h"
+#include "vm.h"
 
 #define USER_BASE 0x81000000u
 #define USER_END 0x81002000u
+#define USER_CODE 0x81000000u
+#define USER_CODE_PAGE 4096u
+#define USER_EXEC_HEADER 4u
+#define USER_EXEC_ENTRY (USER_CODE + USER_EXEC_HEADER)
+#define SSTATUS_SPIE (1u << 5)
+#define SSTATUS_SUM (1u << 18)
 
 static int user_range_ok(u32 ptr, u32 len)
 {
@@ -133,8 +140,44 @@ static void sys_vfs_read(struct trap_frame *frame)
     frame->regs[9] = count;
 }
 
-static void sys_thread_stat(struct trap_frame *frame)
+static void sys_exec(struct trap_frame *frame)
 {
+    u32 path = frame->regs[9];
+    const struct vfs_node *node;
+    u8 *code = (u8 *)USER_CODE;
+    u32 i;
+
+    if (!user_string_ok(path)) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+
+    node = vfs_lookup((const char *)path);
+    if (node == 0 || node->size <= USER_EXEC_HEADER ||
+        node->size > USER_CODE_PAGE) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    if (node->data[0] != 'F' || node->data[1] != 'E' ||
+        node->data[2] != 'X' || node->data[3] != 'E') {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+
+    vm_user_code_writable();
+    for (i = 0; i < USER_CODE_PAGE; i++)
+        code[i] = 0;
+    for (i = USER_EXEC_HEADER; i < node->size; i++)
+        code[i] = (u8)node->data[i];
+    vm_user_code_executable();
+
+    for (i = 0; i < sizeof(frame->regs) / sizeof(frame->regs[0]); i++)
+        frame->regs[i] = 0;
+    frame->sepc = USER_EXEC_ENTRY;
+    frame->sstatus = SSTATUS_SPIE | SSTATUS_SUM;
+}
+
+static void sys_thread_stat(struct trap_frame *frame){
     u32 index = frame->regs[9];
     u8 priority;
     u8 state;
@@ -180,6 +223,9 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_THREAD_STAT:
         sys_thread_stat(frame);
+        break;
+    case SYS_EXEC:
+        sys_exec(frame);
         break;
     default:
         frame->regs[9] = (u32)-1;

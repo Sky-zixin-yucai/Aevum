@@ -2,9 +2,12 @@
 
 #include "vfs.h"
 
+extern unsigned char exec_program_bin[];
+extern unsigned int exec_program_bin_len;
+
 static const char motd[] =
     "Fortuna RV32\n"
-    "P3.1 read-only ramfs\n";
+    "P2.2 read-only ramfs\n";
 
 static const char readme[] =
     "This image has no block device yet.\n"
@@ -19,4 +22,6 @@ void ramfs_init(void)
     vfs_register("/motd", motd, sizeof(motd) - 1u);
     vfs_register("/README", readme, sizeof(readme) - 1u);
     vfs_register("/hello.txt", hello, sizeof(hello) - 1u);
+    vfs_register("/exec", (const char *)exec_program_bin,
+                 exec_program_bin_len);
 }
