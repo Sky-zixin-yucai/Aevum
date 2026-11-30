@@ -319,17 +319,177 @@ static int rt_lowest_priority(void)
     return -1;
 }
 
-/* 所有 READY 写入口都走这里：先改状态，再按 RT 规则决定是否入队。 */
+/*
+ * P14.1：fair 类静态最小堆就绪队列。
+ * 只存 READY 的 fair 任务，RT/idle/RUNNING 不进堆；比较键是
+ * (vruntime, 槽号)，vruntime 相同时槽号小的在上，保证可复现。
+ * 插入/删除 O(log TASK_MAX)，选最小 O(1)。不引入动态分配。
+ */
+#define TASK_FAIR_NONE 0xFFu
+static u8 fair_heap[TASK_MAX];
+static u8 fair_pos[TASK_MAX];
+static u8 fair_n;
+
+static int fair_slot(const struct task_struct *task)
+{
+    u32 base = (u32)tasks;
+    u32 p = (u32)task;
+
+    if (p < base || p >= base + sizeof(tasks)) return -1;
+    return (int)((p - base) / sizeof(tasks[0]));
+}
+
+static int fair_before(int a, int b)
+{
+    struct task_struct *ta = &tasks[a];
+    struct task_struct *tb = &tasks[b];
+
+    if (ta->vruntime != tb->vruntime) return ta->vruntime < tb->vruntime;
+    return a < b;
+}
+
+static void fair_swap(u8 a, u8 b)
+{
+    u8 ta = fair_heap[a];
+    u8 tb = fair_heap[b];
+
+    fair_heap[a] = tb;
+    fair_pos[tb] = a;
+    fair_heap[b] = ta;
+    fair_pos[ta] = b;
+}
+
+static void fair_sift_up(u8 pos)
+{
+    while (pos > 0) {
+        u8 parent = (u8)((pos - 1) / 2);
+        if (!fair_before(fair_heap[pos], fair_heap[parent])) break;
+        fair_swap(pos, parent);
+        pos = parent;
+    }
+}
+
+static void fair_sift_down(u8 pos)
+{
+    for (;;) {
+        u8 left = (u8)(pos * 2 + 1);
+        u8 right = (u8)(pos * 2 + 2);
+        u8 best = pos;
+
+        if (left < fair_n && fair_before(fair_heap[left], fair_heap[best]))
+            best = left;
+        if (right < fair_n && fair_before(fair_heap[right], fair_heap[best]))
+            best = right;
+        if (best == pos) break;
+        fair_swap(pos, best);
+        pos = best;
+    }
+}
+
+static void fair_remove_idx(u8 idx)
+{
+    u8 pos;
+    u8 last;
+    u8 moved;
+
+    if (idx >= TASK_MAX) return;
+    pos = fair_pos[idx];
+    if (pos == TASK_FAIR_NONE || pos >= fair_n) {
+        fair_pos[idx] = TASK_FAIR_NONE;
+        return;
+    }
+
+    last = (u8)(fair_n - 1);
+    fair_n = last;
+    if (pos != last) {
+        moved = fair_heap[last];
+        fair_heap[pos] = moved;
+        fair_pos[moved] = pos;
+        if (pos > 0 &&
+            fair_before(moved, fair_heap[(u8)((pos - 1) / 2)]))
+            fair_sift_up(pos);
+        else
+            fair_sift_down(pos);
+    }
+    fair_pos[idx] = TASK_FAIR_NONE;
+}
+
+static void fair_insert_idx(u8 idx)
+{
+    u8 pos;
+
+    if (idx >= TASK_MAX || fair_n >= TASK_MAX) return;
+    if (fair_pos[idx] != TASK_FAIR_NONE) {
+        if (fair_pos[idx] < fair_n) return;
+        fair_pos[idx] = TASK_FAIR_NONE;
+    }
+    pos = fair_n++;
+    fair_heap[pos] = idx;
+    fair_pos[idx] = pos;
+    fair_sift_up(pos);
+}
+
+static void fair_queue_reset(void)
+{
+    int i;
+
+    fair_n = 0;
+    for (i = 0; i < TASK_MAX; i++) fair_pos[i] = TASK_FAIR_NONE;
+}
+
+static void fair_remove_task(struct task_struct *task)
+{
+    int idx = fair_slot(task);
+
+    if (idx >= 0) fair_remove_idx((u8)idx);
+}
+
+/* 堆顶可能因为任务在别处被直接改状态而失效；只弹出 READY fair 任务。 */
+static struct task_struct *fair_pop_min(void)
+{
+    while (fair_n) {
+        u8 idx = fair_heap[0];
+        struct task_struct *task = &tasks[idx];
+
+        fair_remove_idx(idx);
+        if (task->state == TASK_READY && !task->rt && task != idle_task)
+            return task;
+    }
+    return 0;
+}
+
+static struct task_struct *fair_pick_idle(void)
+{
+    int i;
+
+    for (i = 0; i < TASK_MAX; i++) {
+        if (&tasks[i] == idle_task && tasks[i].state == TASK_READY)
+            return &tasks[i];
+    }
+    return 0;
+}
+
+/* 所有 READY 写入口都走这里：先改状态，再按 RT/fair 规则入队。 */
 static void task_make_ready(struct task_struct *task)
 {
+    int idx;
+
     if (!task) return;
     task->state = TASK_READY;
-    rt_enqueue(task);
+    idx = fair_slot(task);
+    if (idx < 0) return;
+    if (task->rt) {
+        fair_remove_idx((u8)idx);
+        rt_enqueue(task);
+    } else if (task != idle_task) {
+        fair_insert_idx((u8)idx);
+    }
 }
 
 static void task_make_running(struct task_struct *task)
 {
     if (!task) return;
+    fair_remove_task(task);
     rt_dequeue(task);
     task->state = TASK_RUNNING;
 }
@@ -348,6 +508,7 @@ static void rt_queue_reset(void)
 static void task_zero(struct task_struct *task)
 {
     int i;
+    fair_remove_task(task);
     rt_dequeue(task);
     task->pid = 0;
     task->tgid = 0;
@@ -392,6 +553,7 @@ static void task_zero(struct task_struct *task)
 
 void task_boot(void)
 {
+    fair_queue_reset();
     task_zero(&boot_task);
     rt_queue_reset();
     boot_task.state = TASK_RUNNING;
@@ -991,18 +1153,16 @@ static void task_note_switch(struct task_struct *next)
  */
 static struct task_struct *task_pick_next_impl(struct task_struct *prev)
 {
-    struct task_struct *best = 0;
-    struct task_struct *idle_best = 0;
+    struct task_struct *best;
+    struct task_struct *idle_best;
     struct task_struct *rt_task;
-    u64 best_v = 0;
-    int start = 0;
-    int i;
 
+    (void)prev;
     task_vruntime_refresh_min();
 
     /*
      * P13.1：RT 类走独立就绪队列，选队头是 O(1)（4 位 mask 只做常数扫描）。
-     * RT 队列非空时不再进入 fair 扫描：RT 优先于 fair，fair 只在没有
+     * RT 队列非空时不再进入 fair 选择：RT 优先于 fair，fair 只在没有
      * 可运行 RT 时拿剩余 CPU。
      */
     if (rt_mask) {
@@ -1018,42 +1178,28 @@ static struct task_struct *task_pick_next_impl(struct task_struct *prev)
         }
     }
 
-    for (i = 0; i < TASK_MAX; i++) {
-        if (&tasks[i] == prev) {
-            start = i + 1;
-            break;
-        }
-    }
-
-    for (i = 0; i < TASK_MAX; i++) {
-        int idx = (start + i) % TASK_MAX;
-        struct task_struct *t = &tasks[idx];
-        if (t->state != TASK_READY) continue;
-        if (t == idle_task) {
-            if (!idle_best) idle_best = t;
-            continue;
-        }
-        /* RT 只从 rt_mask 队列选；这里跳过，避免两套选择规则打架。 */
-        if (t->rt) continue;
-        if (!best || t->vruntime < best_v) {
-            best = t;
-            best_v = t->vruntime;
-        }
-    }
     /*
      * B 键演示：P11.4 的规则会让 idle 永远轮不到，proc_idle() 也就永远
      * 消费不到 idle_block_req。这里只放行一次，让 idle 真正执行
      * task_block()，状态行才会出现 BLOCKED / 3id B。
      */
-    if (idle_demo_pick && idle_best) {
-        idle_demo_pick = 0;
-        idle_best->slice_left = TASK_SLICE_TICKS;
-        return idle_best;
+    if (idle_demo_pick) {
+        idle_best = fair_pick_idle();
+        if (idle_best) {
+            idle_demo_pick = 0;
+            idle_best->slice_left = TASK_SLICE_TICKS;
+            return idle_best;
+        }
     }
+
+    /* P14.1：fair 直接取静态堆顶，不再扫 16 个任务槽。 */
+    best = fair_pop_min();
     if (best) {
         best->slice_left = TASK_SLICE_TICKS;
         return best;
     }
+
+    idle_best = fair_pick_idle();
     if (idle_best) {
         idle_best->slice_left = TASK_SLICE_TICKS;
         return idle_best;
@@ -1450,6 +1596,7 @@ void task_terminate_threads(struct process *proc, int except_tid)
         tasks[i].wake_tick = 0;
         tasks[i].waitq = 0;
         tasks[i].wait_ticket = 0;
+        fair_remove_task(&tasks[i]);
         rt_dequeue(&tasks[i]);
         tasks[i].state = TASK_ZOMBIE;
     }
@@ -1569,10 +1716,12 @@ u32 task_schedule_irq(struct irq_frame *frame)
 
     if (prev->state == TASK_RUNNING) {
         if (reason == SCHED_EXIT) {
+            fair_remove_task(prev);
             rt_dequeue(prev);
             prev->state = TASK_ZOMBIE;
             prev->zombie_ticks = tick_total;
         } else if (reason == SCHED_BLOCK) {
+            fair_remove_task(prev);
             rt_dequeue(prev);
             prev->state = TASK_BLOCKED;
         } else {

@@ -448,3 +448,23 @@ P13.4 可调度/边界矩阵：
 P13.6 三模式各 3 次：mode0 `wait_us=49,968/37,196/42,891`、`lock_p=3 med_ticks=3 boost/restore=0/0`；mode1 `8,803/10,364/11,984`、`lock_p=3 med_ticks=0 1/1`；mode2 `7,394/17,338/10,877`、`lock_p=0 med_ticks=0 1/1`。全部 `rc=0 periods=1000 miss=0 qerr=0`。
 
 P5.3 两轮均 `round 100/100 first 5 ->5 live 1 STRESS OK`、`PHYS 6/255`。**P11.7 失败**：image3 连续 6 次 `exit 6 st 25`，`thread_join` 期望 `-3` 实得 `0`；P11.8/P12.1 因此未执行。P13.8 不是全绿，失败项见 `p138-regression.md`。证据 `tests/kernel/results/2026-11-28/p138-regression.md`、`p138-lock-r1..r3.log`、`p138-p133-bg2/4/8.log`、`p138-p134-1500-bg2/4/8.log`、`p138-p134-2100-bg2/4/8.log`、`p138-m0/1/2-r1..r3.log`。
+
+## 27. P14.1 fair 静态最小堆就绪队列
+
+P14.1 把 fair 类的“选最小 `vruntime`”从每次扫 16 个任务槽改成静态最小堆；RT 队列和 idle 兜底不变。
+
+| 项目 | P13.14 | P14.1 | 变化 |
+|---|---|---|---|
+| `kernel.bin` | 99,496B | 100,296B | +800B |
+| `text` | 99,233 | 100,047 | +814B |
+| `data` | 232 | 232 | 0 |
+| `bss` | 18,396 | 18,460 | +64B |
+| `__bss_end` | `0x9CC9C` | `0x9CFFC` | +0x360 |
+| 旧窗口余量 | 868B | 4B | -864B |
+
+- 数据结构：`fair_heap[16]`、`fair_pos[16]`、`fair_n` 共 33B；`fair_pos=0xFF` 表示不在堆里。键 `(vruntime, 槽号)`，相同 `vruntime` 按槽号稳定。
+- 维护点：`task_make_ready()` 入堆；`task_make_running()`、阻塞/退出/清零前出堆；RT、idle、RUNNING 不进堆。`task_pick_next_impl()` 先 RT，再取 `fair_heap[0]`，堆空才扫 idle。
+- 窗口：旧 `AEVUM_KERNEL_END=0x9D000` 只剩 4B，因此 boot 第二段 104→112 扇区、总 232→240，`AEVUM_KERNEL_END=0x9E000`，`kernel.bin` 上限 122,880B；BSS 余量 4,100B。
+- A1：4 任务 `52.80/26.40/13.60/7.20`，与 P11.9/P13.14 基线逐位一致；普通镜像启动无 panic。
+- CAPS 回归：重建普通镜像后连续 4 次 `?` 返回 `A5 5A 06 08`，payload 的 tick 递增，调度改动没有破坏能力查询。
+- 边界：没有 `pick_cycles` 前后对照，因此不宣称堆比线性扫描更快；2 任务 A1、P13.14 三层锁和全量 RT 矩阵未重跑。相同 `vruntime` 用槽号而非轮转，可能改变同权重的微小相位。
