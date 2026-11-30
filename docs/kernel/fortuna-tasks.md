@@ -51,6 +51,56 @@ threads ready
 
 随后持续看到 `H/L`；输入字符回显 `[x]`。
 
+## P1 Sv32、U-mode、第一个 syscall
+
+状态：已完成（QEMU `virt` + OpenSBI）。
+
+实现：
+
+- `vm.c` / `vm.h`
+- `syscall.c` / `syscall.h`
+- `user/init.S` / `user/README.md`
+- `arch/riscv/linker.ld` 的 `.user` / `.user_stack`
+- `trap.c` 的 U-mode `ecall` 分支
+- `sched.c` 的 `thread_create_user()` / `sched_exit_current()`
+- `main.c` 建立用户线程
+
+范围：
+
+- Sv32 根页表：内核 4 MiB 大页、PLIC/UART 大页、用户代码页和用户栈页。
+- 用户代码 `0x81000000`，用户栈 `0x81001000..0x81002000`。
+- `sstatus.SPP=0` 进入 U-mode；`sstatus.SUM` 允许 S-mode 访问用户页。
+- `ecall from U-mode`：`a7` 调用号，`a0/a1` 参数，`sepc += 4`。
+- `SYS_WRITE=1`、`SYS_EXIT=2`；用户指针限定在用户页范围。
+- 用户线程优先级 7；exit 后调度器回到 H/L。
+
+不在 P1：
+
+- 页错误处理、按进程页表、ELF 加载、`fork/exec`。
+- 独立内核 trap 栈（当前 trap frame 在用户栈，依赖 `SUM`）。
+- TTY、文件系统、shell、管道、信号、作业控制。
+- F001 与内核线程合并。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make
+timeout 5s qemu-system-riscv32 -machine virt -m 128M -nographic \
+  -bios default -kernel build/rv32/kernel.elf
+```
+
+输出开头：
+
+```text
+Fortuna S-mode boot
+threads ready
+user hello
+```
+
+随后持续看到 `H/L`；输入字符回显 `[x]`。
+
+
 ## F001 进程描述符、存放、状态、当前进程状态
 
 状态：已恢复；当前仅 host 单测，不链接进内核。
@@ -91,6 +141,6 @@ fortuna process tests: OK
 
 - F002 进程上下文：把 F001 描述符和内核线程合并，补切换入口。
 - F003 进程家族树：parent/children、init、回收关系。
-- P1 U-mode + Sv32 + syscall。
+- 按进程页表、页错误处理、ELF 加载、`fork/exec`。
 - P2 TTY + POSIX-like shell。
 - P3 VFS + ramfs；P4 virtio-blk 持久文件系统。

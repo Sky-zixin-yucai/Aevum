@@ -31,4 +31,19 @@ SECTIONS
         stack_top = .;
         __bss_end = .;
     } > RAM
+
+    .user 0x81000000 : {
+        __user_start = .;
+        *(.user.text .user.text.*)
+        *(.user.rodata .user.rodata.*)
+        *(.user.data .user.data.*)
+        . = ALIGN(16);
+        __user_end = .;
+    } > RAM
+
+    .user_stack 0x81001000 (NOLOAD) : {
+        __user_stack_bottom = .;
+        . += 0x1000;
+        __user_stack_top = .;
+    } > RAM
 }

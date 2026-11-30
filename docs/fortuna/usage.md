@@ -1,6 +1,6 @@
 # Fortuna 使用
 
-P0 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动，内核运行在 S-mode。
+P1 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动，内核 S-mode，第一个程序 U-mode。
 
 ## 构建与启动
 
@@ -22,10 +22,11 @@ qemu-system-riscv32 -machine virt -m 128M -nographic -bios default \
 ```text
 Fortuna S-mode boot
 threads ready
+user hello
 ```
 
-随后持续输出 `H` 和 `L`，表示高、低优先级线程在定时抢占下交替运行。
-终端输入一个字符，会看到 `[x]` 回显，表示 UART RX 中断和 PLIC 路径通了。
+`user hello` 来自 U-mode 程序的 `SYS_WRITE`。随后持续输出 `H` 和 `L`，
+表示高、低优先级内核线程在定时抢占下交替运行。终端输入字符会回显 `[x]`。
 
 `make run` 会一直运行，用 `Ctrl-A X` 或外部 `timeout` 退出。
 
@@ -52,6 +53,8 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 ## 边界
 
 - 只有 QEMU `virt` 这一条验收路径，没有实体 RV32 板。
-- 内核是 S-mode，但还没有 U-mode、Sv32、syscall。
-- 调度器用的是内核线程描述符，还不是 F001 进程描述符。
-- 没有优先级继承、硬实时延迟统计、TTY、文件系统和 shell。
+- 只有一个地址固定的 U-mode 程序；syscall 只有 `write/exit`。
+- U-mode trap frame 落在用户栈上，靠 `sstatus.SUM` 访问。
+- 调度器用内核线程描述符，还不是 F001 进程描述符；没有按进程页表。
+- 没有页错误处理、ELF 加载、TTY、文件系统、shell。
+- 没有优先级继承和硬实时最坏延迟统计。

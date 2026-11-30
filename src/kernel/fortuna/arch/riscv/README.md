@@ -1,9 +1,16 @@
 # arch/riscv
 
-RV32 S-mode 启动、trap 与链接边界。
+RV32 S-mode 启动、trap、Sv32 页表和链接边界。
 
 - `start.S`：`_start`，设置 `sp=stack_top`，清 `__bss_start..__bss_end`，`call main`。
-- `trap.S`：S-mode trap entry，栈上保存完整 trap frame，交给 `trap_handler()` 调度。
-- `linker.ld`：内核 RAM 从 `0x80200000` 开始；`.bss` 末尾留 16 KiB 启动栈。
+- `trap.S`：保存 `x1..x31 / sepc / sstatus`，交给 `trap_handler()` 调度。
+- `linker.ld`：
+  - 内核从 `0x80200000` 开始，BSS 末尾 16 KiB 启动栈。
+  - `.user` 固定在 `0x81000000`，放 U-mode 代码和只读数据。
+  - `.user_stack` 固定在 `0x81001000..0x81002000`。
 
-启动方式由 OpenSBI 从 M-mode 切到 S-mode；当前还没有 Sv32、U-mode 和页表。
+Sv32 页表由 `vm.c` 建：内核 4 MiB 大页、PLIC `0x0c000000`、UART `0x10000000`、
+用户代码页和用户栈页。没有页错误处理和按进程页表。
+
+U-mode trap 当前仍把帧保存在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问；
+后续要换成 `sscratch` 内核 trap 栈。

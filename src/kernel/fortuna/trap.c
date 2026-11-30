@@ -4,6 +4,7 @@
 #include "drivers/uart.h"
 #include "sbi.h"
 #include "sched.h"
+#include "syscall.h"
 #include "types.h"
 
 #define SCAUSE_INTERRUPT 0x80000000u
@@ -72,7 +73,14 @@ struct trap_frame *trap_handler(struct trap_frame *frame)
             panic("unexpected interrupt");
         }
     } else {
-        panic("unexpected exception");
+        u32 code = scause & SCAUSE_CODE_MASK;
+
+        if (code == 8u) { /* ecall from U-mode */
+            frame->sepc += 4u;
+            syscall_dispatch(frame);
+        } else {
+            panic("unexpected exception");
+        }
     }
 
     return sched_on_trap(frame);

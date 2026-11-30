@@ -12,6 +12,7 @@ static volatile int need_resched;
 
 #define SSTATUS_SPP (1u << 8)
 #define SSTATUS_SPIE (1u << 5)
+#define SSTATUS_SUM (1u << 18)
 #define SIP_SSIP (1u << 1)
 
 static void idle_main(void *arg)
@@ -133,6 +134,40 @@ struct thread *thread_create(void (*fn)(void *), void *arg, u8 priority)
     t->priority = priority;
     t->state = THREAD_READY;
     return t;
+}
+
+struct thread *thread_create_user(u32 entry, u32 user_sp, u8 priority)
+{
+    struct thread *t = 0;
+    struct trap_frame *frame;
+    u32 i;
+
+    for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
+        if (threads[i].state == THREAD_UNUSED) {
+            t = &threads[i];
+            break;
+        }
+    }
+    if (t == 0 || priority > 31)
+        return 0;
+
+    frame = (struct trap_frame *)(user_sp - sizeof(struct trap_frame));
+    memzero(frame, sizeof(struct trap_frame));
+
+    frame->sepc = entry;
+    frame->sstatus = SSTATUS_SPIE | SSTATUS_SUM;
+
+    t->sp = (u32 *)frame;
+    t->wake_tick = 0;
+    t->priority = priority;
+    t->state = THREAD_READY;
+    return t;
+}
+
+void sched_exit_current(void)
+{
+    current_thread->state = THREAD_ZOMBIE;
+    need_resched = 1;
 }
 
 void sched_tick(void)

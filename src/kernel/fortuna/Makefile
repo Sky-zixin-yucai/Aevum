@@ -14,6 +14,9 @@ UART_OBJ := $(BUILD)/uart.o
 PLIC_OBJ := $(BUILD)/plic.o
 SCHED_OBJ := $(BUILD)/sched.o
 TRAP_C_OBJ := $(BUILD)/trap.o
+VM_OBJ := $(BUILD)/vm.o
+SYSCALL_OBJ := $(BUILD)/syscall.o
+USER_OBJ := $(BUILD)/user_init.o
 MAIN_OBJ := $(BUILD)/main.o
 KERNEL := $(BUILD)/kernel.elf
 
@@ -44,17 +47,28 @@ $(PLIC_OBJ): drivers/plic.c drivers/plic.h drivers/uart.h types.h | $(BUILD)
 $(SCHED_OBJ): sched.c sched.h trap.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c sched.c -o $(SCHED_OBJ)
 
-$(TRAP_C_OBJ): trap.c trap.h sbi.h sched.h drivers/plic.h drivers/uart.h types.h | $(BUILD)
+$(TRAP_C_OBJ): trap.c trap.h sbi.h sched.h syscall.h drivers/plic.h drivers/uart.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c trap.c -o $(TRAP_C_OBJ)
 
-$(MAIN_OBJ): main.c drivers/plic.h drivers/uart.h sched.h trap.h types.h | $(BUILD)
+$(VM_OBJ): vm.c vm.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c vm.c -o $(VM_OBJ)
+
+$(SYSCALL_OBJ): syscall.c syscall.h trap.h sched.h drivers/uart.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c syscall.c -o $(SYSCALL_OBJ)
+
+$(USER_OBJ): user/init.S | $(BUILD)
+	$(CC) $(CFLAGS) -c user/init.S -o $(USER_OBJ)
+
+$(MAIN_OBJ): main.c drivers/plic.h drivers/uart.h sched.h trap.h vm.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c main.c -o $(MAIN_OBJ)
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-           $(SCHED_OBJ) $(TRAP_C_OBJ) arch/riscv/linker.ld
+           $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) $(USER_OBJ) \
+           arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-		$(SCHED_OBJ) $(TRAP_C_OBJ) -o $(KERNEL)
+		$(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) $(USER_OBJ) \
+		-o $(KERNEL)
 
 run: $(KERNEL)
 	qemu-system-riscv32 -machine virt -m 128M -nographic -bios default \

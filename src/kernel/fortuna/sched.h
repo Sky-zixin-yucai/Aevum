@@ -26,6 +26,8 @@ struct thread {
 
 void sched_init(void);
 struct thread *thread_create(void (*fn)(void *), void *arg, u8 priority);
+struct thread *thread_create_user(u32 entry, u32 user_sp, u8 priority);
+void sched_exit_current(void);
 
 void sched_tick(void);
 void sched_request(void);
