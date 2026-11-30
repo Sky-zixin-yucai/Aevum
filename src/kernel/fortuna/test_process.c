@@ -30,6 +30,10 @@ static void test_alloc_and_lookup(void)
     CHECK(a->pid == 1);
     CHECK(a->state == PROCESS_NEW);
     CHECK(a->blocks == 0);
+    CHECK(a->exit_code == 0);
+    CHECK(a->parent == 0);
+    CHECK(a->waiting_child == 0);
+    CHECK(a->vm.used == 0);
     CHECK(a->slot == 0);
     CHECK(a->thread == 0);
     CHECK(a->fds.entries[0].used && a->fds.entries[0].readable);
@@ -192,6 +196,35 @@ static void test_thread_binding(void)
     CHECK(process_release(p) == 0);
 }
 
+static void test_lineage_and_exit(void)
+{
+    struct process *parent;
+    struct process *child;
+    struct thread t;
+
+    process_system_init();
+    parent = process_alloc();
+    child = process_alloc();
+    CHECK(parent != 0 && child != 0);
+
+    CHECK(process_set_parent(child, parent) == 0);
+    CHECK(child->parent == parent);
+    CHECK(process_set_parent(child, 0) == -1);
+    CHECK(process_set_exit_code(child, 7) == 0);
+    CHECK(child->exit_code == 7);
+    CHECK(process_set_exit_code(0, 7) == -1);
+
+    CHECK(process_set_state(parent, PROCESS_READY) == 0);
+    CHECK(process_bind_thread(parent, &t) == 0);
+    CHECK(process_set_state(parent, PROCESS_ZOMBIE) == 0);
+    CHECK(process_bind_thread(parent, 0) == 0);
+    CHECK(process_release(parent) == 0);
+
+    CHECK(process_set_state(child, PROCESS_READY) == 0);
+    CHECK(process_set_parent(child, parent) == -1);
+    CHECK(process_release(child) == 0);
+}
+
 static void test_state_names(void)
 {
     CHECK(process_state_name(PROCESS_UNUSED)[0] == 'u');
@@ -210,6 +243,7 @@ int main(void)
     test_release_and_reuse();
     test_full_table();
     test_thread_binding();
+    test_lineage_and_exit();
     test_state_names();
 
     if (failures != 0) {

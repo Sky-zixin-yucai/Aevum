@@ -4,10 +4,11 @@
 #include "trap.h"
 #include "types.h"
 
-#define FORTUNA_MAX_THREADS 4u
+#define FORTUNA_MAX_THREADS 8u
 #define FORTUNA_STACK_SIZE 4096u
 
 struct process;
+struct trap_frame;
 
 enum thread_state {
     THREAD_UNUSED = 0,
@@ -31,6 +32,10 @@ void sched_init(void);
 struct thread *thread_create(void (*fn)(void *), void *arg, u8 priority);
 struct thread *thread_create_user(u32 entry, u32 user_sp, u8 priority,
                                  struct process *process);
+struct thread *thread_fork_user(struct trap_frame *parent,
+                                struct process *process, u8 priority);
+int sched_release_thread(struct thread *t);
+int sched_wake_process(struct process *p);
 void sched_exit_current(void);
 
 u32 sched_ticks(void);
@@ -40,6 +45,7 @@ u32 sched_thread_pid(u32 index);
 u8 sched_thread_proc_state(u32 index);
 u32 sched_thread_proc_blocks(u32 index);
 const char *sched_state_name(u8 state);
+u32 sched_current_index(void);
 
 void sched_tick(void);
 void sched_request(void);

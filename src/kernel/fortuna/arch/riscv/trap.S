@@ -1,28 +1,68 @@
 /*
  * S-mode trap entry.
  *
- * 每个线程的栈上保存一份完整 trap frame：
- *   x1..x31（x2 保存陷入时的 sp，仅作记录）
- *   sepc
- *   sstatus
+ * 每个线程有自己的 4 KiB 内核栈（BSS 里的 stacks[]）。从 U-mode 进入时，
+ * 硬件仍使用用户 sp，trap_entry 用 sscratch 换成内核栈顶；从 S-mode 嵌套
+ * 进入时继续用当前内核 sp。
  *
- * trap_handler() 返回下一个要恢复的 frame 指针，实现调度切换。
+ * 每个 trap frame 保存 x1..x31、sepc、sstatus：
+ *   x2 保存陷入前的实际 sp（U-mode 是用户 sp，S-mode 是内核 sp）。
+ *   pad[1] 保存该线程内核栈顶，U-mode 返回前写回 sscratch。
+ *
+ * 为判断来源并在帧分配前保存 t0/t1，先把 x5/x6 暂存到当前栈下方 16 字节，
+ * 再读 sstatus.SPP。帧本身 16 字节对齐，trap_handler 可直接调用 C。
  */
 
 #define TF_SIZE 144
+#define STASH_SIZE 16
 
     .section .text, "ax", @progbits
     .globl trap_entry
     .align 4
 
 trap_entry:
+    addi sp, sp, -STASH_SIZE
+    sw x5, 0(sp)
+    sw x6, 4(sp)
+
+    csrr x5, sstatus
+    andi x5, x5, 0x100
+    bnez x5, .Lfrom_s
+
+    /* U-mode：sscratch 里是内核栈顶，交换后把用户 sp 留在 sscratch。 */
+    csrrw sp, sscratch, sp
     addi sp, sp, -TF_SIZE
 
+    csrr x5, sscratch              /* 用户 stash 地址 */
+    addi x6, x5, STASH_SIZE
+    sw x6, 4(sp)                    /* 原始用户 sp */
+
+    lw x6, 0(x5)
+    sw x6, 16(sp)                   /* 原始 t0 */
+    lw x6, 4(x5)
+    sw x6, 20(sp)                   /* 原始 t1 */
+
+    addi x6, sp, TF_SIZE + STASH_SIZE
+    sw x6, 136(sp)                  /* pad[1]：内核栈顶 */
+    j .Lsave_rest
+
+.Lfrom_s:
+    addi sp, sp, -TF_SIZE
+
+    addi x6, sp, TF_SIZE + STASH_SIZE
+    sw x6, 4(sp)                    /* 原始内核 sp */
+    lw x6, TF_SIZE + 4(sp)
+    sw x6, 20(sp)                   /* 原始 t1 */
+    lw x6, TF_SIZE + 0(sp)
+    sw x6, 16(sp)                   /* 原始 t0 */
+
+    addi x6, sp, TF_SIZE + STASH_SIZE
+    sw x6, 136(sp)
+
+.Lsave_rest:
     sw x1, 0(sp)
     sw x3, 8(sp)
     sw x4, 12(sp)
-    sw x5, 16(sp)
-    sw x6, 20(sp)
     sw x7, 24(sp)
     sw x8, 28(sp)
     sw x9, 32(sp)
@@ -49,9 +89,6 @@ trap_entry:
     sw x30, 116(sp)
     sw x31, 120(sp)
 
-    addi x5, sp, TF_SIZE
-    sw x5, 4(sp)
-
     csrr x5, sepc
     sw x5, 124(sp)
     csrr x5, sstatus
@@ -61,10 +98,16 @@ trap_entry:
     call trap_handler
     mv sp, a0
 
-    lw x5, 124(sp)
-    csrw sepc, x5
     lw x5, 128(sp)
     csrw sstatus, x5
+    andi x5, x5, 0x100
+    bnez x5, .Lret_s
+    lw x6, 136(sp)
+    csrw sscratch, x6
+
+.Lret_s:
+    lw x5, 124(sp)
+    csrw sepc, x5
 
     lw x1, 0(sp)
     lw x3, 8(sp)
@@ -97,5 +140,5 @@ trap_entry:
     lw x30, 116(sp)
     lw x31, 120(sp)
 
-    addi sp, sp, TF_SIZE
+    lw sp, 4(sp)
     sret

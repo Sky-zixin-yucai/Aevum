@@ -1,6 +1,7 @@
 #include "sched.h"
 
 #include "process.h"
+#include "vm.h"
 
 /* 单核 P0：静态线程表和栈，不做堆分配。 */
 static u8 stacks[FORTUNA_MAX_THREADS][FORTUNA_STACK_SIZE]
@@ -39,6 +40,28 @@ static void memzero(void *ptr, u32 size)
         *p++ = 0;
         size--;
     }
+}
+
+static void memcopy(void *dst, const void *src, u32 size)
+{
+    u8 *d = (u8 *)dst;
+    const u8 *s = (const u8 *)src;
+
+    while (size != 0) {
+        *d++ = *s++;
+        size--;
+    }
+}
+
+static struct thread *thread_slot(void)
+{
+    u32 i;
+
+    for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
+        if (threads[i].state == THREAD_UNUSED)
+            return &threads[i];
+    }
+    return 0;
 }
 
 /*
@@ -120,10 +143,13 @@ static struct trap_frame *sched_switch(struct trap_frame *frame)
     if (prev != 0)
         prev->sp = (u32 *)frame;
 
-    if (next->process != 0)
+    if (next->process != 0) {
         (void)process_set_current(next->process);
-    else
+        vm_space_activate(&next->process->vm);
+    } else {
         (void)process_set_current(0);
+        vm_space_activate(0);
+    }
 
     set_thread_state(next, THREAD_RUNNING);
     current_thread = next;
@@ -159,17 +185,10 @@ void sched_init(void)
 
 struct thread *thread_create(void (*fn)(void *), void *arg, u8 priority)
 {
-    struct thread *t = 0;
+    struct thread *t = thread_slot();
     struct trap_frame *frame;
     u32 *stack_top;
-    u32 i;
 
-    for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
-        if (threads[i].state == THREAD_UNUSED) {
-            t = &threads[i];
-            break;
-        }
-    }
     if (t == 0 || priority > 31)
         return 0;
 
@@ -179,8 +198,10 @@ struct thread *thread_create(void (*fn)(void *), void *arg, u8 priority)
 
     frame->regs[9] = (u32)fn;
     frame->regs[10] = (u32)arg;
+    frame->regs[1] = (u32)stack_top;
     frame->sepc = (u32)thread_trampoline;
     frame->sstatus = SSTATUS_SPP | SSTATUS_SPIE | SSTATUS_SUM;
+    frame->pad[1] = (u32)stack_top;
 
     t->sp = (u32 *)frame;
     t->wake_tick = 0;
@@ -193,27 +214,55 @@ struct thread *thread_create(void (*fn)(void *), void *arg, u8 priority)
 struct thread *thread_create_user(u32 entry, u32 user_sp, u8 priority,
                                  struct process *process)
 {
-    struct thread *t = 0;
+    struct thread *t = thread_slot();
     struct trap_frame *frame;
-    u32 i;
+    u32 *kstack_top;
 
-    if (process == 0)
+    if (t == 0 || priority > 31 || process == 0 || !process->vm.used)
+        return 0;
+    if (user_sp <= VM_USER_STACK_BASE || user_sp > VM_USER_TOP)
         return 0;
 
-    for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
-        if (threads[i].state == THREAD_UNUSED) {
-            t = &threads[i];
-            break;
-        }
-    }
-    if (t == 0 || priority > 31)
-        return 0;
-
-    frame = (struct trap_frame *)(user_sp - sizeof(struct trap_frame));
-    memzero(frame, sizeof(struct trap_frame));
-
+    kstack_top = (u32 *)(stacks[t->id] + FORTUNA_STACK_SIZE);
+    frame = (struct trap_frame *)((u8 *)kstack_top - sizeof(*frame));
+    memzero(frame, sizeof(*frame));
+    frame->regs[1] = user_sp;
     frame->sepc = entry;
     frame->sstatus = SSTATUS_SPIE | SSTATUS_SUM;
+    frame->pad[1] = (u32)kstack_top;
+
+    if (process_bind_thread(process, t) != 0)
+        return 0;
+
+    t->sp = (u32 *)frame;
+    t->wake_tick = 0;
+    t->process = process;
+    t->priority = priority;
+    set_thread_state(t, THREAD_READY);
+    return t;
+}
+
+struct thread *thread_fork_user(struct trap_frame *parent,
+                                struct process *process, u8 priority)
+{
+    struct thread *t = thread_slot();
+    struct trap_frame *frame;
+    u32 *kstack_top;
+    u32 user_sp;
+
+    if (t == 0 || parent == 0 || process == 0 || !process->vm.used ||
+        priority > 31)
+        return 0;
+
+    user_sp = parent->regs[1];
+    if (user_sp <= VM_USER_STACK_BASE || user_sp > VM_USER_TOP)
+        return 0;
+
+    kstack_top = (u32 *)(stacks[t->id] + FORTUNA_STACK_SIZE);
+    frame = (struct trap_frame *)((u8 *)kstack_top - sizeof(*frame));
+    memcopy(frame, parent, sizeof(*frame));
+    frame->regs[9] = 0; /* fork 在子进程返回 0 */
+    frame->pad[1] = (u32)kstack_top;
 
     if (process_bind_thread(process, t) != 0)
         return 0;
@@ -230,6 +279,43 @@ void sched_exit_current(void)
 {
     set_thread_state(current_thread, THREAD_ZOMBIE);
     need_resched = 1;
+}
+
+int sched_wake_process(struct process *p)
+{
+    struct thread *t;
+
+    if (p == 0 || p->thread == 0)
+        return -1;
+    t = p->thread;
+    if (t->process != p)
+        return -1;
+    if (t->state != THREAD_BLOCKED)
+        return 0;
+    set_thread_state(t, THREAD_READY);
+    sched_request();
+    return 1;
+}
+
+int sched_release_thread(struct thread *t)
+{
+    u32 i;
+
+    if (t == 0 || t == current_thread)
+        return -1;
+    for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
+        if (&threads[i] == t)
+            break;
+    }
+    if (i == FORTUNA_MAX_THREADS || t->state != THREAD_ZOMBIE)
+        return -1;
+
+    t->sp = 0;
+    t->wake_tick = 0;
+    t->process = 0;
+    t->priority = 0;
+    t->state = THREAD_UNUSED;
+    return 0;
 }
 
 u32 sched_ticks(void)
@@ -280,6 +366,17 @@ u32 sched_thread_proc_blocks(u32 index)
         threads[index].process == 0)
         return 0;
     return threads[index].process->blocks;
+}
+
+u32 sched_current_index(void)
+{
+    u32 i;
+
+    for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
+        if (&threads[i] == current_thread)
+            return i;
+    }
+    return FORTUNA_MAX_THREADS;
 }
 
 const char *sched_state_name(u8 state)

@@ -1,11 +1,12 @@
 # Fortuna 使用
 
-P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
 支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
 F002.1 之后 shell 绑定 PID 1，fd 表属于进程而不是内核全局单表；F002.2 让
-进程状态跟随线程 READY/RUNNING/BLOCKED/ZOMBIE，并记录进入 BLOCKED 的次数。
+进程状态跟随线程 READY/RUNNING/BLOCKED/ZOMBIE，并记录进入 BLOCKED 的次数；
+F003.1 给每个进程独立 Sv32 页表，接通 `fork`/`wait`、子进程回收和每线程内核栈。
 
 ## 构建与启动
 
@@ -125,7 +126,8 @@ EOF；`write` 走 `SYS_OPEN`、`SYS_FD_SEEK`、`SYS_FD_WRITE`、`SYS_CLOSE`。
 `cat /README`、`cat /missing` 和 `ps` 仍正常，不会进入 fd 空指针路径。
 `make test` 除 F001/F002.1/F002.2 进程单测外，还会跑 `fortuna fd tests: OK`，
 覆盖 fd 分配、越界、重复关闭、关闭后读、两个 fd 表互不共享 offset 和槽位，
-以及进程进入 BLOCKED 时递增 `blocks`。
+以及进程进入 BLOCKED 时递增 `blocks`。F003.1 新增父子关系、退出码、ZOMBIE
+解绑和释放后父指针失效断言。
 
 F002.1/F002.2 的进程绑定和状态可以直接看：
 
@@ -146,8 +148,26 @@ pid 1
 
 `ps` 的 PID 来自线程槽绑定的进程；idle 线程没有进程，PID 和 PSTATE 显示 0/
 UNUSED。BLK 是进程进入 BLOCKED 的累计次数；TTY 空队列每 10 ms 阻塞轮询一次，
-所以输入等待越久，数字越大。shell 是唯一的用户进程，`exec /exec` 仍复用 PID 1
-和原 fd 表，不创建新进程。
+所以输入等待越久，数字越大。`exec /exec` 仍复用 PID 1 和原 fd 表，不创建新进程。
+
+F003.1 的 `fork` 可以直接验证父子进程、阻塞 `wait` 和栈隔离：
+
+```text
+fortuna> fork
+parent: forked 2
+child: pid 2
+parent: wait pid 2 code 7 stack isolated
+fortuna> ps
+PID TID PRI TSTATE PSTATE BLK
+0 0 0 READY UNUSED 0
+1 1 7 RUNNING RUNNING 195
+```
+
+子进程打印 `child: pid 2` 后以 7 退出；父进程打印子 PID，在 `SYS_WAIT` 里阻塞
+等待，回收后打印退出码。`fork` 用栈上 `volatile long guard` 做隔离检查：父进程
+写 `0x1234`，子进程改成 `0x5678`，父进程复查仍为 `0x1234`，所以输出
+`stack isolated`。回收后 `ps` 只剩 idle 和 shell，子线程槽、页表和 PCB 都已释放。
+再执行一次 `fork` 会得到 PID 3，证明进程槽和 PID 在复用。
 
 ## shell 命令
 
@@ -158,6 +178,7 @@ UNUSED。BLK 是进程进入 BLOCKED 的累计次数；TTY 空队列每 10 ms �
 | `uptime` | 打印 10 ms tick 和整秒 |
 | `ps` | 列出 `PID TID PRI TSTATE PSTATE BLK`、进程/线程状态和阻塞计数 |
 | `pid` | 打印当前进程 PID |
+| `fork` | 复制当前进程，父进程阻塞 `wait`，打印子 PID、退出码和栈隔离结果 |
 | `ls` | 列出 ramfs 和已挂载磁盘文件 |
 | `cat <path>` | `open → read → close`，分块打印文件 |
 | `write <path> [@offset] <text>` | `open → seek → write → close`，覆盖已有磁盘文件的字节 |
@@ -214,8 +235,8 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - 只有 QEMU `virt` 这一条验收路径，没有实体 RV32 板。
 - `SYS_EXEC` 只支持 `FEXE` + 平铺 RV32 镜像，不是 ELF 加载器；没有参数和环境。
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
-- 只有 shell 一个用户进程；没有 `fork`、`wait`、信号和作业控制。fd 表已按
-  进程隔离，进程状态已跟随线程；`BLK` 统计 sleep 次数，不是逻辑等待次数。
+- 常驻用户进程只有 shell 一个；`fork` 子进程会立即退出并被 `wait` 回收，
+  没有多线程进程、COW、信号、作业控制和前后台。父进程先退出时没有 reparent。
 - `SYS_READ` 用 10 ms 轮询实现阻塞，不是等待队列。
 - VFS 是平铺名字表，12 个静态节点；没有目录对象、权限和动态挂载。
 - FortunaFS 支持创建空文件、追加/扩展和收缩；16 个固定 inode、单块根目录
@@ -228,5 +249,6 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - 块缓存 8 槽、写穿、轮询块设备；没有 dirty 回写、预读和并发一致性。
 - virtio-blk 只做单扇区读/写和轮询完成，没有批量请求和分区扫描。
 - 没有重定向、管道、作业控制、信号和前后台。
-- U-mode trap frame 仍在用户栈上，依赖 `sstatus.SUM`。
-- 没有页错误处理、按进程页表、优先级继承和硬实时最坏延迟统计。
+- 每线程内核栈固定 4 KiB；用户地址空间固定两页代码加一页栈，没有按需分页、
+  页错误处理、堆增长和 guard page。
+- 没有优先级继承和硬实时最坏延迟统计。

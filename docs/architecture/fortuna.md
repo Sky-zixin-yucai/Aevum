@@ -3,28 +3,29 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
 并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
-追加/扩展/截断，以及按进程 fd 表上的 `open/read/write/close`：
+追加/扩展/截断，按进程 fd 表上的 `open/read/write/close`，以及每进程 Sv32
+页表、`fork`/`wait`、子进程回收和每线程内核 trap 栈：
 
 ```text
 src/kernel/fortuna/
 ├─ main.c            # 建立 idle 内核线程、shell 进程 PID 1 和 U-mode 线程
-├─ sched.c / sched.h  # 静态线程表、32 级优先级、抢占、阻塞唤醒、current process
+├─ sched.c / sched.h  # 8 个静态线程、32 级优先级、内核栈、fork/wait 唤醒
 ├─ trap.c / trap.h    # trap 分派、SBI 定时器、PLIC、U-mode ecall
 ├─ sbi.h              # SBI time 调用、rdtime
-├─ vm.c / vm.h        # Sv32 页表、用户代码页权限切换
-├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS/fd/PID
-├─ fd.c / fd.h        # 8 槽 fd 表对象，每个进程一份
+├─ vm.c / vm.h        # 16 份 Sv32 进程页表、页帧 clone/free/activate
+├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS/fd/PID/FORK/WAIT
+├─ fd.c / fd.h        # 8 槽 fd 表对象，每个进程一份，fork 克隆
 ├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列
 ├─ vfs.c / vfs.h      # 12 个静态节点，ramfs/磁盘文件统一读写
 ├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec
 ├─ fortunafs.c / .h    # FFS1：superblock/inode/根目录/直接块，覆盖/创建/追加/截断
 ├─ block_cache.c / .h  # 8 槽、512B、写穿块缓存
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
-├─ process.c / .h      # 16 个进程槽、每进程 fd、线程绑定；已链接
+├─ process.c / .h      # 16 个进程槽、每进程 fd/vm/父子/退出码；已链接
 ├─ test_fd.c          # P5.0/F002.1 fd host 单测
-├─ test_process.c     # F001/F002.1/F002.2 进程 host 单测
+├─ test_process.c     # F001/F002.1/F002.2/F003.1 进程 host 单测
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
 │  ├─ trap.S          # 保存 x1..x31/sepc/sstatus，支持换栈
@@ -47,7 +48,7 @@ src/kernel/fortuna/
 
 1. OpenSBI 在 M-mode 初始化，跳到 `0x80200000` 的 S-mode `_start`。
 2. `_start` 设置 `sp=stack_top`，清 BSS，`call main`。
-3. `main` 初始化线程表、Sv32 页表、`stvec`、PLIC、TTY、fd 表、ramfs、UART RX；
+3. `main` 初始化进程表、线程表、Sv32 页表、`stvec`、PLIC、TTY、ramfs、UART RX；
    在启用页表前初始化 virtio MMIO 和块缓存，校验 FortunaFS superblock 并把
    根目录注册为 `/disk`。
 4. 建立 idle 和 `0x81000000` 的 U-mode shell（优先级 7），启用 `satp`。
@@ -57,15 +58,20 @@ src/kernel/fortuna/
 
 ## Sv32
 
-- 根页表 `root_pt[1024]` 和二级表 `user_l1[1024]` 在 BSS，4 KiB 对齐。
-- `0x0c000000` PLIC、`0x10000000` UART 用 4 MiB 大页映射，S-mode RW。
-- `0x80000000` 内核用 4 MiB 大页映射，S-mode RWX。
-- `0x81000000` 用二级表：两页用户代码 U|RX，用户栈页 U|RW；
-  用户栈在 `0x81002000..0x81002fff`。
-- `satp` 使用 Sv32，ASID 0；`vm_enable()` 后 `sfence.vma`。
-- `SYS_EXEC` 通过 `vm_user_code_writable()` 临时把代码页改成 U|RW，
-  复制完再用 `vm_user_code_executable()` 改回 U|RX，并执行 `sfence.vma` + `fence.i`。
-- 当前没有页错误处理，也没有每进程页表。
+- 内核根表 `kernel_pt[1024]` 映射 PLIC `0x0c000000`、UART `0x10000000`、
+  `0x80000000` 4 MiB 内核大页和 `0x81000000` 引导镜像大页。
+- 每个进程槽有独立 `space_roots[16][1024]`、`space_l1[16][1024]`、两页代码
+  `space_code[16][8192]` 和一页栈 `space_stack[16][4096]`，全部 4 KiB 对齐。
+- 进程二级表 3 项：两页代码 `0x81000000..0x81001fff` 为 U|RX，栈页
+  `0x81002000..0x81002fff` 为 U|RW；不同进程同一 VA 指向不同物理页。
+- `satp` 使用 Sv32，ASID 0；`vm_space_activate()` 切换进程根表，无当前进程时
+  回内核根表并 `sfence.vma`。
+- `SYS_FORK` 用 `vm_space_clone()` 深拷贝三页；`SYS_WAIT` 回收后
+  `vm_space_free()` 只清 `used`，页帧留给同槽下次分配。
+- `SYS_EXEC` 通过 `vm_space_code_writable()` 把当前进程第一页代码临时改成
+  U|RW，复制完再用 `vm_space_code_executable()` 改回 U|RX，并执行
+  `sfence.vma` + `fence.i`。
+- 当前没有页错误处理、按需分页、COW 和用户堆。
 
 ## trap 与调度
 
@@ -75,9 +81,13 @@ src/kernel/fortuna/
 
 软件中断用 `sip.SSIP` 触发主动 yield/sleep/exit；S-mode `ecall` 留给 SBI。
 
-U-mode trap frame 当前落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问；
-还没有用 `sscratch` 切换到内核 trap 栈。阻塞 syscall 在 `wait_interrupt()`
-中重新打开 `sstatus.SIE`，让定时器和 UART 能唤醒线程；这是 P2.2.2 的临时路径。
+F003.1 起每个线程有独立 4 KiB 内核栈（`stacks[8][4096]`）。U-mode 陷入时
+`sscratch` 保存内核栈顶，`trap_entry` 换栈后才分配 frame；S-mode 嵌套陷入继续
+用当前内核 sp。帧里的 `regs[1]` 是陷入前实际 sp，`pad[1]` 是该线程内核栈顶，
+U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把 frame
+放在内核栈顶，不再借用用户栈。这样 `sched_switch()` 切换 `satp` 时，内核 C 栈
+和 trap frame 始终在 `0x80000000` 内核大页里。阻塞 syscall 仍在
+`wait_interrupt()` 中重新打开 `sstatus.SIE`。
 
 ## 终端与 syscall
 
@@ -88,20 +98,26 @@ U-mode trap frame 当前落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问
 - `tty_read_line()` 由 `SYS_READ` 调用，队列空时 `thread_sleep(1)`，每 10 ms 轮询。
 - `SYS_READ/SYS_WRITE/SYS_EXIT`、VFS 枚举/读取/覆盖写/创建/追加/截断、fd
   打开/读写/定位/关闭、块缓存计数、tick、线程槽查询、`SYS_GETPID`、
-  `SYS_THREAD_PID`、`SYS_PROC_STATE`、`SYS_PROC_BLOCKS` 和 `SYS_EXEC`。
+  `SYS_THREAD_PID`、`SYS_PROC_STATE`、`SYS_PROC_BLOCKS`、`SYS_FORK`、
+  `SYS_WAIT` 和 `SYS_EXEC`。
 - 每个进程有 8 槽 fd 表；`fd_table_init()` 预置 TTY stdin/stdout/stderr，
   `SYS_OPEN` 把 VFS 节点绑到最小空槽，`SYS_FD_READ/WRITE` 用每个 fd 自己的
   offset 推进，`SYS_FD_SEEK` 只允许文件大小内，`SYS_CLOSE` 释放槽。syscall
   从 `process_current()->fds` 取表；没有当前进程时返回 -1。
-- `process.c` 有 16 个静态进程槽，每个进程持有 fd 表和绑定线程。shell 启动时
-  分配 PID 1、置 READY、绑定 U-mode 线程；`sched_switch()` 切换时同步
-  current process，切到 idle 清空。`ps` 显示 `PID TID PRI TSTATE PSTATE BLK`。
+- `process.c` 有 16 个静态进程槽，每个进程持有 fd 表、绑定线程、父子指针和
+  一份 vm space。shell 启动时分配 PID 1、置 READY、绑定 U-mode 线程；
+  `sched_switch()` 切换时同步 current process 和 `satp`，切到 idle 清空。
+  `ps` 显示 `PID TID PRI TSTATE PSTATE BLK`。
 - F002.2 在 `set_thread_state()` 里统一写线程状态，并把 READY/RUNNING/
   BLOCKED/ZOMBIE 映射到进程状态；进入 BLOCKED 时递增 `process->blocks`。
   `ps` 的 BLK 列来自 `SYS_PROC_BLOCKS`，统计 TTY 每 10 ms 轮询产生的 sleep。
-- `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到 `0x81000004`，
-  清零通用寄存器，设置 `sepc/sstatus` 后 `sret`。成功后不返回；失败返回 -1。
-  第二个程序退出后只剩 idle，没有 shell 重启。
+- F003.1 的 `SYS_FORK` 克隆 vm 三页和 fd 表，建立子进程和子线程；父返回子 PID，
+  子返回 0。`SYS_WAIT` 阻塞等待 ZOMBIE 子进程，释放线程槽、vm 和 PCB 后返回
+  子 PID 和退出码。`SYS_EXIT` 保存退出码并在父进程等待时唤醒它。
+- `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到当前进程
+  `0x81000004`，清零通用寄存器（保留 `x2=0x81003000`），设置 `sepc/sstatus`
+  后 `sret`。成功后不返回；失败返回 -1。第二个程序退出后只剩 idle，没有
+  shell 重启。
 
 ## VFS 与两层文件
 
@@ -173,9 +189,9 @@ inode size；截断重写 size/blocks/direct，不清零被释放块。没有删
 
 ## 还没接
 
-- ELF 加载、`fork`、`wait`、参数/环境、第二个进程。
-- 页错误处理、按进程页表、独立内核 trap 栈。
-- 重定向、管道、信号、作业控制。
+- COW、页错误处理、按需分页、用户堆和 guard page。
+- 信号、进程家族树、reparent、作业控制。
+- 重定向、管道、`dup2`；现有 fork 只深拷贝 fd 表。
 - FortunaFS 的删除/重命名、嵌套目录、块位图、fsck 和事务回滚。
 - 优先级继承、硬实时最坏延迟测量。
 

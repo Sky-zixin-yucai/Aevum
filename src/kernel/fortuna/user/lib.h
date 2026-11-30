@@ -28,6 +28,8 @@
 #define SYS_THREAD_PID 23u
 #define SYS_PROC_STATE 24u
 #define SYS_PROC_BLOCKS 25u
+#define SYS_FORK 26u
+#define SYS_WAIT 27u
 
 #define FD_RDONLY 0u
 #define FD_WRONLY 1u
@@ -160,6 +162,16 @@ static inline long user_proc_state(long index)
 static inline long user_proc_blocks(long index)
 {
     return syscall3(SYS_PROC_BLOCKS, index, 0, 0);
+}
+
+static inline long user_fork(void)
+{
+    return syscall3(SYS_FORK, 0, 0, 0);
+}
+
+static inline long user_wait(long pid, long *code)
+{
+    return syscall3(SYS_WAIT, pid, (long)code, 0);
 }
 
 #endif

@@ -316,12 +316,13 @@ static void sys_exec(struct trap_frame *frame)
 {
     u32 path = frame->regs[9];
     const struct vfs_node *node;
+    struct process *p = process_current();
     u8 *code = (u8 *)USER_CODE;
     static u8 image[USER_CODE_PAGE];
     int count;
     u32 i;
 
-    if (!user_string_ok(path)) {
+    if (p == 0 || !p->vm.used || !user_string_ok(path)) {
         frame->regs[9] = (u32)-1;
         return;
     }
@@ -344,15 +345,19 @@ static void sys_exec(struct trap_frame *frame)
         return;
     }
 
-    vm_user_code_writable();
+    if (vm_space_code_writable(&p->vm) != 0) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
     for (i = 0; i < USER_CODE_PAGE; i++)
         code[i] = 0;
     for (i = USER_EXEC_HEADER; i < node->size; i++)
         code[i] = image[i];
-    vm_user_code_executable();
+    (void)vm_space_code_executable(&p->vm);
 
     for (i = 0; i < sizeof(frame->regs) / sizeof(frame->regs[0]); i++)
         frame->regs[i] = 0;
+    frame->regs[1] = VM_USER_TOP;
     frame->sepc = USER_EXEC_ENTRY;
     frame->sstatus = SSTATUS_SPIE | SSTATUS_SUM;
 }
@@ -391,6 +396,138 @@ static void sys_proc_blocks(struct trap_frame *frame)
     frame->regs[9] = sched_thread_proc_blocks(frame->regs[9]);
 }
 
+static struct process *child_find(struct process *parent, u32 pid)
+{
+    struct process *first = 0;
+    u32 i;
+
+    for (i = 0; i < process_capacity(); i++) {
+        struct process *p = process_at(i);
+
+        if (p == 0 || p->state == PROCESS_UNUSED || p->parent != parent)
+            continue;
+        if (pid != 0 && p->pid != pid)
+            continue;
+        if (p->state == PROCESS_ZOMBIE)
+            return p;
+        if (first == 0)
+            first = p;
+    }
+    return first;
+}
+
+static int child_reap(struct process *child, u32 *pid, u32 *code)
+{
+    if (child == 0 || child->state != PROCESS_ZOMBIE)
+        return -1;
+
+    *pid = child->pid;
+    *code = child->exit_code;
+
+    if (child->thread != 0) {
+        if (sched_release_thread(child->thread) != 0)
+            return -1;
+        if (process_bind_thread(child, 0) != 0)
+            return -1;
+    }
+
+    vm_space_free(&child->vm);
+    return process_release(child);
+}
+
+static void sys_fork(struct trap_frame *frame)
+{
+    struct process *parent = process_current();
+    struct process *child;
+    struct thread *t;
+
+    if (parent == 0 || !parent->vm.used) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+
+    child = process_alloc();
+    if (child == 0) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+
+    if (process_set_parent(child, parent) != 0 ||
+        vm_space_clone(&child->vm, &parent->vm, child->slot) != 0 ||
+        process_set_state(child, PROCESS_READY) != 0) {
+        vm_space_free(&child->vm);
+        (void)process_release(child);
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+
+    fd_table_clone(&child->fds, &parent->fds);
+    t = thread_fork_user(frame, child,
+                         parent->thread != 0 ? parent->thread->priority : 7);
+    if (t == 0) {
+        vm_space_free(&child->vm);
+        (void)process_release(child);
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+
+    frame->regs[9] = child->pid;
+}
+
+static void sys_wait(struct trap_frame *frame)
+{
+    u32 pid = frame->regs[9];
+    u32 code_ptr = frame->regs[10];
+    struct process *parent = process_current();
+    struct process *child;
+    u32 child_pid;
+    u32 code;
+
+    if (parent == 0 || !user_range_ok(code_ptr, sizeof(u32))) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+
+    for (;;) {
+        child = child_find(parent, pid);
+        if (child == 0) {
+            parent->waiting_child = 0;
+            frame->regs[9] = (u32)-1;
+            return;
+        }
+        if (child->state == PROCESS_ZOMBIE) {
+            parent->waiting_child = 0;
+            if (child_reap(child, &child_pid, &code) != 0) {
+                frame->regs[9] = (u32)-1;
+                return;
+            }
+            *(volatile u32 *)code_ptr = code;
+            frame->regs[9] = child_pid;
+            return;
+        }
+
+        parent->waiting_child = 1;
+        if (child->state == PROCESS_ZOMBIE) {
+            parent->waiting_child = 0;
+            continue;
+        }
+        thread_sleep(0x7fffffffu);
+        parent->waiting_child = 0;
+    }
+}
+
+static void sys_exit(struct trap_frame *frame)
+{
+    struct process *p = process_current();
+
+    if (p != 0) {
+        (void)process_set_exit_code(p, frame->regs[9]);
+        if (p->parent != 0 && p->parent->waiting_child)
+            (void)sched_wake_process(p->parent);
+    }
+    sched_exit_current();
+}
+
 void syscall_dispatch(struct trap_frame *frame)
 {
     u32 number = frame->regs[16]; /* a7 = x17 */
@@ -400,7 +537,7 @@ void syscall_dispatch(struct trap_frame *frame)
         sys_write(frame);
         break;
     case SYS_EXIT:
-        sched_exit_current();
+        sys_exit(frame);
         break;
     case SYS_READ:
         sys_read(frame);
@@ -431,6 +568,12 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_PROC_BLOCKS:
         sys_proc_blocks(frame);
+        break;
+    case SYS_FORK:
+        sys_fork(frame);
+        break;
+    case SYS_WAIT:
+        sys_wait(frame);
         break;
     case SYS_VFS_COUNT:
         frame->regs[9] = vfs_capacity();

@@ -100,6 +100,7 @@ static void cmd_help(void)
     write_str("append  append text: append <path> <text>\n");
     write_str("truncate shrink a disk file: truncate <path> <size>\n");
     write_str("exec    replace this image with a raw user program\n");
+    write_str("fork    fork and wait: child exits with code 7\n");
     write_str("clear   clear the terminal\n");
 }
 
@@ -356,6 +357,42 @@ static void cmd_exec(const char *path)
     }
 }
 
+static void cmd_fork(void)
+{
+    volatile long guard = 0x1234;
+    long pid = user_fork();
+    long code = 0;
+    long reaped;
+
+    if (pid < 0) {
+        write_str("fork: failed\n");
+        return;
+    }
+    if (pid == 0) {
+        guard = 0x5678;
+        write_str("child: pid ");
+        write_u32((u32)user_getpid());
+        write_char('\n');
+        user_exit(guard == 0x5678 ? 7 : 8);
+        for (;;)
+            ;
+    }
+
+    write_str("parent: forked ");
+    write_u32((u32)pid);
+    write_char('\n');
+    reaped = user_wait(pid, &code);
+    if (reaped < 0) {
+        write_str("wait: failed\n");
+        return;
+    }
+    write_str("parent: wait pid ");
+    write_u32((u32)reaped);
+    write_str(" code ");
+    write_u32((u32)code);
+    write_str(guard == 0x1234 ? " stack isolated\n" : " stack shared\n");
+}
+
 static const char *state_name(long state)
 {
     switch (state) {
@@ -493,6 +530,8 @@ static void user_main(void)
             cmd_truncate(arg);
         } else if (streq(cmd, "exec")) {
             cmd_exec(arg);
+        } else if (streq(cmd, "fork")) {
+            cmd_fork();
         } else if (streq(cmd, "clear")) {
             write_str("\033[2J\033[H");
         } else {

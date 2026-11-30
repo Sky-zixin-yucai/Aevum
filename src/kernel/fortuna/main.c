@@ -11,7 +11,8 @@
 #include "vm.h"
 
 extern char user_entry[];
-extern char __user_stack_top[];
+extern char __user_start[];
+extern char __user_end[];
 
 static void mount_block_device(void)
 {
@@ -60,8 +61,10 @@ int main(void)
 
     shell = process_alloc();
     if (shell == 0 || process_set_state(shell, PROCESS_READY) != 0 ||
-        thread_create_user((u32)user_entry, (u32)__user_stack_top, 7,
-                           shell) == 0) {
+        vm_space_create_image(&shell->vm, shell->slot,
+                              (const void *)__user_start,
+                              (u32)(__user_end - __user_start)) != 0 ||
+        thread_create_user((u32)user_entry, VM_USER_TOP, 7, shell) == 0) {
         uart_puts("Fortuna: user shell create failed\n");
     }
 

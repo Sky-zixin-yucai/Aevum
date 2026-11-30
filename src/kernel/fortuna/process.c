@@ -22,9 +22,14 @@ static void process_clear(struct process *p)
 {
     p->pid = FORTUNA_PID_NONE;
     p->blocks = 0;
+    p->exit_code = 0;
+    p->parent = 0;
     p->thread = 0;
     fd_table_init(&p->fds);
+    vm_space_reset(&p->vm);
     p->state = PROCESS_UNUSED;
+    p->slot = 0;
+    p->waiting_child = 0;
     p->reserved = 0;
 }
 
@@ -75,10 +80,14 @@ struct process *process_alloc(void)
             next_pid = 1u;
 
         p->blocks = 0;
+        p->exit_code = 0;
+        p->parent = 0;
         p->thread = 0;
         fd_table_init(&p->fds);
+        vm_space_reset(&p->vm);
         p->state = PROCESS_NEW;
         p->slot = (u8)i;
+        p->waiting_child = 0;
         p->reserved = 0;
         return p;
     }
@@ -99,8 +108,7 @@ int process_release(struct process *p)
 
 int process_bind_thread(struct process *p, struct thread *t)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        p->state == PROCESS_ZOMBIE)
+    if (!process_valid(p) || p->state == PROCESS_UNUSED)
         return -1;
     if (t == 0) {
         if (p->thread == 0)
@@ -108,12 +116,30 @@ int process_bind_thread(struct process *p, struct thread *t)
         p->thread = 0;
         return 0;
     }
-    if (p->state == PROCESS_NEW)
+    if (p->state == PROCESS_NEW || p->state == PROCESS_ZOMBIE)
         return -1;
     if (p->thread != 0 && p->thread != t)
         return -1;
 
     p->thread = t;
+    return 0;
+}
+
+int process_set_parent(struct process *child, struct process *parent)
+{
+    if (!process_valid(child) || child->state != PROCESS_NEW ||
+        !process_valid(parent) || parent->state == PROCESS_UNUSED ||
+        parent->state == PROCESS_ZOMBIE)
+        return -1;
+    child->parent = parent;
+    return 0;
+}
+
+int process_set_exit_code(struct process *p, u32 code)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+        return -1;
+    p->exit_code = code;
     return 0;
 }
 

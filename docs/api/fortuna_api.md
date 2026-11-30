@@ -6,7 +6,8 @@ Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell �
 `SYS_VFS_WRITE` 覆盖写，P4.4 增加 `SYS_VFS_CREATE/APPEND/TRUNCATE` 和
 FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进进程并
 增加 `SYS_GETPID/SYS_THREAD_PID`，F002.2 同步进程状态并增加
-`SYS_PROC_STATE/SYS_PROC_BLOCKS`。
+`SYS_PROC_STATE/SYS_PROC_BLOCKS`，F003.1 增加每进程 Sv32 页表、
+`SYS_FORK/SYS_WAIT` 和每线程内核栈。
 
 ## 调度接口
 
@@ -16,7 +17,10 @@ FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进�
 | --- | --- |
 | `sched_init()` | 清空线程表，建立 idle，当前线程设为 boot |
 | `thread_create(fn, arg, priority)` | 建立静态栈上的内核线程，返回指针或 `0` |
-| `thread_create_user(entry, stack_top, priority, process)` | 建立 U-mode 线程并绑定进程；`process` 必须非空 |
+| `thread_create_user(entry, stack_top, priority, process)` | 建立 U-mode 线程并绑定进程；trap frame 放在该线程内核栈，`process` 必须非空 |
+| `thread_fork_user(parent, process, priority)` | 复制父 trap frame 到子线程内核栈，`a0=0`；返回子线程或 `0` |
+| `sched_release_thread(t)` | 回收非当前且已 ZOMBIE 的线程槽；成功 0，失败 -1 |
+| `sched_wake_process(p)` | 把阻塞中的绑定线程置 READY 并请求重调度 |
 | `thread_yield()` | 主动让出 CPU |
 | `thread_sleep(ticks)` | 阻塞指定定时 tick |
 | `thread_exit()` | 当前线程转 ZOMBIE，不再返回 |
@@ -41,13 +45,22 @@ FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进�
 
 定义在 `src/kernel/fortuna/vm.h`：
 
-- `vm_init()`：建根页表和用户二级表；用户代码两页 `0x81000000..0x81001fff`，
-  用户栈一页 `0x81002000..0x81002fff`。
+- `vm_init()`：建立内核根页表 `kernel_pt`，映射 PLIC/UART、`0x80000000` 4 MiB
+  内核大页和 `0x81000000` 引导镜像大页。
 - `vm_enable()`：写 `satp`、`sfence.vma`，并设置 `sstatus.SUM`。
-- `vm_user_code_writable()`：把第一页代码临时改成 U|RW。
-- `vm_user_code_executable()`：把第一页代码改回 U|RX，执行 `sfence.vma` 和 `fence.i`。
+- `vm_space_create_image(space, slot, src, size)`：按进程槽清代码两页和栈页，
+  复制用户镜像，建 3 项二级页表；代码两页 `0x81000000..0x81001fff` 为 U|RX，
+  栈页 `0x81002000..0x81002fff` 为 U|RW。
+- `vm_space_clone(dst, src, slot)`：深拷贝父进程代码两页和栈页到目标槽，
+  建独立根表和二级表；`fork` 使用。
+- `vm_space_free(space)`：清 `used`，页帧留给同槽下一次创建；不释放堆。
+- `vm_space_activate(space)`：切到该进程根表；`space=0` 回内核根表。
+- `vm_space_code_writable(space)` / `vm_space_code_executable(space)`：把当前
+  进程**第一页**代码在 U|RW / U|RX 之间切换，供 4 KiB `FEXE` 装入。
 
-当前映射固定在 `vm.c`，没有 `vm_map()`、`vm_unmap()` 和页错误处理。
+每个 `struct vm_space` 保存 `root_pa/l1_pa/code_pa/stack_pa/slot/used`；
+`VM_SPACE_MAX=16`，按 16 个进程槽静态分配，没有 `vm_map/vm_unmap`、按需分页
+和页错误处理。
 
 ## syscall ABI
 
@@ -78,6 +91,8 @@ FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进�
 | 23 | `SYS_THREAD_PID` | `a0=线程槽` | 绑定 PID；idle/无效槽 0 |
 | 24 | `SYS_PROC_STATE` | `a0=线程槽` | 进程状态；无进程 0 |
 | 25 | `SYS_PROC_BLOCKS` | `a0=线程槽` | 进入 BLOCKED 的累计次数 |
+| 26 | `SYS_FORK` | 无 | 父进程返回子 PID；子进程返回 0；失败 -1 |
+| 27 | `SYS_WAIT` | `a0=子 PID（0=任意）`，`a1=退出码指针` | 被回收子 PID；无子/失败 -1 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
 `0x81000000..0x81002fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
@@ -104,8 +119,19 @@ TTY 轮询每 10 ms 阻塞一次，所以 `SYS_PROC_BLOCKS` 统计的是 sleep �
 
 `SYS_EXEC` 只接受 `FEXE` 头 + 平铺 RV32 正文，正文最多 4092 字节；
 入口是 `0x81000004`。它清空代码页、写入正文、切换 PTE 权限、清零 trap frame，
-然后返回用户态。成功 exec 不返回；路径不存在、文件太大或缺 `FEXE` 头返回 -1。
-没有 argv/envp，也没有 ELF 解析。
+保留 `x2=0x81003000`，然后返回用户态。成功 exec 不返回；路径不存在、文件太大
+或缺 `FEXE` 头返回 -1。没有 argv/envp，也没有 ELF 解析。
+
+`SYS_FORK` 深拷贝父进程两页用户代码、一页用户栈和 8 槽 fd 表，给子进程分配
+新 PCB、新页表和新线程；父进程 trap frame 的 `a0` 是子 PID，子进程从 `ecall`
+后继续且 `a0=0`。子线程优先级继承父线程，内核栈是新的 4 KiB 槽。失败返回 -1，
+已分配的页表和 PCB 回滚。
+
+`SYS_WAIT(pid, code_ptr)` 的 `pid=0` 表示任意子进程；`code_ptr` 必须是可写用户
+4 字节范围，退出码在回收子进程时写入。父进程没有可回收子进程时置
+`waiting_child` 并阻塞睡眠，子进程 `SYS_EXIT` 保存退出码并唤醒父进程。
+回收会释放子线程槽、解绑进程/线程、释放 vm space 并清零 PCB；返回子 PID。
+没有 timeout、信号打断、reparent 或非阻塞 `wait`。
 
 ## 用户库
 
@@ -117,7 +143,8 @@ TTY 轮询每 10 ms 阻塞一次，所以 `SYS_PROC_BLOCKS` 统计的是 sleep �
 - `user_open/user_close/user_fd_read/user_fd_write/user_fd_seek`：P5.0 fd 包装。
 - `user_getpid/user_thread_pid/user_proc_state/user_proc_blocks`：F002.1/F002.2 PID
   与进程状态包装。
-- `SYS_WRITE..SYS_PROC_BLOCKS` 常量；`FD_RDONLY/FD_WRONLY/FD_RDWR` flags。
+- `user_fork/user_wait`：F003.1 的 fork/wait 包装；`user_wait(pid, &code)`。
+- `SYS_WRITE..SYS_WAIT` 常量；`FD_RDONLY/FD_WRONLY/FD_RDWR` flags。
 
 shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件。
 
@@ -164,6 +191,7 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 定义在 `src/kernel/fortuna/fd.h`：
 
 - `fd_table_init(table)`：清空 8 槽，预置 `0=stdin`、`1=stdout`、`2=stderr` 三个 TTY fd。
+- `fd_table_clone(dst, src)`：按字段复制 8 槽，`fork` 用；父子 offset 和槽位独立。
 - `fd_open(table, path, flags)`：查 VFS 节点，分配最小空槽；RDONLY/WRONLY/RDWR
   分别设置 readable/writable，带写权限时节点必须有写回调。
 - `fd_read(table, fd, buf, len)` / `fd_write(table, fd, buf, len)`：检查权限后读写，
@@ -226,7 +254,7 @@ FFS1 格式：sector 0 superblock，sector 1 是 16 个 32 字节 inode，sector
 - `plic_init()` / `plic_handle()`：PLIC UART0 IRQ 10。
 - `uart_enable_rx_irq()` / `uart_handle_irq()`：UART RX 中断，字符交给 `tty_input()`。
 
-## F001/F002.1/F002.2 进程接口
+## F001/F002.1/F002.2/F003.1 进程接口
 
 定义在 `src/kernel/fortuna/process.h`，已链接进内核：
 
@@ -236,10 +264,13 @@ FFS1 格式：sector 0 superblock，sector 1 是 16 个 32 字节 inode，sector
 `process_state_name()`、`process_bind_thread()`。
 
 `process_alloc()` 初始化独立 fd 表，`process_bind_thread(p, t)` 建立线程绑定；
-`t=0` 是解绑，但只有已绑定时才成功。`process_release()` 拒绝释放仍绑定线程的
-进程。`sched_switch()` 切到带进程的线程时同步 current process，切到 idle 时
-清空。F002.2 的 `sched.c` 在线程状态切换点同步进程状态；`process->blocks`
-在进入 BLOCKED 时递增。`process_set_current()` 仍不做上下文切换，也没有
-`fork/wait`。
+`t=0` 是解绑，ZOMBIE 进程允许解绑。`process_release()` 拒绝释放仍绑定线程的
+进程。`process_set_parent(child, parent)` 只在 child 为 NEW 时建立父子指针；
+`process_set_exit_code(p, code)` 保存退出码。`struct process` 还保存
+`exit_code/parent/vm/waiting_child`，`process_clear()` 全部清零。
+`sched_switch()` 切到带进程的线程时同步 current process，切到 idle 时清空；
+切页表也在同一处 `vm_space_activate()`。F002.2 的 `sched.c` 在线程状态切换点
+同步进程状态；`process->blocks` 在进入 BLOCKED 时递增。`SYS_FORK` 分配子进程、
+克隆 vm 和 fd 表、创建子线程；`SYS_WAIT` 回收子线程、vm 和 PCB。
 
 这些接口都是内核内部契约，不对外暴露。

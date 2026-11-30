@@ -61,6 +61,21 @@ static inline void fd_table_init(struct fd_table *table)
     fd_entry_set_tty(&table->entries[2], 1);
 }
 
+static inline void fd_table_clone(struct fd_table *dst,
+                                  const struct fd_table *src)
+{
+    u32 i;
+
+    for (i = 0; i < FD_MAX; i++) {
+        dst->entries[i].node = src->entries[i].node;
+        dst->entries[i].offset = src->entries[i].offset;
+        dst->entries[i].used = src->entries[i].used;
+        dst->entries[i].type = src->entries[i].type;
+        dst->entries[i].readable = src->entries[i].readable;
+        dst->entries[i].writable = src->entries[i].writable;
+    }
+}
+
 int fd_open(struct fd_table *table, const char *path, u32 flags);
 int fd_close(struct fd_table *table, int fd);
 int fd_read(struct fd_table *table, int fd, void *buf, u32 len);

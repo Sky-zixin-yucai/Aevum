@@ -76,10 +76,10 @@ $(VIRTIO_BLK_OBJ): drivers/virtio_blk.c drivers/virtio_blk.h sbi.h types.h | $(B
 $(BLOCK_CACHE_OBJ): block_cache.c block_cache.h drivers/virtio_blk.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c block_cache.c -o $(BLOCK_CACHE_OBJ)
 
-$(SCHED_OBJ): sched.c sched.h process.h trap.h types.h | $(BUILD)
+$(SCHED_OBJ): sched.c sched.h process.h vm.h trap.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c sched.c -o $(SCHED_OBJ)
 
-$(PROCESS_OBJ): process.c process.h fd.h types.h | $(BUILD)
+$(PROCESS_OBJ): process.c process.h fd.h vm.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c process.c -o $(PROCESS_OBJ)
 
 $(TRAP_C_OBJ): trap.c trap.h sbi.h sched.h syscall.h drivers/plic.h drivers/uart.h types.h | $(BUILD)
@@ -88,7 +88,7 @@ $(TRAP_C_OBJ): trap.c trap.h sbi.h sched.h syscall.h drivers/plic.h drivers/uart
 $(VM_OBJ): vm.c vm.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c vm.c -o $(VM_OBJ)
 
-$(SYSCALL_OBJ): syscall.c syscall.h trap.h sched.h tty.h vfs.h fd.h process.h block_cache.h drivers/uart.h types.h | $(BUILD)
+$(SYSCALL_OBJ): syscall.c syscall.h trap.h sched.h tty.h vfs.h fd.h process.h block_cache.h vm.h drivers/uart.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c syscall.c -o $(SYSCALL_OBJ)
 
 $(TTY_OBJ): tty.c tty.h sched.h drivers/uart.h types.h | $(BUILD)

@@ -1,15 +1,17 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2 + P4.4 + P5.0 + F002.1：shell 在 U-mode，补了 `SYS_READ`、VFS syscall、
-最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
+当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1：shell 在 U-mode，补了
+`SYS_READ`、VFS syscall、最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
 P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘；
 P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
 P4.3 增加单扇区写、8 槽写穿块缓存和既有文件覆盖写；
 P4.4 增加创建空文件、追加/扩展、截断，以及 inode 和根目录回写；
 P5.0 增加 8 槽 fd 表和 `open/read/write/close`，`cat`/`write` 改为 fd 路径；
 F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1，调度切换同步 current process；
-F002.2 在调度器的线程状态切换点同步进程状态，并记录进入 BLOCKED 的次数。
+F002.2 在调度器的线程状态切换点同步进程状态，并记录进入 BLOCKED 的次数；
+F003.1 给每个进程一份独立 Sv32 页表和用户页帧，接通 `fork`/`wait`、子进程回收
+和每线程内核 trap 栈。
 
 ## P2.2.2 边界
 
@@ -66,13 +68,59 @@ P2.2.2 不做：
 
 - 校验路径和 `FEXE` 头；失败返回 -1。
 - 文件必须不大于 4 KiB 用户代码页。
-- `vm_user_code_writable()` 把代码页临时设为 U|RW，清页并把正文拷到 `0x81000004`。
-- `vm_user_code_executable()` 恢复 U|RX，执行 `sfence.vma` 和 `fence.i`。
-- 清零 trap frame 的通用寄存器，`sepc=0x81000004`，`sstatus=SPIE|SUM`。
+- `vm_space_code_writable()` 把当前进程第一页代码临时设为 U|RW，清页并把正文
+  拷到 `0x81000004`。
+- `vm_space_code_executable()` 恢复 U|RX，执行 `sfence.vma` 和 `fence.i`。
+- 清零 trap frame 的通用寄存器，保留 `x2=0x81003000` 作为新用户栈顶，
+  `sepc=0x81000004`，`sstatus=SPIE|SUM`。
 - `sret` 到新程序；成功不返回。第二个程序调用 `SYS_EXIT`，之后只剩 idle。
 
 这是最小加载器，不是 POSIX ELF `execve`：没有 argv/envp，没有新地址空间，
 没有 `fork`，也没有 shell 重新拉起。
+
+## 每进程地址空间与 fork/wait（F003.1）
+
+`vm.c` 从单一内核根表扩展为 16 份 `struct vm_space`，按进程槽静态分配：
+
+- 公共内核根表 `kernel_pt` 只映射 PLIC `0x0c000000`、UART `0x10000000`、
+  内核 `0x80000000` 起 4 MiB 大页，以及 `0x81000000` 的引导镜像大页。
+- 每份进程根表另有 `space_roots[slot][1024]`、二级表 `space_l1[slot][1024]`，
+  以及两页代码 `space_code[slot][0x2000]` 和一页栈 `space_stack[slot][4096]`。
+- 二级表 3 项：`0x81000000`/`0x81001000` 代码 U|RX，`0x81002000` 栈 U|RW；
+  不同进程的相同 VA 指向不同物理页。
+- `vm_space_create_image()` 按槽清页、复制 shell 镜像并建表；
+  `vm_space_clone()` 深拷贝父进程三页，给子进程建新根表和二级表；
+  `vm_space_activate()` 切换 `satp`，无进程时回内核根表。
+- `vm_space_code_writable/executable()` 只改当前进程第一页代码的 PTE，
+  `SYS_EXEC` 不再需要全局单页表。
+
+调度器给每个线程 4 KiB 内核栈（`stacks[8][4096]`）。`trap.S` 用 `sscratch`
+保存当前 U 线程的内核栈顶：U-mode 陷入时换到内核栈，S-mode 嵌套陷入继续用
+当前内核 sp；帧里 `regs[1]` 保存陷入前的实际 sp，`pad[1]` 保存该线程内核栈顶。
+`thread_create_user()` 和 `thread_fork_user()` 把 trap frame 放在内核栈顶，
+不再写用户栈。
+
+`SYS_FORK`（26）：
+
+1. `process_alloc()` 分配子 PCB，`process_set_parent()` 记录父指针。
+2. `vm_space_clone()` 深拷贝父进程代码两页和栈一页。
+3. `fd_table_clone()` 按字段复制 8 槽 fd 表；子进程的 offset 和槽位独立。
+4. `thread_fork_user()` 在子线程内核栈上复制父 trap frame，`a0=0`，
+   `sepc` 指向父进程 `ecall` 之后，子进程从 `fork` 返回 0。
+5. 父进程 trap frame 的 `a0` 写子 PID。
+
+`SYS_WAIT`（27，`a0=pid`、`a1=code_ptr`）：
+
+- `pid=0` 表示任意子进程；`child_find()` 优先返回已经 ZOMBIE 的子进程。
+- 有 ZOMBIE 子进程时，先解绑并释放线程槽，再释放 vm space 和 PCB，
+  把退出码写到用户 `code_ptr`，返回子 PID。
+- 没有可回收子进程时，父进程置 `waiting_child=1` 并 `thread_sleep()`；
+  子进程 `SYS_EXIT` 保存退出码，发现父进程在等待就 `sched_wake_process()`。
+- 子进程线程槽、页表和 PCB 都在 `wait` 里回收；`ps` 不再显示已回收的子进程。
+
+边界：`fork` 是深拷贝，不是 COW；用户地址空间固定为两页代码加一页栈，没有
+堆、按需分页和页错误处理；线程槽 8 个、进程/地址空间 16 个；没有 reparent，
+父进程先退出时子进程 ZOMBIE 没有自动回收者。
 
 ## virtio-blk（P4.1）
 
@@ -258,8 +306,11 @@ P5.0 + F002.1 的 fd 语义：
 `trap_handler()` 处理定时器/软件中断/外部中断和 U-mode `ecall`。
 软件中断用 `sip.SSIP` 触发主动 yield/sleep/exit；S-mode `ecall` 留给 SBI。
 
-U-mode trap frame 落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问；内核线程
-初始 frame 也带 SUM，避免切到 idle 后 SUM 丢失。后续换 `sscratch` 内核 trap 栈。
+F003.1 起，每个线程有自己的 4 KiB 内核栈。U-mode 陷入时 `sscratch` 保存内核栈顶，
+`trap_entry` 换栈后才分配 frame；S-mode 嵌套陷入继续用当前内核 sp。帧里的
+`regs[1]` 是陷入前实际 sp，`pad[1]` 是该线程内核栈顶，U-mode 返回前写回
+`sscratch`。这样 `sched_switch()` 切 `satp` 时，内核 C 代码和 trap frame 都在
+`0x80000000` 内核大页里，不再借用用户栈。
 
 F002.2 把所有线程状态写入集中到 `set_thread_state()`：线程进入 READY/RUNNING/
 BLOCKED/ZOMBIE 时，同时把绑定进程置为对应状态；进入 BLOCKED 时递增
@@ -280,7 +331,7 @@ TTY 的空队列轮询每 10 ms 阻塞一次，因此 BLK 是 sleep 次数，不
 
 ## 后续
 
-F002.1/F002.2 已把 fd 表和进程状态挂进进程描述符，进程和线程做了最小绑定；
-F002 剩余部分是 `fork/wait` 和按进程页表。F003 做家族树。
-下一步在 fd 读写上做 pipe 和重定向；FortunaFS 的删除、块位图和 fsck 可以
-独立推进。`exec` 仍从 VFS 的 `/exec` 装入，shell 退出后不会重启。
+F002.1/F002.2/F003.1 已把 fd 表、进程状态、每进程页表、`fork/wait` 和内核 trap
+栈挂进进程描述符。下一步在 fd 读写上做 pipe 和重定向，再补信号、`dup2` 和
+进程家族树；FortunaFS 的删除、块位图和 fsck 可以独立推进。`exec` 仍从 VFS
+的 `/exec` 装入，shell 退出后不会重启。

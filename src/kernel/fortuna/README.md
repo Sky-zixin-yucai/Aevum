@@ -1,35 +1,45 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
 文件描述符表，`cat` 和 `write` 改走 `open/read/write/close`；F002.1 把 fd 表
 搬进进程描述符，16 个静态进程槽各自持有 fd 表，U-mode shell 绑定 PID 1，
 调度切换时同步当前进程；F002.2 让进程状态跟随线程 READY/RUNNING/BLOCKED/
-ZOMBIE，并记录进入 BLOCKED 的累计次数。
+ZOMBIE，并记录进入 BLOCKED 的累计次数；F003.1 给每个进程独立 Sv32 页表，
+接通 `fork`/`wait` 和子进程退出回收，trap frame 与内核 C 栈搬进每线程内核栈。
 
 ## 已接通
 
 - OpenSBI 引导，内核在 S-mode、`0x80200000`；Sv32 + U-mode + 系统调用。
-- `trap.S` 保存 `x1..x31 / sepc / sstatus`；定时器、软件中断、PLIC 外部中断可用。
-- `sched.c` 提供 32 级优先级、10 ms 定时抢占、定时阻塞和 idle。
+- `trap.S` 保存 `x1..x31 / sepc / sstatus`；每个线程有独立 4 KiB 内核栈，
+  U-mode 陷入经 `sscratch` 换栈，trap frame 不再放用户栈；定时器、软件中断、
+  PLIC 外部中断可用。
+- `sched.c` 提供 8 个线程槽、32 级优先级、10 ms 定时抢占、定时阻塞和 idle。
 - `user/shell.c` 链接在 `0x81000000`，运行 U-mode shell；提示符 `fortuna> `。
-- `SYS_READ` 阻塞等待终端行；`SYS_WRITE` 输出；`SYS_EXIT` 退出线程。
-- `SYS_EXEC` 接受 `FEXE` 头的平铺镜像，把正文拷到用户代码页 `0x81000004`，
-  重新设置 trap frame 后返回 U-mode。
+  用户代码两页、栈一页，每个进程映射到独立物理页。
+- `SYS_READ` 阻塞等待终端行；`SYS_WRITE` 输出；`SYS_EXIT` 记录退出码并退出线程。
+- `SYS_EXEC` 接受 `FEXE` 头的平铺镜像，把正文拷到当前进程的用户代码页
+  `0x81000004`，重新设置 trap frame 后返回 U-mode。
 - `user/lib.h` 是最小用户库，只含 syscall 包装，不链接 libc。
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断、块缓存计数、tick 和
   线程槽查询。
 - `fd.c` 提供 8 槽文件描述符表：`0/1/2` 预置为 stdin/stdout/stderr，
   其余槽用 `SYS_OPEN` 绑定 VFS 节点；每个 fd 保存节点、offset、读写权限。
   `SYS_FD_READ/WRITE` 推进 offset，`SYS_FD_SEEK` 只允许在文件大小内定位。
-- `process.c` 提供 16 个静态进程描述符；每个进程持有 `struct fd_table` 和
-  绑定线程。U-mode shell 启动时分配 PID 1、置 READY 并绑定线程；
-  `sched_switch()` 切到带进程的线程时更新 current process，切到 idle 时清空。
-  F002.2 在调度器的线程状态切换点同步进程状态，`blocks` 记录进入 BLOCKED 的
-  累计次数；`SYS_GETPID` 返回当前 PID，`SYS_THREAD_PID` 返回线程槽绑定的 PID，
-  `SYS_PROC_STATE/SYS_PROC_BLOCKS` 读进程状态和阻塞计数。
+- `process.c` 提供 16 个静态进程描述符；每个进程持有 `struct fd_table`、
+  绑定线程和一份 `struct vm_space`。U-mode shell 启动时分配 PID 1、置 READY
+  并绑定线程；`sched_switch()` 切到带进程的线程时更新 current process，
+  切到 idle 时清空。F002.2 在调度器的线程状态切换点同步进程状态，`blocks`
+  记录进入 BLOCKED 的累计次数；`SYS_GETPID` 返回当前 PID，
+  `SYS_THREAD_PID` 返回线程槽绑定的 PID，`SYS_PROC_STATE/SYS_PROC_BLOCKS`
+  读进程状态和阻塞计数。
+- F003.1 的 `vm.c` 为 16 个进程槽静态分配根页表、二级页表、两页用户代码和
+  一页用户栈。`SYS_FORK` 深拷贝父进程三页用户页和 fd 表，建立子进程与子线程；
+  父进程返回子 PID，子进程返回 0。`SYS_WAIT(pid, code_ptr)` 阻塞等待子进程，
+  回收线程槽、页表和 PCB，并把退出码写回用户指针；`SYS_EXIT` 保存退出码，
+  有父进程等待时唤醒父进程。
 - `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C。
 - `vfs.c` + `ramfs.c`：12 个静态节点；ramfs 注册四个 `.rodata` 文件。
 - `fortunafs.c`：解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录条目
@@ -46,7 +56,7 @@ ZOMBIE，并记录进入 BLOCKED 的累计次数。
 
 ```bash
 make          # RV32 S-mode + U-mode 内核
-make test     # F001/F002.1/F002.2 进程单测 + P5.0 fd 单测
+make test     # F001/F002.1/F002.2/F003.1 进程单测 + P5.0 fd 单测
 make run      # OpenSBI + QEMU virt，无块设备
 make disk     # mkffs 生成 1 MiB FortunaFS build/rv32/disk.img
 make run-disk # QEMU + virtio-blk，挂上面的 disk.img
@@ -95,6 +105,7 @@ echo    print arguments
 uptime  print scheduler ticks
 ps      list slots, process state and block count
 pid     print current process id
+fork    fork a child, wait for it, print exit code and stack isolation
 ls      list ramfs and disk files
 cat     print a file
 write   overwrite bytes: write <path> [@offset] <text>
@@ -137,6 +148,24 @@ direct 引用，不清零被释放块。重启后 `files` 从 4 变 5，`cat` �
 `SYS_EXEC` 成功时不返回；路径不存在或没有 `FEXE` 头时返回 -1，shell 打印
 `exec: failed: <path>`。
 
+F003.1 的 `fork` 命令：
+
+```text
+fortuna> fork
+parent: forked 2
+child: pid 2
+parent: wait pid 2 code 7 stack isolated
+fortuna> ps
+PID TID PRI TSTATE PSTATE BLK
+0 0 0 READY UNUSED 0
+1 1 7 RUNNING RUNNING 195
+```
+
+父进程打印子 PID 后阻塞 `SYS_WAIT`；子进程打印自己的 PID，退出码为 7。
+`stack isolated` 来自父子各写一个栈上 guard 后父进程复查，说明两页用户栈
+已复制而不是共享。回收后 `ps` 只剩 idle 和 shell，子线程槽、页表和 PCB 都已
+释放。BLK 仍包含 TTY 10 ms 轮询和 wait 睡眠的次数，不是逻辑等待次数。
+
 ## 目录
 
 ```text
@@ -145,7 +174,7 @@ fortuna/
 ├─ sched.c / sched.h
 ├─ trap.c / trap.h
 ├─ sbi.h
-├─ vm.c / vm.h
+├─ vm.c / vm.h                # 每进程 Sv32 页表、页帧、空间 clone/free/activate
 ├─ syscall.c / syscall.h
 ├─ fd.c / fd.h
 ├─ tty.c / tty.h
@@ -154,8 +183,8 @@ fortuna/
 ├─ fortunafs.c / fortunafs.h
 ├─ block_cache.c / block_cache.h
 ├─ mkffs.c                    # host 端镜像生成器，不链接内核
-├─ process.c / process.h      # 16 个进程槽、每进程 fd、线程绑定；已链接内核
-├─ test_process.c
+├─ process.c / process.h      # 16 个进程槽、每进程 fd/vm/父子/退出码；已链接内核
+├─ test_process.c              # F001/F002.1/F002.2/F003.1 进程单测
 ├─ test_fd.c                  # P5.0/F002.1 fd host 单测
 ├─ Makefile
 ├─ arch/riscv/
@@ -179,10 +208,10 @@ fortuna/
 汇编用 GNU as / clang 的 `.S`，不是 NASM；工具链是
 `clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`。
 用户 shell 先编译成对象，再由 `llvm-objcopy` 把 `.text/.rodata` 改名为
-`.user.text/.user.rodata`，链接进内核的 `.user` 段。F002.2 的 shell `.user` 为
-`0x1bf0`（7152 B），仍占 `0x81000000..0x81001fff` 两个代码页，用户栈在
+`.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.1 的 shell `.user` 为
+`0x1f78`（8056 B），仍占 `0x81000000..0x81001fff` 两个代码页，用户栈在
 `0x81002000..0x81002fff`；syscall 用户指针范围相应扩到
-`0x81000000..0x81002fff`。`exec.c` 单独链接成 `0x81000004` 的 ELF，
+`0x81000000..0x81002fff`。每个进程槽有独立的代码两页和栈一页，`fork` 复制三页。`exec.c` 单独链接成 `0x81000004` 的 ELF，
 `llvm-objcopy -O binary` 得到正文，前面加 4 字节 `FEXE` 头，再用 `xxd -i`
 嵌进内核 `.rodata`，注册为 `/exec`。
 
@@ -190,9 +219,9 @@ fortuna/
 
 - `SYS_EXEC` 只认 `FEXE` + 平铺 RV32 镜像，不是 ELF 加载器；没有参数和环境。
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
-- 只有 U-mode shell 一个用户进程；没有 `fork/wait`、信号和作业控制。进程状态
-  已跟随线程 READY/RUNNING/BLOCKED/ZOMBIE，`blocks` 统计每次进入 BLOCKED；
-  没有按进程页表。
+- 常驻用户进程仍只有 PID 1 的 shell；`fork` 子进程打印 PID 后立即退出并被
+  `wait` 回收。没有多线程进程、COW、信号、作业控制、pipe/重定向和 `dup2`。
+  父进程先于子进程退出时没有 reparent 或自动回收路径。
 - `SYS_READ` 通过 TTY 每 10 ms 轮询实现阻塞，不是真正的等待队列。
 - VFS 是平铺路径表，不是树；`/disk` 是前缀挂载，也没有目录对象和嵌套目录。
 - FortunaFS 支持创建空文件、追加/扩展和截断：16 个固定 inode、单块根目录
@@ -209,13 +238,14 @@ fortuna/
   只读，覆盖写只对 `/disk` 生效。
 - 块设备用轮询等待 used ring，没有中断、DMA 描述符链扩展和批量请求；
   virtio-blk 每次只发一个 512 B 读或写。
-- U-mode trap frame 仍在用户栈上，靠 `sstatus.SUM`；没有独立内核 trap 栈。
-- exec 会在内核态把用户代码页临时改成 RW，再改回 RX；没有 per-process 页表。
-- 没有页错误处理、优先级继承和硬实时最坏延迟统计。
+- 每线程内核栈固定 4 KiB，线程槽 8 个；用户地址空间只有两页代码和一页栈，
+  没有按需分页、页错误处理、堆增长和 guard page。
+- `exec` 仍只接受不超过 4 KiB 的 `FEXE` 平铺正文，在本进程页表里临时把第一页
+  代码改成 RW，再改回 RX；没有 argv/envp 和 ELF 解析。
+- 没有优先级继承和硬实时最坏延迟统计。
 
 ## 下一步
 
-F002.2 已经把进程状态接到调度器的线程切换点：shell 阻塞读终端时进程转
-BLOCKED，唤醒后经 READY 回到 RUNNING，`ps` 的 BLK 列能看到计数增长。下一步
-补 `fork/wait` 和按进程页表，再做 pipe/重定向；FortunaFS 的删除、块位图和 fsck
-可以独立推进。
+F003.1 已经把每进程页表、`fork`/`wait`、子进程回收和内核 trap 栈接通。下一步
+在现有 fd 读写上做 pipe、重定向和 `dup2`，再补信号与进程家族树；FortunaFS 的
+删除、块位图和 fsck 可以独立推进。

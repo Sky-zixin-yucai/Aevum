@@ -18,18 +18,24 @@
 #define SATP_SV32 (1u << 31)
 #define SSTATUS_SUM (1u << 18)
 
-#define USER_CODE 0x81000000u
-#define USER_STACK 0x81002000u
+#define USER_ROOT_INDEX (VM_USER_CODE_BASE >> 22)
 
 /*
- * Sv32 页表：
- * - 0x0c000000 / 0x10000000：PLIC、UART，S-mode 可访问。
- * - 0x80000000：内核 4 MiB 大页。
- * - 0x81000000：二级页表，两页用户代码和一页用户栈。
- * 其余内核用不到的地址不映射。
+ * 内核页表只映射 S-mode 需要的东西：
+ * - PLIC、UART；
+ * - 0x80000000 起的 4 MiB 内核大页；
+ * - 0x81000000 的引导镜像大页，启动时用来把 .user 拷进每进程页帧。
+ * 用户进程页表使用独立的根页表和二级页表，用户代码/栈 VA 固定。
  */
-static u32 root_pt[1024] __attribute__((aligned(4096)));
-static u32 user_l1[1024] __attribute__((aligned(4096)));
+static u32 kernel_pt[1024] __attribute__((aligned(4096)));
+
+static u32 space_roots[VM_SPACE_MAX][1024] __attribute__((aligned(4096)));
+static u32 space_l1[VM_SPACE_MAX][1024] __attribute__((aligned(4096)));
+static u8 space_code[VM_SPACE_MAX][VM_USER_CODE_SIZE]
+    __attribute__((aligned(4096)));
+static u8 space_stack[VM_SPACE_MAX][4096] __attribute__((aligned(4096)));
+
+static u32 kernel_satp;
 
 static u32 pte_megapage(u32 pa, u32 flags)
 {
@@ -41,44 +47,148 @@ static u32 pte_page(u32 pa, u32 flags)
     return ((pa >> 12) << 10) | flags;
 }
 
-void vm_init(void)
+static void memzero(void *ptr, u32 size)
+{
+    u8 *p = (u8 *)ptr;
+
+    while (size != 0) {
+        *p++ = 0;
+        size--;
+    }
+}
+
+static void memcopy(void *dst, const void *src, u32 size)
+{
+    u8 *d = (u8 *)dst;
+    const u8 *s = (const u8 *)src;
+
+    while (size != 0) {
+        *d++ = *s++;
+        size--;
+    }
+}
+
+static void build_root(u32 *root, u32 *l1, u32 code_pa, u32 stack_pa)
 {
     u32 i;
 
     for (i = 0; i < 1024u; i++) {
-        root_pt[i] = 0;
-        user_l1[i] = 0;
+        root[i] = 0;
+        l1[i] = 0;
     }
 
-    root_pt[0x0c000000u >> 22] = pte_megapage(0x0c000000u, PTE_S_RW);
-    root_pt[0x10000000u >> 22] = pte_megapage(0x10000000u, PTE_S_RW);
-    root_pt[0x80000000u >> 22] = pte_megapage(0x80000000u, PTE_S_RWX);
+    root[0x0c000000u >> 22] = pte_megapage(0x0c000000u, PTE_S_RW);
+    root[0x10000000u >> 22] = pte_megapage(0x10000000u, PTE_S_RW);
+    root[0x80000000u >> 22] = pte_megapage(0x80000000u, PTE_S_RWX);
+    root[USER_ROOT_INDEX] = pte_page((u32)l1, PTE_V);
 
-    root_pt[0x81000000u >> 22] =
-        ((u32)user_l1 >> 12) << 10 | PTE_V;
-    user_l1[0] = pte_page(USER_CODE, PTE_U_RX);
-    user_l1[1] = pte_page(USER_CODE + 0x1000u, PTE_U_RX);
-    user_l1[2] = pte_page(USER_STACK, PTE_U_RW);
+    l1[0] = pte_page(code_pa, PTE_U_RX);
+    l1[1] = pte_page(code_pa + 0x1000u, PTE_U_RX);
+    l1[2] = pte_page(stack_pa, PTE_U_RW);
+}
+
+void vm_init(void)
+{
+    u32 i;
+
+    for (i = 0; i < 1024u; i++)
+        kernel_pt[i] = 0;
+
+    kernel_pt[0x0c000000u >> 22] = pte_megapage(0x0c000000u, PTE_S_RW);
+    kernel_pt[0x10000000u >> 22] = pte_megapage(0x10000000u, PTE_S_RW);
+    kernel_pt[0x80000000u >> 22] = pte_megapage(0x80000000u, PTE_S_RWX);
+    kernel_pt[USER_ROOT_INDEX] = pte_megapage(VM_USER_CODE_BASE, PTE_S_RWX);
+
+    kernel_satp = SATP_SV32 | ((u32)kernel_pt >> 12);
 }
 
 void vm_enable(void)
 {
-    u32 satp = SATP_SV32 | ((u32)root_pt >> 12);
-
-    __asm__ volatile("csrw satp, %0" : : "r"(satp) : "memory");
+    __asm__ volatile("csrw satp, %0" : : "r"(kernel_satp) : "memory");
     __asm__ volatile("sfence.vma zero, zero" : : : "memory");
     __asm__ volatile("csrs sstatus, %0" : : "r"(SSTATUS_SUM) : "memory");
 }
 
-void vm_user_code_writable(void)
+int vm_space_create_image(struct vm_space *space, u8 slot,
+                          const void *src, u32 size)
 {
-    user_l1[0] = pte_page(USER_CODE, PTE_U_RW);
+    if (space == 0 || src == 0 || slot >= VM_SPACE_MAX ||
+        size > VM_USER_CODE_SIZE)
+        return -1;
+
+    memzero(space_code[slot], VM_USER_CODE_SIZE);
+    memzero(space_stack[slot], 4096u);
+    if (size != 0)
+        memcopy(space_code[slot], src, size);
+
+    build_root(space_roots[slot], space_l1[slot],
+               (u32)space_code[slot], (u32)space_stack[slot]);
+
+    space->root_pa = (u32)space_roots[slot];
+    space->l1_pa = (u32)space_l1[slot];
+    space->code_pa = (u32)space_code[slot];
+    space->stack_pa = (u32)space_stack[slot];
+    space->slot = slot;
+    space->used = 1;
+    space->reserved = 0;
+    return 0;
+}
+
+int vm_space_clone(struct vm_space *dst, const struct vm_space *src, u8 slot)
+{
+    if (dst == 0 || src == 0 || !src->used || slot >= VM_SPACE_MAX ||
+        src->code_pa == 0 || src->stack_pa == 0)
+        return -1;
+
+    memcopy(space_code[slot], (const void *)src->code_pa,
+            VM_USER_CODE_SIZE);
+    memcopy(space_stack[slot], (const void *)src->stack_pa, 4096u);
+
+    build_root(space_roots[slot], space_l1[slot],
+               (u32)space_code[slot], (u32)space_stack[slot]);
+
+    dst->root_pa = (u32)space_roots[slot];
+    dst->l1_pa = (u32)space_l1[slot];
+    dst->code_pa = (u32)space_code[slot];
+    dst->stack_pa = (u32)space_stack[slot];
+    dst->slot = slot;
+    dst->used = 1;
+    dst->reserved = 0;
+    return 0;
+}
+
+void vm_space_free(struct vm_space *space)
+{
+    if (space == 0)
+        return;
+    vm_space_reset(space);
+}
+
+void vm_space_activate(const struct vm_space *space)
+{
+    u32 satp = kernel_satp;
+
+    if (space != 0 && space->used)
+        satp = SATP_SV32 | (space->root_pa >> 12);
+    __asm__ volatile("csrw satp, %0" : : "r"(satp) : "memory");
     __asm__ volatile("sfence.vma zero, zero" : : : "memory");
 }
 
-void vm_user_code_executable(void)
+int vm_space_code_writable(struct vm_space *space)
 {
-    user_l1[0] = pte_page(USER_CODE, PTE_U_RX);
+    if (space == 0 || !space->used || space->slot >= VM_SPACE_MAX)
+        return -1;
+    space_l1[space->slot][0] = pte_page(space->code_pa, PTE_U_RW);
+    __asm__ volatile("sfence.vma zero, zero" : : : "memory");
+    return 0;
+}
+
+int vm_space_code_executable(struct vm_space *space)
+{
+    if (space == 0 || !space->used || space->slot >= VM_SPACE_MAX)
+        return -1;
+    space_l1[space->slot][0] = pte_page(space->code_pa, PTE_U_RX);
     __asm__ volatile("sfence.vma zero, zero" : : : "memory");
     __asm__ volatile("fence.i" : : : "memory");
+    return 0;
 }

@@ -2,6 +2,7 @@
 
 #include "drivers/plic.h"
 #include "drivers/uart.h"
+#include "process.h"
 #include "sbi.h"
 #include "sched.h"
 #include "syscall.h"
@@ -23,19 +24,37 @@
 
 extern void trap_entry(void);
 
-static void panic_code(const char *message, u32 scause, u32 sepc)
+static void panic_code(const char *message, u32 scause, u32 sepc,
+                       struct trap_frame *frame)
 {
     u32 sp;
+    u32 satp;
+    u32 stval;
+    struct process *p = process_current();
 
     __asm__ volatile("mv %0, sp" : "=r"(sp));
+    __asm__ volatile("csrr %0, satp" : "=r"(satp));
+    __asm__ volatile("csrr %0, stval" : "=r"(stval));
     uart_puts("Fortuna panic: ");
     uart_puts(message);
     uart_puts(" scause=");
     uart_put_u32(scause);
     uart_puts(" sepc=");
     uart_put_u32(sepc);
+    uart_puts(" stval=");
+    uart_put_u32(stval);
     uart_puts(" sp=");
     uart_put_u32(sp);
+    uart_puts(" satp=");
+    uart_put_u32(satp);
+    uart_puts(" pid=");
+    uart_put_u32(p != 0 ? p->pid : 0);
+    uart_puts(" tid=");
+    uart_put_u32(sched_current_index());
+    uart_puts(" orig_sp=");
+    uart_put_u32(frame != 0 ? frame->regs[1] : 0);
+    uart_puts(" sstatus=");
+    uart_put_u32(frame != 0 ? frame->sstatus : 0);
     uart_puts("\n");
     for (;;)
         __asm__ volatile("wfi");
@@ -79,7 +98,7 @@ struct trap_frame *trap_handler(struct trap_frame *frame)
         } else if (code == IRQ_S_EXTERNAL) {
             plic_handle();
         } else {
-            panic_code("unexpected interrupt", scause, frame->sepc);
+            panic_code("unexpected interrupt", scause, frame->sepc, frame);
         }
     } else {
         u32 code = scause & SCAUSE_CODE_MASK;
@@ -88,7 +107,7 @@ struct trap_frame *trap_handler(struct trap_frame *frame)
             frame->sepc += 4u;
             syscall_dispatch(frame);
         } else {
-            panic_code("unexpected exception", scause, frame->sepc);
+            panic_code("unexpected exception", scause, frame->sepc, frame);
         }
     }
 

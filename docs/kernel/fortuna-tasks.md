@@ -876,9 +876,94 @@ fortuna fd tests: OK
 BLOCKED 并回到 RUNNING。legacy 带盘 `ps` 为 `... RUNNING RUNNING 47`，
 `cat`/`write` 错误边界和 `exec` 回归通过；modern 带盘同样通过。
 
+## F003.1 每进程 Sv32 页表与 fork/wait
+
+状态：已完成；Windows host 测试、WSL 构建、QEMU RV32 `virt` 无盘/legacy 带盘/
+modern 带盘回归通过。
+
+实现：
+
+- `vm.h/.c` 从单一根表扩展为 16 份 `struct vm_space`，按进程槽静态分配根表、
+  二级表、两页代码和一页栈；内核根表只映射 PLIC/UART、`0x80000000` 4 MiB
+  内核大页和 `0x81000000` 引导镜像大页。
+- 进程二级表 3 项：两页代码 U|RX，栈页 U|RW；`vm_space_create_image()` 建镜像，
+  `vm_space_clone()` 深拷贝三页，`vm_space_free()` 清槽，`vm_space_activate()`
+  切 `satp`，`vm_space_code_writable/executable()` 改当前进程第一页代码权限。
+- `process.h/.c` 的 `struct process` 增加 `exit_code/parent/vm/waiting_child`；
+  `process_set_parent()`、`process_set_exit_code()` 和 ZOMBIE 解绑支持 fork/reap。
+- `sched.h/.c` 线程槽从 4 增到 8，`stacks[8][4096]` 作为每线程内核栈；
+  `thread_create_user()`/`thread_fork_user()` 把 trap frame 放到内核栈顶，
+  `thread_fork_user()` 复制父 frame、`a0=0`。新增 `sched_release_thread()` 和
+  `sched_wake_process()`。
+- `arch/riscv/trap.S` 重写：U-mode 陷入用 `sscratch` 切内核栈，S-mode 嵌套
+  保持当前 sp；进入前暂存 t0/t1，frame 16 字节对齐；退出时从 `regs[1]` 恢复
+  实际 sp，U-mode 返回前把 `pad[1]` 写回 `sscratch`。
+- `syscall.h/.c` 增加 `SYS_FORK=26`、`SYS_WAIT=27`；`SYS_EXIT` 保存退出码并
+  唤醒等待父进程；`child_find/child_reap` 负责按 PID 查找和回收；`SYS_EXEC`
+  改用当前进程的 vm，并把 `x2` 保留为 `0x81003000`。
+- `fd.h` 新增 `fd_table_clone()`；fork 按字段复制 8 槽 fd 表，避免编译器生成
+  `memcpy` 后链接失败。
+- `user/lib.h` 增加 `user_fork/user_wait`；`user/shell.c` 增加 `fork` 命令，
+  父子各写一个栈上 guard，父进程复查输出 `stack isolated`。
+- `test_process.c` 增加父子关系、退出码、ZOMBIE 解绑和释放后父指针失效断言。
+
+范围：
+
+- `fork` 是深拷贝，不是 COW；用户地址空间固定两页代码加一页栈；线程槽 8 个，
+  进程/地址空间 16 个；没有堆、按需分页和页错误处理。
+- `wait` 只等待子进程，支持 `pid=0` 或指定 PID；没有 timeout、信号打断和
+  非阻塞模式。父进程先退出时没有 reparent 或自动回收。
+- 常驻用户进程仍只有 shell；fork 子进程打印 PID 后立即退出并被回收。
+- 没有 pipe、重定向、`dup2`、信号和进程家族树；fork 只复制 fd 表，不共享
+  打开文件描述。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make
+make test
+```
+
+`make test` 输出：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+`.user` 为 `0x1f78`（8056 B），8 KiB 链接断言通过。`kernel.elf` 47,352 B，
+`llvm-size` text 30,542 / data 80 / bss 411,136 / dec 441,758。
+
+无盘 QEMU 输入 `ps/pid/fork/ps/fork/ps/cat /README/exec /exec`：
+
+```text
+fortuna> fork
+parent: forked 2
+child: pid 2
+parent: wait pid 2 code 7 stack isolated
+fortuna> ps
+PID TID PRI TSTATE PSTATE BLK
+0 0 0 READY UNUSED 0
+1 1 7 RUNNING RUNNING 195
+...
+fortuna> fork
+parent: forked 3
+child: pid 3
+parent: wait pid 3 code 7 stack isolated
+fortuna> exec /exec
+exec: U-mode program from ramfs
+```
+
+两次 fork 的子 PID 从 2 增到 3；回收后 `ps` 只剩 idle 和 shell，说明线程槽、
+vm space 和 PCB 已释放；`stack isolated` 说明父子栈页分离；`exec` 在新内核栈
+路径下仍输出预期文本。legacy 和 modern 带盘 QEMU 均挂载 `files 4`，fork/wait、
+`cat /disk/hello.txt`、`cat /README`、`cat /missing` 和 `exec /exec` 通过。
+BLK 仍包含 TTY 10 ms 轮询和 wait 睡眠，不是逻辑等待次数。
+
 ## 后续
 
-- F002 剩余：`fork/wait` 和按进程页表。
-- F003 进程家族树：parent/children、init、回收关系。
-- pipe、重定向、`dup2`、ELF 加载。
+- F003 剩余：信号、pipe/重定向、`dup2`、进程家族树和 reparent。
+- COW、页错误处理、按需分页、用户堆和 guard page。
+- ELF 加载、argv/envp。
 - FortunaFS 的删除/重命名、块位图和 fsck 可以独立推进。
