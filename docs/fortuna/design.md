@@ -1,12 +1,13 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2 + P4.4：shell 在 U-mode，补了 `SYS_READ`、VFS syscall、
+当前完成 P2.2.2 + P4.4 + P5.0：shell 在 U-mode，补了 `SYS_READ`、VFS syscall、
 最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
 P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘；
 P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
 P4.3 增加单扇区写、8 槽写穿块缓存和既有文件覆盖写；
-P4.4 增加创建空文件、追加/扩展、截断，以及 inode 和根目录回写。
+P4.4 增加创建空文件、追加/扩展、截断，以及 inode 和根目录回写；
+P5.0 增加 8 槽 fd 表和 `open/read/write/close`，`cat`/`write` 改为 fd 路径。
 
 ## P2.2.2 边界
 
@@ -213,11 +214,32 @@ inode 时失败，追加可能在新块写入后、save_inode 前失败；这些
 | 14 | `SYS_VFS_CREATE` | `a0=路径` | 0/-1 |
 | 15 | `SYS_VFS_APPEND` | `a0=槽`，`a1=缓冲`，`a2=长度` | 追加字节数；只读/满 -1 |
 | 16 | `SYS_VFS_TRUNCATE` | `a0=槽`，`a1=新大小` | 0/-1；只允许收缩 |
+| 17 | `SYS_OPEN` | `a0=路径`，`a1=flags` | fd；失败 -1 |
+| 18 | `SYS_CLOSE` | `a0=fd` | 0/-1 |
+| 19 | `SYS_FD_READ` | `a0=fd`，`a1=缓冲`，`a2=长度` | 读取字节数；失败 -1 |
+| 20 | `SYS_FD_WRITE` | `a0=fd`，`a1=缓冲`，`a2=长度` | 写入字节数；失败 -1 |
+| 21 | `SYS_FD_SEEK` | `a0=fd`，`a1=offset` | 0/-1；不能越过文件大小 |
 
 所有用户指针限定在 `0x81000000..0x81002fff`；路径扫描也在同一范围。
 `SYS_VFS_CREATE` 只接受 `/disk/<name>` 或 `disk/<name>`，名字不能含 `/`。
 `SYS_VFS_APPEND` 由 VFS 以当前 node size 作为 offset 调写回调；
 `SYS_VFS_TRUNCATE` 只把文件缩短到新大小，不能扩大。
+
+P5.0 的 fd 语义：
+
+- 表固定 8 槽；`0/1/2` 在 `fd_init()` 中预置为 stdin/stdout/stderr，
+  分别只读、只写、只写，类型为 TTY。
+- `SYS_OPEN` 取 flags：`0=RDONLY`、`1=WRONLY`、`2=RDWR`；只有带写回调的
+  VFS 节点允许 WRONLY/RDWR。打开后 fd 保存节点、offset 和 readable/writable。
+- `SYS_FD_READ/WRITE` 使用并推进每个 fd 自己的 offset；TTY fd 直接走
+  `tty_read_line` 或逐字节 UART 输出，VFS fd 走 `vfs_read_node` /
+  `vfs_write_node`。`SYS_FD_SEEK` 只允许 `offset <= node->size`。
+- `SYS_CLOSE` 释放槽；重复关闭和关闭后读写返回 -1。fd 表目前是内核静态
+  全局表，只服务当前唯一用户上下文，F002 进程描述符落地后再搬进
+  `process_struct`。
+- `cat` 改为 `open → read 循环 → close`，`write` 改为 `open → seek → write →
+  close`；旧的 `SYS_VFS_OPEN/READ/WRITE` 仍保留给 `ls`、`append`、`truncate`，
+  不是新代码的推荐入口。
 
 
 ## trap 与调度
@@ -237,13 +259,13 @@ U-mode trap frame 落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问；内
 
 ## 目录原则
 
-`sched`、`trap`、`vm`、`syscall`、`tty`、`vfs`、`ramfs`、`fortunafs`、
+`sched`、`trap`、`vm`、`syscall`、`fd`、`tty`、`vfs`、`ramfs`、`fortunafs`、
 `block_cache` 文件平铺；`arch/riscv/`、`drivers/`、`user/` 承载明确边界，
 各带 README。`mkffs.c` 是 host 生成器，也不新建目录。VFS 目录文件超过三个再拆。
 
 ## 后续
 
 F002 合并进程描述符与内核线程，补按进程页表；F003 家族树。
-P4.4 已补 FortunaFS 的创建、追加/扩展、截断和 inode/目录回写；
-下一步可做删除/重命名、块位图和 fsck，或转向 P5 重定向、管道、信号和
-作业控制。`exec` 仍从 VFS 的 `/exec` 装入，shell 退出后不会重启。
+P5.0 已把 fd 表接到 shell 的 `cat`/`write`，下一步把 fd 表搬进进程描述符，
+补 `fork/wait`，再在 fd 读写上做 pipe 和重定向；FortunaFS 的删除、块位图和
+fsck 可以独立推进。`exec` 仍从 VFS 的 `/exec` 装入，shell 退出后不会重启。

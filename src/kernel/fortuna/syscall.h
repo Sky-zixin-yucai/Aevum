@@ -19,6 +19,11 @@
 #define SYS_VFS_CREATE 14u
 #define SYS_VFS_APPEND 15u
 #define SYS_VFS_TRUNCATE 16u
+#define SYS_OPEN 17u
+#define SYS_CLOSE 18u
+#define SYS_FD_READ 19u
+#define SYS_FD_WRITE 20u
+#define SYS_FD_SEEK 21u
 
 void syscall_dispatch(struct trap_frame *frame);
 

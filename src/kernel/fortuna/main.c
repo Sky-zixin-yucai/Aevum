@@ -2,6 +2,7 @@
 #include "drivers/plic.h"
 #include "drivers/uart.h"
 #include "drivers/virtio_blk.h"
+#include "fd.h"
 #include "fortunafs.h"
 #include "ramfs.h"
 #include "sched.h"
@@ -50,6 +51,7 @@ int main(void)
     trap_init();
     plic_init();
     tty_init();
+    fd_init();
     ramfs_init();
     mount_block_device();
     uart_enable_rx_irq();

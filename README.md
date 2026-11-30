@@ -425,7 +425,7 @@ make debug
 
 ### 2. Fortuna 新内核 / Fortuna kernel
 
-`src/kernel/fortuna/` 从零实现，目标 RV32。P2.2.2 + P4.4 当前状态：
+`src/kernel/fortuna/` 从零实现，目标 RV32。P2.2.2 + P4.4 + P5.0 当前状态：
 
 - OpenSBI 引导，内核 S-mode `0x80200000`；Sv32 页表，shell 在 U-mode `0x81000000`。
 - U-mode shell：`help/echo/uptime/ps/ls/cat/write/cache/touch/append/truncate/exec/clear`，提示符 `fortuna> `。
@@ -437,6 +437,8 @@ make debug
   FortunaFS v1，文件出现在 `/disk/hello.txt`、`/disk/long.txt`、
   `/disk/README`、`/disk/scratch.txt`，支持覆盖写、`touch` 创建、`append`
   追加/扩展和 `truncate` 收缩，并回写 inode/根目录。
+- P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`；`cat` 和 `write`
+  已从“路径 + 节点槽”改为 fd 路径，`0/1/2` 是 TTY stdin/stdout/stderr。
 - F001 进程描述符只在 host 单测，不链接内核。
 
 构建与验收：
@@ -457,8 +459,8 @@ QEMU 预期开头是 `Fortuna S-mode boot`、`shell ready`、
 初始 `ls` 能看到四个 `/disk` 文件。`write /disk/scratch.txt ...` 覆盖后，
 `cache` 显示命中/缺失/写穿计数；重启 QEMU 不重做镜像，内容仍在。`touch /disk/demo.txt`
 后 `append` 写入、`truncate` 收缩，重启后 `files` 变成 5，`cat` 仍是截断后的
-内容。`make test` 输出 `fortuna process tests: OK`。详细边界见
-`docs/fortuna/usage.md`。
+内容。`make test` 输出 `fortuna process tests: OK` 和
+`fortuna fd tests: OK`。详细边界见 `docs/fortuna/usage.md`。
 
 > Fortuna is a from-scratch RV32 kernel. P2.2.2 runs an S-mode kernel with an
 > Sv32 U-mode shell, blocking `SYS_READ`, a read-only ramfs and a minimal
@@ -466,9 +468,10 @@ QEMU 预期开头是 `Fortuna S-mode boot`、`shell ready`、
 > modern) that reads one 512-byte sector. P4.3 adds single-sector writes, an
 > 8-slot write-through block cache and in-place overwrite of existing FortunaFS
 > files. P4.4 adds empty-file creation, append/extend, shrink-only truncate and
-> inode/root-directory writeback. The image still cannot delete, rename or
-> create nested directories; there is no ELF loader, `fork`, pipes or job
-> control yet.
+> inode/root-directory writeback. P5.0 adds an 8-slot fd table and
+> `open/read/write/close/seek`; `cat` and `write` now use fds. The image still
+> cannot delete, rename or create nested directories; there is no ELF loader,
+> `fork`, pipes or job control yet.
 
 ### 3. 串口桥 / Serial bridge
 

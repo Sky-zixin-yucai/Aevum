@@ -1,7 +1,8 @@
 # Fortuna 示例
 
-当前最小端到端示例是 P2.2.2 的 U-mode shell、`exec`，以及 P4.3/P4.4 的
-FortunaFS 挂载、覆盖写、创建、追加/截断和写穿块缓存：
+当前最小端到端示例是 P2.2.2 的 U-mode shell、`exec`，P4.3/P4.4 的
+FortunaFS 挂载、覆盖写、创建、追加/截断和写穿块缓存，以及 P5.0 的 fd
+`open/read/write/close`：
 
 ```bash
 cd src/kernel/fortuna
@@ -66,9 +67,9 @@ fortuna> exec /exec
 exec: U-mode program from ramfs
 ```
 
-`cat /disk/hello.txt` 每次都只向 `SYS_VFS_READ` 传 128 字节缓冲，但 shell
-用文件 offset 循环，所以 991 B（2 块）能完整输出；`cat /disk/long.txt` 的
-1520 B（3 块）同理。`cat /motd` 仍来自 ramfs。
+`cat /disk/hello.txt` 走 `SYS_OPEN → SYS_FD_READ → SYS_CLOSE`，每次读 128
+字节，由 fd 的 offset 推进，所以 991 B（2 块）能完整输出；`cat
+/disk/long.txt` 的 1520 B（3 块）同理。`cat /motd` 仍来自 ramfs。
 
 覆盖写：
 
@@ -85,9 +86,10 @@ fortuna> cache
 cache hits ... misses ... writes 3
 ```
 
-`write` 只改已有文件大小内的字节；`@offset` 可以跨 512 B 块。每次写都先
-`block_write()` 写穿设备，再更新缓存。退出 QEMU 后不重新生成镜像，第二次
-启动 `cat /disk/scratch.txt` 仍能看到上次写的内容。
+`write` 先 `SYS_OPEN` 打开写 fd，再按 `@offset` 调 `SYS_FD_SEEK`，最后
+`SYS_FD_WRITE` 并 `SYS_CLOSE`；只改已有文件大小内的字节，`@offset` 可以跨
+512 B 块。每次写都先 `block_write()` 写穿设备，再更新缓存。退出 QEMU 后
+不重新生成镜像，第二次启动 `cat /disk/scratch.txt` 仍能看到上次写的内容。
 
 创建、追加和截断：
 
@@ -124,7 +126,7 @@ U|RW 切回 U|RX，执行 `sfence.vma` 和 `fence.i`，然后清零 trap frame �
 `drivers/virtio_blk.c` → `tty.c` / `vfs.c` / `ramfs.c` / `fortunafs.c` →
 `user/shell.c` →（可选）`user/exec.c`。
 
-F001 的 host 单测仍然保留：
+F001 和 P5.0 的 host 单测仍然保留：
 
 ```bash
 make test
@@ -134,8 +136,10 @@ make test
 
 ```text
 fortuna process tests: OK
+fortuna fd tests: OK
 ```
 
 `SYS_EXEC` 只支持 `FEXE` 平铺镜像；FortunaFS 已支持覆盖写、创建、追加/扩展
-和收缩，但仍没有删除、重命名、嵌套目录、块位图、fsck 和事务回滚；重定向、
-管道、作业控制和完整 POSIX 文件语义要等后续阶段。
+和收缩，但仍没有删除、重命名、嵌套目录、块位图、fsck 和事务回滚；fd 已接通
+但仍是全局表，没有每进程 fd；重定向、管道、作业控制和完整 POSIX 文件语义
+要等后续阶段。

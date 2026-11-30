@@ -2,6 +2,7 @@
 
 #include "block_cache.h"
 #include "drivers/uart.h"
+#include "fd.h"
 #include "fortunafs.h"
 #include "sched.h"
 #include "tty.h"
@@ -89,6 +90,58 @@ static void sys_read(struct trap_frame *frame)
 
     n = tty_read_line((char *)ptr, cap);
     frame->regs[9] = (u32)n;
+}
+
+static void sys_open(struct trap_frame *frame)
+{
+    u32 ptr = frame->regs[9];
+    u32 flags = frame->regs[10];
+    char path[VFS_NAME_MAX + 1];
+
+    if (copy_user_string(ptr, path, sizeof(path)) != 0) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    frame->regs[9] = (u32)fd_open(path, flags);
+}
+
+static void sys_close(struct trap_frame *frame)
+{
+    frame->regs[9] = (u32)fd_close((int)frame->regs[9]);
+}
+
+static void sys_fd_read(struct trap_frame *frame)
+{
+    u32 fd = frame->regs[9];
+    u32 ptr = frame->regs[10];
+    u32 len = frame->regs[11];
+
+    if (!user_range_ok(ptr, len)) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    frame->regs[9] = (u32)fd_read((int)fd, (void *)ptr, len);
+}
+
+static void sys_fd_write(struct trap_frame *frame)
+{
+    u32 fd = frame->regs[9];
+    u32 ptr = frame->regs[10];
+    u32 len = frame->regs[11];
+
+    if (!user_range_ok(ptr, len)) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    frame->regs[9] = (u32)fd_write((int)fd, (const void *)ptr, len);
+}
+
+static void sys_fd_seek(struct trap_frame *frame)
+{
+    u32 fd = frame->regs[9];
+    u32 offset = frame->regs[10];
+
+    frame->regs[9] = (u32)fd_seek((int)fd, offset);
 }
 
 static void sys_vfs_info(struct trap_frame *frame)
@@ -313,6 +366,21 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_READ:
         sys_read(frame);
+        break;
+    case SYS_OPEN:
+        sys_open(frame);
+        break;
+    case SYS_CLOSE:
+        sys_close(frame);
+        break;
+    case SYS_FD_READ:
+        sys_fd_read(frame);
+        break;
+    case SYS_FD_WRITE:
+        sys_fd_write(frame);
+        break;
+    case SYS_FD_SEEK:
+        sys_fd_seek(frame);
         break;
     case SYS_VFS_COUNT:
         frame->regs[9] = vfs_capacity();

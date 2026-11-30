@@ -19,6 +19,7 @@ TRAP_C_OBJ := $(BUILD)/trap.o
 VM_OBJ := $(BUILD)/vm.o
 SYSCALL_OBJ := $(BUILD)/syscall.o
 TTY_OBJ := $(BUILD)/tty.o
+FD_OBJ := $(BUILD)/fd.o
 VFS_OBJ := $(BUILD)/vfs.o
 RAMFS_OBJ := $(BUILD)/ramfs.o
 FORTUNAFS_OBJ := $(BUILD)/fortunafs.o
@@ -34,6 +35,7 @@ MAIN_OBJ := $(BUILD)/main.o
 KERNEL := $(BUILD)/kernel.elf
 
 HOST_TEST := $(HOST_BUILD)/test_process
+FD_TEST := $(HOST_BUILD)/test_fd
 MKFFS := $(HOST_BUILD)/mkffs
 
 .PHONY: all run run-disk disk test clean
@@ -73,11 +75,14 @@ $(TRAP_C_OBJ): trap.c trap.h sbi.h sched.h syscall.h drivers/plic.h drivers/uart
 $(VM_OBJ): vm.c vm.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c vm.c -o $(VM_OBJ)
 
-$(SYSCALL_OBJ): syscall.c syscall.h trap.h sched.h tty.h vfs.h block_cache.h drivers/uart.h types.h | $(BUILD)
+$(SYSCALL_OBJ): syscall.c syscall.h trap.h sched.h tty.h vfs.h fd.h block_cache.h drivers/uart.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c syscall.c -o $(SYSCALL_OBJ)
 
 $(TTY_OBJ): tty.c tty.h sched.h drivers/uart.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c tty.c -o $(TTY_OBJ)
+
+$(FD_OBJ): fd.c fd.h tty.h vfs.h drivers/uart.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c fd.c -o $(FD_OBJ)
 
 $(VFS_OBJ): vfs.c vfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c vfs.c -o $(VFS_OBJ)
@@ -117,18 +122,18 @@ $(EXEC_BLOB_C): $(EXEC_BIN)
 $(EXEC_BLOB_OBJ): $(EXEC_BLOB_C)
 	$(CC) $(CFLAGS) -c $(EXEC_BLOB_C) -o $(EXEC_BLOB_OBJ)
 
-$(MAIN_OBJ): main.c block_cache.h drivers/plic.h drivers/uart.h drivers/virtio_blk.h fortunafs.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
+$(MAIN_OBJ): main.c block_cache.h drivers/plic.h drivers/uart.h drivers/virtio_blk.h fd.h fortunafs.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c main.c -o $(MAIN_OBJ)
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
            $(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-           $(EXEC_BLOB_OBJ) arch/riscv/linker.ld
+           $(FD_OBJ) $(EXEC_BLOB_OBJ) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-		$(EXEC_BLOB_OBJ) -o $(KERNEL)
+		$(FD_OBJ) $(EXEC_BLOB_OBJ) -o $(KERNEL)
 
 DISK ?= $(BUILD)/disk.img
 
@@ -151,8 +156,12 @@ run-disk: $(KERNEL) disk
 $(HOST_TEST): process.c process.h types.h test_process.c | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) process.c test_process.c -o $(HOST_TEST)
 
-test: $(HOST_TEST)
+$(FD_TEST): fd.c fd.h test_fd.c tty.h vfs.h drivers/uart.h types.h | $(HOST_BUILD)
+	$(HOSTCC) $(HOSTCFLAGS) fd.c test_fd.c -o $(FD_TEST)
+
+test: $(HOST_TEST) $(FD_TEST)
 	./$(HOST_TEST)
+	./$(FD_TEST)
 
 clean:
 	rm -rf build

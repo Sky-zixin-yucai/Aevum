@@ -4,7 +4,8 @@ Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell �
 `SYS_EXEC` 能从 VFS 装入第二个 U-mode 程序。P4.1 另有内部 virtio-blk
 块设备接口，P4.2 增加 FortunaFS 读，P4.3 增加单扇区写、块缓存和
 `SYS_VFS_WRITE` 覆盖写，P4.4 增加 `SYS_VFS_CREATE/APPEND/TRUNCATE` 和
-FortunaFS 的 inode/目录回写。
+FortunaFS 的 inode/目录回写，P5.0 增加 `SYS_OPEN/CLOSE/FD_READ/FD_WRITE/
+FD_SEEK` 与 8 槽 fd 表。
 
 ## 调度接口
 
@@ -64,6 +65,11 @@ FortunaFS 的 inode/目录回写。
 | 14 | `SYS_VFS_CREATE` | `a0=路径` | 0/-1 |
 | 15 | `SYS_VFS_APPEND` | `a0=槽`，`a1=缓冲`，`a2=长度` | 追加字节数；只读/满 -1 |
 | 16 | `SYS_VFS_TRUNCATE` | `a0=槽`，`a1=新大小` | 0/-1；只允许收缩 |
+| 17 | `SYS_OPEN` | `a0=路径`，`a1=flags` | fd；失败 -1 |
+| 18 | `SYS_CLOSE` | `a0=fd` | 0/-1 |
+| 19 | `SYS_FD_READ` | `a0=fd`，`a1=缓冲`，`a2=长度` | 读取字节数；失败 -1 |
+| 20 | `SYS_FD_WRITE` | `a0=fd`，`a1=缓冲`，`a2=长度` | 写入字节数；失败 -1 |
+| 21 | `SYS_FD_SEEK` | `a0=fd`，`a1=offset` | 0/-1；不能越过文件大小 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
 `0x81000000..0x81002fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
@@ -75,6 +81,13 @@ FortunaFS 的 inode/目录回写。
 name 最多 18 个字符）。
 `SYS_VFS_APPEND` 从当前 node size 追加，单文件上限 2048 B；
 `SYS_VFS_TRUNCATE` 只允许把文件缩短到新大小，不能扩大。
+
+`SYS_OPEN` 的 flags 是 `0=FD_RDONLY`、`1=FD_WRONLY`、`2=FD_RDWR`。fd 表固定
+8 槽，`0/1/2` 预置为 TTY stdin/stdout/stderr；打开成功返回最小空槽，失败 -1。
+`SYS_FD_READ/WRITE` 用 fd 自己的 offset，成功返回字节数，越界/权限不符返回 -1；
+`SYS_FD_SEEK` 只允许 `offset <= 文件大小`。`SYS_CLOSE` 关闭后，重复关闭和
+继续读写都返回 -1。fd 表目前是全局表，只服务当前唯一用户上下文，尚未挂到
+`process_struct`。
 
 `SYS_EXEC` 只接受 `FEXE` 头 + 平铺 RV32 正文，正文最多 4092 字节；
 入口是 `0x81000004`。它清空代码页、写入正文、切换 PTE 权限、清零 trap frame，
@@ -88,7 +101,8 @@ name 最多 18 个字符）。
 - `syscall3(a7, a0, a1, a2)` / `syscall4(a7, a0, a1, a2, a3)`：`ecall` 包装。
 - `user_write/user_puts/user_read/user_exit/user_exec/user_vfs_write/user_block_stat/
   user_vfs_create/user_vfs_append/user_vfs_truncate`：最小包装。
-- `SYS_WRITE..SYS_VFS_TRUNCATE` 常量。
+- `user_open/user_close/user_fd_read/user_fd_write/user_fd_seek`：P5.0 fd 包装。
+- `SYS_WRITE..SYS_FD_SEEK` 常量；`FD_RDONLY/FD_WRONLY/FD_RDWR` flags。
 
 shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件。
 
@@ -126,9 +140,24 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 - `vfs_set_size(index, size)`：只更新带写回调的节点 size。
 
 `struct vfs_node` 有 `name/data/size/inode/read/write/truncate/used`；没有
-目录对象、fd、权限和动态 inode。`ramfs_init()` 注册 `/motd`、`/README`、
+目录对象、权限和动态 inode。`ramfs_init()` 注册 `/motd`、`/README`、
 `/hello.txt`、`/exec`。`fortunafs_mount("disk")` 把 FFS 根目录条目注册成
 `/disk/<name>`；`SYS_VFS_CREATE` 成功后追加注册新节点。
+
+## fd 接口
+
+定义在 `src/kernel/fortuna/fd.h`：
+
+- `fd_init()`：清空 8 槽，预置 `0=stdin`、`1=stdout`、`2=stderr` 三个 TTY fd。
+- `fd_open(path, flags)`：查 VFS 节点，分配最小空槽；RDONLY/WRONLY/RDWR
+  分别设置 readable/writable，带写权限时节点必须有写回调。
+- `fd_read(fd, buf, len)` / `fd_write(fd, buf, len)`：检查权限后读写，并推进
+  fd 的 offset；TTY fd 走 `tty_read_line` / `uart_putc`。
+- `fd_seek(fd, offset)`：只允许 VFS fd 且 `offset <= node->size`。
+- `fd_close(fd)`：释放槽；重复关闭或关闭后读写返回 -1。
+
+`struct file` 保存 `node/offset/used/type/readable/writable`，没有引用计数和
+`O_APPEND/O_CREAT/O_TRUNC`；当前是单用户上下文的全局表。
 
 ## FortunaFS 接口
 

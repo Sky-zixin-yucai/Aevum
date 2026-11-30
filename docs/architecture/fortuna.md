@@ -3,18 +3,19 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
-并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，以及空文件
-创建、追加/扩展和截断：
+当前 P2.2.2 + P4.4 + P5.0 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
+追加/扩展/截断，以及 8 槽 fd 表上的 `open/read/write/close`：
 
 ```text
 src/kernel/fortuna/
-├─ main.c            # 建立 idle 内核线程和 U-mode shell
+├─ main.c            # 建立 idle 内核线程和 U-mode shell，初始化 fd 表
 ├─ sched.c / sched.h  # 静态线程表、32 级优先级、抢占、阻塞唤醒
 ├─ trap.c / trap.h    # trap 分派、SBI 定时器、PLIC、U-mode ecall
 ├─ sbi.h              # SBI time 调用、rdtime
 ├─ vm.c / vm.h        # Sv32 页表、用户代码页权限切换
-├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS 写/创建/追加/截断
+├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS/fd
+├─ fd.c / fd.h        # 8 槽文件描述符表，0/1/2 预置 TTY
 ├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列
 ├─ vfs.c / vfs.h      # 12 个静态节点，ramfs/磁盘文件统一读写
 ├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec
@@ -22,6 +23,7 @@ src/kernel/fortuna/
 ├─ block_cache.c / .h  # 8 槽、512B、写穿块缓存
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
 ├─ process.c / .h      # F001，host 单测，不链接内核
+├─ test_fd.c          # P5.0 fd host 单测
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
 │  ├─ trap.S          # 保存 x1..x31/sepc/sstatus，支持换栈
@@ -44,7 +46,7 @@ src/kernel/fortuna/
 
 1. OpenSBI 在 M-mode 初始化，跳到 `0x80200000` 的 S-mode `_start`。
 2. `_start` 设置 `sp=stack_top`，清 BSS，`call main`。
-3. `main` 初始化线程表、Sv32 页表、`stvec`、PLIC、TTY、ramfs、UART RX；
+3. `main` 初始化线程表、Sv32 页表、`stvec`、PLIC、TTY、fd 表、ramfs、UART RX；
    在启用页表前初始化 virtio MMIO 和块缓存，校验 FortunaFS superblock 并把
    根目录注册为 `/disk`。
 4. 建立 idle 和 `0x81000000` 的 U-mode shell（优先级 7），启用 `satp`。
@@ -84,7 +86,12 @@ U-mode trap frame 当前落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问
 - 回车把编辑行拷进 4 行环形队列；队列满时响铃并丢弃这一行。
 - `tty_read_line()` 由 `SYS_READ` 调用，队列空时 `thread_sleep(1)`，每 10 ms 轮询。
 - 用户 shell 通过 `ecall` 调 `SYS_WRITE/SYS_READ/SYS_EXIT`、VFS 枚举/读取/
-  覆盖写/创建/追加/截断、块缓存计数、tick、线程槽查询和 `SYS_EXEC`。
+  覆盖写/创建/追加/截断、fd 打开/读写/定位/关闭、块缓存计数、tick、线程槽
+  查询和 `SYS_EXEC`。
+- P5.0 的 `fd.c` 固定 8 槽；`0/1/2` 预置 TTY stdin/stdout/stderr，
+  `SYS_OPEN` 把 VFS 节点绑到最小空槽，`SYS_FD_READ/WRITE` 用每个 fd 自己的
+  offset 推进，`SYS_FD_SEEK` 只允许文件大小内，`SYS_CLOSE` 释放槽。fd 表
+  当前是全局表，只服务唯一用户上下文；F002 落地后再搬进进程描述符。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到 `0x81000004`，
   清零通用寄存器，设置 `sepc/sstatus` 后 `sret`。成功后不返回；失败返回 -1。
   第二个程序退出后只剩 idle，没有 shell 重启。
@@ -96,7 +103,7 @@ U-mode trap frame 当前落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问
   截断回调。
 - `vfs_register()` 注册 ramfs 内存节点；`vfs_register_file(name, size, inode,
   read, write, truncate)` 注册磁盘节点；`vfs_has_free_slot()` 供创建前检查容量。
-- `vfs_lookup()` 只做平铺精确匹配；没有目录对象、fd、权限和动态挂载。
+- `vfs_lookup()` 只做平铺精确匹配；没有目录对象、权限和动态挂载。
 - `vfs_read_node(node, offset, buf, len)` 统一按 offset 读取，ramfs 直接复制，
   磁盘节点调用 `fortunafs` 的块读取。
 - `vfs_write_node(node, offset, buf, len)` 只允许已有文件大小内覆盖；ramfs
@@ -107,12 +114,10 @@ U-mode trap frame 当前落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问
 - `fortunafs_mount("disk")` 读 FFS1 superblock、根 inode 和根目录块，把条目
   注册成 `/disk/<name>`；干净镜像初始是 `hello.txt`、`long.txt`、`README`、
   `scratch.txt`，之后可由 `touch` 增加。
-- `SYS_VFS_READ` 用 `a0=槽/a1=offset/a2=缓冲/a3=容量`；shell 的 `cat` 循环读，
-  不再受单次 128 字节限制。
-- `SYS_VFS_WRITE` 用同样四参数，只覆盖已有 size 内的字节；shell `write`
-  从 offset 0 或 `@offset` 写入。
-- `SYS_VFS_CREATE` 用 `a0=路径`，只接受 `/disk/<name>`；`SYS_VFS_APPEND` 用
-  `a0=槽/a1=缓冲/a2=长度`；`SYS_VFS_TRUNCATE` 用 `a0=槽/a1=新大小`，只收缩。
+- P5.0 的 `fd.c` 在上层加 `struct file`：节点、offset、readable/writable、
+  TTY/VFS 类型；`cat` 走 `SYS_OPEN → SYS_FD_READ → SYS_CLOSE`，`write` 走
+  `SYS_OPEN → SYS_FD_SEEK → SYS_FD_WRITE → SYS_CLOSE`。旧
+  `SYS_VFS_OPEN/READ/WRITE` 仍给 `append/truncate/ls` 使用。
 - `/exec` 是 4 字节 `FEXE` 头 + `user/exec.c` 的平铺正文，由 `xxd -i` 嵌进内核。
 
 FortunaFS v1 的磁盘布局：

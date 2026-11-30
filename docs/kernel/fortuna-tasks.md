@@ -701,10 +701,68 @@ make test
 fortuna process tests: OK
 ```
 
+## P5.0 文件描述符 ABI
+
+状态：已完成（QEMU RV32 `virt`，legacy、modern 和无盘回归都验过）。
+
+实现：
+
+- `fd.h/fd.c`：8 槽静态 fd 表；`0/1/2` 由 `fd_init()` 预置为 TTY
+  stdin/stdout/stderr；`fd_open()` 查 VFS 节点并分配最小空槽，
+  `fd_read/fd_write` 用并推进 fd offset，`fd_seek` 只允许文件大小内，
+  `fd_close` 释放槽。
+- `syscall.h/syscall.c`：新增 `SYS_OPEN=17`（`a0=路径/a1=flags`）、
+  `SYS_CLOSE=18`（`a0=fd`）、`SYS_FD_READ=19`（`a0=fd/a1=缓冲/a2=长度`）、
+  `SYS_FD_WRITE=20`、`SYS_FD_SEEK=21`（`a0=fd/a1=offset`）；路径缓冲仍为
+  `VFS_NAME_MAX + 1`，用户缓冲检查复用 `user_range_ok()`。
+- `user/lib.h`：新增 `user_open/user_close/user_fd_read/user_fd_write/
+  user_fd_seek` 和 `FD_RDONLY/FD_WRONLY/FD_RDWR`。
+- `user/shell.c`：`cat` 改为 `open → read 循环 → close`；`write` 改为
+  `open → seek → write → close`，删除按 VFS 槽取 size 的预检查，越界交给
+  fd 写路径判断。
+- `main.c`：`tty_init()` 后调用 `fd_init()`。
+- `test_fd.c`：host 单测覆盖 TTY 默认 fd、只读/只写权限、offset 推进、
+  越界 seek、表满、关闭后读和重复关闭。
+
+范围：
+
+- fd 表是内核静态全局表，只服务当前唯一用户上下文；F002 进程描述符落地后
+  再搬进 `process_struct`，当前没有每进程文件表。
+- flags 只有 RDONLY/WRONLY/RDWR，没有 `O_CREAT/O_TRUNC/O_APPEND`、权限位和
+  引用计数；`fd_seek` 不能越过文件大小，不能负偏移。
+- `SYS_VFS_OPEN/READ/WRITE` 保留，`append/truncate/ls` 还在用；`cat/write`
+  已走新 fd ABI。
+- 不做 pipe、重定向、`fork/wait`、FortunaFS 删除/重命名/块位图/fsck。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make
+make test
+```
+
+`make test` 输出：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+`.user` 为 `0x194d`（6477 B），8 KiB 链接断言通过。`make disk` 后用 legacy
+QEMU 喂入 `cat /disk/long.txt`、`cat /disk/hello.txt`、`write
+/disk/scratch.txt @64 AB`、`cat /disk/scratch.txt`、`write
+/disk/scratch.txt @128 Z`、`write /README x`、`cat /missing`、`touch/append/
+cat`、`exec /exec`：长文件完整输出，scratch 在 offset 64 出现 `AB`，越界写、
+只读 ramfs 写、缺失文件都返回错误，`exec` 回归通过。modern MMIO 同样通过；
+无盘下 `cat /README`、`cat /missing`、`ps` 正常。完整记录见
+`docs/fortuna/usage.md` 的 P5.0 段。
+
 ## 后续
 
-- F002 进程上下文：把 F001 描述符和内核线程合并，补切换入口。
+- F002 进程上下文：把 F001 描述符和内核线程合并，补切换入口；同时把 fd 表
+  搬进进程描述符。
 - F003 进程家族树：parent/children、init、回收关系。
 - 按进程页表、页错误处理、ELF 加载、`fork/wait`。
-- P4.4 已完成；下一步可做 FortunaFS 删除/重命名、块位图和 fsck，或转向 P5
-  重定向、管道、信号、作业控制。
+- P5.0 已完成；下一步做 pipe/重定向和每进程 fd，FortunaFS 的删除/重命名、
+  块位图和 fsck 可以独立推进。

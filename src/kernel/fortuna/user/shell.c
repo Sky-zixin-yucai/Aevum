@@ -125,10 +125,8 @@ static void cmd_ls(void)
 static void cmd_cat(const char *path)
 {
     char buf[128];
-    char name[24];
-    long index;
-    long size;
-    long offset = 0;
+    long fd;
+    long n;
     char last = '\0';
 
     if (path == 0 || *path == '\0') {
@@ -136,35 +134,25 @@ static void cmd_cat(const char *path)
         return;
     }
 
-    index = syscall3(SYS_VFS_OPEN, (long)path, 0, 0);
-    if (index < 0) {
+    fd = user_open(path, FD_RDONLY);
+    if (fd < 0) {
         write_str("cat: no such file: ");
         write_str(path);
         write_char('\n');
         return;
     }
 
-    size = syscall3(SYS_VFS_INFO, index, (long)name, (long)sizeof(name));
-    if (size < 0) {
-        write_str("cat: read failed\n");
-        return;
-    }
-
-    while (offset < size) {
-        long n = syscall4(SYS_VFS_READ, index, offset, (long)buf,
-                          (long)sizeof(buf));
-
-        if (n < 0) {
-            write_str("cat: read failed\n");
-            return;
-        }
-        if (n == 0)
-            break;
+    while ((n = user_fd_read(fd, buf, sizeof(buf))) > 0) {
         for (long i = 0; i < n; i++)
             write_char(buf[i]);
         last = buf[n - 1];
-        offset += n;
     }
+    if (n < 0) {
+        write_str("cat: read failed\n");
+        user_close(fd);
+        return;
+    }
+    user_close(fd);
 
     if (last != '\n')
         write_char('\n');
@@ -172,12 +160,10 @@ static void cmd_cat(const char *path)
 
 static void cmd_write(char *arg)
 {
-    char name[24];
     char *path;
     char *text;
     char *p;
-    long index;
-    long size;
+    long fd;
     long n;
     u32 len;
     u32 offset = 0;
@@ -209,30 +195,27 @@ static void cmd_write(char *arg)
         return;
     }
 
-    index = syscall3(SYS_VFS_OPEN, (long)path, 0, 0);
-    if (index < 0) {
-        write_str("write: no such file: ");
+    fd = user_open(path, FD_WRONLY);
+    if (fd < 0) {
+        write_str("write: no such file or read-only: ");
         write_str(path);
         write_char('\n');
         return;
     }
-    size = syscall3(SYS_VFS_INFO, index, (long)name, (long)sizeof(name));
-    if (size < 0) {
-        write_str("write: read failed\n");
+    if (offset != 0 && user_fd_seek(fd, offset) < 0) {
+        write_str("write: offset out of range\n");
+        user_close(fd);
         return;
     }
 
     len = str_len(text);
-    if ((long)offset > size || (long)len > size - (long)offset) {
-        write_str("write: text exceeds file size\n");
-        return;
-    }
-
-    n = user_vfs_write(index, (long)offset, text, len);
+    n = user_fd_write(fd, text, len);
     if (n < 0) {
         write_str("write: failed (read-only or out of range)\n");
+        user_close(fd);
         return;
     }
+    user_close(fd);
     write_str("write: ");
     write_u32((u32)n);
     write_str(" bytes\n");

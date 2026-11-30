@@ -1,6 +1,6 @@
 # Fortuna 使用
 
-P2.2.2 + P4.4 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 + P5.0 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
 支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
@@ -105,6 +105,25 @@ cache hits 68 misses 3 writes 6
 单文件最大 2048 B；追加超过上限返回失败，原文件大小不变。`touch` 遇到重名、
 VFS 节点满、根目录满或无盘时返回 `touch: failed (...)`。
 
+P5.0 的 fd 路径可以直接用现有命令验证：
+
+```text
+fortuna> cat /disk/long.txt
+...
+fortuna> write /disk/scratch.txt @64 AB
+write: 2 bytes
+fortuna> cat /disk/scratch.txt
+...
+```
+
+`cat` 走 `SYS_OPEN`、`SYS_FD_READ`、`SYS_CLOSE`，由内核 fd offset 连续读到
+EOF；`write` 走 `SYS_OPEN`、`SYS_FD_SEEK`、`SYS_FD_WRITE`、`SYS_CLOSE`。
+`write /disk/scratch.txt @128 Z` 在文件末尾之外返回失败，`write /README x`
+在只读 ramfs 上返回失败，`cat /missing` 返回 no such file。无盘时
+`cat /README`、`cat /missing` 和 `ps` 仍正常，不会进入 fd 空指针路径。
+`make test` 除 F001 进程单测外，还会跑 `fortuna fd tests: OK`，覆盖 fd 分配、
+越界、重复关闭和关闭后读。
+
 ## shell 命令
 
 | 命令 | 作用 |
@@ -114,8 +133,8 @@ VFS 节点满、根目录满或无盘时返回 `touch: failed (...)`。
 | `uptime` | 打印 10 ms tick 和整秒 |
 | `ps` | 列出调度器槽、优先级和状态 |
 | `ls` | 列出 ramfs 和已挂载磁盘文件 |
-| `cat <path>` | 分块打印文件，例如 `cat /motd`、`cat /disk/hello.txt` |
-| `write <path> [@offset] <text>` | 覆盖写已有磁盘文件的字节 |
+| `cat <path>` | `open → read → close`，分块打印文件 |
+| `write <path> [@offset] <text>` | `open → seek → write → close`，覆盖已有磁盘文件的字节 |
 | `touch <path>` | 创建空磁盘文件，只支持 `/disk/<name>` |
 | `append <path> <text>` | 从文件末尾追加文本，必要时分配块 |
 | `truncate <path> <size>` | 把磁盘文件缩短到指定大小 |
@@ -127,10 +146,10 @@ VFS 节点满、根目录满或无盘时返回 `touch: failed (...)`。
 输入行进入 4 行队列；`SYS_READ` 阻塞等待，队列空时每 10 ms 轮询一次。
 `ls` 的 ramfs 文件是 `/motd`、`/README`、`/hello.txt`、`/exec`；带盘时还列出
 `/disk/hello.txt`、`/disk/long.txt`、`/disk/README`、`/disk/scratch.txt`；
-`touch` 成功后会多出对应 `/disk/<name>`。`cat` 每次 syscall 读 128 字节，
-由 shell 循环推进 offset，所以多块文件也能完整输出。`write` 同样用
-`SYS_VFS_WRITE`，只允许覆盖已有文件大小内的字节；`append` 用
-`SYS_VFS_APPEND` 扩展，`truncate` 用 `SYS_VFS_TRUNCATE` 收缩。
+`touch` 成功后会多出对应 `/disk/<name>`。`cat` 每次 `SYS_FD_READ` 读 128 字节，
+由 fd 的 offset 推进，所以多块文件也能完整输出。`write` 先 `SYS_FD_SEEK` 再
+`SYS_FD_WRITE`，只允许覆盖已有文件大小内的字节；`append` 仍用
+`SYS_VFS_APPEND` 扩展，`truncate` 仍用 `SYS_VFS_TRUNCATE` 收缩。
 
 `exec /exec` 会跳到第二个 U-mode 程序；它打印
 
@@ -143,7 +162,7 @@ exec: U-mode program from ramfs
 
 `make run` 会一直运行，用 `Ctrl-A X` 或外部 `timeout` 退出。
 
-## F001 单测
+## host 单测
 
 ```bash
 make test
@@ -153,6 +172,7 @@ make test
 
 ```text
 fortuna process tests: OK
+fortuna fd tests: OK
 ```
 
 Windows 下用 WSL：
@@ -168,9 +188,9 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - 只有 QEMU `virt` 这一条验收路径，没有实体 RV32 板。
 - `SYS_EXEC` 只支持 `FEXE` + 平铺 RV32 镜像，不是 ELF 加载器；没有参数和环境。
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
-- 没有 `fork`、`wait`、文件描述符、信号和作业控制。
+- 没有 `fork`、`wait`、信号和作业控制；fd 表仍是全局表，没有每进程文件表。
 - `SYS_READ` 用 10 ms 轮询实现阻塞，不是等待队列。
-- VFS 是平铺名字表，12 个静态节点；没有目录对象、fd、权限和动态挂载。
+- VFS 是平铺名字表，12 个静态节点；没有目录对象、权限和动态挂载。
 - FortunaFS 支持创建空文件、追加/扩展和收缩；16 个固定 inode、单块根目录
   （最多 16 项）、4 个直接块指针，单文件最大 2 KiB；没有间接块、块位图和
   fsck。不能删除、重命名或创建嵌套目录；块分配靠扫描所有 inode，创建/追加

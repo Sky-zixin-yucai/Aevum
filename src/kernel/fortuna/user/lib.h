@@ -19,6 +19,15 @@
 #define SYS_VFS_CREATE 14u
 #define SYS_VFS_APPEND 15u
 #define SYS_VFS_TRUNCATE 16u
+#define SYS_OPEN 17u
+#define SYS_CLOSE 18u
+#define SYS_FD_READ 19u
+#define SYS_FD_WRITE 20u
+#define SYS_FD_SEEK 21u
+
+#define FD_RDONLY 0u
+#define FD_WRONLY 1u
+#define FD_RDWR 2u
 
 static inline long syscall4(long number, long a0, long a1, long a2, long a3)
 {
@@ -102,6 +111,31 @@ static inline long user_vfs_append(long index, const void *buf, u32 len)
 static inline long user_vfs_truncate(long index, u32 size)
 {
     return syscall3(SYS_VFS_TRUNCATE, index, (long)size, 0);
+}
+
+static inline long user_open(const char *path, u32 flags)
+{
+    return syscall3(SYS_OPEN, (long)path, (long)flags, 0);
+}
+
+static inline long user_close(long fd)
+{
+    return syscall3(SYS_CLOSE, fd, 0, 0);
+}
+
+static inline long user_fd_read(long fd, void *buf, u32 len)
+{
+    return syscall3(SYS_FD_READ, fd, (long)buf, (long)len);
+}
+
+static inline long user_fd_write(long fd, const void *buf, u32 len)
+{
+    return syscall3(SYS_FD_WRITE, fd, (long)buf, (long)len);
+}
+
+static inline long user_fd_seek(long fd, u32 offset)
+{
+    return syscall3(SYS_FD_SEEK, fd, (long)offset, 0);
 }
 
 #endif

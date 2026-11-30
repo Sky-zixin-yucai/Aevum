@@ -1,9 +1,10 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4：shell 在 U-mode，
-`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs 仍是第一层，
-virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、创建空文件、
-追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0：shell 在
+U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
+仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
+创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
+文件描述符表，`cat` 和 `write` 改走 `open/read/write/close`。
 
 ## 已接通
 
@@ -17,6 +18,9 @@ virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、�
 - `user/lib.h` 是最小用户库，只含 syscall 包装，不链接 libc。
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断、块缓存计数、tick 和
   线程槽查询。
+- `fd.c` 提供 8 槽文件描述符表：`0/1/2` 预置为 stdin/stdout/stderr，
+  其余槽用 `SYS_OPEN` 绑定 VFS 节点；每个 fd 保存节点、offset、读写权限。
+  `SYS_FD_READ/WRITE` 推进 offset，`SYS_FD_SEEK` 只允许在文件大小内定位。
 - `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C。
 - `vfs.c` + `ramfs.c`：12 个静态节点；ramfs 注册四个 `.rodata` 文件。
 - `fortunafs.c`：解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录条目
@@ -33,7 +37,7 @@ virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、�
 
 ```bash
 make          # RV32 S-mode + U-mode 内核
-make test     # F001 host 单测
+make test     # F001 进程单测 + P5.0 fd 单测
 make run      # OpenSBI + QEMU virt，无块设备
 make disk     # mkffs 生成 1 MiB FortunaFS build/rv32/disk.img
 make run-disk # QEMU + virtio-blk，挂上面的 disk.img
@@ -133,6 +137,7 @@ fortuna/
 ├─ sbi.h
 ├─ vm.c / vm.h
 ├─ syscall.c / syscall.h
+├─ fd.c / fd.h
 ├─ tty.c / tty.h
 ├─ vfs.c / vfs.h
 ├─ ramfs.c / ramfs.h
@@ -141,6 +146,7 @@ fortuna/
 ├─ mkffs.c                    # host 端镜像生成器，不链接内核
 ├─ process.c / process.h      # F001，仅 host 单测
 ├─ test_process.c
+├─ test_fd.c                  # P5.0，仅 host 单测
 ├─ Makefile
 ├─ arch/riscv/
 │  ├─ start.S
@@ -163,8 +169,8 @@ fortuna/
 汇编用 GNU as / clang 的 `.S`，不是 NASM；工具链是
 `clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`。
 用户 shell 先编译成对象，再由 `llvm-objcopy` 把 `.text/.rodata` 改名为
-`.user.text/.user.rodata`，链接进内核的 `.user` 段。P4.4 的 shell `.user` 为
-`0x1990`（6544 B），仍占 `0x81000000..0x81001fff` 两个代码页，用户栈在
+`.user.text/.user.rodata`，链接进内核的 `.user` 段。P5.0 的 shell `.user` 为
+`0x194d`（6477 B），仍占 `0x81000000..0x81001fff` 两个代码页，用户栈在
 `0x81002000..0x81002fff`；syscall 用户指针范围相应扩到
 `0x81000000..0x81002fff`。`exec.c` 单独链接成 `0x81000004` 的 ELF，
 `llvm-objcopy -O binary` 得到正文，前面加 4 字节 `FEXE` 头，再用 `xxd -i`
@@ -174,7 +180,8 @@ fortuna/
 
 - `SYS_EXEC` 只认 `FEXE` + 平铺 RV32 镜像，不是 ELF 加载器；没有参数和环境。
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
-- 没有 `fork`、`wait`、文件描述符、信号和作业控制。
+- 没有 `fork`、`wait`、信号和作业控制；fd 表是内核静态全局表，暂未挂到
+  `process_struct`，也没有每进程文件表。
 - `SYS_READ` 通过 TTY 每 10 ms 轮询实现阻塞，不是真正的等待队列。
 - VFS 是平铺路径表，不是树；`/disk` 是前缀挂载，也没有目录对象和嵌套目录。
 - FortunaFS 支持创建空文件、追加/扩展和截断：16 个固定 inode、单块根目录
@@ -185,8 +192,8 @@ fortuna/
   VFS 只有 12 个节点，创建会在写盘前检查空槽。
 - 块缓存 8 槽、写穿、无预读、无回写、无淘汰脏块处理；缓存只按扇区号索引，
   单核且没有并发写者，未实现一致性协议。
-- `cat` 每次 syscall 读 128 字节，由 shell 循环推进 offset；没有 fd、seek 或
-  页缓存。
+- `cat` 通过 fd 每次读 128 字节，由内核 fd offset 推进；没有页缓存，也没有
+  `O_CREAT/O_TRUNC`、重定向和管道。
 - 文件内容在 `.rodata`（ramfs）或 virtio-blk 扇区（FortunaFS）；ramfs 仍然
   只读，覆盖写只对 `/disk` 生效。
 - 块设备用轮询等待 used ring，没有中断、DMA 描述符链扩展和批量请求；
@@ -197,6 +204,7 @@ fortuna/
 
 ## 下一步
 
-P4.4 已经打通 FortunaFS 的创建、追加/扩展、截断和 inode/目录回写；下一步可以
-做删除/重命名、块位图和 fsck，或者转向 P5 重定向、管道和作业控制。P5 才真正
-需要 `fork/wait`、fd 和每进程页表。
+P5.0 已经建立 fd ABI：`cat` 和 `write` 不再自己拿路径查节点、传节点槽，而是
+先 `open` 再读写。下一步是把这个 fd 表搬进进程描述符，补 `fork/wait`，然后
+在 `SYS_FD_READ/WRITE` 上做 pipe 和重定向；FortunaFS 的删除、块位图和 fsck
+可以独立推进。
