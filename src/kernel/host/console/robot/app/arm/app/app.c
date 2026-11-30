@@ -158,6 +158,25 @@ static void send_caps_status(void)
     uart_caps_frame(v, 8);
 }
 
+static void send_cmd_ack(int cmd, int result, int state, int fault)
+{
+    i32 v[4];
+
+    v[0] = cmd;
+    v[1] = result;
+    v[2] = state;
+    v[3] = fault;
+    uart_ack_frame(v, 4);
+}
+
+static void send_path_ack(int result)
+{
+    struct path_status st;
+
+    path_status_get(&st);
+    send_cmd_ack(UART_CMD_PATH, result, st.state, st.fault);
+}
+
 static void kthread_demo_entry(void *arg)
 {
     volatile u32 *steps = (volatile u32 *)arg;
@@ -290,16 +309,25 @@ static void proc_control(void)
             aevum_fail(&e);
         }
         while (uart_poll_input(&in)) {
-            if (in.type == UART_CMD_RELEASE)
+            if (in.type == UART_CMD_RELEASE) {
                 arm_control_release_manual();
-            else if (in.type == UART_CMD_BODY)
-                arm_control_set_body(&in.body);
-            else if (in.type == UART_CMD_JOINT)
-                arm_control_set_joint_targets(in.q, in.n);
-            else if (in.type == UART_CMD_PATH)
-                path_start(in.path_kind, in.path_raw, 8);
-            else if (in.type == UART_CMD_CAPS)
+                send_cmd_ack(UART_CMD_RELEASE, AEVUM_RESULT_OK, 0, 0);
+            } else if (in.type == UART_CMD_BODY) {
+                int rc = arm_control_set_body(&in.body);
+                send_cmd_ack(UART_CMD_BODY,
+                             rc ? AEVUM_RESULT_OK : AEVUM_RESULT_REJECTED, 0, 0);
+            } else if (in.type == UART_CMD_JOINT) {
+                int rc = arm_control_set_joint_targets(in.q, in.n);
+                send_cmd_ack(UART_CMD_JOINT,
+                             rc ? AEVUM_RESULT_OK : AEVUM_RESULT_REJECTED, 0, 0);
+            } else if (in.type == UART_CMD_PATH) {
+                int rc = path_start(in.path_kind, in.path_raw, 8);
+                send_path_ack(rc ? AEVUM_RESULT_OK : AEVUM_RESULT_REJECTED);
+            } else if (in.type == UART_CMD_FULL) {
+                send_cmd_ack(UART_CMD_FULL, AEVUM_RESULT_OK, 0, 0);
+            } else if (in.type == UART_CMD_CAPS) {
                 send_caps_status();
+            }
         }
         arm_control_step();
         path_step();

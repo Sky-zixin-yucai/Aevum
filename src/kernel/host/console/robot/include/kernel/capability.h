@@ -16,6 +16,12 @@
 #define AEVUM_CAP_FLAG_PATH (1u << 0)
 #define AEVUM_CAP_FLAG_BODY (1u << 1)
 #define AEVUM_CAP_FLAG_RT   (1u << 2)
+#define AEVUM_CAP_FLAG_ACK  (1u << 3)  /* 0x07 通用命令回执 */
+
+/* 0x07 ACK 的 result 字段；只描述命令是否被接受，不含板级错误。 */
+#define AEVUM_RESULT_OK          0
+#define AEVUM_RESULT_REJECTED    1
+#define AEVUM_RESULT_UNSUPPORTED 2
 
 struct aevum_capability {
     u32 version;

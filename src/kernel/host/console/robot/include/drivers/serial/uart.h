@@ -36,5 +36,7 @@ void uart_status_frame(const i32 *values, u32 count);
 void uart_path_frame(const i32 *values, u32 count);
 /* 能力查询状态帧 0x06；字段由 app 层组装，不带板级/车型语义。 */
 void uart_caps_frame(const i32 *values, u32 count);
+/* P14.2：命令回执帧 0x07；字段为 cmd/result/state/fault，不含板级错误。 */
+void uart_ack_frame(const i32 *values, u32 count);
 
 #endif

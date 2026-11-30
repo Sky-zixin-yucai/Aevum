@@ -10,6 +10,7 @@
 #define FRAME_TYPE_STATUS 0x03
 #define FRAME_TYPE_PATH  0x05
 #define FRAME_TYPE_CAPS  0x06
+#define FRAME_TYPE_ACK   0x07
 #define FRAME_HDR        4
 #define FRAME_BUF        (FRAME_HDR + 34 * 4 + 1)
 #define FRAME_STATUS_MAX 34
@@ -128,6 +129,8 @@ int uart_poll_input(struct uart_input *out)
         if (cmd_mode == 0) {
             if (value == 'F') {
                 serial_full_request = 1;
+                out->type = UART_CMD_FULL;
+                return 1;
             } else if (value == 'R') {
                 out->type = UART_CMD_RELEASE;
                 return 1;
@@ -277,4 +280,9 @@ void uart_path_frame(const i32 *values, u32 count)
 void uart_caps_frame(const i32 *values, u32 count)
 {
     uart_value_frame(FRAME_TYPE_CAPS, values, count);
+}
+
+void uart_ack_frame(const i32 *values, u32 count)
+{
+    uart_value_frame(FRAME_TYPE_ACK, values, count);
 }

@@ -658,3 +658,14 @@ P14.1 只改 fair 类的选任务结构，不改 RT 优先、idle 兜底和 PIT 
 - 窗口：P13.14 后旧 `0x9D000` 只剩 4B，boot 第二段 104→112 扇区、总 232→240，`AEVUM_KERNEL_END=0x9E000`，`kernel.bin` 上限 122,880B；BSS 余 4,100B。
 - 构建：`kernel.bin=100,296B`、`text=100,047`、`data=232`、`bss=18,460`、`__bss_end=0x9CFFC`；A1 四任务 `52.80/26.40/13.60/7.20`、两任务 `88.80/11.20`，与 P13.14 基线逐位一致；普通镜像 4 次 CAPS 查询均返回 `A5 5A 06 08`。
 - 边界：没有 `pick_cycles` 前后对照，不宣称堆更快；P13.14 三层锁和全量 RT 矩阵未重跑；相同 `vruntime` 用槽号而非轮转。
+
+## P14.2 能力接口 ACK
+
+P14.2 只补外部调用回执，不改变 `0x05` 路径帧、`0x06` CAPS 字段和调度语义。
+
+- `include/kernel/capability.h`：新增 `AEVUM_CAP_FLAG_ACK` 与 `AEVUM_RESULT_OK/REJECTED/UNSUPPORTED`；`capability_get()` 的 flags 变为 PATH|BODY|RT|ACK。
+- `drivers/serial/uart/uart.c`：新增 `FRAME_TYPE_ACK=0x07` 与 `uart_ack_frame()`；`F` 从只置 `serial_full_request` 改为返回 `UART_CMD_FULL`，使 `F` 也能被回执。
+- `app/arm/app/app.c`：新增 `send_cmd_ack()`、`send_path_ack()`；P/B/J/R/F 执行后各回一帧 `[cmd,result,state,fault]`，`?` 仍只回 CAPS。
+- 构建：`kernel.bin=100,488B`、`text=100,249`、`data=232`、`bss=18,460`、`__bss_end=0x9D0BC`；BSS 余 3,908B，镜像上限 122,880B。
+- 验收：`?` flags=15；退化 P `[5,1,3,1]`；合法 P `[5,0,1,0]`；坏 B `[2,1,0,0]`；`F` `[4,0,0,0]`；全部 XOR 正确。
+- 边界：`channels=0`，没有 heartbeat/急停/channel_set；UART 层长度越界帧不回 ACK。协议表见 `docs/kernel/capability-interface.md`。
