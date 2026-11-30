@@ -1,7 +1,8 @@
 # Fortuna API
 
 Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell 在 U-mode，
-`SYS_EXEC` 能从 ramfs 装入第二个 U-mode 程序。
+`SYS_EXEC` 能从 ramfs 装入第二个 U-mode 程序。P4.1 另有内部 virtio-blk
+块设备接口，尚未暴露 syscall。
 
 ## 调度接口
 
@@ -97,6 +98,19 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 
 `struct vfs_node` 只有 `name/data/size/used`；没有目录、inode、fd、权限和写。
 `ramfs_init()` 注册 `/motd`、`/README`、`/hello.txt`、`/exec`，内容是静态 `.rodata`。
+
+## virtio-blk 接口
+
+定义在 `src/kernel/fortuna/drivers/virtio_blk.h`：
+
+- `virtio_blk_init()`：扫描 QEMU `virt` 的 8 个 virtio MMIO 槽，初始化
+  legacy/modern 队列；找不到块设备或初始化失败返回 `-1`。
+- `virtio_blk_read(sector, buf)`：读一个 512 字节扇区到 `buf`；成功 0，
+  `-1` 参数/无设备，`-2` used ring 超时，`-3` used id 或设备状态错误。
+- `virtio_blk_capacity()`：返回设备报告的 512 字节扇区数。
+- `virtio_blk_base()` / `virtio_blk_version()`：返回 MMIO 基址和 version。
+
+这是内核内部接口，没有用户 syscall。当前只读、轮询、单扇区，不是文件系统 API。
 
 ## 中断接口
 

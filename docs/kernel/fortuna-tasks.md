@@ -303,6 +303,72 @@ exec /exec
 `exec: failed: /motd`、`exec: U-mode program from ramfs`。
 `exec /motd` 因没有 `FEXE` 头被拒绝；`exec /exec` 后不再出现提示符。
 
+## P4.1 virtio-blk 块设备扇区读
+
+状态：已完成（QEMU RV32 `virt`，legacy 和 modern MMIO 都验收）。
+
+实现：
+
+- `drivers/virtio_blk.h`：`virtio_blk_init()`、`virtio_blk_read(sector, buf)`、
+  `virtio_blk_capacity()`、`virtio_blk_base()`、`virtio_blk_version()`。
+- `drivers/virtio_blk.c`：扫描 8 个 MMIO 槽，支持 version 1（legacy）和
+  version 2（modern）；8 项 split queue，4 KiB 对齐。
+- legacy：`GuestPageSize 0x028`、`QueueNum 0x038`、`QueueAlign 0x03c`、
+  `QueuePFN 0x040`，used ring 放 `queue_mem + 4096`。
+- modern：`QueueReady 0x044`、desc `0x080/0x084`、avail `0x090/0x094`、
+  used `0x0a0/0x0a4`，协商 `VIRTIO_F_VERSION_1`。
+- 请求链：16 字节头 + 512 字节扇区 + 1 字节状态；`fence` 后
+  `QueueNotify`，轮询 used ring，超时 2,000,000 个 `rdtime`。
+- `main.c` 在 `vm_enable()` 前调用 `probe_block_device()`，打印设备基址、
+  版本、扇区数和扇区 0 前 32 字节；无设备时静默。
+- `Makefile` 新增 `disk` 生成 1 MiB `build/rv32/disk.img`（偏移 0 写
+  `FORTUNA-P4 sector 0\n`），`run-disk` 用 `virtio-blk-device` 挂盘。
+
+范围：
+
+- 只做 512 字节扇区读，不做写、块缓存、分区扫描和文件系统。
+- `virtio_blk_read()` 失败返回 `-1`（无设备/空指针）、`-2`（used ring 超时）、
+  `-3`（used id 非 0 或状态非 0）。
+- 用轮询完成，不注册 virtio 中断；`InterruptACK` 只清状态位。
+- `ramfs` 和 `/exec` 仍在 `.rodata`，没有挂到块设备。
+
+不在 P4.1：
+
+- P4.2 的 superblock、inode、目录、块映射和持久挂载。
+- 写路径、多扇区请求、散列描述符链和 DMA 缓存维护。
+- virtio PCI、实体板卡和多队列。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make clean
+make
+make disk
+make run-disk
+```
+
+带盘输出包含：
+
+```text
+virtio-blk: base 0x10008000 v1 sectors 2048
+virtio-blk: sector 0: FORTUNA-P4 sector 0
+```
+
+modern 路径：
+
+```bash
+timeout 5s qemu-system-riscv32 -machine virt -m 128M -nographic \
+  -bios default -kernel build/rv32/kernel.elf \
+  -drive file=build/rv32/disk.img,if=none,format=raw,id=hd0 \
+  -device virtio-blk-device,drive=hd0 \
+  -global virtio-mmio.force-legacy=false
+```
+
+输出 `v2`，同样读到 `FORTUNA-P4 sector 0`。无盘 `make run` 不打印
+`virtio-blk`，shell 和 `ls` 仍正常；`make test` 仍输出
+`fortuna process tests: OK`。
+
 ## F001 进程描述符、存放、状态、当前进程状态
 
 状态：已恢复；当前仅 host 单测，不链接进内核。

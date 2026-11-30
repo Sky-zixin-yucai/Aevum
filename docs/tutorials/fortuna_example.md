@@ -1,6 +1,7 @@
 # Fortuna 示例
 
-当前最小端到端示例是 P2.2.2 的 U-mode shell 和 `exec`：
+当前最小端到端示例是 P2.2.2 的 U-mode shell 和 `exec`；P4.1 另加一个
+virtio-blk 扇区读探针：
 
 ```bash
 cd src/kernel/fortuna
@@ -57,13 +58,31 @@ U|RW 切回 U|RX，执行 `sfence.vma` 和 `fence.i`，然后清零 trap frame �
 之后只剩 idle。`exec /nope` 和 `exec /motd` 会返回 -1，shell 打印
 `exec: failed: ...`，不会跳到错误地址。
 
+带盘版：
+
+```bash
+make disk
+make run-disk
+```
+
+在 `Fortuna S-mode boot` 后多出：
+
+```text
+virtio-blk: base 0x10008000 v1 sectors 2048
+virtio-blk: sector 0: FORTUNA-P4 sector 0
+```
+
+这证明 `drivers/virtio_blk.c` 已能从 QEMU 的 `virtio-blk-device` 读 512 字节
+扇区；还没有文件系统，`ls/cat` 仍读 `.rodata` 里的 ramfs。
+
 `SYS_READ` 阻塞等待终端行；没有输入时 shell 线程 BLOCKED，idle 运行。
 `ps` 显示 idle 和用户 shell；`ls/cat` 通过 VFS syscall 读取 `.rodata` 里的
 只读 ramfs，不是磁盘。终端支持退格；Ctrl-C 丢弃当前编辑行并回到提示符。
 
 启动路径：OpenSBI → `arch/riscv/start.S` → `main.c` → `vm.c` → `sched.c` →
-`trap.S` → `trap.c` / `syscall.c` / `drivers/uart.c` / `drivers/plic.c` →
-`tty.c` / `vfs.c` / `ramfs.c` → `user/shell.c` →（可选）`user/exec.c`。
+`trap.S` → `trap.c` / `syscall.c` / `drivers/uart.c` / `drivers/plic.c` /
+`drivers/virtio_blk.c` → `tty.c` / `vfs.c` / `ramfs.c` → `user/shell.c` →
+（可选）`user/exec.c`。
 
 F001 的 host 单测仍然保留：
 
@@ -77,5 +96,5 @@ make test
 fortuna process tests: OK
 ```
 
-`SYS_EXEC` 只支持 `FEXE` 平铺镜像；virtio 持久文件系统、重定向、管道和
-作业控制要等后续阶段。
+`SYS_EXEC` 只支持 `FEXE` 平铺镜像；P4.1 的 virtio-blk 只读扇区，持久文件系统、
+重定向、管道和作业控制要等后续阶段。

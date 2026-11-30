@@ -12,6 +12,7 @@ START_OBJ := $(BUILD)/start.o
 TRAP_OBJ := $(BUILD)/trap_entry.o
 UART_OBJ := $(BUILD)/uart.o
 PLIC_OBJ := $(BUILD)/plic.o
+VIRTIO_BLK_OBJ := $(BUILD)/virtio_blk.o
 SCHED_OBJ := $(BUILD)/sched.o
 TRAP_C_OBJ := $(BUILD)/trap.o
 VM_OBJ := $(BUILD)/vm.o
@@ -32,7 +33,7 @@ KERNEL := $(BUILD)/kernel.elf
 
 HOST_TEST := $(HOST_BUILD)/test_process
 
-.PHONY: all run test clean
+.PHONY: all run run-disk disk test clean
 
 all: $(KERNEL)
 
@@ -53,6 +54,9 @@ $(UART_OBJ): drivers/uart.c drivers/uart.h tty.h types.h | $(BUILD)
 
 $(PLIC_OBJ): drivers/plic.c drivers/plic.h drivers/uart.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c drivers/plic.c -o $(PLIC_OBJ)
+
+$(VIRTIO_BLK_OBJ): drivers/virtio_blk.c drivers/virtio_blk.h sbi.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c drivers/virtio_blk.c -o $(VIRTIO_BLK_OBJ)
 
 $(SCHED_OBJ): sched.c sched.h trap.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c sched.c -o $(SCHED_OBJ)
@@ -104,22 +108,36 @@ $(EXEC_BLOB_C): $(EXEC_BIN)
 $(EXEC_BLOB_OBJ): $(EXEC_BLOB_C)
 	$(CC) $(CFLAGS) -c $(EXEC_BLOB_C) -o $(EXEC_BLOB_OBJ)
 
-$(MAIN_OBJ): main.c drivers/plic.h drivers/uart.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
+$(MAIN_OBJ): main.c drivers/plic.h drivers/uart.h drivers/virtio_blk.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c main.c -o $(MAIN_OBJ)
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-           $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
+           $(VIRTIO_BLK_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(USER_OBJ) \
            $(EXEC_BLOB_OBJ) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-		$(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
+		$(VIRTIO_BLK_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(USER_OBJ) \
 		$(EXEC_BLOB_OBJ) -o $(KERNEL)
+
+DISK ?= $(BUILD)/disk.img
+
+$(DISK): | $(BUILD)
+	truncate -s 1M $(DISK)
+	printf 'FORTUNA-P4 sector 0\n' | dd of=$(DISK) bs=1 conv=notrunc status=none
+
+disk: $(DISK)
 
 run: $(KERNEL)
 	qemu-system-riscv32 -machine virt -m 128M -nographic -bios default \
 		-kernel $(KERNEL)
+
+run-disk: $(KERNEL) $(DISK)
+	qemu-system-riscv32 -machine virt -m 128M -nographic -bios default \
+		-kernel $(KERNEL) \
+		-drive file=$(DISK),if=none,format=raw,id=hd0 \
+		-device virtio-blk-device,drive=hd0
 
 $(HOST_TEST): process.c process.h types.h test_process.c | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) process.c test_process.c -o $(HOST_TEST)

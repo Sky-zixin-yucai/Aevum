@@ -3,7 +3,8 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 是 S-mode 内核 + U-mode shell + 只读 ramfs + 最小 exec：
+当前 P2.2.2 + P4.1 是 S-mode 内核 + U-mode shell + 只读 ramfs + 最小 exec，
+并已接通 virtio-blk 扇区读：
 
 ```text
 src/kernel/fortuna/
@@ -25,6 +26,7 @@ src/kernel/fortuna/
 ├─ drivers/
 │  ├─ uart.c / .h      # 16550 输出；RX 交给 tty
 │  ├─ plic.c / .h      # PLIC context 1，UART0 IRQ 10
+│  ├─ virtio_blk.c / .h # virtio MMIO 块设备，512B 扇区读
 │  └─ README.md
 └─ user/
    ├─ lib.h            # header-only syscall 包装
@@ -38,7 +40,8 @@ src/kernel/fortuna/
 
 1. OpenSBI 在 M-mode 初始化，跳到 `0x80200000` 的 S-mode `_start`。
 2. `_start` 设置 `sp=stack_top`，清 BSS，`call main`。
-3. `main` 初始化线程表、Sv32 页表、`stvec`、PLIC、TTY、ramfs、UART RX。
+3. `main` 初始化线程表、Sv32 页表、`stvec`、PLIC、TTY、ramfs、UART RX；
+   在启用页表前扫描 virtio MMIO，读扇区 0 验证块设备。
 4. 建立 idle 和 `0x81000000` 的 U-mode shell（优先级 7），启用 `satp`。
 5. 主线程 `thread_exit()`，调度器进入 U-mode shell。
 6. 用户 shell 打印 `Fortuna user shell (U-mode)` 和 `fortuna> `，
@@ -89,6 +92,18 @@ U-mode trap frame 当前落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问
 - 用户 shell 通过 `SYS_VFS_COUNT/INFO/OPEN/READ` 访问；仍有 128 字节读取上限。
 - `/exec` 是 4 字节 `FEXE` 头 + `user/exec.c` 的平铺正文，由 `xxd -i` 嵌进内核。
 
+## virtio-blk
+
+- `drivers/virtio_blk.c` 扫描 `0x10001000 + i*0x1000` 的 8 个 MMIO 槽，
+  用 magic、version、device id 2 定位块设备。
+- legacy 走 `GuestPageSize/QueuePFN`，used ring 对齐到 4 KiB；modern 走
+  64 位 desc/avail/used 地址和 `QueueReady`，协商 `VIRTIO_F_VERSION_1`。
+- 8 项 split queue，请求链 16 字节头 + 512 字节扇区 + 1 字节状态；
+  `fence` 后 `QueueNotify`，轮询 used ring，超时 2,000,000 个 `rdtime`。
+- 启动探针打印 `virtio-blk: base ... v1/v2 sectors ...` 和扇区 0 前 32 字节；
+  无设备时静默。
+- 还没有写请求、块缓存、分区和文件系统；ramfs 仍是独立 `.rodata` 层。
+
 ## 中断
 
 - 定时器用 SBI `set_timer`，QEMU `virt` 时基 10 MHz，10 ms 一次。
@@ -100,7 +115,7 @@ U-mode trap frame 当前落在用户栈上，靠 `sstatus.SUM` 让 S-mode 访问
 - ELF 加载、`fork`、`wait`、参数/环境、第二个进程。
 - 页错误处理、按进程页表、独立内核 trap 栈。
 - 重定向、管道、信号、作业控制。
-- virtio-blk 持久文件系统和可写 VFS。
+- virtio-blk 持久文件系统和可写 VFS（P4.1 只有扇区读）。
 - 优先级继承、硬实时最坏延迟测量。
 
 Fortuna 不参与 Web 展示和订阅链路。旧 x86 内核仍是另一条独立内核线。

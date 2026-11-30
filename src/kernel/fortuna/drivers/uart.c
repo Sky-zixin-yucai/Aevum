@@ -45,6 +45,15 @@ void uart_put_u32(u32 value)
         uart_putc(digits[--count]);
 }
 
+void uart_put_hex(u32 value)
+{
+    static const char hex[] = "0123456789abcdef";
+    int shift;
+
+    for (shift = 28; shift >= 0; shift -= 4)
+        uart_putc(hex[(value >> shift) & 0xfu]);
+}
+
 void uart_enable_rx_irq(void)
 {
     uart0[UART_IER] = 0x01u;

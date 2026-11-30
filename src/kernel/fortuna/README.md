@@ -1,7 +1,8 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2：shell 在 U-mode，
-`SYS_READ` 阻塞读终端，`SYS_EXEC` 能从 ramfs 装入第二个 U-mode 程序。
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.1：shell 在 U-mode，
+`SYS_READ` 阻塞读终端，`SYS_EXEC` 能从 ramfs 装入第二个 U-mode 程序；
+virtio-blk 已能按 512 字节扇区读盘，文件系统还没接。
 
 ## 已接通
 
@@ -15,14 +16,19 @@ Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2：shell 在 U-mod
 - `user/lib.h` 是最小用户库，只含 syscall 包装，不链接 libc。
 - syscall 还提供 VFS 枚举/读取、tick 和线程槽查询。
 - `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C。
-- `vfs.c` + `ramfs.c`：四个只读 `.rodata` 文件，没有块设备。
+- `vfs.c` + `ramfs.c`：四个只读 `.rodata` 文件，没有目录和可写节点。
+- `drivers/virtio_blk.c`：扫描 `0x10001000 + i*0x1000` 的 MMIO 槽，兼容
+  legacy（version 1）和 modern（version 2）；8 项 split queue，轮询 used ring，
+  单次读 512 字节扇区，超时返回错误。
 
 ## 构建
 
 ```bash
 make          # RV32 S-mode + U-mode 内核
 make test     # F001 host 单测
-make run      # OpenSBI + QEMU virt
+make run      # OpenSBI + QEMU virt，无块设备
+make disk     # 生成 1 MiB build/rv32/disk.img
+make run-disk # QEMU + virtio-blk，挂上面的 disk.img
 ```
 
 `make run` 等价于：
@@ -30,6 +36,13 @@ make run      # OpenSBI + QEMU virt
 ```bash
 qemu-system-riscv32 -machine virt -m 128M -nographic -bios default \
   -kernel build/rv32/kernel.elf
+```
+
+`make run-disk` 额外加：
+
+```bash
+-drive file=build/rv32/disk.img,if=none,format=raw,id=hd0 \
+-device virtio-blk-device,drive=hd0
 ```
 
 预期输出开头：
@@ -40,6 +53,16 @@ shell ready
 Fortuna user shell (U-mode)
 fortuna>
 ```
+
+带盘时，在 `Fortuna S-mode boot` 后还会出现：
+
+```text
+virtio-blk: base 0x10008000 v1 sectors 2048
+virtio-blk: sector 0: FORTUNA-P4 sector 0
+```
+
+`v1` 是 QEMU 默认 legacy MMIO；加 `-global virtio-mmio.force-legacy=false`
+会走 modern 路径并打印 `v2`，两种都验证过扇区 0 读取。
 
 shell 内建命令：
 
@@ -84,6 +107,7 @@ fortuna/
 ├─ drivers/
 │  ├─ uart.c / uart.h
 │  ├─ plic.c / plic.h
+│  ├─ virtio_blk.c / virtio_blk.h
 │  └─ README.md
 └─ user/
    ├─ lib.h                    # syscall 包装，header-only
@@ -108,12 +132,15 @@ fortuna/
 - `SYS_READ` 通过 TTY 每 10 ms 轮询实现阻塞，不是真正的等待队列。
 - `cat` 单次最多读 128 字节；当前 ramfs 文件都小于这个上限。
 - VFS 是平铺只读节点，没有目录、inode、fd、写和权限。
-- 文件内容在 `.rodata`，不是磁盘；没有 virtio-blk 持久文件系统。
+- 文件内容仍在 `.rodata`；virtio-blk 只做了扇区读和启动探针，没有
+  superblock、inode、块分配或持久文件系统。
+- 块设备用轮询等待 used ring，没有中断、DMA 描述符链扩展和写请求。
 - U-mode trap frame 仍在用户栈上，靠 `sstatus.SUM`；没有独立内核 trap 栈。
 - exec 会在内核态把用户代码页临时改成 RW，再改回 RX；没有 per-process 页表。
 - 没有页错误处理、优先级继承和硬实时最坏延迟统计。
 
 ## 下一步
 
-接 virtio-blk 持久文件系统，把 `/exec` 和 ramfs 放到可持久层；再做重定向、
-管道、信号和作业控制。届时才需要 `fork/wait` 和每进程页表。
+接 P4.2 持久文件系统：superblock/inode/目录/块映射，先把只读文件从
+virtio-blk 挂到 VFS，再考虑写回；之后做重定向、管道、信号和作业控制。
+届时才需要 `fork/wait` 和每进程页表。

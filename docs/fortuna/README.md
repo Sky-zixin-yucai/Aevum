@@ -3,7 +3,7 @@
 Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 它从零实现，不复用旧 x86 内核的代码；旧 x86 内核只作为行为对照。
 
-当前是 P2.2.2：
+当前是 P2.2.2 + P4.1：
 
 - OpenSBI 以 M-mode 引导，内核在 S-mode、`0x80200000` 运行。
 - S-mode trap frame、10 ms 定时器、固定优先级内核线程调度已接通。
@@ -12,9 +12,11 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 - `SYS_EXEC` 从 ramfs 装入 `FEXE` 平铺镜像，跳到第二个 U-mode 程序。
 - syscall 还提供 VFS 枚举/读取、tick 和线程槽查询。
 - `vfs.c` 提供平铺只读节点表，`ramfs.c` 注册四个 `.rodata` 文件。
+- `drivers/virtio_blk.c` 接通 QEMU `virtio-blk-device` 的 legacy/modern
+  MMIO，8 项队列，单次 512 字节扇区读，启动时校验扇区 0。
 - F001 进程描述符代码保留在树内，但只在 host 单测，不链接进内核。
 
-F002 进程上下文、F003 家族树、virtio 持久 FS 还没开始。
+F002 进程上下文、F003 家族树、P4.2 持久 FS 还没开始。
 
 ## 当前文件
 
@@ -40,6 +42,7 @@ src/kernel/fortuna/
 ├─ drivers/
 │  ├─ uart.c / uart.h
 │  ├─ plic.c / plic.h
+│  ├─ virtio_blk.c / virtio_blk.h
 │  └─ README.md
 └─ user/
    ├─ lib.h

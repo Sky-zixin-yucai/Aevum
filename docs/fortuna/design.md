@@ -1,8 +1,10 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2：shell 在 U-mode，补了 `SYS_READ`、只读 VFS syscall、
+当前完成 P2.2.2 + P4.1：shell 在 U-mode，补了 `SYS_READ`、只读 VFS syscall、
 最小用户库和 `SYS_EXEC`；`exec` 从 ramfs 装入第二个 U-mode 程序。
+P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘，
+但还没有持久文件系统。
 
 ## P2.2.2 边界
 
@@ -64,6 +66,26 @@ P2.2.2 不做：
 
 这是最小加载器，不是 POSIX ELF `execve`：没有 argv/envp，没有新地址空间，
 没有 `fork`，也没有 shell 重新拉起。
+
+## virtio-blk（P4.1）
+
+`drivers/virtio_blk.c` 是 VFS 持久层的硬件底座，不直接解析文件。
+
+- QEMU `virt` 有 8 个 virtio MMIO 槽，基址 `0x10001000 + i*0x1000`；
+  扫描 magic `0x74726976`、version 1/2、device id 2。
+- legacy 用 `GuestPageSize=0x028`、`QueueNum=0x038`、`QueueAlign=0x03c`、
+  `QueuePFN=0x040`；used ring 对齐到 4 KiB，放在 `queue_mem + 4096`。
+- modern 用 `QueueReady=0x044`、desc `0x080/0x084`、avail `0x090/0x094`、
+  used `0x0a0/0x0a4`；协商高 32 位的 `VIRTIO_F_VERSION_1`。
+- 两种路径都是 8 项 split queue、4 KiB 对齐；请求是 16 字节头 + 512 字节
+  数据 + 1 字节状态，共 3 个描述符，`fence` 后写 `QueueNotify`。
+- 完成靠轮询 used ring，超时 2,000,000 个 `rdtime` 单位；收到 used 后写
+  `InterruptACK`，不依赖设备中断。
+- `main.c` 在 `vm_enable()` 前调用 `probe_block_device()`，读扇区 0；
+  无设备时静默跳过。`make disk` 生成 1 MiB 测试盘，`make run-disk` 挂载。
+
+这是最小读路径：没有写请求、散列描述符链、DMA 缓存维护、块缓存、
+分区扫描和文件系统；`ramfs` 仍独立存在。
 
 ## syscall ABI
 
