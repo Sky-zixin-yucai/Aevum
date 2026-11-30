@@ -2,6 +2,7 @@
 #include "app/arm/control.h"
 #include "app/arm/render.h"
 #include "app/path/path.h"
+#include "kernel/capability.h"
 #include "app/fpu/demo.h"
 #include "app/fpu/render.h"
 #include "app/tree/demo.h"
@@ -131,6 +132,30 @@ static void send_path_status(void)
     v[11] = st.speed;
     v[12] = st.length;
     uart_path_frame(v, 13);
+}
+
+/*
+ * CAPS 查询：只回当前能力集合和当前路径状态，
+ * 不包含主板、引脚、PWM 频率或车型字段。
+ */
+static void send_caps_status(void)
+{
+    struct aevum_capability cap;
+    struct path_status path_st;
+    i32 v[8];
+
+    capability_get(&cap);
+    path_status_get(&path_st);
+
+    v[0] = (i32)cap.version;
+    v[1] = (i32)cap.geometry;
+    v[2] = (i32)cap.channels;
+    v[3] = (i32)cap.flags;
+    v[4] = (i32)task_tick_total();
+    v[5] = path_st.kind;
+    v[6] = path_st.state;
+    v[7] = path_st.fault;
+    uart_caps_frame(v, 8);
 }
 
 static void kthread_demo_entry(void *arg)
@@ -273,6 +298,8 @@ static void proc_control(void)
                 arm_control_set_joint_targets(in.q, in.n);
             else if (in.type == UART_CMD_PATH)
                 path_start(in.path_kind, in.path_raw, 8);
+            else if (in.type == UART_CMD_CAPS)
+                send_caps_status();
         }
         arm_control_step();
         path_step();

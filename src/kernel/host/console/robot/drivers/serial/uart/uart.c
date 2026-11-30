@@ -9,6 +9,7 @@
 #define FRAME_TYPE_DELTA 0x01
 #define FRAME_TYPE_STATUS 0x03
 #define FRAME_TYPE_PATH  0x05
+#define FRAME_TYPE_CAPS  0x06
 #define FRAME_HDR        4
 #define FRAME_BUF        (FRAME_HDR + 34 * 4 + 1)
 #define FRAME_STATUS_MAX 34
@@ -112,6 +113,7 @@ static int cmd_finish(struct uart_input *out)
  *   P + u8 kind + 8 * i32 LE    几何路径参数（kind=1: x0/z0/x1/z1/speed/tol/timeout/reserved）
  *   R                            释放手动
  *   F                            请求全量 VGA
+ *   ?                            能力查询（返回 0x06 能力帧）
  * 命令字节只在空闲时识别；J/B 的载荷可能恰好是 'F'/'R'/'J'，不能误判。
  */
 int uart_poll_input(struct uart_input *out)
@@ -128,6 +130,9 @@ int uart_poll_input(struct uart_input *out)
                 serial_full_request = 1;
             } else if (value == 'R') {
                 out->type = UART_CMD_RELEASE;
+                return 1;
+            } else if (value == '?') {
+                out->type = UART_CMD_CAPS;
                 return 1;
             } else if (value == 'J') {
                 cmd_mode = 1;
@@ -267,4 +272,9 @@ void uart_status_frame(const i32 *values, u32 count)
 void uart_path_frame(const i32 *values, u32 count)
 {
     uart_value_frame(FRAME_TYPE_PATH, values, count);
+}
+
+void uart_caps_frame(const i32 *values, u32 count)
+{
+    uart_value_frame(FRAME_TYPE_CAPS, values, count);
 }

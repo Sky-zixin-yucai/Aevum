@@ -14,6 +14,7 @@
 #define UART_CMD_RELEASE  3
 #define UART_CMD_FULL     4
 #define UART_CMD_PATH     5
+#define UART_CMD_CAPS     6
 
 struct uart_input {
     int type;
@@ -33,5 +34,7 @@ void uart_scan(void);
 void uart_status_frame(const i32 *values, u32 count);
 /* 通用几何路径状态帧 0x05；字段语义由 app 层决定，不是车辆专用帧。 */
 void uart_path_frame(const i32 *values, u32 count);
+/* 能力查询状态帧 0x06；字段由 app 层组装，不带板级/车型语义。 */
+void uart_caps_frame(const i32 *values, u32 count);
 
 #endif

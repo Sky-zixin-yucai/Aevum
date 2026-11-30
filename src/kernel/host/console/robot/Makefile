@@ -22,6 +22,7 @@ LDSCRIPT = kernel.ld
 SRCS = \
 	kernel/main/main.c \
 	kernel/error/error.c \
+	kernel/capability/capability.c \
 	kernel/task/task.c \
 	kernel/task/stack/stack.c \
 	kernel/task/kthread/kthread.c \
