@@ -23,10 +23,19 @@
 
 extern void trap_entry(void);
 
-static void panic(const char *message)
+static void panic_code(const char *message, u32 scause, u32 sepc)
 {
+    u32 sp;
+
+    __asm__ volatile("mv %0, sp" : "=r"(sp));
     uart_puts("Fortuna panic: ");
     uart_puts(message);
+    uart_puts(" scause=");
+    uart_put_u32(scause);
+    uart_puts(" sepc=");
+    uart_put_u32(sepc);
+    uart_puts(" sp=");
+    uart_put_u32(sp);
     uart_puts("\n");
     for (;;)
         __asm__ volatile("wfi");
@@ -70,7 +79,7 @@ struct trap_frame *trap_handler(struct trap_frame *frame)
         } else if (code == IRQ_S_EXTERNAL) {
             plic_handle();
         } else {
-            panic("unexpected interrupt");
+            panic_code("unexpected interrupt", scause, frame->sepc);
         }
     } else {
         u32 code = scause & SCAUSE_CODE_MASK;
@@ -79,7 +88,7 @@ struct trap_frame *trap_handler(struct trap_frame *frame)
             frame->sepc += 4u;
             syscall_dispatch(frame);
         } else {
-            panic("unexpected exception");
+            panic_code("unexpected exception", scause, frame->sepc);
         }
     }
 

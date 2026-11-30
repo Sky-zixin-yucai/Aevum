@@ -198,6 +198,58 @@ cat
 分别看到三个文件及大小、motd 内容、`cat: no such file: /nope`、
 `cat: missing path`。
 
+## P2.2.1 U-mode shell、阻塞 read 与 VFS syscall
+
+状态：已完成（QEMU `virt` + OpenSBI）。
+
+实现：
+
+- `user/shell.c`：C 语言 U-mode shell，链接 `0x81000000`，无 libc。
+- `user/README.md` 更新为 U-mode shell 边界。
+- `syscall.c/h` 增加 `SYS_READ`、VFS 枚举/读取、tick、线程槽查询。
+- `sched.c` 的等待路径补 `sstatus.SIE`，内核线程初始 frame 补 SUM。
+- `main.c` 只建立 U-mode shell；内核 shell 和 `user/init.S` 删除。
+- Makefile 用 `llvm-objcopy` 把用户对象的 `.text/.rodata` 改名为
+  `.user.text/.user.rodata`。
+
+范围：
+
+- shell：`help/echo/uptime/ps/ls/cat/clear`，提示符 `fortuna> `。
+- `SYS_READ` 阻塞读行；队列空时每 10 ms 轮询，Ctrl-C 返回 -1。
+- 用户指针限制 `0x81000000..0x81002000`。
+- `SYS_VFS_*` 只做平铺只读节点，`cat` 单次读 128 字节。
+- 阻塞 syscall 期间可切到 idle；定时器/UART 到达后用户线程恢复。
+
+不在 P2.2.1：
+
+- `SYS_EXEC`、`fork`、ELF 加载、第二个用户程序、用户库。
+- 独立内核 trap 栈；trap frame 仍在用户栈，靠 SUM。
+- 重定向、管道、信号、作业控制。
+- 可写 VFS、virtio-blk 持久文件系统。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make
+timeout 7s qemu-system-riscv32 -machine virt -m 128M -nographic \
+  -bios default -kernel build/rv32/kernel.elf
+```
+
+输出开头：
+
+```text
+Fortuna S-mode boot
+shell ready
+Fortuna user shell (U-mode)
+fortuna>
+```
+
+输入 `help`、`echo hi`、`ls`、`cat /motd`、`ps`、`uptime`、`nosuch`，
+分别看到命令表、`hi`、三个文件、motd 内容、线程槽、tick 数、not found。
+退格后命令结果正确；Ctrl-C 丢弃当前行并回到提示符；连续两行按队列顺序执行。
+
+
 
 ## F001 进程描述符、存放、状态、当前进程状态
 
@@ -240,5 +292,5 @@ fortuna process tests: OK
 - F002 进程上下文：把 F001 描述符和内核线程合并，补切换入口。
 - F003 进程家族树：parent/children、init、回收关系。
 - 按进程页表、页错误处理、ELF 加载、`fork/exec`。
-- P2.2 U-mode shell：`SYS_READ`、最小用户库、`exec`。
+- P2.2.2 U-mode 命令执行：`SYS_EXEC`、第二个用户程序、最小用户库。
 - P4 virtio-blk 持久文件系统；P5 重定向、管道、信号、作业控制。

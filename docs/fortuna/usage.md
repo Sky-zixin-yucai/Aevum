@@ -1,7 +1,7 @@
 # Fortuna 使用
 
-P3.1 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，启动时跑一个
-U-mode 程序，然后进入串口 shell，shell 可以查看只读 ramfs。
+P2.2.1 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+shell 运行在 U-mode，通过 syscall 读终端和访问只读 ramfs。
 
 ## 构建与启动
 
@@ -23,13 +23,11 @@ qemu-system-riscv32 -machine virt -m 128M -nographic -bios default \
 ```text
 Fortuna S-mode boot
 shell ready
-user hello
-Fortuna shell
+Fortuna user shell (U-mode)
 fortuna>
 ```
 
-`user hello` 来自 U-mode 程序的 `SYS_WRITE`，随后用户线程退出，调度器进入
-`fortuna>`。
+`Fortuna user shell (U-mode)` 由用户程序输出，说明 U-mode 和 `SYS_WRITE` 已工作。
 
 ## shell 命令
 
@@ -44,10 +42,8 @@ fortuna>
 | `clear` | 发送 ANSI 清屏 |
 
 终端支持退格和 Ctrl-C：退格删除当前字符，Ctrl-C 丢弃当前编辑行并回到提示符。
-输入行进入 4 行队列，shell 每 10 ms 取一行；目前还没有管道、重定向和作业控制。
-
-`ls` 的当前文件是 `/motd`、`/README`、`/hello.txt`；`cat` 只读平铺路径，
-没有目录和写操作。
+输入行进入 4 行队列；`SYS_READ` 阻塞等待，队列空时每 10 ms 轮询一次。
+`ls` 的当前文件是 `/motd`、`/README`、`/hello.txt`；`cat` 单次最多读 128 字节。
 
 `make run` 会一直运行，用 `Ctrl-A X` 或外部 `timeout` 退出。
 
@@ -74,10 +70,10 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 ## 边界
 
 - 只有 QEMU `virt` 这一条验收路径，没有实体 RV32 板。
-- shell 是内核线程，不是 U-mode 用户进程；没有 `SYS_READ`、`exec`、管道和重定向。
+- U-mode shell 没有 `exec`、`fork`、ELF 加载和第二个用户程序。
+- `SYS_READ` 用 10 ms 轮询实现阻塞，不是等待队列。
 - VFS 是平铺只读 ramfs，8 个静态节点；没有目录、inode、fd、写和权限。
 - 没有 virtio-blk 持久文件系统；文件内容在 `.rodata`。
-- `tty_read_line` 每 10 ms 轮询，不是阻塞等待队列。
-- 只有一个地址固定的 U-mode 程序；syscall 只有 `write/exit`。
-- 调度器用内核线程描述符，还不是 F001 进程描述符；没有按进程页表。
-- 没有文件系统、页错误处理、ELF 加载、优先级继承和硬实时最坏延迟统计。
+- 没有重定向、管道、作业控制、信号和前后台。
+- U-mode trap frame 仍在用户栈上，依赖 `sstatus.SUM`。
+- 没有页错误处理、按进程页表、优先级继承和硬实时最坏延迟统计。

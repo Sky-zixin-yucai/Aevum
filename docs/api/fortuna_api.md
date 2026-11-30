@@ -1,6 +1,6 @@
 # Fortuna API
 
-Fortuna 目前没有 HTTP API。syscall ABI 只有最小两项，shell 是内核内部试验接口。
+Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.1 的试验契约；shell 在 U-mode。
 
 ## 调度接口
 
@@ -25,6 +25,9 @@ Fortuna 目前没有 HTTP API。syscall ABI 只有最小两项，shell 是内核
 优先级范围 0..31，数值越大越高；idle 固定 0。线程状态是
 `UNUSED / READY / RUNNING / BLOCKED / ZOMBIE`。
 
+`thread_sleep/yield` 在 `wait_interrupt()` 中重新打开 `sstatus.SIE`；
+这是阻塞 syscall 能从 trap 内被唤醒的必要条件。
+
 ## Sv32 接口
 
 定义在 `src/kernel/fortuna/vm.h`：
@@ -41,9 +44,17 @@ Fortuna 目前没有 HTTP API。syscall ABI 只有最小两项，shell 是内核
 | --- | --- | --- | --- |
 | 1 | `SYS_WRITE` | `a0=用户缓冲区`，`a1=长度` | 写入字节数 |
 | 2 | `SYS_EXIT` | 无 | 不返回 |
+| 3 | `SYS_READ` | `a0=用户缓冲区`，`a1=容量` | 行长度；Ctrl-C 返回 -1 |
+| 4 | `SYS_VFS_COUNT` | 无 | 节点槽数 |
+| 5 | `SYS_VFS_INFO` | `a0=槽`，`a1=名字缓冲`，`a2=容量` | 文件大小；失败 -1 |
+| 6 | `SYS_VFS_OPEN` | `a0=路径` | 节点槽；失败 -1 |
+| 7 | `SYS_VFS_READ` | `a0=槽`，`a1=缓冲`，`a2=容量` | 读取字节数 |
+| 8 | `SYS_TICKS` | 无 | 10 ms tick |
+| 9 | `SYS_THREAD_COUNT` | 无 | 线程槽数 |
+| 10 | `SYS_THREAD_STAT` | `a0=槽` | `prio << 8 \| state`；未用 -1 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
-`0x81000000..0x81002000`，当前只支持一个固定地址的程序。
+`0x81000000..0x81002000`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
 
 ## TTY 接口
 
@@ -51,8 +62,8 @@ Fortuna 目前没有 HTTP API。syscall ABI 只有最小两项，shell 是内核
 
 - `tty_init()`：清编辑行、输入队列和中断标志。
 - `tty_input(c)`：UART IRQ 调用；处理回显、退格、Ctrl-C、回车入队。
-- `tty_read_line(buf, cap)`：shell 线程调用；返回行长度，Ctrl-C 返回 `-1`。
-  队列空时 `thread_sleep(1)`，当前是 10 ms 轮询，不是阻塞等待队列。
+- `tty_read_line(buf, cap)`：`SYS_READ` 调用；返回行长度，Ctrl-C 返回 `-1`。
+  队列空时 `thread_sleep(1)`。
 
 TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成。
 
@@ -68,13 +79,6 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 
 `struct vfs_node` 只有 `name/data/size/used`；没有目录、inode、fd、权限和写。
 `ramfs_init()` 注册 `/motd`、`/README`、`/hello.txt`，内容是静态 `.rodata`。
-
-## shell
-
-`shell_main()` 是内核线程入口，不是 syscall。内建命令：
-
-`help`、`echo`、`uptime`、`ps`、`ls`、`cat`、`clear`。`ls` 遍历 VFS 节点，
-`cat` 按 size 输出；`ps` 读调度器槽，不读 F001 进程表。
 
 ## 中断接口
 

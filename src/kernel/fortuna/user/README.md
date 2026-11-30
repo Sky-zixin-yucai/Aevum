@@ -1,10 +1,15 @@
 # user
 
-第一个 U-mode 程序。只验证 Sv32 映射和 `ecall`：
+U-mode shell，当前唯一用户程序：
 
-- 入口 `user_entry` 链接在 `0x81000000`。
-- 用户栈在 `0x81001000..0x81002000`。
-- 先 `SYS_WRITE` 打印 `user hello`，再 `SYS_EXIT`。
-- 不放 C 库、文件系统和 shell；后续再扩。
+- 链接在 `0x81000000`，栈在 `0x81001000..0x81002000`。
+- `user/shell.c` 是 C 程序，不链接 libc；用 `ecall` 调 syscall。
+- 提示符 `fortuna> `，命令：`help/echo/uptime/ps/ls/cat/clear`。
+- `SYS_READ` 阻塞等待终端行；`SYS_WRITE` 输出；`SYS_EXIT` 退出。
+- 通过 syscall 查询 VFS 节点和调度器槽，不直接读内核结构。
 
-汇编仍用 GNU as / clang 的 `.S`。
+构建时先把 `user/shell.c` 编译成普通对象，再用 `llvm-objcopy` 把
+`.text/.rodata` 改名为 `.user.text/.user.rodata`，由内核链接器放到
+`0x81000000`。这里没有独立的用户链接器脚本，也没有 ELF 加载器。
+
+还没有 `exec`、第二个用户程序、用户库、文件描述符和信号。

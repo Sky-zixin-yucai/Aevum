@@ -5,6 +5,14 @@
 
 #define SYS_WRITE 1u
 #define SYS_EXIT 2u
+#define SYS_READ 3u
+#define SYS_VFS_COUNT 4u
+#define SYS_VFS_INFO 5u
+#define SYS_VFS_OPEN 6u
+#define SYS_VFS_READ 7u
+#define SYS_TICKS 8u
+#define SYS_THREAD_COUNT 9u
+#define SYS_THREAD_STAT 10u
 
 void syscall_dispatch(struct trap_frame *frame);
 

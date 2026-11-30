@@ -13,6 +13,7 @@ static volatile int need_resched;
 #define SSTATUS_SPP (1u << 8)
 #define SSTATUS_SPIE (1u << 5)
 #define SSTATUS_SUM (1u << 18)
+#define SSTATUS_SIE (1u << 1)
 #define SIP_SSIP (1u << 1)
 
 static void idle_main(void *arg)
@@ -36,6 +37,16 @@ static void memzero(void *ptr, u32 size)
         *p++ = 0;
         size--;
     }
+}
+
+/*
+ * trap 入口会清 sstatus.SIE。内核线程主动等待前必须重新打开中断，
+ * 否则 wfi 等不到定时器，也无法从系统调用里被唤醒。
+ */
+static void wait_interrupt(void)
+{
+    __asm__ volatile("csrs sstatus, %0" : : "r"(SSTATUS_SIE) : "memory");
+    __asm__ volatile("wfi");
 }
 
 static struct thread *pick_next(void)
@@ -127,7 +138,7 @@ struct thread *thread_create(void (*fn)(void *), void *arg, u8 priority)
     frame->regs[9] = (u32)fn;
     frame->regs[10] = (u32)arg;
     frame->sepc = (u32)thread_trampoline;
-    frame->sstatus = SSTATUS_SPP | SSTATUS_SPIE;
+    frame->sstatus = SSTATUS_SPP | SSTATUS_SPIE | SSTATUS_SUM;
 
     t->sp = (u32 *)frame;
     t->wake_tick = 0;
@@ -248,7 +259,7 @@ void thread_yield(void)
     if (current_thread->state == THREAD_RUNNING)
         current_thread->state = THREAD_READY;
     sched_request();
-    __asm__ volatile("wfi");
+    wait_interrupt();
 }
 
 void thread_sleep(u32 sleep_ticks)
@@ -261,7 +272,7 @@ void thread_sleep(u32 sleep_ticks)
     current_thread->wake_tick = ticks + sleep_ticks;
     current_thread->state = THREAD_BLOCKED;
     sched_request();
-    __asm__ volatile("wfi");
+    wait_interrupt();
 }
 
 void thread_exit(void)
@@ -269,5 +280,5 @@ void thread_exit(void)
     current_thread->state = THREAD_ZOMBIE;
     sched_request();
     for (;;)
-        __asm__ volatile("wfi");
+        wait_interrupt();
 }
