@@ -465,6 +465,6 @@ P14.1 把 fair 类的“选最小 `vruntime`”从每次扫 16 个任务槽改�
 - 数据结构：`fair_heap[16]`、`fair_pos[16]`、`fair_n` 共 33B；`fair_pos=0xFF` 表示不在堆里。键 `(vruntime, 槽号)`，相同 `vruntime` 按槽号稳定。
 - 维护点：`task_make_ready()` 入堆；`task_make_running()`、阻塞/退出/清零前出堆；RT、idle、RUNNING 不进堆。`task_pick_next_impl()` 先 RT，再取 `fair_heap[0]`，堆空才扫 idle。
 - 窗口：旧 `AEVUM_KERNEL_END=0x9D000` 只剩 4B，因此 boot 第二段 104→112 扇区、总 232→240，`AEVUM_KERNEL_END=0x9E000`，`kernel.bin` 上限 122,880B；BSS 余量 4,100B。
-- A1：4 任务 `52.80/26.40/13.60/7.20`，与 P11.9/P13.14 基线逐位一致；普通镜像启动无 panic。
+- A1：4 任务 `52.80/26.40/13.60/7.20`、2 任务 `88.80/11.20`，与 P11.9/P13.14 基线逐位一致；普通镜像启动无 panic。
 - CAPS 回归：重建普通镜像后连续 4 次 `?` 返回 `A5 5A 06 08`，payload 的 tick 递增，调度改动没有破坏能力查询。
-- 边界：没有 `pick_cycles` 前后对照，因此不宣称堆比线性扫描更快；2 任务 A1、P13.14 三层锁和全量 RT 矩阵未重跑。相同 `vruntime` 用槽号而非轮转，可能改变同权重的微小相位。
+- 边界：没有 `pick_cycles` 前后对照，因此不宣称堆比线性扫描更快；P13.14 三层锁和全量 RT 矩阵未重跑。相同 `vruntime` 用槽号而非轮转，可能改变同权重的微小相位。
