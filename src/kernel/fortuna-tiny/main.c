@@ -3,6 +3,8 @@
 #include "task.h"
 #include "trap.h"
 
+static void busy_wait(void);
+
 int main(void)
 {
     trap_init();
@@ -39,10 +41,21 @@ int main(void)
     uart_puts("  warning   : RAM-linked ELF, not yet a flashable ESP image\n");
     uart_puts("\n");
 
-    /* One LED on means the CPU reached main(); no timer yet. */
-    board_led_set(BOARD_LED_STATUS, true);
-
+    /*
+     * Board bring-up heartbeat.  This is a rough busy-wait, not a timer:
+     * it only proves that the CPU reaches main() and can toggle a GPIO.
+     */
     for (;;) {
-        __asm__ volatile("wfi");
+        board_led_set(BOARD_LED_STATUS, true);
+        busy_wait();
+        board_led_set(BOARD_LED_STATUS, false);
+        busy_wait();
+    }
+}
+
+static void busy_wait(void)
+{
+    for (volatile uint32_t i = 0; i < 3000000u; ++i) {
+        __asm__ volatile("nop");
     }
 }
