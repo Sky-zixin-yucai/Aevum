@@ -7,7 +7,7 @@ FortunaFS 挂载、覆盖写、创建、追加/截断和写穿块缓存，P5.0 �
 `fork`/`wait` 和子进程回收，F003.2 的匿名 pipe、`dup2` 管道与输出重定向，
 以及 F003.3 的 pending 信号、`kill` 默认终止和 `spawn/kill/wait/sig`，
 F003.4 的孤儿 reparent 和 `ppid/orphan`，F003.5 的最小用户信号 handler，
-以及 F003.6 的信号屏蔽字和 `SIG_IGN`：
+F003.6 的信号屏蔽字和 `SIG_IGN`，以及 F003.7 的无读端 pipe `SIGPIPE`：
 
 ```bash
 cd src/kernel/fortuna
@@ -162,6 +162,19 @@ U-mode 才进入 handler。最后才是 SIGINT handler 内再次 `kill` 的延�
 回收并确认 `pending 0`。`/sigtest` 是独立 `FEXE` 镜像，链接在
 `0x81000004`，不占 shell 的 16 KiB 用户代码预算。
 
+无读端 pipe 的 `SIGPIPE`（另起一轮启动，因为 `exec` 会替换 shell）：
+
+```text
+fortuna> exec /pipetest
+pipetest: ignore
+pipetest: default
+```
+
+父进程把 `SIGPIPE` 设为 `SIG_IGN`，关闭 pipe 读端后写，`SYS_FD_WRITE`
+返回 -1 且 pending 为 0；再 `fork` 子进程，子进程把 `SIGPIPE` 设为
+`SIG_DFL` 后写，父进程 `wait` 得到 `0x8000000d`（`sig 13`）。`/pipetest`
+也是独立 `FEXE` 镜像，避免 `sigtest` 超过 4092 B 正文上限。
+
 覆盖写：
 
 ```text
@@ -237,8 +250,9 @@ F003.1 已有每进程页表、`fork`/`wait`、子进程回收和内核 trap 栈
 4 个 64 B pipe、`dup2`、一段管道和 `>` 输出重定向；F003.3 已有 pending 位图、
 `kill` 默认终止和 SIGCHLD；F003.4 已有父进程退出后的直接子进程 reparent 到
 PID 1；F003.5 已有最小用户 handler、`SIGACTION/SIGRETURN` 和 `/sigtest`；
-F003.6 已有 `sig_blocked`、`SIG_IGN` 和 `SIGPROCMASK`。但 `fork` 是深拷贝而不是
+F003.6 已有 `sig_blocked`、`SIG_IGN` 和 `SIGPROCMASK`，F003.7 已有无读端
+pipe 的 `SIGPIPE`。但 `fork` 是深拷贝而不是
 COW，常驻用户进程仍只有 shell，子进程立即退出；信号没有 `SA_RESTART`、
-备用信号栈、嵌套 handler、`sigpending/sigsuspend/sigwait` 和 `SIGPIPE`；
-管道右侧固定 `sink`，没有 `<`、`>>`、多段管道、作业控制、进程组和完整
-POSIX 文件语义。
+备用信号栈、嵌套 handler 和 `sigpending/sigsuspend/sigwait`；管道没有
+`EPIPE` errno，右侧固定 `sink`，没有 `<`、`>>`、多段管道、作业控制、
+进程组和完整 POSIX 文件语义。

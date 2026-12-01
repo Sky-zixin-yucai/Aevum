@@ -45,6 +45,7 @@
 
 #define SIGINT 2u
 #define SIGKILL 9u
+#define SIGPIPE 13u
 #define SIGTERM 15u
 #define SIGCHLD 17u
 #define SIGSTOP 19u

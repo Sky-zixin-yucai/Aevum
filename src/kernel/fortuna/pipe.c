@@ -87,7 +87,7 @@ int pipe_write(struct pipe *p, const void *buf, u32 len)
     if (p == 0 || !p->used || buf == 0)
         return -1;
     if (p->readers == 0)
-        return -1;
+        return PIPE_NO_READER;
     space = PIPE_CAPACITY - p->count;
     if (space == 0)
         return PIPE_WOULD_BLOCK;

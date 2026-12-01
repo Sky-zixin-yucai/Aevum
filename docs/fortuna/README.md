@@ -3,7 +3,7 @@
 Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 它从零实现，不复用旧 x86 内核的代码；旧 x86 内核只作为行为对照。
 
-当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6：
+当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7：
 
 - OpenSBI 以 M-mode 引导，内核在 S-mode、`0x80200000` 运行。
 - S-mode trap frame、10 ms 定时器、固定优先级内核线程调度已接通。
@@ -42,13 +42,17 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   被强制清掉；被屏蔽信号留在 pending，解除后下一次返回 U-mode 投递。
   `SIG_IGN` 在投递时清 pending 并继续。`fork` 复制掩码，`exec` 保留掩码；
   `/sigtest` 增加 SIGTERM 忽略和 SIGINT block/unblock 两段。
+- F003.7 增加无读端 pipe 的 `SIGPIPE(13)`：`pipe_write` 在 `readers==0` 时
+  返回内部 `PIPE_NO_READER`，`SYS_FD_WRITE` 给当前进程置 `SIGPIPE` 并返回
+  -1；默认动作终止，`SIG_IGN` 清 pending，被屏蔽则留 pending。独立
+  `/pipetest` 覆盖忽略和默认终止两段。
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断、块缓存计数、tick、
   线程槽查询、`SYS_GETPID`、`SYS_THREAD_PID`、`SYS_PROC_STATE`、
   `SYS_PROC_BLOCKS`、`SYS_FORK`、`SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、
   `SYS_DUP2`、`SYS_PIPE_COUNT`、`SYS_KILL`、`SYS_SIG_PENDING`、
   `SYS_SIG_LAST`、`SYS_SLEEP`、`SYS_PROC_PPID`、`SYS_SIGACTION`、
   `SYS_SIGRETURN` 和 `SYS_SIGPROCMASK`。
-- `vfs.c` 提供 12 个静态节点；`ramfs.c` 注册五个 `.rodata` 文件。
+- `vfs.c` 提供 12 个静态节点；`ramfs.c` 注册六个 `.rodata` 文件。
 - `fortunafs.c` 解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录注册到
   `/disk`；已有文件可在 size 内覆盖写，P4.4 增加创建空文件、追加/扩展、
   截断和 inode/目录回写，`mkffs.c` 生成 1 MiB 测试盘。
@@ -56,8 +60,8 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 - `drivers/virtio_blk.c` 接通 QEMU `virtio-blk-device` 的 legacy/modern MMIO，
   8 项队列，单次 512 字节扇区读或写。
 
-F003 的剩余部分（`SA_RESTART`、备用信号栈、`SIGPIPE`、输入重定向、多段管道、
-进程组/会话）还没有开始；P4.5 的删除/重命名/块位图也可以独立推进。
+F003 的剩余部分（`SA_RESTART`、备用信号栈、输入重定向、多段管道、进程组/会话）
+还没有开始；P4.5 的删除/重命名/块位图也可以独立推进。
 
 ## 当前文件
 
@@ -96,6 +100,7 @@ src/kernel/fortuna/
    ├─ shell.c
    ├─ exec.c
    ├─ sigtest.c
+   ├─ pipetest.c
    ├─ user.ld
    └─ README.md
 ```

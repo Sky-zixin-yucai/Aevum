@@ -1,6 +1,6 @@
 # Fortuna 使用
 
-P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
 支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
@@ -11,7 +11,8 @@ F003.2 增加匿名 pipe、`dup2`、`|` 管道和 `>` 输出重定向；F003.3 �
 位图、`kill` 默认终止、SIGCHLD 和 shell `spawn/kill/wait/sig`；F003.4 增加
 父进程退出时的直接子进程 reparent、`ppid` 和 `orphan`；F003.5 增加
 `SYS_SIGACTION/SYS_SIGRETURN` 和独立 `/sigtest` 用户信号 handler 测试；
-F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`。
+F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7 增加
+无读端 pipe 的 `SIGPIPE(13)` 投递和独立 `/pipetest`。
 
 ## 构建与启动
 
@@ -289,6 +290,20 @@ U-mode 时运行，并清空 pending。随后才是 F003.5 的 SIGINT 延迟投�
 SIGCHLD handler 两段。`exec /sigtest` 会替换 shell，测试结束后没有提示符；
 无盘、legacy v1 和 modern v2 三种启动都通过。
 
+F003.7 的 `SIGPIPE` 用独立程序验收，避免 `sigtest` 超过 `SYS_EXEC` 的
+4092 B 正文上限；另起一轮 QEMU：
+
+```text
+fortuna> exec /pipetest
+pipetest: ignore
+pipetest: default
+```
+
+`pipetest` 先在父进程把 `SIGPIPE` 设为 `SIG_IGN`，关闭 pipe 读端后写，
+确认返回 -1 且 pending 为 0；再 `fork` 子进程，子进程关闭读端、把 `SIGPIPE`
+设为 `SIG_DFL` 后写，父进程关闭两端并 `wait`，确认退出码 `0x8000000d`
+（`sig 13`）。同样在无盘、legacy 和 modern 三种启动下通过。
+
 ## shell 命令
 
 | 命令 | 作用 |
@@ -305,7 +320,7 @@ SIGCHLD handler 两段。`exec /sigtest` 会替换 shell，测试结束后没有
 | `sig` | 打印当前 pending 位图和 last signal |
 | `ppid [pid]` | 打印指定 PID（默认自己）的父 PID；无父显示 0 |
 | `orphan [child-sig]` | fork 子进程和孙进程，验证父进程退出后的孤儿收养；可指定终止子进程的信号 |
-| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 测试 |
+| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 测试，`exec /pipetest` 运行 SIGPIPE 测试 |
 | `sink` | 把 fd0 读到 EOF，逐块写到 fd1 |
 | `a \| sink` | 创建匿名管道，左命令 stdout 接到右命令 stdin；右侧必须是 `sink` |
 | `cmd > path` | 把 stdout `dup2` 到已有可写文件，执行后恢复 |
@@ -373,13 +388,14 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - F003.3 有 pending 位图和默认动作；F003.5 增加最小用户 handler
   （`sigaction/sigreturn`），F003.6 增加 `SIG_IGN` 和每进程 `sig_blocked`
   位图（`SYS_SIGPROCMASK`），但仍没有 `SA_RESTART`、备用信号栈、嵌套 handler、
-  `sigpending/sigsuspend/sigwait`、`SIGPIPE`、`SIGSTOP/SIGCONT`、进程组和会话。
+  `sigpending/sigsuspend/sigwait`、`SIGSTOP/SIGCONT`、进程组和会话。
   `SIGKILL/SIGSTOP` 不能注册 handler，也不能真正屏蔽；`SIGKILL` 永远默认终止。
   `kill` 只允许自己或直接子进程，不能发给祖先或无关进程；信号只在返回
   U-mode 时投递。
 - `SYS_READ` 用 10 ms 轮询实现阻塞，不是等待队列；pipe 读写也用同样的轮询。
 - 管道只有 4 个、每个 64 B，fd 表 8 槽；`|` 只支持一段且右侧固定 `sink`，
-  没有 `pipe2`、`SIGPIPE`、多段管道和并发命令组。
+  没有 `pipe2`、多段管道和并发命令组；向无读端 pipe 写会收到 `SIGPIPE`，
+  默认终止，但没有 `EPIPE` errno 和 `SA_RESTART`。
 - 重定向只支持 `cmd > path`，目标必须是已有可写文件，不 truncate；没有 `<`、
   `>>`、引号和转义。
 - VFS 是平铺名字表，12 个静态节点；没有目录对象、权限和动态挂载。

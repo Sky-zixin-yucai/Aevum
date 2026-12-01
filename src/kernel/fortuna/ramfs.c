@@ -6,6 +6,8 @@ extern unsigned char exec_program_bin[];
 extern unsigned int exec_program_bin_len;
 extern unsigned char sigtest_program_bin[];
 extern unsigned int sigtest_program_bin_len;
+extern unsigned char pipetest_program_bin[];
+extern unsigned int pipetest_program_bin_len;
 
 static const char motd[] =
     "Fortuna RV32\n"
@@ -28,4 +30,6 @@ void ramfs_init(void)
                  exec_program_bin_len);
     vfs_register("/sigtest", (const char *)sigtest_program_bin,
                  sigtest_program_bin_len);
+    vfs_register("/pipetest", (const char *)pipetest_program_bin,
+                 pipetest_program_bin_len);
 }

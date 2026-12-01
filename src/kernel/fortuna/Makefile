@@ -39,6 +39,12 @@ SIGTEST_BODY := $(BUILD)/sigtest.body
 SIGTEST_BIN := $(BUILD)/sigtest.bin
 SIGTEST_BLOB_C := $(BUILD)/sigtest_blob.c
 SIGTEST_BLOB_OBJ := $(BUILD)/sigtest_blob.o
+PIPETEST_RAW_OBJ := $(BUILD)/pipetest_raw.o
+PIPETEST_ELF := $(BUILD)/pipetest.elf
+PIPETEST_BODY := $(BUILD)/pipetest.body
+PIPETEST_BIN := $(BUILD)/pipetest.bin
+PIPETEST_BLOB_C := $(BUILD)/pipetest_blob.c
+PIPETEST_BLOB_OBJ := $(BUILD)/pipetest_blob.o
 MAIN_OBJ := $(BUILD)/main.o
 KERNEL := $(BUILD)/kernel.elf
 
@@ -164,18 +170,37 @@ $(SIGTEST_BLOB_C): $(SIGTEST_BIN)
 $(SIGTEST_BLOB_OBJ): $(SIGTEST_BLOB_C)
 	$(CC) $(CFLAGS) -c $(SIGTEST_BLOB_C) -o $(SIGTEST_BLOB_OBJ)
 
+$(PIPETEST_RAW_OBJ): user/pipetest.c user/lib.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c user/pipetest.c -o $(PIPETEST_RAW_OBJ)
+
+$(PIPETEST_ELF): $(PIPETEST_RAW_OBJ) user/user.ld
+	$(LD) $(LDFLAGS) -T user/user.ld $(PIPETEST_RAW_OBJ) -o $(PIPETEST_ELF)
+
+$(PIPETEST_BODY): $(PIPETEST_ELF)
+	llvm-objcopy -O binary $(PIPETEST_ELF) $(PIPETEST_BODY)
+
+$(PIPETEST_BIN): $(PIPETEST_BODY)
+	printf 'FEXE' > $(PIPETEST_BIN)
+	cat $(PIPETEST_BODY) >> $(PIPETEST_BIN)
+
+$(PIPETEST_BLOB_C): $(PIPETEST_BIN)
+	xxd -i -n pipetest_program_bin $(PIPETEST_BIN) > $(PIPETEST_BLOB_C)
+
+$(PIPETEST_BLOB_OBJ): $(PIPETEST_BLOB_C)
+	$(CC) $(CFLAGS) -c $(PIPETEST_BLOB_C) -o $(PIPETEST_BLOB_OBJ)
+
 $(MAIN_OBJ): main.c block_cache.h drivers/plic.h drivers/uart.h drivers/virtio_blk.h process.h fortunafs.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c main.c -o $(MAIN_OBJ)
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
            $(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-           $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) arch/riscv/linker.ld
+           $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) -o $(KERNEL)
+		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) -o $(KERNEL)
 
 DISK ?= $(BUILD)/disk.img
 

@@ -12,7 +12,8 @@ FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进�
 SYS_SLEEP` 和默认信号终止，F003.4 增加 `SYS_PROC_PPID`、父进程退出后的
 直接子进程 reparent 和 shell `ppid/orphan`，F003.5 增加
 `SYS_SIGACTION/SYS_SIGRETURN` 和用户态信号 handler，F003.6 增加
-`SYS_SIGPROCMASK`、每进程信号屏蔽字和 `SIG_IGN`。
+`SYS_SIGPROCMASK`、每进程信号屏蔽字和 `SIG_IGN`，F003.7 增加无读端 pipe 的
+`SIGPIPE(13)` 投递。
 
 ## 调度接口
 
@@ -90,7 +91,7 @@ SYS_SLEEP` 和默认信号终止，F003.4 增加 `SYS_PROC_PPID`、父进程退�
 | 17 | `SYS_OPEN` | `a0=路径`，`a1=flags` | fd；失败 -1 |
 | 18 | `SYS_CLOSE` | `a0=fd` | 0/-1 |
 | 19 | `SYS_FD_READ` | `a0=fd`，`a1=缓冲`，`a2=长度` | 读取字节数；失败 -1 |
-| 20 | `SYS_FD_WRITE` | `a0=fd`，`a1=缓冲`，`a2=长度` | 写入字节数；失败 -1 |
+| 20 | `SYS_FD_WRITE` | `a0=fd`，`a1=缓冲`，`a2=长度` | 写入字节数；无读端 pipe 发 SIGPIPE 并返回 -1；失败 -1 |
 | 21 | `SYS_FD_SEEK` | `a0=fd`，`a1=offset` | 0/-1；不能越过文件大小 |
 | 22 | `SYS_GETPID` | 无 | 当前进程 PID；无进程 -1 |
 | 23 | `SYS_THREAD_PID` | `a0=线程槽` | 绑定 PID；idle/无效槽 0 |
@@ -133,21 +134,23 @@ name 最多 18 个字符）。
 `u32[2]`，返回 0；槽不足或 pipe 池满返回 -1。`SYS_DUP(a0=fd)` 复制到最小空槽，
 `SYS_DUP2(a0=fd, a1=newfd)` 覆盖目标槽，pipe 端点引用计数随之递增/递减。
 `SYS_FD_READ/WRITE` 对 pipe：空且有写端、满且有读端时内核每 10 ms 睡眠重试，
-不向用户返回 `PIPE_WOULD_BLOCK`；写端全关后读到 0，读端全关后写返回 -1。
+不向用户返回 `PIPE_WOULD_BLOCK`；写端全关后读到 0；读端全关后写会给当前
+进程置 `SIGPIPE(13)` 并返回 -1，默认终止，`SIG_IGN` 下只返回 -1。
 `SYS_PIPE_COUNT` 返回 4 个静态 pipe 对象中的存活数，供 `cache` 验证回收。
 
 `SYS_KILL(a0=pid, a1=sig)` 只允许当前进程给自己或直接子进程发送 1..31 号
 信号；`sig=0` 也在同一范围探活并返回 0/-1。目标 UNUSED/ZOMBIE、信号 19
 （SIGSTOP）和越界号返回 -1。目标 BLOCKED 时内核唤醒它；目标在返回 U-mode
-前处理 pending：SIGCHLD 丢弃，其余按默认动作终止，`exit_code=0x80000000|sig`。
+前处理 pending：SIGCHLD 丢弃，其余（含 SIGPIPE）按默认动作终止，
+`exit_code=0x80000000|sig`。
 `SYS_SIG_PENDING` 返回当前进程 pending 位图，`SYS_SIG_LAST` 返回最近信号号。
 `SYS_SLEEP(a0=ticks)` 进入阻塞前检查 pending：当前进程没有 SIGCHLD handler
 或 handler 为 `SIG_IGN` 时排除 SIGCHLD，有真实 handler 时不排除；已有其他
 未屏蔽 pending 信号立即返回 0，避免信号与 sleep 之间的 lost wake；ticks
 上限 1,000,000。睡眠中途收到信号不会立即唤醒。F003.5 增加最小用户 handler、
 `SYS_SIGACTION/SYS_SIGRETURN`，F003.6 增加屏蔽字、`SIG_IGN` 和
-`SYS_SIGPROCMASK`；仍没有 `SA_RESTART`、备用信号栈、嵌套异步抢占和
-`SIGPIPE`。
+`SYS_SIGPROCMASK`；F003.7 增加无读端 pipe 的 `SIGPIPE(13)`；仍没有
+`SA_RESTART`、备用信号栈、嵌套异步抢占和 `EPIPE` errno。
 
 `SYS_GETPID` 返回当前进程 PID；`SYS_THREAD_PID` 返回线程槽绑定的 PID，
 idle 线程没有进程返回 0。`SYS_PROC_STATE` 返回绑定进程的状态，
@@ -215,6 +218,8 @@ BLOCKED”时子进程退出的丢唤醒窗口。回收会释放子线程槽、�
   `SIG_DFL` 为 0，`SIG_IGN` 为 1。
 - `user_sigprocmask(how, mask, oldp)`：F003.6 修改信号屏蔽字，`SIG_BLOCK/
   SIG_UNBLOCK/SIG_SETMASK` 为 0/1/2；`oldp` 可为 0 或用户栈上的 `u32`。
+- `SIGINT/SIGKILL/SIGPIPE/SIGTERM/SIGCHLD/SIGSTOP`：F003.7 的用户信号常量
+  与内核 `FORTUNA_SIG*` 对齐；`SIGPIPE` 由无读端 pipe 写入触发。
 - `SYS_WRITE..SYS_PIPE_COUNT` 常量；`FD_RDONLY/FD_WRONLY/FD_RDWR` flags。
 
 shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件。
@@ -278,7 +283,8 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 `struct fd_entry` 保存 `node/pipe/offset/used/type/readable/writable/side`，
 类型是 `FREE/VFS/TTY/PIPE`；进程持有
 `struct fd_table { struct fd_entry entries[FD_MAX]; }`。pipe 有读端/写端引用计数，
-两端都关闭后对象回到空闲池。没有 `O_APPEND/O_CREAT/O_TRUNC`，也没有 `SIGPIPE`。
+两端都关闭后对象回到空闲池。没有 `O_APPEND/O_CREAT/O_TRUNC`；无读端写会
+触发 `SIGPIPE`，没有 `EPIPE` errno。
 
 ## FortunaFS 接口
 

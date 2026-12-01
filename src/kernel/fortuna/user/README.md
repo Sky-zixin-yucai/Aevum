@@ -1,6 +1,6 @@
 # user
 
-当前有三个 U-mode 程序和一个 header-only 用户库：
+当前有四个 U-mode 程序和一个 header-only 用户库：
 
 - `lib.h`：`syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec/
   user_vfs_write/user_block_stat`，以及 fd/pipe/PID/fork/wait/signal/sleep/ppid
@@ -11,6 +11,9 @@
 - `sigtest.c`：F003.5/F003.6 的独立信号测试程序，链接 `0x81000004`，注册为
   `/sigtest`；覆盖 `SIG_IGN`、block/unblock、SIGINT handler 内延迟投递、
   `sigreturn` 和 SIGCHLD handler。
+- `pipetest.c`：F003.7 的独立 `SIGPIPE` 测试程序，链接 `0x81000004`，注册为
+  `/pipetest`；父进程验证 `SIG_IGN` 下无读端写返回 -1，子进程验证
+  `SIG_DFL` 下退出码 `0x8000000d`。
 
 `shell.c` 提示符 `fortuna> `，命令：
 `help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/
@@ -51,6 +54,18 @@ sigtest: chld
 sigtest: SIGCHLD PASS calls 1
 ```
 
+F003.7 的 `SIGPIPE` 用独立 `/pipetest`：
+
+```text
+fortuna> exec /pipetest
+pipetest: ignore
+pipetest: default
+```
+
+`pipetest` 的父进程把 `SIGPIPE` 设为 `SIG_IGN`，关闭 pipe 读端后写，
+确认返回 -1 且 pending 为 0；随后 `fork` 子进程，子进程关闭读端、把
+`SIGPIPE` 设为 `SIG_DFL` 后写，父进程 `wait` 得到 `0x8000000d`。
+
 handler ABI 是 `handler(sig, frame)`，必须用 `user_sigreturn(frame)` 返回；
 `frame` 由内核放在用户栈上，不能直接 `ret`。`user_sigprocmask(how, mask, oldp)`
 的 `how` 是 `SIG_BLOCK/SIG_UNBLOCK/SIG_SETMASK`，`oldp` 可为 0 或用户栈上的
@@ -63,10 +78,11 @@ fd1，命令结束后恢复；不 truncate、不支持 `<`。
 
 构建时 `shell.c` 先编译成普通对象，再用 `llvm-objcopy` 把 `.text/.rodata`
 改名为 `.user.text/.user.rodata`，由内核链接器放到 `0x81000000`。
-`exec.c` 和 `sigtest.c` 用 `user.ld` 分别链接到 `0x81000004`，转成二进制后加
-4 字节 `FEXE` 头，用 `xxd -i` 嵌进内核 `.rodata`，注册为 `/exec`、`/sigtest`。
+`exec.c`、`sigtest.c` 和 `pipetest.c` 用 `user.ld` 分别链接到 `0x81000004`，
+转成二进制后加 4 字节 `FEXE` 头，用 `xxd -i` 嵌进内核 `.rodata`，注册为
+`/exec`、`/sigtest`、`/pipetest`。
 
 `SYS_EXEC` 成功后原 shell 已被替换；`exec.c` 打印一行后调用 `SYS_EXIT`，
-`sigtest.c` 跑完测试后调用 `SYS_EXIT`，都没有 shell 重启。还没有 ELF、
-argv/envp、`SA_RESTART`、备用信号栈、`sigpending/sigsuspend/sigwait` 和
-`SIGPIPE`。
+`sigtest.c` 跑完测试后调用 `SYS_EXIT`，`pipetest.c` 同样退出，都没有 shell
+重启。还没有 ELF、argv/envp、`SA_RESTART`、备用信号栈、
+`sigpending/sigsuspend/sigwait` 和 `EPIPE` errno。

@@ -15,7 +15,8 @@ F003.1 给每个进程一份独立 Sv32 页表和用户页帧，接通 `fork`/`w
 F003.3 增加每进程 pending 位图、`kill` 默认终止和 SIGCHLD，用户代码扩到四页；
 F003.4 增加父进程退出时的直接子进程 reparent、`SYS_PROC_PPID` 和 shell `ppid/orphan`；
 F003.5 增加最小用户信号 handler、`SYS_SIGACTION/SYS_SIGRETURN` 和 `/sigtest`；
-F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`。
+F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；
+F003.7 增加无读端 pipe 的 `SIGPIPE` 投递和 `/pipetest`。
 
 ## P2.2.2 边界
 
@@ -149,7 +150,8 @@ reparent，F003.4 已把父进程退出后的直接子进程收养到 PID 1；ZO
 
 syscall 层把 `PIPE_WOULD_BLOCK` 包装成 10 ms 睡眠重试：
 `SYS_FD_READ/WRITE` 在 pipe 空或满时 `thread_sleep(1)`，不把 -2 返回给用户。
-这和 TTY 轮询一致，没有 pipe 专用等待队列、没有 SIGPIPE。
+这和 TTY 轮询一致，没有 pipe 专用等待队列；无读端写入在 F003.7 补了
+`SIGPIPE`。
 
 shell 的 `|` 只支持一段：
 
@@ -249,7 +251,8 @@ F003.5 补最小用户态信号处理路径：进程注册 handler，内核在�
 F003.5 当时的边界是：没有屏蔽字、`SIG_IGN`、`SA_RESTART`、备用信号栈、
 嵌套异步抢占和 `SIGPIPE`；`SIGSTOP` 只拒绝注册，不实现 stop/continue；
 handler 内 `fork/exec` 的 frame 关系没有专门建模。handler 必须显式
-`sigreturn`，直接 `ret` 会返回 0。F003.6 已补上屏蔽字和 `SIG_IGN`。
+`sigreturn`，直接 `ret` 会返回 0。F003.6 已补上屏蔽字和 `SIG_IGN`，F003.7
+补上无读端 pipe 的 `SIGPIPE`。
 
 ## 信号屏蔽字与 SIG_IGN（F003.6）
 
@@ -283,7 +286,37 @@ F003.6 给每进程增加 `sig_blocked` 位图，并让 `SIG_IGN` 成为可注�
 
 F003.6 边界：`in_handler` 仍延迟所有非 SIGKILL 信号，不是自动屏蔽当前
 信号；没有 `SA_RESTART`、`sigpending`、`sigsuspend`、`sigwait`、备用信号栈、
-嵌套异步抢占和 `SIGPIPE`；`SIGSTOP` 仍没有真正的 stop/continue。
+嵌套异步抢占和 `SIGSTOP/SIGCONT`；`SIGSTOP` 仍没有真正的 stop/continue。
+
+## SIGPIPE 与无读端管道（F003.7）
+
+F003.7 只补“向没有读端的匿名 pipe 写入”这一条信号路径。目标不是完整
+POSIX `EPIPE`/`SIGPIPE` 语义，而是让写端在读者全部关闭后收到可观测的
+`SIGPIPE(13)`，默认终止，`SIG_IGN` 下写返回 -1。
+
+- `pipe.h` 增加 `PIPE_NO_READER=-3`；`pipe_write` 在 `readers==0` 时返回该码，
+  `fd_write` 原样透传。该码只在 fd 内部使用，不暴露给用户。
+- `sys_fd_write` 看到 `PIPE_NO_READER` 后调用
+  `process_signal_send(process_current(), FORTUNA_SIGPIPE)`，然后向用户返回 -1。
+  `SIGPIPE` 仍走既有统一投递路径：默认动作终止，退出码
+  `0x8000000d`；`SIG_IGN` 在返回 U-mode 时清 pending；有 handler 时在返回
+  U-mode 时进入 handler；被 `sig_blocked` 屏蔽时留在 pending，解除后再终止
+  或投递。
+- 写端阻塞在满 pipe 时，`sys_fd_write` 每 10 ms 重试；读者关闭后下一次
+  `pipe_write` 先看到 `readers==0`，返回 `PIPE_NO_READER`，不会先报
+  `PIPE_WOULD_BLOCK`。
+- `sigtest.c` 保持 F003.5/F003.6 覆盖，不再追加 SIGPIPE 代码，避免超过
+  `SYS_EXEC` 的 4092 B 正文上限。新增 `user/pipetest.c`：先在父进程把
+  `SIGPIPE` 设为 `SIG_IGN`，关闭读端后写，确认返回 -1 且 pending 为 0；
+  再 `fork` 子进程，子进程关闭读端、把 `SIGPIPE` 设为 `SIG_DFL` 后写，
+  父进程关闭两端并 `wait`，确认退出码 `0x8000000d`。输出
+  `pipetest: ignore` 和 `pipetest: default`。
+- `ramfs` 注册 `/pipetest`；Makefile 像 `/sigtest` 一样生成 `FEXE + body`
+  的 blob。
+
+F003.7 边界：没有 `EPIPE` errno、`SA_RESTART`、非 pipe fd 的 `SIGPIPE`、
+部分写后的补发、`SIGPIPE` 的 `sigpending` 查询或 `sigsuspend`。写端只按
+10 ms 轮询发现读者关闭，没有专门的等待队列唤醒。
 
 ## virtio-blk（P4.1）
 
@@ -514,9 +547,9 @@ TTY 的空队列轮询每 10 ms 阻塞一次，因此 BLK 是 sleep 次数，不
 
 ## 后续
 
-F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6 已把 fd 表、进程状态、
+F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7 已把 fd 表、进程状态、
 每进程页表、`fork/wait`、内核 trap 栈、匿名 pipe、基础重定向、信号 pending、
 默认终止、孤儿 reparent、最小用户 handler、屏蔽字和 `SIG_IGN` 纳入进程管理。
-下一步补 `SA_RESTART`、备用信号栈、`SIGPIPE`、`<` 输入、多段管道，再补
+下一步补 `SA_RESTART`、备用信号栈、`<` 输入、多段管道，再补
 进程组/会话；FortunaFS 的删除、块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的
-`/sigtest` 或 `/exec` 装入，shell 退出后不会重启。
+`/sigtest`、`/pipetest` 或 `/exec` 装入，shell 退出后不会重启。

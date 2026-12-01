@@ -1430,9 +1430,86 @@ legacy/modern 带盘同样打印 `v1/v2`、`files 4` 和全部 PASS，无 panic�
 `wait 2 code 2147483663 sig 15`、`wait 3 code 2147483650 sig 2`、
 `sig: pending 0 last 17` 不变；F003.2 的 pipe/重定向/`exec /exec` 不变。
 
+## F003.7 无读端 pipe 与 SIGPIPE
+
+目标：在 F003.6 的信号基础上补“向没有读端的匿名 pipe 写入”这一条路径。
+写端在读者全部关闭后收到 `SIGPIPE(13)`：默认终止；`SIG_IGN` 下写返回 -1；
+有 handler 时在返回 U-mode 时进入；被屏蔽时留在 pending。不做 `EPIPE` errno、
+`SA_RESTART`、非 pipe fd 的 SIGPIPE、`SIGSTOP/SIGCONT` 和进程组。
+
+ABI 与语义：
+
+- 不新增 syscall。`SYS_FD_WRITE` 在 pipe 无读端时返回 -1，并给当前进程置
+  `SIGPIPE`；`SIGPIPE` 默认退出码是 `0x8000000d`。
+- `pipe.h` 增加内部 `PIPE_NO_READER=-3`；`pipe_write` 在 `readers==0` 时返回
+  该码，`fd_write` 透传。`PIPE_NO_READER` 不暴露给用户，用户只看到 -1。
+- `pipe_write` 先检查 `readers==0`，再检查缓冲区空间；读者关闭后即使 pipe
+  满，写端下一次重试也得到 `PIPE_NO_READER`，而不是 `PIPE_WOULD_BLOCK`。
+- `SIGPIPE` 走既有统一投递：默认动作终止；`SIG_IGN` 投递时清 pending 并继续；
+  `sig_blocked` 屏蔽时留在 pending，解除后下一次返回 U-mode 终止/投递。
+- `SYS_EXEC` 的正文上限仍是 4092 B；`sigtest` 已接近该上限，因此 SIGPIPE
+  用独立 `/pipetest`，不改 `sigtest`。
+
+实现：
+
+- `process.h` 增加 `FORTUNA_SIGPIPE 13u`；`user/lib.h` 增加 `SIGPIPE 13u`。
+- `pipe.h/pipe.c` 增加 `PIPE_NO_READER` 并在无读端时返回。
+- `syscall.c` 的 `sys_fd_write` 检测 `PIPE_NO_READER`，调用
+  `process_signal_send(process_current(), FORTUNA_SIGPIPE)`，向用户返回 -1。
+- `ramfs.c` 注册 `/pipetest`；`Makefile` 增加 pipetest 的编译、链接、
+  objcopy、xxd 和 blob 规则，并链接进内核。
+- `user/pipetest.c`：父进程 `SIGPIPE=SIG_IGN`，关闭读端写，确认 -1 且
+  pending 0；再 fork 子进程，子进程 `SIGPIPE=SIG_DFL`、关闭读端写，父进程
+  关闭两端并 `wait`，确认 `0x8000000d`。
+- `test_fd.c` 把无读端写的预期从 -1 改为 `PIPE_NO_READER`。
+
+范围：
+
+- 没有 `EPIPE` errno、`SA_RESTART`、部分写后的补发、非 pipe fd 的 SIGPIPE、
+  `sigpending` 查询或 `sigsuspend`。
+- 写端只按 `sys_fd_write` 的 10 ms 轮询发现读者关闭，没有 pipe 专用等待队列
+  唤醒。
+- `SIGPIPE` 默认路径只通过子进程 `wait` 验证；父进程只验证 `SIG_IGN`。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make -B
+make test
+```
+
+`make test`：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+链接后 shell `.user` 16,156 B（`0x3f1c`），16 KiB 余 228 B。`sigtest.elf`
+text 3,475 B，`sigtest.bin` 3,479 B；`pipetest.elf` text 1,299 B，
+`pipetest.bin` 1,303 B。`kernel.elf` 69,288 B，`llvm-size` text 43,506 /
+data 4,872 / bss 545,808 / dec 594,186 / hex 9110a。
+
+无盘 QEMU 输入 `exec /sigtest` 仍输出 F003.6 的十行；另一个输入
+`exec /pipetest`：
+
+```text
+pipetest: ignore
+pipetest: default
+```
+
+legacy v1 和 modern v2 带盘分别打印 `v1`/`v2`、`files 4`，两段输出相同，
+无 panic。
+
+回归：F003.6 的 `/sigtest` 输出不变；F003.5 的 SIGINT 延迟投递和 SIGCHLD
+不变；F003.4 的 `orphan/orphan 15/ppid 1/cache/ps` 不变；F003.3 的
+`wait 2 code 2147483663 sig 15`、`wait 3 code 2147483650 sig 2`、
+`sig: pending 0 last 17` 不变；F003.2 的 pipe/重定向/`exec /exec` 不变。
+
 ## 后续
 
-- F003 剩余：`SA_RESTART`、备用信号栈、`SIGPIPE`、`SIGSTOP/SIGCONT`、
+- F003 剩余：`SA_RESTART`、备用信号栈、`SIGSTOP/SIGCONT`、
   `sigpending/sigsuspend/sigwait`、进程组和会话。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
 - COW、页错误处理、按需分页、用户堆和 guard page。
