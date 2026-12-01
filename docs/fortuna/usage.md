@@ -1,6 +1,6 @@
 # Fortuna 使用
 
-P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
 支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
@@ -23,7 +23,9 @@ F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7
 `SIGSTOP/SIGCONT` 和 STOPPED，独立 `/stopconttest` 验证冻结、`ps` 状态、
 恢复和冻结后 SIGKILL；F003.15 增加 `pgid/sid`、四个进程组/会话 syscall 和
 组信号，独立 `/pgrptest` 验证组身份、会话隔离和整组 STOP/CONT/KILL；
-F003.16 增加 shell `cmd < path` 输入重定向，`sink < /README` 从文件读 stdin。
+F003.16 增加 shell `cmd < path` 输入重定向，`sink < /README` 从文件读 stdin；
+F003.17 把无读端 pipe 写的公开返回码从 -1 改为 `EPIPE(-32)`，忽略或屏蔽
+SIGPIPE 时可区分 EPIPE 与普通失败。
 
 ## 构建与启动
 
@@ -319,15 +321,15 @@ F003.7 的 `SIGPIPE` 用独立程序验收，避免 `sigtest` 超过 `SYS_EXEC` 
 
 ```text
 fortuna> exec /pipetest
-pipetest: ignore
+pipetest: ignore EPIPE
 pipetest: default
 ```
 
 `pipetest` 先在父进程把 `SIGPIPE` 设为 `SIG_IGN`，再屏蔽 SIGPIPE 后关闭 pipe
-读端并写，确认返回 -1 且 blocked pending 立即为 0；解除屏蔽后仍为 0。再
-`fork` 子进程，子进程关闭读端、把 `SIGPIPE` 设为 `SIG_DFL` 后写，父进程关闭
-两端并 `wait`，确认退出码 `0x8000000d`（`sig 13`）。同样在无盘、legacy 和
-modern 三种启动下通过。
+读端并写，确认返回 `EPIPE(-32)` 且 blocked pending 立即为 0；解除屏蔽后仍为
+0。再 `fork` 子进程，子进程关闭读端、把 `SIGPIPE` 设为 `SIG_DFL` 后写，父进程
+关闭两端并 `wait`，确认退出码 `0x8000000d`（`sig 13`）。本轮在无盘启动下验证；
+带盘 legacy/modern 路径没有逐项重跑。
 
 F003.8 的 `SIGSUSPEND` 用独立 `/suspendtest` 验收，另起一轮 QEMU：
 
@@ -376,7 +378,7 @@ restarttest: PASS
 投递 SIGCHLD。flags=0 时第一次 read 返回 -3、handler 运行一次，第二次 read
 读到 EOF 0；`SA_RESTART` 时同一个 read 在 handler 返回后自动重执行并读到 0。
 两段各打印一次 handler，说明没有重复投递。无盘、legacy 和 modern 三种启动
-都通过；`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest` 回归不变。
+都通过；`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest` 其余回归仍通过。
 
 F003.13 的备用信号栈用独立 `/altstacktest` 验收，另起一轮 QEMU：
 
@@ -551,7 +553,7 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - `SYS_READ` 用 10 ms 轮询实现阻塞，不是等待队列；pipe 读写也用同样的轮询。
 - 管道只有 4 个、每个 64 B，fd 表 8 槽；`|` 只支持一段且右侧固定 `sink`，
   没有 `pipe2`、多段管道和并发命令组；向无读端 pipe 写会收到 `SIGPIPE`，
-  默认终止，但没有 `EPIPE` errno。
+  默认终止，忽略或屏蔽时返回 `EPIPE(-32)`。
 - 备用信号栈没有独立页，必须落在唯一可写的用户栈页
   `0x81004000..0x81005000` 内，至少 256 B、16 B 对齐；handler 运行期间不能
   修改，未配置时带 `SA_ONSTACK` 的 handler 回退普通栈。

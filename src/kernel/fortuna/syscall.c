@@ -227,7 +227,7 @@ static void sys_fd_write(struct trap_frame *frame)
     }
     if (n == PIPE_NO_READER) {
         (void)process_signal_send(process_current(), FORTUNA_SIGPIPE);
-        frame->regs[9] = (u32)-1;
+        frame->regs[9] = (u32)FORTUNA_EPIPE;
         return;
     }
     frame->regs[9] = (u32)n;

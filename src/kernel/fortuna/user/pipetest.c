@@ -26,7 +26,7 @@ void user_entry(void)
         fail("ignore pipe");
     if (user_close(pfd[0]) != 0)
         fail("ignore close read");
-    if (user_fd_write(pfd[1], "x", 1) != -1)
+    if (user_fd_write(pfd[1], "x", 1) != EPIPE)
         fail("ignore write");
     if (user_sig_pending() != 0)
         fail("ignore pending");
@@ -36,7 +36,7 @@ void user_entry(void)
         fail("ignore blocked pending");
     if (user_close(pfd[1]) != 0)
         fail("ignore close write");
-    user_puts("pipetest: ignore\n");
+    user_puts("pipetest: ignore EPIPE\n");
 
     if (user_pipe(pfd) != 0)
         fail("default pipe");
@@ -51,7 +51,7 @@ void user_entry(void)
                 user_exit(2);
             if (user_sigaction(SIGPIPE, (user_sighandler)SIG_DFL) != 0)
                 user_exit(3);
-            if (user_fd_write(pfd[1], "x", 1) != -1)
+            if (user_fd_write(pfd[1], "x", 1) != EPIPE)
                 user_exit(4);
             user_exit(0);
             for (;;)

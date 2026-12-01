@@ -232,7 +232,7 @@ void test_pipe_full(void)
     CHECK(fd_read(&table, fds[0], buf, PIPE_CAPACITY) == (int)PIPE_CAPACITY);
     CHECK(buf[0] == 'A' && buf[PIPE_CAPACITY - 1u] == 'L');
     CHECK(fd_close(&table, fds[0]) == 0);
-    CHECK(fd_write(&table, fds[1], "x", 1) == PIPE_NO_READER);
+    CHECK(fd_write(&table, fds[1], "x", 1) == -32); /* EPIPE */
     CHECK(fd_close(&table, fds[1]) == 0);
 }
 

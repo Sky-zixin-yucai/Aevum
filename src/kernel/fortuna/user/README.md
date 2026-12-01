@@ -13,8 +13,8 @@
   注册为 `/sigtest`；覆盖 `SIG_IGN`、block/unblock、SIGINT handler 内延迟
   投递、`sigreturn`、blocked pending 查询和 SIGCHLD handler。
 - `pipetest.c`：F003.7 的独立 `SIGPIPE` 测试程序，链接 `0x81000004`，注册为
-  `/pipetest`；父进程验证 `SIG_IGN` 下无读端写返回 -1，且 F003.11 后屏蔽
-  SIGPIPE 时 blocked pending 仍为 0，子进程验证 `SIG_DFL` 下退出码
+  `/pipetest`；父进程验证 `SIG_IGN` 下无读端写返回 `EPIPE(-32)`，且 F003.11 后
+  屏蔽 SIGPIPE 时 blocked pending 仍为 0，子进程验证 `SIG_DFL` 下退出码
   `0x8000000d`。
 - `suspendtest.c`：F003.8 的独立 `SIGSUSPEND` 测试程序，链接 `0x81000004`，
   注册为 `/suspendtest`；父进程给子进程发 SIGTERM/SIGINT，子进程验证
@@ -87,14 +87,14 @@ F003.7 的 `SIGPIPE` 用独立 `/pipetest`：
 
 ```text
 fortuna> exec /pipetest
-pipetest: ignore
+pipetest: ignore EPIPE
 pipetest: default
 ```
 
 `pipetest` 的父进程把 `SIGPIPE` 设为 `SIG_IGN`，再屏蔽 SIGPIPE 后关闭 pipe
-读端并写，确认返回 -1 且 blocked pending 立即为 0；解除屏蔽后仍为 0。随后
-`fork` 子进程，子进程关闭读端、把 `SIGPIPE` 设为 `SIG_DFL` 后写，父进程
-`wait` 得到 `0x8000000d`。
+读端并写，确认返回 `EPIPE(-32)` 且 blocked pending 立即为 0；解除屏蔽后仍为
+0。随后 `fork` 子进程，子进程关闭读端、把 `SIGPIPE` 设为 `SIG_DFL` 后写，
+父进程 `wait` 得到 `0x8000000d`。
 
 F003.8 的 `SIGSUSPEND` 用独立 `/suspendtest`：
 
@@ -228,4 +228,4 @@ handler ABI 是 `handler(sig, frame)`，必须用 `user_sigreturn(frame)` 返回
 `sigtest.c` 跑完测试后调用 `SYS_EXIT`，`pipetest.c`、`suspendtest.c`、
 `sigwaittest.c`、`restarttest.c`、`altstacktest.c`、`stopconttest.c`、
 `pgrptest.c` 同样退出，都没有 shell 重启。还没有 ELF、argv/envp、嵌套 handler、
-控制终端/前台进程组、完整作业控制和 `EPIPE` errno。
+控制终端/前台进程组和完整作业控制；无读端 pipe 已返回 `EPIPE(-32)`。

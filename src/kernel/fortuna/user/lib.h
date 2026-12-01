@@ -67,6 +67,9 @@
 #define SA_RESTART 1u
 #define SA_ONSTACK 2u
 
+/* 无读端 pipe 写且 SIGPIPE 被忽略或屏蔽时的返回码。 */
+#define EPIPE (-32)
+
 struct user_sigframe {
     u32 magic;
     u32 regs[31];

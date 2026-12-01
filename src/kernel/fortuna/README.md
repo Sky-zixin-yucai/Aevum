@@ -1,6 +1,6 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
@@ -32,7 +32,8 @@ F003.12 给阻塞系统调用补 `EINTR(-3)`，新增 `SYS_SIGACTION_FLAGS(43)` 
 终止，并用独立 `/stopconttest` 验收；F003.15 增加 `pgid/sid`、四个进程组/
 会话 syscall 和 `kill` 的 0/负 PID 组寻址，并用独立 `/pgrptest` 验收；F003.16
 增加 shell `cmd < path` 输入重定向，把可读文件 `dup2` 到 fd0，`sink < /README`
-可直接从文件读 stdin。
+可直接从文件读 stdin；F003.17 把无读端 pipe 写的公开返回码从 -1 改为
+`EPIPE(-32)`，`SIGPIPE` 被忽略或屏蔽时用户能区分 EPIPE 与普通失败。
 
 ## 已接通
 
@@ -85,8 +86,9 @@ F003.12 给阻塞系统调用补 `EINTR(-3)`，新增 `SYS_SIGACTION_FLAGS(43)` 
   `SIGKILL/SIGSTOP` 位被强制清掉，被屏蔽信号留在 pending，解除后下一次
   返回 U-mode 投递；`fork` 复制掩码，`exec` 保留掩码。子进程退出会给父进程
   置 SIGCHLD，`SYS_WAIT` 回收后清掉。F003.7 让 `pipe_write` 在无读端时返回
-  内部 `PIPE_NO_READER`；`SYS_FD_WRITE` 给当前进程置 `SIGPIPE(13)` 后返回 -1，
-  默认动作终止；F003.11 后被忽略的 SIGPIPE 不进入 pending。F003.8 增加
+  `PIPE_NO_READER`；F003.17 把该码定为公开 `EPIPE(-32)`，`SYS_FD_WRITE` 给
+  当前进程置 `SIGPIPE(13)` 后把 -32 返回用户，默认动作终止；F003.11 后被
+  忽略的 SIGPIPE 不进入 pending。F003.8 增加
   `SYS_SIGSUSPEND(40)`：保存旧掩码、原子替换、按 tick 等待可投递信号、
   恢复旧掩码并返回 -1；`SIG_IGN` 和默认忽略的 SIGCHLD 先清 pending，不打断
   等待；F003.11 后 ignored 不进入 pending。F003.9 增加
@@ -470,13 +472,13 @@ F003.7 的无读端 pipe 用独立 `/pipetest` 验收；另起一轮启动，因
 
 ```text
 fortuna> exec /pipetest
-pipetest: ignore
+pipetest: ignore EPIPE
 pipetest: default
 ```
 
-父进程把 `SIGPIPE` 设为 `SIG_IGN`，再屏蔽 SIGPIPE 后关闭读端并写，得到 -1
-且 blocked pending 也立即为 0；解除屏蔽后仍为 0。子进程把 `SIGPIPE` 恢复
-`SIG_DFL` 后写，父进程 `wait` 得到 `0x8000000d`（`sig 13`）。
+父进程把 `SIGPIPE` 设为 `SIG_IGN`，再屏蔽 SIGPIPE 后关闭读端并写，得到
+`EPIPE(-32)` 且 blocked pending 也立即为 0；解除屏蔽后仍为 0。子进程把
+`SIGPIPE` 恢复 `SIG_DFL` 后写，父进程 `wait` 得到 `0x8000000d`（`sig 13`）。
 
 F003.8 的 `SIGSUSPEND` 用独立 `/suspendtest` 验收；另起一轮启动：
 
@@ -525,8 +527,7 @@ fortuna/
 ├─ mkffs.c                    # host 端镜像生成器，不链接内核
 ├─ process.c / process.h      # 16 个进程槽、fd/vm/父子/退出码/pending 信号；已链接内核
 ├─ test_process.c              # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15 进程/信号单测
-├─ test_fd.c                   # fd、pipe、dup/dup2 和 F003.16 输入重定向 host 单测
-├─ test_fd.c                  # P5.0/F002.1/F003.2/F003.7 fd/pipe host 单测
+├─ test_fd.c                   # P5.0/F002.1/F003.2/F003.7/F003.16/F003.17 fd/pipe/EPIPE 单测
 ├─ Makefile
 ├─ arch/riscv/
 │  ├─ start.S
@@ -569,12 +570,12 @@ fortuna/
 4 字节 `FEXE` 头，再用 `xxd -i` 嵌进内核 `.rodata`，分别注册为 `/exec`、
 `/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、
 `/altstacktest`、`/stopconttest`、`/pgrptest`。
-F003.16 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,608 B，
+F003.17 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,614 B，
 `suspendtest.bin` 为 1,684 B，`sigwaittest.bin` 为 2,324 B，
 `restarttest.bin` 为 1,128 B，`altstacktest.bin` 为 844 B，
 `stopconttest.bin` 为 1,617 B，`pgrptest.bin` 为 3,026 B；`kernel.elf` 为
-89,612 B；`llvm-size` text 48,590 / data 16,160 / bss 548,352 / dec 613,102 /
-hex 95aee。
+89,612 B；`llvm-size` text 48,590 / data 16,168 / bss 548,352 / dec 613,110 /
+hex 95af6。
 
 ## 当前边界
 
@@ -597,7 +598,7 @@ hex 95aee。
   setsid` 和组信号；单进程 `kill` 仍只允许自己或直接子进程，组信号放宽到
   同会话，但仍没有终端前台进程组、控制终端和作业控制。
   `kill` 的组形式不实现 POSIX “-1 所有进程”。管道写端关闭后写会收到
-  `SIGPIPE`，默认终止，`SIG_IGN` 下返回 -1；没有 `EPIPE` errno。
+  `SIGPIPE`，默认终止；忽略或屏蔽 SIGPIPE 时返回 `EPIPE(-32)`。
   `SIGSUSPEND` 和 `SIGWAIT` 都用 1 tick 轮询，不是信号等待队列。
 - `SYS_READ`、`SYS_FD_READ/WRITE`、`SYS_WAIT` 和 `SYS_SLEEP` 可被可投递信号
   以 `-3` 打断；已经 `PIPE_WOULD_BLOCK` 的 pipe 操作会检查信号，普通文件
@@ -643,6 +644,7 @@ hex 95aee。
 
 F003.12 已补齐 `EINTR` 与 `SA_RESTART`，F003.13 已补齐备用信号栈，
 F003.14 已补齐 `SIGSTOP/SIGCONT`，F003.15 已补齐进程组/会话和组信号，
-F003.16 已补齐 `<` 输入重定向。下一步可以给终端加控制终端与前台进程组，
+F003.16 已补齐 `<` 输入重定向，F003.17 已补齐无读端写的 `EPIPE(-32)`。
+下一步可以给终端加控制终端与前台进程组，
 实现 `SIGTTIN/SIGTTOU` 和作业控制；再补 `>>` 和多段管道（需先减 shell
 体积）。FortunaFS 的删除、块位图和 fsck 可以独立推进。

@@ -1435,16 +1435,19 @@ legacy/modern 带盘同样打印 `v1/v2`、`files 4` 和全部 PASS，无 panic�
 ## F003.7 无读端 pipe 与 SIGPIPE
 
 目标：在 F003.6 的信号基础上补“向没有读端的匿名 pipe 写入”这一条路径。
-写端在读者全部关闭后收到 `SIGPIPE(13)`：默认终止；`SIG_IGN` 下写返回 -1；
-有 handler 时在返回 U-mode 时进入；被屏蔽时留在 pending。不做 `EPIPE` errno、
-`SA_RESTART`、非 pipe fd 的 SIGPIPE、`SIGSTOP/SIGCONT` 和进程组。
+写端在读者全部关闭后收到 `SIGPIPE(13)`：默认终止；`SIG_IGN` 下写返回 -1
+（F003.17 已改为 `EPIPE(-32)`）；
+有 handler 时在返回 U-mode 时进入；被屏蔽时留在 pending。本步当时不做
+`EPIPE` 返回码（F003.17 已补）、`SA_RESTART`、非 pipe fd 的 SIGPIPE、
+`SIGSTOP/SIGCONT` 和进程组。
 
 ABI 与语义：
 
-- 不新增 syscall。`SYS_FD_WRITE` 在 pipe 无读端时返回 -1，并给当前进程置
+- 不新增 syscall。`SYS_FD_WRITE` 在 pipe 无读端时返回 -1（F003.17 后为
+  `EPIPE(-32)`），并给当前进程置
   `SIGPIPE`；`SIGPIPE` 默认退出码是 `0x8000000d`。
-- `pipe.h` 增加内部 `PIPE_NO_READER=-3`；`pipe_write` 在 `readers==0` 时返回
-  该码，`fd_write` 透传。`PIPE_NO_READER` 不暴露给用户，用户只看到 -1。
+- `pipe.h` 本步增加内部 `PIPE_NO_READER=-3`；`pipe_write` 在 `readers==0` 时返回
+  该码，`fd_write` 透传。F003.17 把该值改为公开 `EPIPE(-32)`。
 - `pipe_write` 先检查 `readers==0`，再检查缓冲区空间；读者关闭后即使 pipe
   满，写端下一次重试也得到 `PIPE_NO_READER`，而不是 `PIPE_WOULD_BLOCK`。
 - `SIGPIPE` 走既有统一投递：默认动作终止；`SIG_IGN` 投递时清 pending 并继续；
@@ -1457,17 +1460,19 @@ ABI 与语义：
 - `process.h` 增加 `FORTUNA_SIGPIPE 13u`；`user/lib.h` 增加 `SIGPIPE 13u`。
 - `pipe.h/pipe.c` 增加 `PIPE_NO_READER` 并在无读端时返回。
 - `syscall.c` 的 `sys_fd_write` 检测 `PIPE_NO_READER`，调用
-  `process_signal_send(process_current(), FORTUNA_SIGPIPE)`，向用户返回 -1。
+  `process_signal_send(process_current(), FORTUNA_SIGPIPE)`，向用户返回 -1
+  （F003.17 后改为 -32）。
 - `ramfs.c` 注册 `/pipetest`；`Makefile` 增加 pipetest 的编译、链接、
   objcopy、xxd 和 blob 规则，并链接进内核。
-- `user/pipetest.c`：父进程 `SIGPIPE=SIG_IGN`，关闭读端写，确认 -1 且
-  pending 0；再 fork 子进程，子进程 `SIGPIPE=SIG_DFL`、关闭读端写，父进程
-  关闭两端并 `wait`，确认 `0x8000000d`。
+- `user/pipetest.c`：父进程 `SIGPIPE=SIG_IGN`，关闭读端写，确认 -1（F003.17
+  后为 -32）且 pending 0；再 fork 子进程，子进程 `SIGPIPE=SIG_DFL`、关闭
+  读端写，父进程关闭两端并 `wait`，确认 `0x8000000d`。
 - `test_fd.c` 把无读端写的预期从 -1 改为 `PIPE_NO_READER`。
 
 范围：
 
-- 没有 `EPIPE` errno、`SA_RESTART`、部分写后的补发、非 pipe fd 的 SIGPIPE、
+- 当时没有 `EPIPE` 返回码（F003.17 已补）、`SA_RESTART`、部分写后的补发、
+  非 pipe fd 的 SIGPIPE、
   `sigpending` 查询或 `sigsuspend`。
 - 写端只按 `sys_fd_write` 的 10 ms 轮询发现读者关闭，没有 pipe 专用等待队列
   唤醒。
@@ -1500,6 +1505,8 @@ data 4,872 / bss 545,808 / dec 594,186 / hex 9110a。
 pipetest: ignore
 pipetest: default
 ```
+
+F003.17 后第一行改为 `pipetest: ignore EPIPE`。
 
 legacy v1 和 modern v2 带盘分别打印 `v1`/`v2`、`files 4`，两段输出相同，
 无 panic。
@@ -1782,6 +1789,8 @@ fortuna fd tests: OK
 pipetest: ignore
 pipetest: default
 ```
+
+F003.17 后第一行改为 `pipetest: ignore EPIPE`。
 
 legacy 打印 `virtio-blk: ... v1 sectors 2048`、modern 打印 `v2`，两者都
 `fortunafs: mounted /disk, files 4`，无 panic。
@@ -2203,6 +2212,63 @@ bss 548,352 / dec 613,102 / hex 95aee；shell `.user` 16,304 B，16 KiB 余
 `pgrptest.bin` 3,026 B，`sigtest.bin` 3,809 B，`pipetest.bin` 1,608 B，
 `suspendtest.bin` 1,684 B，`sigwaittest.bin` 2,324 B，`restarttest.bin`
 1,128 B，`altstacktest.bin` 844 B，`stopconttest.bin` 1,617 B。
+
+## F003.17 无读端 EPIPE
+
+状态：已完成（host 单测、QEMU `virt` 无盘和管道/进程回归）。
+
+目标：无读端 pipe 写仍投递 `SIGPIPE(13)`，但当 SIGPIPE 被忽略或屏蔽、进程
+继续执行时，`SYS_FD_WRITE` 返回 `EPIPE(-32)`，不再统一返回 -1。
+
+实现：
+
+- `pipe.h` 把 `PIPE_NO_READER` 从 -3 改为 -32，`pipe_write` 保持无读端返回
+  该值；`fd_write` 原样透传。
+- `syscall.h` 增加 `FORTUNA_EPIPE(-32)`；`sys_fd_write` 检测到
+  `PIPE_NO_READER` 后先投递 SIGPIPE，再把 `FORTUNA_EPIPE` 写入 `a0`。
+- `user/lib.h` 增加 `EPIPE(-32)`；`pipetest.c` 的忽略段改断言 `EPIPE`，
+  输出改为 `pipetest: ignore EPIPE`；默认 SIGPIPE 段的退出码仍是
+  `0x8000000d`。
+- `test_fd.c` 的满 pipe/无读端用例直接断言 `fd_write` 返回 -32，host 侧固定
+  公开值。
+- 不新增 syscall、ramfs 程序或 VFS 节点；shell 代码未改。
+
+范围：
+
+- 只覆盖匿名 pipe；零长度写仍返回 0，不生成 SIGPIPE。
+- 错误码直接由 syscall 返回，没有 `errno` 全局变量或 `errno.h`。
+- 默认 SIGPIPE 终止路径在返回用户态前结束进程，用户看不到 -32。
+- 没有 `EPIPE` 的 `SA_RESTART`、部分写补发或非 pipe fd 语义。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make test
+make -B
+```
+
+`make test` 输出：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+QEMU `exec /pipetest`：
+
+```text
+pipetest: ignore EPIPE
+pipetest: default
+```
+
+回归 `cat /README | sink` 仍输出两行 README 和 `pipe: pid 2 code 0`；
+`exec /pgrptest`、`exec /stopconttest`、`exec /restarttest` 仍完整 PASS。
+
+尺寸：`kernel.elf` 89,612 B，`llvm-size` text 48,590 / data 16,168 /
+bss 548,352 / dec 613,110 / hex 95af6；shell `.user` 16,304 B，16 KiB 余
+80 B。`pipetest.bin` 1,614 B（+6 B），`sigtest.bin` 3,809 B，
+`pgrptest.bin` 3,026 B。
 
 ## 后续
 

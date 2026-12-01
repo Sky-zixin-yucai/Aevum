@@ -20,7 +20,8 @@ F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`，F003.10 增加�
 `SYS_SIGACTION_FLAGS` 和 `SA_RESTART`，F003.13 增加 `SYS_SIGALTSTACK` 和
 `SA_ONSTACK`，F003.14 增加 `SIGSTOP/SIGCONT` 的冻结与恢复，F003.15 增加
 `SYS_GETPGID/SYS_SETPGID/SYS_GETSID/SYS_SETSID` 和 `SYS_KILL` 的组寻址，
-F003.16 增加 shell 的 `cmd > path`/`cmd < path`，复用 fd ABI，没有新 syscall。
+F003.16 增加 shell 的 `cmd > path`/`cmd < path`，复用 fd ABI，没有新 syscall；
+F003.17 把无读端 pipe 写的公开错误码改为 `EPIPE(-32)`，同时保留 `SIGPIPE`。
 
 ## 调度接口
 
@@ -120,7 +121,7 @@ F003.16 增加 shell 的 `cmd > path`/`cmd < path`，复用 fd ABI，没有新 s
 | 17 | `SYS_OPEN` | `a0=路径`，`a1=flags` | fd；失败 -1 |
 | 18 | `SYS_CLOSE` | `a0=fd` | 0/-1 |
 | 19 | `SYS_FD_READ` | `a0=fd`，`a1=缓冲`，`a2=长度` | 读取字节数；pipe 阻塞后被信号打断 -3；失败 -1 |
-| 20 | `SYS_FD_WRITE` | `a0=fd`，`a1=缓冲`，`a2=长度` | 写入字节数；pipe 阻塞后被信号打断 -3；无读端 pipe 发 SIGPIPE 并返回 -1；失败 -1 |
+| 20 | `SYS_FD_WRITE` | `a0=fd`，`a1=缓冲`，`a2=长度` | 写入字节数；pipe 阻塞后被信号打断 -3；无读端 pipe 发 SIGPIPE 并返回 EPIPE(-32)；失败 -1 |
 | 21 | `SYS_FD_SEEK` | `a0=fd`，`a1=offset` | 0/-1；不能越过文件大小 |
 | 22 | `SYS_GETPID` | 无 | 当前进程 PID；无进程 -1 |
 | 23 | `SYS_THREAD_PID` | `a0=线程槽` | 绑定 PID；idle/无效槽 0 |
@@ -175,7 +176,8 @@ name 最多 18 个字符）。
 `PIPE_WOULD_BLOCK`，`SYS_FD_READ/WRITE` 随后每 10 ms 睡眠重试；已经进入阻塞
 状态后若出现可投递信号，返回 `-3`。第一次非阻塞访问不检查信号，所以普通
 文件和已有数据不会被 pending 信号误伤；写端全关后读到 0；读端全关后写会给
-当前进程置 `SIGPIPE(13)` 并返回 -1，默认终止，`SIG_IGN` 下只返回 -1。
+当前进程置 `SIGPIPE(13)` 并返回 `EPIPE(-32)`，默认终止，`SIG_IGN` 或屏蔽
+SIGPIPE 时返回 -32。
 `SYS_PIPE_COUNT` 返回 4 个静态 pipe 对象中的存活数，供 `cache` 验证回收。
 
 `SYS_KILL(a0=pid, a1=sig)` 按有符号 PID 解释目标。`pid>0` 是单进程，
@@ -194,13 +196,13 @@ U-mode 前处理 pending：SIGCHLD 和默认 SIGCONT 丢弃，其余（含 SIGPI
 `SYS_SIG_PENDING` 返回当前进程 pending 位图，`SYS_SIG_LAST` 返回最近信号号。
 `SYS_SLEEP(a0=ticks)` 进入前检查可投递信号，命中返回 `-3`；睡眠结束后再检查
 一次，命中同样返回 `-3`。当前进程没有 SIGCHLD handler 或 handler 为
-`SIG_IGN` 时排除 SIGCHLD，有真实 handler 时不排除；ticks 上限 1,000,000。ticks 上限 1,000,000。
+`SIG_IGN` 时排除 SIGCHLD，有真实 handler 时不排除；ticks 上限 1,000,000。
 F003.5 增加最小用户 handler、`SYS_SIGACTION/SYS_SIGRETURN`，F003.6 增加屏蔽字、
 `SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7 增加无读端 pipe 的 `SIGPIPE(13)`；
 F003.12 增加 `EINTR(-3)`、`SYS_SIGACTION_FLAGS` 和 `SA_RESTART`；F003.13
 增加 `SYS_SIGALTSTACK` 和 `SA_ONSTACK`；F003.14 增加 `SIGSTOP/SIGCONT` 和
-STOPPED；F003.15 增加进程组/会话 syscall 和组信号，仍没有控制终端、
-终端前台组、作业控制、信号排队和 `EPIPE` errno。
+STOPPED；F003.15 增加进程组/会话 syscall 和组信号；F003.17 增加无读端
+`EPIPE(-32)`。仍没有控制终端、终端前台组、作业控制和信号排队。
 
 `SYS_GETPID` 返回当前进程 PID；`SYS_THREAD_PID` 返回线程槽绑定的 PID，
 idle 线程没有进程返回 0。`SYS_PROC_STATE` 返回绑定进程的状态，
@@ -330,6 +332,8 @@ handler 中运行后，`sigreturn` 回到 `SIGSUSPEND` 的下一条用户指令�
 - `SIGINT/SIGKILL/SIGPIPE/SIGTERM/SIGCHLD/SIGCONT/SIGSTOP`：用户信号常量
   与内核 `FORTUNA_SIG*` 对齐；`SIGPIPE` 由无读端 pipe 写入触发，`SIGCONT`
   为 18、`SIGSTOP` 为 19，F003.14 由 `kill` 触发冻结/恢复。
+- `EPIPE` 为 -32：F003.17 的无读端 pipe 写返回码；`SIG_IGN` 或屏蔽 SIGPIPE
+  时不终止，用户据此区分 EPIPE 与普通 -1。
 - `SYS_WRITE..SYS_PIPE_COUNT`、`SYS_SIGACTION_FLAGS`、`SYS_SIGALTSTACK`、
   `SYS_GETPGID..SYS_SETSID` 常量；
   `FD_RDONLY/FD_WRONLY/FD_RDWR` flags；`SA_RESTART` 为 1、`SA_ONSTACK` 为 2。
@@ -396,7 +400,9 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 类型是 `FREE/VFS/TTY/PIPE`；进程持有
 `struct fd_table { struct fd_entry entries[FD_MAX]; }`。pipe 有读端/写端引用计数，
 两端都关闭后对象回到空闲池。没有 `O_APPEND/O_CREAT/O_TRUNC`；无读端写会
-触发 `SIGPIPE`，没有 `EPIPE` errno。shell 的 `cmd > path` 用 `fd_dup(1)`、
+投递 `SIGPIPE`，进程若继续执行则返回 `EPIPE(-32)`（`FORTUNA_EPIPE`，与
+Linux EPIPE 对齐）。
+shell 的 `cmd > path` 用 `fd_dup(1)`、
 `fd_open(...FD_WRONLY)`、`fd_dup2(fd,1)` 和恢复实现；`cmd < path` 用
 `fd_dup(0)`、`fd_open(...FD_RDONLY)`、`fd_dup2(fd,0)` 和恢复实现，内核
 没有新增重定向 syscall。

@@ -9,7 +9,8 @@
 #define PIPE_READ 0u
 #define PIPE_WRITE 1u
 #define PIPE_WOULD_BLOCK (-2)
-#define PIPE_NO_READER (-3)
+/* 无读端写返回公开 EPIPE(-32)，syscall 层据此投递 SIGPIPE。 */
+#define PIPE_NO_READER (-32)
 
 /*
  * F003.2：匿名管道对象。缓冲区是 64 字节环形队列，读写端分别计数；

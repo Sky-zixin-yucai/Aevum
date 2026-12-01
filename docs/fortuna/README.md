@@ -3,7 +3,7 @@
 Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 它从零实现，不复用旧 x86 内核的代码；旧 x86 内核只作为行为对照。
 
-当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16：
+当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17：
 
 - OpenSBI 以 M-mode 引导，内核在 S-mode、`0x80200000` 运行。
 - S-mode trap frame、10 ms 定时器、固定优先级内核线程调度已接通。
@@ -44,8 +44,8 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   `fork` 复制掩码，`exec` 保留掩码；
   `/sigtest` 增加 SIGTERM 忽略和 SIGINT block/unblock 两段。
 - F003.7 增加无读端 pipe 的 `SIGPIPE(13)`：`pipe_write` 在 `readers==0` 时
-  返回内部 `PIPE_NO_READER`，`SYS_FD_WRITE` 给当前进程置 `SIGPIPE` 并返回
-  -1；默认动作终止；F003.11 后被忽略的 SIGPIPE 不进入 pending。独立
+  返回 `PIPE_NO_READER`，`SYS_FD_WRITE` 给当前进程置 `SIGPIPE` 并返回
+  `EPIPE(-32)`；默认动作终止；F003.11 后被忽略的 SIGPIPE 不进入 pending。独立
   `/pipetest` 覆盖忽略和默认终止两段。
 - F003.8 增加 `SYS_SIGSUSPEND(40)`：`a0` 是临时屏蔽字，内核保存旧掩码、
   原子替换、等待可投递的未屏蔽信号、恢复旧掩码并返回 -1。`SIG_IGN` 和默认
@@ -93,6 +93,9 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   从文件读两行并打印 `redirect: fd0 <- /README`；`sink < /missing` 打印
   `redirect: not readable: /missing`。没有新增 syscall，复用 `SYS_DUP`/
   `SYS_DUP2`/`SYS_OPEN`。
+- F003.17 把无读端 pipe 写的公开返回码从 -1 改为 `EPIPE(-32)`。默认 SIGPIPE
+  仍终止；`SIG_IGN` 或屏蔽 SIGPIPE 时 `SYS_FD_WRITE` 返回 -32，`/pipetest`
+  输出 `pipetest: ignore EPIPE`。host `test_fd` 直接断言 -32。
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断、块缓存计数、tick、
   线程槽查询、`SYS_GETPID`、`SYS_THREAD_PID`、`SYS_PROC_STATE`、
   `SYS_PROC_BLOCKS`、`SYS_FORK`、`SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、
@@ -111,8 +114,8 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 
 F003.12 已补 `EINTR` 和 `SA_RESTART`，F003.13 已补备用信号栈，F003.14 已补
 `SIGSTOP/SIGCONT`，F003.15 已补进程组/会话和组信号，F003.16 已补 shell
-输入重定向；F003 剩余只剩多段管道和终端前台进程组/作业控制。P4.5 的
-删除/重命名/块位图也可以独立推进。
+输入重定向，F003.17 已补无读端 `EPIPE(-32)`；F003 剩余只剩多段管道和终端
+前台进程组/作业控制。P4.5 的删除/重命名/块位图也可以独立推进。
 
 ## 当前文件
 

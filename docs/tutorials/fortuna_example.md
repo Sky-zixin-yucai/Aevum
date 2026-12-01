@@ -11,7 +11,8 @@ F003.6 的信号屏蔽字和 `SIG_IGN`，F003.7 的无读端 pipe `SIGPIPE`，F0
 `SIGSUSPEND`，F003.9 的 `SIGPENDING`，F003.10 的 `SIGWAIT`，F003.11 的
 `SIG_IGN` 生成期丢弃，F003.12 的 `EINTR` 与 `SA_RESTART`，F003.13 的
 备用信号栈与 `SA_ONSTACK`，F003.14 的 `SIGSTOP/SIGCONT` 与 STOPPED，
-F003.15 的进程组/会话与组信号，以及 F003.16 的 stdin 文件重定向：
+F003.15 的进程组/会话与组信号，F003.16 的 stdin 文件重定向，以及 F003.17 的
+无读端 `EPIPE(-32)`：
 
 ```bash
 cd src/kernel/fortuna
@@ -181,14 +182,14 @@ SIGINT handler 内再次 `kill` 的延迟投递，
 
 ```text
 fortuna> exec /pipetest
-pipetest: ignore
+pipetest: ignore EPIPE
 pipetest: default
 ```
 
 父进程把 `SIGPIPE` 设为 `SIG_IGN`，再屏蔽 SIGPIPE 后关闭 pipe 读端并写，
-`SYS_FD_WRITE` 返回 -1，blocked pending 也立即为 0；解除屏蔽后仍为 0。再
-`fork` 子进程，子进程把 `SIGPIPE` 设为 `SIG_DFL` 后写，父进程 `wait` 得到
-`0x8000000d`（`sig 13`）。`/pipetest` 也是独立 `FEXE` 镜像，避免 `sigtest`
+`SYS_FD_WRITE` 返回 `EPIPE(-32)`，blocked pending 也立即为 0；解除屏蔽后仍为
+0。再 `fork` 子进程，子进程把 `SIGPIPE` 设为 `SIG_DFL` 后写，父进程 `wait`
+得到 `0x8000000d`（`sig 13`）。`/pipetest` 也是独立 `FEXE` 镜像，避免 `sigtest`
 超过 4092 B 正文上限。
 
 `sigsuspend`（另起一轮启动）：
@@ -375,11 +376,10 @@ F003.9 已有 `SIGPENDING` 的 blocked pending 查询，F003.10 已有 `SIGWAIT`
 `EINTR(-3)` 和逐信号 `SA_RESTART`，F003.13 已有备用信号栈和 `SA_ONSTACK`，
 F003.14 已有 `SIGSTOP/SIGCONT` 和 STOPPED，F003.15 已有 `pgid/sid`、
 `getpgid/setpgid/getsid/setsid` 和同会话组信号，F003.16 已有 `cmd < path`
-的 fd0 文件重定向。但
+的 fd0 文件重定向，F003.17 已有无读端 `EPIPE(-32)`。但
 `fork` 是深拷贝而不是
 COW，常驻用户进程仍只有 shell，子进程立即退出；信号没有嵌套 handler，
 也没有控制终端、终端前台组、完整作业控制和 `SIGTSTP/SIGTTIN/SIGTTOU`；
 STOPPED 只冻结单个绑定线程，备用栈也只能落在现有用户栈页内；
-管道没有
-`EPIPE` errno，右侧固定 `sink`，没有 `>>`、多段管道和完整
+管道已返回 `EPIPE`，但右侧固定 `sink`，没有 `>>`、多段管道和完整
 POSIX 文件语义。

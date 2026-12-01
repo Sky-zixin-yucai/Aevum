@@ -3,7 +3,7 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
 并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
 追加/扩展/截断，按进程 fd 表上的 `open/read/write/close`，每进程 Sv32
 页表、`fork`/`wait`、子进程回收和每线程内核 trap 栈，匿名 pipe、`dup2`、
@@ -12,7 +12,8 @@ Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从
 `SIGPIPE`、原子屏蔽字替换的 `SIGSUSPEND`/`SIGPENDING`、原子取走 blocked
 pending 的 `SIGWAIT`，`SIG_IGN` 的生成期丢弃，`EINTR`/`SA_RESTART` 的
 可重启阻塞点，`SA_ONSTACK` 备用信号栈，F003.14 的 `SIGSTOP/SIGCONT`
-冻结与恢复，F003.15 的进程组/会话和组信号，以及 F003.16 的 stdin 文件重定向：
+冻结与恢复，F003.15 的进程组/会话和组信号，F003.16 的 stdin 文件重定向，
+以及 F003.17 的无读端 `EPIPE(-32)`：
 
 ```text
 src/kernel/fortuna/
@@ -31,9 +32,8 @@ src/kernel/fortuna/
 ├─ block_cache.c / .h  # 8 槽、512B、写穿块缓存
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
 ├─ process.c / .h      # 16 个进程槽、每进程 fd/vm/父子/退出码/pending；已链接
-├─ test_fd.c          # P5.0/F002.1/F003.2/F003.7 fd/pipe host 单测
+├─ test_fd.c          # P5.0/F002.1/F003.2/F003.7/F003.16/F003.17 fd/pipe/EPIPE host 单测
 ├─ test_process.c     # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15 进程/信号 host 单测
-├─ test_fd.c          # fd/pipe/dup2 和 F003.16 stdin 重定向 host 单测
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
 │  ├─ trap.S          # 保存 x1..x31/sepc/sstatus，支持换栈
@@ -126,7 +126,7 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
 - `pipe.c` 维护 4 个 64 B 环形 pipe。`SYS_PIPE` 分配读/写端点，
   `SYS_DUP2` 把端点接到 fd0/fd1；pipe 端点按读者/写者计数，fork 克隆 fd 表时
   递增、close/exit 时递减。空且有写端、满且有读端时 syscall 层每 10 ms
-  睡眠重试；写端全关读到 0，读端全关写返回 -1。
+  睡眠重试；写端全关读到 0，读端全关写投递 SIGPIPE，继续执行时返回 `EPIPE(-32)`。
 - shell 的 `|` 只支持一段，右侧固定 `sink`；子进程执行左侧命令并写 pipe，
   父进程读 pipe 到 EOF 后 wait。`>` 保存 stdout、打开已有可写文件并 `dup2`
   到 fd1，命令后恢复；不 truncate。`<` 保存 stdin、打开已有可读文件并
@@ -168,8 +168,9 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   `process_signal_peek_unblocked()` 跳过 blocked 位；`fork` 复制屏蔽字，
   `exec` 保留；`sys_sleep` 排除 blocked 位，并在 SIGCHLD 为 DFL/IGN 时不
   让 SIGCHLD 打断睡眠。`/sigtest` 增加 SIGTERM 忽略和 SIGINT block/unblock。
-- F003.7：`pipe_write` 在 `readers==0` 时返回内部 `PIPE_NO_READER(-3)`，
-  `sys_fd_write` 看到后给当前进程置 `SIGPIPE(13)` 并向用户返回 -1。默认
+- F003.7：`pipe_write` 在 `readers==0` 时返回 `PIPE_NO_READER`；
+  F003.17 把该值定为公开 `EPIPE(-32)`，`sys_fd_write` 看到后给当前进程置
+  `SIGPIPE(13)` 并把 -32 返回用户。默认
   动作走既有终止路径，退出码 `0x8000000d`；`SIG_IGN` 清 pending（F003.11 后
   不再进入 pending）；被屏蔽时
   留 pending；有 handler 时在返回 U-mode 进入。`/pipetest` 分成父进程
