@@ -207,6 +207,47 @@ int vfs_unregister(const char *path)
     return -1;
 }
 
+int vfs_rename(const char *old_path, const char *new_path)
+{
+    u32 old_index = VFS_MAX_NODES;
+    u32 i;
+    u32 n = 0;
+
+    if (old_path == 0 || new_path == 0)
+        return -1;
+    if (old_path[0] == '/')
+        old_path++;
+    if (new_path[0] == '/')
+        new_path++;
+    if (old_path[0] == '\0' || new_path[0] == '\0')
+        return -1;
+    while (new_path[n] != '\0') {
+        if (n >= VFS_NAME_MAX - 1u)
+            return -1;
+        n++;
+    }
+
+    for (i = 0; i < VFS_MAX_NODES; i++) {
+        if (nodes[i].used && name_eq(nodes[i].name, old_path)) {
+            old_index = i;
+            break;
+        }
+    }
+    if (old_index == VFS_MAX_NODES)
+        return -1;
+
+    for (i = 0; i < VFS_MAX_NODES; i++) {
+        if (!nodes[i].used || !name_eq(nodes[i].name, new_path))
+            continue;
+        return i == old_index ? 0 : -1;
+    }
+
+    for (i = 0; i < n; i++)
+        nodes[old_index].name[i] = new_path[i];
+    nodes[old_index].name[n] = '\0';
+    return 0;
+}
+
 u32 vfs_capacity(void)
 {
     return VFS_MAX_NODES;

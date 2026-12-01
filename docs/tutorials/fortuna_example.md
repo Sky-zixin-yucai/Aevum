@@ -12,8 +12,9 @@ F003.6 的信号屏蔽字和 `SIG_IGN`，F003.7 的无读端 pipe `SIGPIPE`，F0
 `SIG_IGN` 生成期丢弃，F003.12 的 `EINTR` 与 `SA_RESTART`，F003.13 的
 备用信号栈与 `SA_ONSTACK`，F003.14 的 `SIGSTOP/SIGCONT` 与 STOPPED，
 F003.15 的进程组/会话与组信号，F003.16 的 stdin 文件重定向，F003.17 的
-无读端 `EPIPE(-32)`，F003.18 的 `>>` 追加重定向和 `FD_APPEND`，以及
-F003.19 的 FortunaFS 普通文件删除和 `SYS_VFS_REMOVE`：
+无读端 `EPIPE(-32)`，F003.18 的 `>>` 追加重定向和 `FD_APPEND`，F003.19 的
+FortunaFS 普通文件删除和 `SYS_VFS_REMOVE`，以及 F003.20 的同层重命名和
+`SYS_VFS_RENAME`：
 
 ```bash
 cd src/kernel/fortuna
@@ -141,6 +142,23 @@ unlinktest: finish PASS
 删除后 `ls` 不再列出三个临时文件，重启后也不存在；`remove("/disk")`、
 `remove("/README")` 和不存在路径都被拒绝。删除只清零目标 inode，根目录
 inode 保留，数据块由后续分配扫描释放。
+
+`exec /renametest` 用 `SYS_VFS_RENAME` 在同层改名：把 `rename_a.txt` 的
+`AAAA` 改成 `rename_b.txt`，旧名不可打开、新名仍可读，追加 `BB` 后内容为
+`AAAABB`；同名调用成功，目标已存在时拒绝且源文件不变；最后把 `KEEP` 改成
+`rename_final.txt` 留在盘上。输出：
+
+```text
+fortuna> exec /renametest
+renametest: start
+renametest: pair PASS
+renametest: persist PASS
+renametest: finish PASS
+```
+
+重启后 `ls` 为 5 个磁盘文件，`cat /disk/rename_final.txt` 仍是 `KEEP`。改名
+只改 32 B 目录项名称和 VFS 节点名，inode、数据块、根目录大小不变，也不额外
+占用 VFS 槽；目标已存在、目录、ramfs 文件、不存在源和嵌套路径都返回 -1。
 
 `fork` 复制当前 shell 的四页代码、一页栈和 fd 表，子进程从同一个 `ecall` 后
 返回 0，父进程拿到子 PID。父进程随后阻塞在 `SYS_WAIT`；子进程打印 PID 并以
@@ -386,12 +404,13 @@ make test
 ```text
 fortuna process tests: OK
 fortuna fd tests: OK
+fortuna vfs tests: OK
 ```
 
 `SYS_EXEC` 只支持 `FEXE` 平铺镜像；FortunaFS 已支持覆盖写、创建、追加/扩展、
-收缩和删除普通文件，但仍没有重命名、嵌套目录、块位图、fsck、根目录 inode
-回收和事务回滚；fd 已按进程隔离，shell 是 PID 1，进程状态跟随线程，`ps` 显示
-`PSTATE` 和 `BLK`。
+收缩、删除和同层重命名普通文件，但仍没有嵌套目录、块位图、fsck、根目录
+inode 回收和事务回滚；fd 已按进程隔离，shell 是 PID 1，进程状态跟随线程，`ps`
+显示 `PSTATE` 和 `BLK`。
 F003.1 已有每进程页表、`fork`/`wait`、子进程回收和内核 trap 栈；F003.2 已有
 4 个 64 B pipe、`dup2`、一段管道和 `>`/`<` 重定向；F003.3 已有 pending 位图、
 `kill` 默认终止和 SIGCHLD；F003.4 已有父进程退出后的直接子进程 reparent 到
@@ -405,7 +424,8 @@ F003.14 已有 `SIGSTOP/SIGCONT` 和 STOPPED，F003.15 已有 `pgid/sid`、
 `getpgid/setpgid/getsid/setsid` 和同会话组信号，F003.16 已有 `cmd < path`
 的 fd0 文件重定向，F003.17 已有无读端 `EPIPE(-32)`，F003.18 已有
 `cmd >> path` 和 `FD_APPEND`，F003.19 已有 `SYS_VFS_REMOVE` 的普通文件
-删除、目录项压缩和同名重建。但
+删除、目录项压缩和同名重建，F003.20 已有 `SYS_VFS_RENAME` 的同层重命名、
+目标冲突拒绝和重启持久化。但
 `fork` 是深拷贝而不是
 COW，常驻用户进程仍只有 shell，子进程立即退出；信号没有嵌套 handler，
 也没有控制终端、终端前台组、完整作业控制和 `SIGTSTP/SIGTTIN/SIGTTOU`；

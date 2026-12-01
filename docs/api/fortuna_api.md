@@ -23,7 +23,8 @@ F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`，F003.10 增加�
 F003.16 增加 shell 的 `cmd > path`/`cmd < path`，复用 fd ABI，没有新 syscall；
 F003.17 把无读端 pipe 写的公开错误码改为 `EPIPE(-32)`，同时保留 `SIGPIPE`；
 F003.18 增加 shell `cmd >> path` 和 `FD_APPEND(4u)`，复用 fd ABI，没有新
-syscall；F003.19 增加 `SYS_VFS_REMOVE(49)`，只删除已挂载的可写普通文件。
+syscall；F003.19 增加 `SYS_VFS_REMOVE(49)`，只删除已挂载的可写普通文件；
+F003.20 增加 `SYS_VFS_RENAME(50)`，在同层目录内重命名普通文件。
 
 ## 调度接口
 
@@ -153,6 +154,7 @@ syscall；F003.19 增加 `SYS_VFS_REMOVE(49)`，只删除已挂载的可写普�
 | 47 | `SYS_GETSID` | `a0=pid（0=自己）` | 会话 ID；非自己或直接子进程 -1 |
 | 48 | `SYS_SETSID` | 无 | 新会话 ID；已是组长 -1 |
 | 49 | `SYS_VFS_REMOVE` | `a0=路径` | 0；非 `/disk` 普通文件/未挂载/不存在 -1 |
+| 50 | `SYS_VFS_RENAME` | `a0=旧路径`，`a1=新路径` | 0；非 `/disk` 普通文件/目标已存在/嵌套路径/未挂载 -1 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
 `0x81000000..0x81004fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
@@ -173,6 +175,13 @@ node size，调用方不再重复设置尺寸。`SYS_VFS_TRUNCATE` 只允许把�
 `vfs_unregister()` 清空静态节点。它不检查是否有打开 fd：删除后旧 fd 仍指向
 已注销节点，后续读写返回 -1。数据块靠 `block_in_use()` 扫描 inode 表自然
 释放；根目录自身的 inode 不回收。
+
+`SYS_VFS_RENAME` 只接受同层 `/disk/<old>` 到 `/disk/<new>` 的可写普通文件，
+目标必须不存在；同名调用返回 0。成功时 `fortunafs_rename()` 原地改写 32 B
+目录项的名称，根目录大小、inode、数据块和 inode 表都不变；随后
+`vfs_rename()` 在同一个静态槽内改节点名，不消耗额外 VFS 容量。目录、ramfs
+只读节点、不存在源、含 `/` 的嵌套目标和已存在目标都返回 -1。磁盘写失败时
+VFS 名称回滚到旧名；成功路径上没有目录项移动或 inode 改写。
 
 `SYS_OPEN` 的 flags 是 `0=FD_RDONLY`、`1=FD_WRONLY`、`2=FD_RDWR`，
 `4=FD_APPEND`。`FD_APPEND` 只能与 `FD_WRONLY` 或 `FD_RDWR` 组合；打开时
@@ -380,6 +389,8 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 - `vfs_at(index)`：按槽取已用节点；`vfs_capacity()` 返回 20；
   `vfs_has_free_slot()` 供创建前检查是否有空槽。
 - `vfs_unregister(path)`：清空匹配节点并使槽可复用；找到 0，找不到 -1。
+- `vfs_rename(old_path, new_path)`：在原槽内改节点名，不新增或释放槽；旧节点
+  不存在、新名字超长或新名已被其他节点占用返回 -1，同名返回 0。
 - `vfs_read_node(node, offset, buf, len)`：统一按 offset 读取；ramfs 复制
   `.rodata`，磁盘节点调用回调。返回字节数或负错误。
 - `vfs_write_node(node, offset, buf, len)`：先检查 `offset <= size` 且
@@ -390,12 +401,12 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 - `vfs_set_size(index, size)`：只更新带写回调的节点 size。
 
 `struct vfs_node` 有 `name/data/size/inode/read/write/truncate/used`；没有
-目录对象、权限和动态 inode。`ramfs_init()` 注册 13 个文件：`/motd`、`/README`、
+目录对象、权限和动态 inode。`ramfs_init()` 注册 14 个文件：`/motd`、`/README`、
 `/hello.txt`、`/exec` 以及 `/sigtest`、`/pipetest`、`/suspendtest`、
 `/sigwaittest`、`/restarttest`、`/altstacktest`、`/stopconttest`、`/pgrptest`、
-`/unlinktest`。`fortunafs_mount("disk")` 把 FFS 根目录条目注册成
+`/unlinktest`、`/renametest`。`fortunafs_mount("disk")` 把 FFS 根目录条目注册成
 `/disk/<name>`；`SYS_VFS_CREATE` 成功后追加注册新节点，`SYS_VFS_REMOVE`
-成功后注销节点。
+成功后注销节点，`SYS_VFS_RENAME` 成功后只改节点名。
 
 ## fd 接口
 
@@ -438,14 +449,16 @@ shell 的 `cmd > path` 用 `fd_dup(1)`、
   文件并注册 VFS；返回 0 或负错误。
 - `fortunafs_remove(path)`：只删除已挂载、可写的 `/disk/<name>` 普通文件；
   压缩 32 B 根目录项、清零目标 inode 并注销 VFS，返回 0 或负错误。
+- `fortunafs_rename(old_path, new_path)`：只改同层 `/disk/<name>` 的目录项
+  名称，要求目标不存在、同名 no-op；不改 inode、数据块、根目录大小或 inode 表。
 - 磁盘节点读回调按 512 字节块、4 个直接块指针读取；写回调支持已有 size 内
   覆盖和 `offset == size` 的追加/扩展；截断回调只允许收缩。
 
 FFS1 格式：sector 0 superblock，sector 1 是 16 个 32 字节 inode，sector 2
 是根目录块，sector 3 起是文件数据。单文件最多 2 KiB；块分配靠扫描所有 inode
 的直接块引用，没有块位图；根目录最多 16 项。删除只压缩目录项并清零 inode，
-根目录 inode 不回收；没有重命名、嵌套目录、权限、fsck 和事务回滚。`mkffs.c`
-是 host 端镜像生成器。
+根目录 inode 不回收；重命名只改目录项名称。没有嵌套目录、权限、fsck 和事务
+回滚。`mkffs.c` 是 host 端镜像生成器。
 
 ## 块缓存接口
 

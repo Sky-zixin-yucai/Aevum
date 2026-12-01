@@ -1,7 +1,7 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19：shell 在 U-mode，补了
+当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20：shell 在 U-mode，补了
 `SYS_READ`、VFS syscall、最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
 P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘；
 P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
@@ -28,7 +28,7 @@ STOPPED，冻结只改进程/线程状态，恢复重新竞争 CPU；F003.15 增
 四个进程组/会话 syscall 和 `kill` 的 0/负 PID 组寻址；F003.16 增加 shell
 `cmd < path` 的 fd0 文件重定向；F003.17 把无读端 pipe 写的公开错误码定为
 `EPIPE(-32)`；F003.18 增加 `>>` 追加重定向和 `FD_APPEND`；F003.19 增加
-`SYS_VFS_REMOVE` 的普通文件删除。
+`SYS_VFS_REMOVE` 的普通文件删除；F003.20 增加 `SYS_VFS_RENAME` 的同层重命名。
 
 ## P2.2.2 边界
 
@@ -665,8 +665,8 @@ ramfs 只读节点。
   槽可被下一次 create 复用；找不到返回 -1。
 - FFS1 没有块位图，数据块释放依赖 `block_in_use()` 扫描 inode 表；inode 清零
   后，其直接块自然回到可分配集合。根目录 inode 不回收。
-- VFS 静态节点从 13 扩到 20；ramfs 13 个文件加干净磁盘 4 个文件占 17 槽，
-  留 3 个空槽供 create。`VFS_MAX_NODES` 增大会线性增加 bss。
+- VFS 静态节点从 13 扩到 20；F003.19 时 ramfs 13 个文件加干净磁盘 4 个文件占
+  17 槽，留 3 个空槽供 create。`VFS_MAX_NODES` 增大会线性增加 bss。
 - host `test_vfs` 覆盖注册、查找、注销、重复注销、槽复用、满容量拒绝和
   全量注销；`/unlinktest` 覆盖两个文件删第一个（中间目录项压缩）、删一留一、
   删除后 reopen 失败、同名重建、目录/只读/不存在路径拒绝。
@@ -674,6 +674,42 @@ ramfs 只读节点。
 F003.19 边界：不删除目录、不递归、不检查打开 fd、不回收根目录 inode；删除
 后旧 fd 仍保存节点槽，但节点已清空，读写返回 -1。删除同样不是事务：目录块
 写成功而 inode 清零失败时，会留下无目录项但仍占用的 inode。
+
+## 文件重命名（F003.20）
+
+F003.20 增加 `SYS_VFS_RENAME(50)`，只在已挂载 FortunaFS 的同一层目录内改
+普通文件名，不移动数据，也不改变 inode。
+
+- `sys_vfs_rename(a0=old, a1=new)` 依次用 `copy_user_string` 拷贝两个路径到
+  `VFS_NAME_MAX+1` 缓冲；任一失败写 `a0=-1`，成功写 0。
+- `rename_file()` 要求 `fs_mounted`、两个路径都能 `parse_disk_name`、旧节点
+  存在且 `write != 0`、新节点不存在。旧名和新名相同且旧节点存在时直接返回 0，
+  不读写磁盘。
+- 根目录校验与删除一致：`mode=DIR`、`blocks=1`、`direct[0]` 在数据区、
+  `size<=512` 且 `size%32==0`。遍历目录项定位旧项，确认新名字没有被其他项
+  占用，并重新读取目标 inode 确认是 `FILE` 且 `blocks<=4`。
+- 修改顺序是：先 `vfs_rename(old, new)` 在原地改 VFS 节点名；再清零目录项的
+  24 字节名字段、写入新长度和新名字；最后 `block_write` 写回目录块。写块
+  失败时调用 `vfs_rename(new, old)` 回滚 VFS 名称，返回 -2。
+- `vfs_rename()` 先去前导 `/`，校验新名长度，找旧节点并确认新名字未被其他
+  used 节点占用；通过后直接改 `nodes[old_index].name`，不新增/释放槽，也不动
+  `data/size/inode/read/write/truncate`。同名返回 0。
+- 成功路径不移动 32 B 目录项、不改 `root.size`、不写 root inode、不写 inode
+  表，因此数据块和文件内容完全不变；打开中的 fd 指向同一个 VFS 节点，改名后
+  继续读写的仍是原文件。
+- `/renametest`：改名前写 4 B 并追加 2 B；改名后旧名 open 失败、新名读到
+  `AAAABB`；目标已存在时拒绝且源文件保持可读；同名调用返回 0；删除目标后
+  再改名成功；最后把 4 B `KEEP` 文件改成 `rename_final.txt` 并留在盘上，
+  重启后 `ls` 为 5 个文件、`cat` 内容仍是 `KEEP`。
+- host `test_vfs` 增加 `vfs_rename` 的正向改名、旧名消失、指针不变、改名回旧
+  名、同名 no-op、缺失源和目标冲突。ramfs 增加 `/renametest`，现为 14 个
+  文件；加干净磁盘 4 个文件共 18 个 VFS 槽。
+
+F003.20 边界：只在同一个 `/disk` 根目录内改名，不支持跨目录 `move`、目录
+重命名或覆盖已存在目标；名字仍受 24 字节上限。没有打开 fd 表检查，改名后
+旧 fd 继续有效并指向原文件。改名不是事务：目录块写失败会回滚 VFS 名称，
+但若设备已在底层写入后返回错误，重启后可能看到新名；没有 fsck 或日志恢复。
+VFS 节点名和磁盘目录项仍是两套状态，单核调用期间无并发。
 
 ## virtio-blk（P4.1）
 
@@ -741,7 +777,8 @@ sector 3..       文件数据块
 3. 遍历目录项，校验 inode 的 mode、size、4 个直接块范围。
 4. 用 `disk/<name>` 前缀注册 `vfs_register_file(name, size, inode, read,
    write, truncate)`；读写/截断回调分别是 `read_file/write_file/truncate_file`，
-   `SYS_VFS_REMOVE` 另走 `fortunafs_remove()`，不改回调签名。
+   `SYS_VFS_REMOVE` 另走 `fortunafs_remove()`，`SYS_VFS_RENAME` 另走
+   `fortunafs_rename()`，不改回调签名。
 5. 全部成功后置 `fs_mounted=1`；无设备或镜像无效时不注册，ramfs 仍然可用。
 
 读取路径：
@@ -788,15 +825,16 @@ sector 3..       文件数据块
 - shell 新增 `touch <path>`、`append <path> <text>`、
   `truncate <path> <size>`；`touch` 只用于 `/disk` 下的一层文件。
 
-边界：有普通文件删除，但没有重命名、嵌套目录、权限、fsck 和块位图；块分配靠扫描所有
-inode 的 4 个直接块引用，单核且没有并发保护。VFS 仍是平铺名字表，`/disk`
-只是前缀挂载，不是目录树。根目录最多 16 项，VFS 最多 20 个节点，创建会先受
-这两个容量限制；`VFS_NAME_MAX=24` 也限制路径长度，`/disk/<name>` 最多 24 个
-字符（带前导斜杠时 name 最多 18 个字符），更长的会在 `build_path` 前失败。
-创建/追加的元数据写入不是事务：创建可能在写目录项或 root
-inode 时失败，追加可能在新块写入后、save_inode 前失败；这些路径可能留下
-孤儿 inode、不可见目录项或已写但未计入 size 的数据。`truncate` 只收缩，
-不扩展；`write` 失败也可能已经写入了前面的块。
+边界：有普通文件删除和同层重命名，但没有嵌套目录、权限、fsck 和块位图；
+块分配靠扫描所有 inode 的 4 个直接块引用，单核且没有并发保护。VFS 仍是平铺
+名字表，`/disk` 只是前缀挂载，不是目录树。根目录最多 16 项，VFS 最多 20 个
+节点，创建会先受这两个容量限制；`VFS_NAME_MAX=24` 也限制路径长度，
+`/disk/<name>` 最多 24 个字符（带前导斜杠时 name 最多 18 个字符），更长的会在
+`build_path` 前失败。创建/追加/重命名的元数据写入不是事务：创建可能在写
+目录项或 root inode 时失败，追加可能在新块写入后、save_inode 前失败，
+重命名可能在目录块写失败后只回滚 VFS；这些路径可能留下孤儿 inode、不可见
+目录项或已写但未计入 size 的数据。`truncate` 只收缩，不扩展；`write` 失败也
+可能已经写入了前面的块。
 
 ## syscall ABI
 
@@ -845,13 +883,16 @@ inode 时失败，追加可能在新块写入后、save_inode 前失败；这些
 | 41 | `SYS_SIGPENDING` | `a0=u32 *set` | 0；空/越界指针或无效进程 -1 |
 | 42 | `SYS_SIGWAIT` | `a0=set`，`a1=u32 *sig` | 取到 0；非法集合/指针或被打断 -1 |
 | 49 | `SYS_VFS_REMOVE` | `a0=路径` | 0；非 `/disk` 可写普通文件/未挂载/不存在 -1 |
+| 50 | `SYS_VFS_RENAME` | `a0=旧路径`，`a1=新路径` | 0；非 `/disk` 普通文件/目标已存在/嵌套路径/未挂载 -1 |
 
 所有用户指针限定在 `0x81000000..0x81004fff`；路径扫描也在同一范围。
 `SYS_VFS_CREATE` 只接受 `/disk/<name>` 或 `disk/<name>`，名字不能含 `/`。
 `SYS_VFS_APPEND` 由 VFS 以当前 node size 作为 offset 调写回调；
 `SYS_VFS_TRUNCATE` 只把文件缩短到新大小，不能扩大。
 `SYS_VFS_REMOVE` 删除成功后压缩根目录项、清零 inode 并注销 VFS 节点；旧 fd
-仍指向槽但节点已空，后续读写失败。
+仍指向槽但节点已空，后续读写失败。`SYS_VFS_RENAME` 成功后只改目录项名称和
+VFS 节点名，inode、数据块、root size 和 inode 表不变；同名返回 0，目标已存在
+返回 -1，旧 fd 仍指向同一个节点。
 
 P5.0 + F002.1 的 fd 语义：
 

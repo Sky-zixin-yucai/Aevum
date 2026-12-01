@@ -87,6 +87,12 @@ UNLINKTEST_BODY := $(BUILD)/unlinktest.body
 UNLINKTEST_BIN := $(BUILD)/unlinktest.bin
 UNLINKTEST_BLOB_C := $(BUILD)/unlinktest_blob.c
 UNLINKTEST_BLOB_OBJ := $(BUILD)/unlinktest_blob.o
+RENAMETEST_RAW_OBJ := $(BUILD)/renametest_raw.o
+RENAMETEST_ELF := $(BUILD)/renametest.elf
+RENAMETEST_BODY := $(BUILD)/renametest.body
+RENAMETEST_BIN := $(BUILD)/renametest.bin
+RENAMETEST_BLOB_C := $(BUILD)/renametest_blob.c
+RENAMETEST_BLOB_OBJ := $(BUILD)/renametest_blob.o
 MAIN_OBJ := $(BUILD)/main.o
 KERNEL := $(BUILD)/kernel.elf
 
@@ -145,7 +151,7 @@ $(TRAP_C_OBJ): trap.c trap.h sbi.h sched.h syscall.h drivers/plic.h drivers/uart
 $(VM_OBJ): vm.c vm.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c vm.c -o $(VM_OBJ)
 
-$(SYSCALL_OBJ): syscall.c syscall.h trap.h sched.h tty.h vfs.h fd.h process.h block_cache.h vm.h drivers/uart.h types.h | $(BUILD)
+$(SYSCALL_OBJ): syscall.c syscall.h fortunafs.h trap.h sched.h tty.h vfs.h fd.h process.h block_cache.h vm.h drivers/uart.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c syscall.c -o $(SYSCALL_OBJ)
 
 $(TTY_OBJ): tty.c tty.h sched.h drivers/uart.h types.h | $(BUILD)
@@ -366,18 +372,37 @@ $(UNLINKTEST_BLOB_C): $(UNLINKTEST_BIN)
 $(UNLINKTEST_BLOB_OBJ): $(UNLINKTEST_BLOB_C)
 	$(CC) $(CFLAGS) -c $(UNLINKTEST_BLOB_C) -o $(UNLINKTEST_BLOB_OBJ)
 
+$(RENAMETEST_RAW_OBJ): user/renametest.c user/lib.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c user/renametest.c -o $(RENAMETEST_RAW_OBJ)
+
+$(RENAMETEST_ELF): $(RENAMETEST_RAW_OBJ) user/user.ld
+	$(LD) $(LDFLAGS) -T user/user.ld $(RENAMETEST_RAW_OBJ) -o $(RENAMETEST_ELF)
+
+$(RENAMETEST_BODY): $(RENAMETEST_ELF)
+	llvm-objcopy -O binary $(RENAMETEST_ELF) $(RENAMETEST_BODY)
+
+$(RENAMETEST_BIN): $(RENAMETEST_BODY)
+	printf 'FEXE' > $(RENAMETEST_BIN)
+	cat $(RENAMETEST_BODY) >> $(RENAMETEST_BIN)
+
+$(RENAMETEST_BLOB_C): $(RENAMETEST_BIN)
+	xxd -i -n renametest_program_bin $(RENAMETEST_BIN) > $(RENAMETEST_BLOB_C)
+
+$(RENAMETEST_BLOB_OBJ): $(RENAMETEST_BLOB_C)
+	$(CC) $(CFLAGS) -c $(RENAMETEST_BLOB_C) -o $(RENAMETEST_BLOB_OBJ)
+
 $(MAIN_OBJ): main.c block_cache.h drivers/plic.h drivers/uart.h drivers/virtio_blk.h process.h fortunafs.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c main.c -o $(MAIN_OBJ)
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
            $(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-           $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) arch/riscv/linker.ld
+           $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) -o $(KERNEL)
+		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) -o $(KERNEL)
 
 DISK ?= $(BUILD)/disk.img
 

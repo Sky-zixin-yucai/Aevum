@@ -26,6 +26,16 @@ int main(void)
     CHECK(vfs_lookup("a") == node);
     CHECK(vfs_lookup("/missing") == 0);
 
+    CHECK(vfs_rename("/a", "/b") == 0);
+    CHECK(vfs_lookup("/a") == 0);
+    CHECK(vfs_lookup("/b") == node);
+    CHECK(vfs_rename("/b", "/a") == 0);
+    CHECK(vfs_rename("/a", "/a") == 0);
+    CHECK(vfs_rename("/missing", "/x") == -1);
+    CHECK(vfs_register("/c", data, 4) == 0);
+    CHECK(vfs_rename("/a", "/c") == -1);
+    CHECK(vfs_unregister("/c") == 0);
+
     CHECK(vfs_unregister("/a") == 0);
     CHECK(vfs_lookup("/a") == 0);
     CHECK(vfs_unregister("/a") == -1);

@@ -52,6 +52,7 @@
 #define SYS_GETSID 47u
 #define SYS_SETSID 48u
 #define SYS_VFS_REMOVE 49u
+#define SYS_VFS_RENAME 50u
 
 /* 无读端 pipe 写的公开错误码，与 Linux EPIPE 对齐。 */
 #define FORTUNA_EPIPE (-32)

@@ -3,7 +3,7 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
 并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
 追加/扩展/截断，按进程 fd 表上的 `open/read/write/close`，每进程 Sv32
 页表、`fork`/`wait`、子进程回收和每线程内核 trap 栈，匿名 pipe、`dup2`、
@@ -14,7 +14,8 @@ pending 的 `SIGWAIT`，`SIG_IGN` 的生成期丢弃，`EINTR`/`SA_RESTART` 的
 可重启阻塞点，`SA_ONSTACK` 备用信号栈，F003.14 的 `SIGSTOP/SIGCONT`
 冻结与恢复，F003.15 的进程组/会话和组信号，F003.16 的 stdin 文件重定向，
 以及 F003.17 的无读端 `EPIPE(-32)`，F003.18 的 `>>` 追加重定向和
-`FD_APPEND`，F003.19 的 FortunaFS 普通文件删除和 `SYS_VFS_REMOVE`：
+`FD_APPEND`，F003.19 的 FortunaFS 普通文件删除和 `SYS_VFS_REMOVE`，
+F003.20 的同层普通文件重命名和 `SYS_VFS_RENAME`：
 
 ```text
 src/kernel/fortuna/
@@ -23,18 +24,18 @@ src/kernel/fortuna/
 ├─ trap.c / trap.h    # trap 分派、SBI 定时器、PLIC、U-mode ecall
 ├─ sbi.h              # SBI time 调用、rdtime
 ├─ vm.c / vm.h        # 16 份 Sv32 进程页表、页帧 clone/free/activate
-├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS(含 REMOVE)/fd/PID/FORK/WAIT/PIPE/DUP2/KILL/SLEEP/SIGPROCMASK/SIGSUSPEND/SIGPENDING/SIGWAIT/GETPGID..SETSID
+├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS(含 REMOVE/RENAME)/fd/PID/FORK/WAIT/PIPE/DUP2/KILL/SLEEP/SIGPROCMASK/SIGSUSPEND/SIGPENDING/SIGWAIT/GETPGID..SETSID
 ├─ fd.c / fd.h        # 8 槽 fd 表对象，每个进程一份，fork 克隆，pipe 端点
 ├─ pipe.c / pipe.h    # 4 个 64 B 匿名管道和读写端引用计数
 ├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列
 ├─ vfs.c / vfs.h      # 20 个静态节点，ramfs/磁盘文件统一读写
-├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec、/sigtest、/pipetest、/suspendtest、/sigwaittest、/restarttest、/altstacktest、/stopconttest、/pgrptest、/unlinktest
-├─ fortunafs.c / .h    # FFS1：superblock/inode/根目录/直接块，覆盖/创建/追加/截断/删除
+├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec、/sigtest、/pipetest、/suspendtest、/sigwaittest、/restarttest、/altstacktest、/stopconttest、/pgrptest、/unlinktest、/renametest
+├─ fortunafs.c / .h    # FFS1：superblock/inode/根目录/直接块，覆盖/创建/追加/截断/删除/重命名
 ├─ block_cache.c / .h  # 8 槽、512B、写穿块缓存
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
 ├─ process.c / .h      # 16 个进程槽、每进程 fd/vm/父子/退出码/pending；已链接
 ├─ test_fd.c          # P5.0/F002.1/F003.2/F003.7/F003.17/F003.18 fd/pipe/EPIPE/append host 单测
-├─ test_vfs.c         # F003.19 VFS 注册/注销/容量 host 单测
+├─ test_vfs.c         # F003.19/F003.20 VFS 注册/注销/重命名/容量 host 单测
 ├─ test_process.c     # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15 进程/信号 host 单测
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
@@ -251,9 +252,21 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   32 B 前移压缩，缩短 root size，写回目录块和 root inode；再清零目标 inode
   的 `mode/size/blocks/direct`，最后 `vfs_unregister()`。`vfs_unregister()`
   清空 used/name/data/size/inode/回调和 used 标志，槽可复用。
-  VFS 容量从 13 提到 20：ramfs 13 个文件 + 干净磁盘 4 个文件已占 17 槽。
+  VFS 容量从 13 提到 20：F003.19 时 ramfs 13 个文件 + 干净磁盘 4 个文件已占
+  17 槽。
   `/unlinktest` 覆盖中间项压缩、删一留一、删除后 reopen 失败、同名重建、
   目录/只读/不存在路径拒绝。
+- F003.20 新增 `SYS_VFS_RENAME(50)`。`sys_vfs_rename` 依次拷贝两个用户路径，
+  任一失败返回 -1。`rename_file()` 要求已挂载、旧/新路径都是
+  `/disk/<name>`、旧节点存在且可写、目标节点不存在；同名直接返回 0。
+  它读取根 inode 和目录块，定位旧项并确认目标项不存在，然后调用
+  `vfs_rename()` 原地改 VFS 节点名，再清零 24 字节名字段、写入新名字和长度，
+  最后 `block_write`。写失败时把 VFS 名称改回旧名；成功时 inode、数据块、
+  根目录大小和 inode 表都不变。
+  `vfs_rename()` 在原槽改 `name`，不新增/释放槽；旧节点不存在、新名过长或
+  被其他节点占用返回 -1，同名返回 0。`/renametest` 覆盖旧名消失、内容与
+  追加保留、目标冲突、同名 no-op、二次重命名和重启持久化；ramfs 现有 14 个
+  文件 + 干净磁盘 4 个文件共 18 槽。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到当前进程
   `0x81000004`，清零通用寄存器（保留 `x2=0x81005000`），设置 `sepc/sstatus`
   后 `sret`。成功后不返回；失败返回 -1。第二个程序退出后只剩 idle，没有
@@ -268,6 +281,8 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   read, write, truncate)` 注册磁盘节点；`vfs_has_free_slot()` 供创建前检查容量。
 - `vfs_unregister(path)` 精确找到 used 节点后清零名字、数据、size、inode 和
   三类回调，使槽可复用；找不到返回 -1。
+- `vfs_rename(old_path, new_path)` 在原槽内改节点名，不新增/释放槽；旧节点
+  不存在、新名过长或被其他节点占用返回 -1，同名返回 0。
 - `vfs_lookup()` 只做平铺精确匹配；没有目录对象、权限和动态挂载。
 - `vfs_read_node(node, offset, buf, len)` 统一按 offset 读取，ramfs 直接复制，
   磁盘节点调用 `fortunafs` 的块读取。
@@ -277,8 +292,8 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   自行递增 `node->size`；`vfs_truncate_node(node, size)` 只允许收缩。
 - `ramfs_init()` 注册 `/motd`、`/README`、`/hello.txt`、`/exec`、`/sigtest`、
   `/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、
-  `/altstacktest`、`/stopconttest`、`/pgrptest` 和 `/unlinktest`，内容在内核
-  `.rodata`。
+  `/altstacktest`、`/stopconttest`、`/pgrptest`、`/unlinktest` 和
+  `/renametest`，内容在内核 `.rodata`。
 - `fortunafs_mount("disk")` 读 FFS1 superblock、根 inode 和根目录块，把条目
   注册成 `/disk/<name>`；干净镜像初始是 `hello.txt`、`long.txt`、`README`、
   `scratch.txt`，之后可由 `touch` 增加。
@@ -287,9 +302,9 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   `SYS_OPEN → SYS_FD_SEEK → SYS_FD_WRITE → SYS_CLOSE`。旧
   `SYS_VFS_OPEN/READ/WRITE` 仍给 `append/truncate/ls` 使用。
 - `/exec`、`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、
-  `/restarttest`、`/altstacktest`、`/stopconttest`、`/pgrptest` 和
-  `/unlinktest` 都是 4 字节 `FEXE` 头 + 各 `user/*.c` 的平铺正文，由
-  `xxd -i` 嵌进内核。
+  `/restarttest`、`/altstacktest`、`/stopconttest`、`/pgrptest`、
+  `/unlinktest` 和 `/renametest` 都是 4 字节 `FEXE` 头 + 各 `user/*.c` 的
+  平铺正文，由 `xxd -i` 嵌进内核。
 
 FortunaFS v1 的磁盘布局：
 
@@ -304,10 +319,12 @@ FortunaFS v1 的磁盘布局：
 经 `block_cache` 写穿；追加缺块时扫描所有 inode 的 4 个直接块引用找空闲块，
 新块先清零，数据落盘后再 `save_inode()`；创建写空 inode、根目录项和 root
 inode size；截断重写 size/blocks/direct，不清零被释放块；删除压缩目录项、
-缩短 root size 并清零目标 inode，数据块由后续分配扫描释放。删除不检查打开
-fd，旧 fd 指向已注销节点后读写失败。没有重命名、嵌套目录、块位图、权限、
-fsck 和事务；创建/追加失败可能留下孤儿 inode、不可见目录项或未计入 size
-的数据。挂载是前缀式的：根目录项展开为 `/disk/<name>`，不是 VFS 目录树。
+缩短 root size 并清零目标 inode，数据块由后续分配扫描释放；重命名原地改
+目录项名称，不改 inode、数据块、root size 或 inode 表。删除不检查打开 fd，
+旧 fd 指向已注销节点后读写失败；重命名后旧 fd 仍指向同一个节点。没有嵌套
+目录、块位图、权限、fsck 和事务；创建/追加/重命名失败可能留下孤儿 inode、
+不可见目录项、已写但未计入 size 的数据，或只回滚了 VFS 名称。挂载是前缀式
+的：根目录项展开为 `/disk/<name>`，不是 VFS 目录树。
 
 ## 块缓存
 
@@ -347,7 +364,7 @@ fsck 和事务；创建/追加失败可能留下孤儿 inode、不可见目录�
   和同会话组信号，但父进程先退出时直接子进程只 reparent 到 PID 1，
   没有孤儿组规则。单进程 `kill` 仍只允许自己或直接子进程。
 - 多段管道、引号/转义、并发命令组和终端前台进程组。
-- FortunaFS 的删除/重命名、嵌套目录、块位图、fsck 和事务回滚。
+- FortunaFS 的嵌套目录、块位图、fsck 和事务回滚。
 - 优先级继承、硬实时最坏延迟测量。
 
 Fortuna 不参与 Web 展示和订阅链路。旧 x86 内核仍是另一条独立内核线。

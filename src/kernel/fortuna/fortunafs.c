@@ -400,6 +400,15 @@ static int dir_has_name(const u8 *entry, const char *name, u32 name_len)
     return 1;
 }
 
+static int name_equal(const char *a, const char *b)
+{
+    while (*a != '\0' && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
 static int create_file(const char *path)
 {
     char name[FFS_NAME_MAX];
@@ -461,6 +470,81 @@ static int create_file(const char *path)
     if (vfs_register_file(vpath, 0, (u32)ino, read_file, write_file,
                           truncate_file) != 0)
         return -4;
+    return 0;
+}
+
+static int rename_file(const char *old_path, const char *new_path)
+{
+    char old_name[FFS_NAME_MAX];
+    char new_name[FFS_NAME_MAX];
+    char old_vpath[VFS_NAME_MAX];
+    char new_vpath[VFS_NAME_MAX];
+    struct ffs_inode root;
+    struct ffs_inode inode;
+    const struct vfs_node *vn;
+    u32 old_len = 0;
+    u32 new_len = 0;
+    u32 offset = 0;
+    u32 ino = 0;
+    u32 i;
+
+    if (!fs_mounted || parse_disk_name(old_path, old_name) != 0 ||
+        parse_disk_name(new_path, new_name) != 0)
+        return -1;
+    if (build_path("disk", old_name, old_vpath) < 0 ||
+        build_path("disk", new_name, new_vpath) < 0)
+        return -1;
+    vn = vfs_lookup(old_vpath);
+    if (vn == 0 || vn->write == 0)
+        return -1;
+    if (name_equal(old_name, new_name))
+        return 0;
+    if (vfs_lookup(new_vpath) != 0)
+        return -1;
+
+    while (old_name[old_len] != '\0')
+        old_len++;
+    while (new_name[new_len] != '\0')
+        new_len++;
+
+    if (load_inode(root_inode, &root) != 0 || root.mode != FFS_MODE_DIR ||
+        root.blocks != 1 || root.direct[0] < data_start ||
+        root.direct[0] >= total_blocks ||
+        root.size > FFS_BLOCK_SIZE ||
+        root.size % FFS_DIR_ENTRY_SIZE != 0)
+        return -1;
+    if (block_read(root.direct[0], dir_buf) != 0)
+        return -2;
+
+    for (offset = 0; offset < root.size; offset += FFS_DIR_ENTRY_SIZE) {
+        if (get32(dir_buf + offset) != 0 &&
+            dir_has_name(dir_buf + offset, old_name, old_len)) {
+            ino = get32(dir_buf + offset);
+            break;
+        }
+    }
+    if (ino == 0 || ino >= inode_count)
+        return -1;
+    if (load_inode(ino, &inode) != 0 || inode.mode != FFS_MODE_FILE ||
+        inode.blocks > FFS_DIRECT_BLOCKS)
+        return -1;
+    for (i = 0; i < root.size; i += FFS_DIR_ENTRY_SIZE) {
+        if (get32(dir_buf + i) != 0 &&
+            dir_has_name(dir_buf + i, new_name, new_len))
+            return -1;
+    }
+
+    if (vfs_rename(old_vpath, new_vpath) != 0)
+        return -1;
+    for (i = 0; i < FFS_NAME_MAX; i++)
+        dir_buf[offset + 8u + i] = 0;
+    put16(dir_buf + offset + 4u, (u16)new_len);
+    for (i = 0; i < new_len; i++)
+        dir_buf[offset + 8u + i] = (u8)new_name[i];
+    if (block_write(root.direct[0], dir_buf) != 0) {
+        (void)vfs_rename(new_vpath, old_vpath);
+        return -2;
+    }
     return 0;
 }
 
@@ -535,6 +619,11 @@ static int remove_file(const char *path)
 int fortunafs_remove(const char *path)
 {
     return remove_file(path);
+}
+
+int fortunafs_rename(const char *old_path, const char *new_path)
+{
+    return rename_file(old_path, new_path);
 }
 
 int fortunafs_create(const char *path)

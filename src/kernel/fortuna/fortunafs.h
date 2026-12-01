@@ -12,4 +12,7 @@ int fortunafs_create(const char *path);
 /* Remove disk/<name>, compact the root directory and free its inode. */
 int fortunafs_remove(const char *path);
 
+/* Rename disk/<name> to disk/<new_name>; the target must not exist. */
+int fortunafs_rename(const char *old_path, const char *new_path);
+
 #endif

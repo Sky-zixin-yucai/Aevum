@@ -2430,6 +2430,77 @@ PASS；`cat /disk/hello.txt | sink` 完整输出 1,005 B 和 `pipe: pid 2 code 0
 bss 548,720 / dec 618,354 / hex 96f72；`unlinktest.bin` 1,730 B；shell
 `.user` 仍 16,336 B，16 KiB 余 48 B（本次未改 shell）。
 
+## F003.20 FortunaFS 普通文件重命名
+
+目标：在 F003.19 删除之后补同层重命名，让文件生命周期可以改名而不必复制
+数据，同时保持 VFS 静态槽和磁盘 inode 不变。
+
+实现：
+
+- `vfs.h/vfs.c` 增加 `vfs_rename(old_path, new_path)`：去前导 `/`，校验新名
+  不超过 23 字节，找到旧节点并确认新名没有被其他 used 节点占用；通过后直接
+  改 `nodes[old_index].name`，不新增/释放槽，也不动
+  `data/size/inode/read/write/truncate`。同名返回 0，缺失源/超长/目标冲突 -1。
+- `fortunafs.h/fortunafs.c` 增加 `fortunafs_rename()`，入口转 `rename_file()`。
+  它要求已挂载、两个路径都能 `parse_disk_name`、旧节点可写、新节点不存在；
+  同名且旧节点存在时直接返回 0。根目录校验与删除相同：`mode=DIR`、`blocks=1`、
+  `size<=512` 且 `size%32==0`，目标 inode 必须是 `FILE` 且 `blocks<=4`。
+- 修改顺序：先 `vfs_rename(old,new)`，再清零目录项的 24 字节名字段、写入新
+  长度/名字，最后 `block_write(root.direct[0])`。写块失败时
+  `vfs_rename(new,old)` 回滚 VFS 名称并返回 -2；成功时不移动目录项、不改
+  `root.size`、不写 root inode、不写 inode 表。
+- `syscall.h/syscall.c` 增加 `SYS_VFS_RENAME(50)` 和 `sys_vfs_rename()`：
+  依次 `copy_user_string` 两个路径到 `VFS_NAME_MAX+1` 缓冲，失败写 a0=-1，
+  成功写 0。`user/lib.h` 增加 `SYS_VFS_RENAME` 和 `user_vfs_rename()`。
+- 新增 `user/renametest.c`，ramfs 注册 `/renametest`；Makefile 增加
+  raw/elf/body/bin/blob 规则和链接项。`test_vfs.c` 增加改名、旧名消失、
+  指针不变、改回旧名、同名 no-op、缺失源和目标冲突。
+
+范围与边界：
+
+- 只在同一个 `/disk` 根目录内改名，不支持跨目录、目录重命名或覆盖已存在
+  目标；名字仍受 24 字节上限。
+- 不检查打开 fd；改名后旧 fd 仍指向同一个 VFS 节点，继续读写原文件。
+- 改名不是事务：目录块写失败会回滚 VFS 名称，但底层设备已写后返回错误时
+  重启后可能看到新名；没有 fsck/日志恢复。
+- 没有 shell `rename` 命令；验收走独立 `/renametest`，不占 shell 的 48 B 余量。
+- VFS 上限保持 20；ramfs 现有 14 个文件，加干净磁盘 4 个文件共 18 槽，余 2 槽。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make test
+make -B
+```
+
+`make test` 三项 `fortuna process/fd/vfs tests: OK`。带盘 QEMU：
+
+```text
+fortuna> exec /renametest
+renametest: start
+renametest: pair PASS
+renametest: persist PASS
+renametest: finish PASS
+```
+
+程序把 `rename_a.txt` 的 `AAAA` 改成 `rename_b.txt`，旧名不可打开、新名可读，
+追加 `BB` 后读到 `AAAABB`；同名返回 0，目标已存在时拒绝且源文件保持可读，
+删除目标后再次改名成功。最后把 4 B `KEEP` 改成 `/disk/rename_final.txt` 留在
+盘上。重启后 `ls` 为 5 个磁盘文件，`cat` 仍是 `KEEP`，旧名不出现。无盘
+`exec /renametest` 输出 `renametest: start` 和 `renametest: create FAIL`，
+没有 panic。
+
+回归：带盘 `exec /unlinktest` 仍四项 PASS；`exec /pgrptest` 和
+`exec /pipetest` 全 PASS；`echo APPEND-MARK >> /disk/hello.txt` 后
+`ls` 为 1,005 B；`cat /disk/hello.txt | sink` 输出完整 1,005 B 和
+`pipe: pid 2 code 0`。
+
+尺寸：`kernel.elf` 104,340 B，`llvm-size` text 53,826 / data 20,280 /
+bss 548,720 / dec 622,826 / hex 980ea；`renametest.bin` 2,371 B；`unlinktest.bin`
+1,730 B；shell `.user` 仍 16,336 B，16 KiB 余 48 B。增幅主要来自新测试程序
+正文和嵌入 blob。
+
 ## 后续
 
 - F003 剩余：控制终端/前台进程组、`SIGTTIN/SIGTTOU/SIGTSTP` 和作业控制。
@@ -2437,4 +2508,4 @@ bss 548,720 / dec 618,354 / hex 96f72；`unlinktest.bin` 1,730 B；shell
 - 排查连续 `cat` 大文件触发 `sched_on_trap` 缺页 panic 的问题。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。
-- FortunaFS 的重命名、块位图、fsck 和根目录 inode 回收可以独立推进。
+- FortunaFS 的块位图、fsck 和根目录 inode 回收可以独立推进。

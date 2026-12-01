@@ -1,6 +1,6 @@
 # Fortuna 使用
 
-P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
 支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
@@ -27,7 +27,8 @@ F003.16 增加 shell `cmd < path` 输入重定向，`sink < /README` 从文件�
 F003.17 把无读端 pipe 写的公开返回码从 -1 改为 `EPIPE(-32)`，忽略或屏蔽
 SIGPIPE 时可区分 EPIPE 与普通失败；F003.18 增加 `cmd >> path` 追加重定向和
 `FD_APPEND`，`dup2` 后 fd1 仍追加；F003.19 增加 `SYS_VFS_REMOVE(49)`，
-`/unlinktest` 验收普通文件删除、目录项压缩和同名重建。
+`/unlinktest` 验收普通文件删除、目录项压缩和同名重建；F003.20 增加
+`SYS_VFS_RENAME(50)`，`/renametest` 验收同层重命名、内容保持和重启持久化。
 
 ## 构建与启动
 
@@ -147,7 +148,9 @@ EOF；`write` 走 `SYS_OPEN`、`SYS_FD_SEEK`、`SYS_FD_WRITE`、`SYS_CLOSE`。
 `cat /README`、`cat /missing` 和 `ps` 仍正常，不会进入 fd 空指针路径。
 `make test` 除 F001/F002.1/F002.2 进程单测外，还会跑 `fortuna fd tests: OK`，
 覆盖 fd 分配、越界、重复关闭、关闭后读、两个 fd 表互不共享 offset 和槽位，
-以及进程进入 BLOCKED 时递增 `blocks`。F003.1 新增父子关系、退出码、ZOMBIE
+以及进程进入 BLOCKED 时递增 `blocks`。`fortuna vfs tests: OK` 来自
+`test_vfs.c`，F003.19/F003.20 覆盖注册、查找、注销、槽复用、改名、目标冲突、
+满容量拒绝和全量注销。F003.1 新增父子关系、退出码、ZOMBIE
 解绑和释放后父指针失效断言。F003.2 增加 pipe 基本读写、64 B 满/空、
 `PIPE_WOULD_BLOCK`、写端关闭 EOF、读端关闭写失败、fork 式 `fd_table_clone`
 引用计数、`dup/dup2` 和 `fd_table_close_all` 后 pipe 计数归零断言。F003.3
@@ -271,6 +274,25 @@ unlinktest: finish PASS
 带盘运行前后 `ls` 都不应出现 `unlink.txt`、`unlink_a.txt`、`unlink_b.txt`；
 删除会持久到镜像，重启后不复活。目录 `/disk`、ramfs 的 `/README` 和不存在
 路径都被拒绝。删除不检查打开 fd，旧 fd 在删除后读写返回 -1。
+
+F003.20 的重命名也没有 shell 命令，用独立 `/renametest` 验收。程序先把
+`/disk/rename_a.txt` 写成 4 B `AAAA`，改名到 `rename_b.txt` 后检查旧名不可
+打开、新名可读，再追加 `BB` 确认底层文件和 offset 未丢；随后测试同名 no-op、
+目标已存在时拒绝且源文件保持可读、删除目标后再次改名。最后把 4 B `KEEP`
+改成 `/disk/rename_final.txt` 留在盘上，供重启后检查。
+
+```text
+fortuna> exec /renametest
+renametest: start
+renametest: pair PASS
+renametest: persist PASS
+renametest: finish PASS
+```
+
+改名后 `ls` 只列出新名，旧名消失；重启后仍只有新名，`cat` 内容仍是 `KEEP`。
+无盘启动时第一段创建失败并打印 `renametest: create FAIL`，不 panic。
+目标已存在、源不存在、目录 `/disk`、ramfs `/README` 和带 `/` 的嵌套路径都
+返回 -1。改名不改变 inode、数据块、根目录大小，也不占额外 VFS 槽。
 
 F003.3 的信号和等待：
 
@@ -510,7 +532,7 @@ redirect: not readable: /missing
 | `sig` | 打印当前 pending 位图和 last signal |
 | `ppid [pid]` | 打印指定 PID（默认自己）的父 PID；无父显示 0 |
 | `orphan [child-sig]` | fork 子进程和孙进程，验证父进程退出后的孤儿收养；可指定终止子进程的信号 |
-| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 与 pending 查询测试，`exec /pipetest` 运行 SIGPIPE 测试，`exec /suspendtest` 运行 SIGSUSPEND 测试，`exec /sigwaittest` 运行 SIGWAIT 测试，`exec /restarttest` 运行 EINTR/SA_RESTART 测试，`exec /altstacktest` 运行备用信号栈测试，`exec /stopconttest` 运行 SIGSTOP/SIGCONT 测试，`exec /pgrptest` 运行进程组/会话测试，`exec /unlinktest` 运行删除、目录项压缩和重建测试 |
+| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 与 pending 查询测试，`exec /pipetest` 运行 SIGPIPE 测试，`exec /suspendtest` 运行 SIGSUSPEND 测试，`exec /sigwaittest` 运行 SIGWAIT 测试，`exec /restarttest` 运行 EINTR/SA_RESTART 测试，`exec /altstacktest` 运行备用信号栈测试，`exec /stopconttest` 运行 SIGSTOP/SIGCONT 测试，`exec /pgrptest` 运行进程组/会话测试，`exec /unlinktest` 运行删除、目录项压缩和重建测试，`exec /renametest` 运行重命名、目标冲突和持久化测试 |
 | `sink` | 把 fd0 读到 EOF，逐块写到 fd1 |
 | `a \| sink` | 创建匿名管道，左命令 stdout 接到右命令 stdin；右侧必须是 `sink` |
 | `cmd > path` | 把 stdout `dup2` 到已有可写文件，执行后恢复 |
@@ -529,7 +551,7 @@ redirect: not readable: /missing
 输入行进入 4 行队列；`SYS_READ` 阻塞等待，队列空时每 10 ms 轮询一次。
 `ls` 的 ramfs 文件是 `/motd`、`/README`、`/hello.txt`、`/exec`、`/sigtest`、
 `/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、`/altstacktest`、
-`/stopconttest`、`/pgrptest`、`/unlinktest`；带盘时还列出
+`/stopconttest`、`/pgrptest`、`/unlinktest`、`/renametest`；带盘时还列出
 `/disk/hello.txt`、`/disk/long.txt`、`/disk/README`、`/disk/scratch.txt`；
 `touch` 成功后会多出对应 `/disk/<name>`。`cat` 每次 `SYS_FD_READ` 读 128 字节，
 由 fd 的 offset 推进，所以多块文件也能完整输出。`write` 先 `SYS_FD_SEEK` 再
@@ -608,12 +630,13 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
   没有引号、转义和重定向组合。
   shell `.user` 已到 16,336 B，16 KiB 只余 48 B，新增命令前必须先减体积。
 - VFS 是平铺名字表，20 个静态节点；没有目录对象、权限和动态挂载。
-- FortunaFS 支持创建空文件、追加/扩展、收缩和删除普通文件；16 个固定 inode、
-  单块根目录（最多 16 项）、4 个直接块指针，单文件最大 2 KiB；没有间接块、
-  块位图和 fsck。不能重命名或创建嵌套目录；块分配靠扫描所有 inode，
-  创建/追加/删除的元数据写入没有事务，失败可能留下孤儿 inode 或未计入 size
-  的数据。删除只压缩目录项并清零 inode，不回收根目录 inode，也不检查打开 fd。
-  `truncate` 不清零被释放块；VFS 节点满时创建会在写盘前被拒绝。
+- FortunaFS 支持创建空文件、追加/扩展、收缩、删除和同层重命名普通文件；
+  16 个固定 inode、单块根目录（最多 16 项）、4 个直接块指针，单文件最大
+  2 KiB；没有间接块、块位图和 fsck。不能创建嵌套目录；重命名不能跨目录或
+  覆盖目标；块分配靠扫描所有 inode，创建/追加/删除/重命名的元数据写入没有
+  事务，失败可能留下孤儿 inode 或未计入 size 的数据。删除只压缩目录项并清零
+  inode，不回收根目录 inode，也不检查打开 fd；重命名不改 inode，旧 fd 继续
+  指向同一节点。`truncate` 不清零被释放块；VFS 节点满时创建会在写盘前被拒绝。
   `VFS_NAME_MAX=24` 限制路径：`/disk/<name>` 最多 24 个字符，
   带前导斜杠时 name 最多 18 个字符。
 - 块缓存 8 槽、写穿、轮询块设备；没有 dirty 回写、预读和并发一致性。

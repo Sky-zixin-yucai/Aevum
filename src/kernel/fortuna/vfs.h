@@ -34,6 +34,7 @@ int vfs_append_node(const struct vfs_node *node, const void *buf, u32 len);
 int vfs_truncate_node(const struct vfs_node *node, u32 size);
 int vfs_set_size(u32 index, u32 size);
 int vfs_unregister(const char *path);
+int vfs_rename(const char *old_path, const char *new_path);
 u32 vfs_capacity(void);
 int vfs_has_free_slot(void);
 
