@@ -23,6 +23,8 @@
 #define FORTUNA_SIG_SETMASK 2u
 #define FORTUNA_SIGFRAME_MAGIC 0x53494746u
 #define FORTUNA_SA_RESTART 0x00000001u
+#define FORTUNA_SA_ONSTACK 0x00000002u
+#define FORTUNA_SIG_ALT_MIN 256u
 
 struct thread;
 
@@ -63,9 +65,11 @@ struct process {
     u32 last_sig;
     u32 sig_blocked;        /* F003.6：1..31 号信号的阻塞位图 */
     u32 sig_handler[FORTUNA_SIG_MAX + 1u]; /* F003.5：按信号号存用户 handler */
-    u32 sig_flags[FORTUNA_SIG_MAX + 1u];   /* F003.12：按信号号存 SA_RESTART */
+    u32 sig_flags[FORTUNA_SIG_MAX + 1u];   /* F003.12：按信号号存 SA_RESTART/SA_ONSTACK */
     u32 restart_pc;         /* F003.12：被打断的 ecall 地址 */
     u32 restart_a0;         /* F003.12：ecall 前的原始 a0 */
+    u32 sig_alt_base;       /* F003.13：备用信号栈底 */
+    u32 sig_alt_size;       /* F003.13：备用信号栈大小 */
     struct process *parent;
     struct fd_table fds;
     struct thread *thread;
@@ -76,7 +80,8 @@ struct process {
     u8 in_handler;          /* F003.5：正在用户 handler 里，延迟其他信号 */
     u8 active_sig;          /* F003.12：当前 handler 对应的信号号 */
     u8 restart_valid;       /* F003.12：restart_pc/restart_a0 是否有效 */
-    u8 reserved[2];
+    u8 sig_alt_valid;       /* F003.13：是否配置了备用信号栈 */
+    u8 sig_alt_active;      /* F003.13：当前 handler 是否正在备用栈上 */
 };
 
 void process_system_init(void);
@@ -106,10 +111,14 @@ u32 process_signal_interrupt_pending(const struct process *p);
 void process_syscall_restart_record(struct process *p, u32 pc, u32 a0);
 int process_syscall_restart_take(struct process *p, u32 *pc, u32 *a0);
 void process_syscall_restart_clear(struct process *p);
+int process_signal_altstack_set(struct process *p, u32 base, u32 size);
+int process_signal_altstack_get(const struct process *p, u32 *base, u32 *size);
+int process_signal_altstack_active(const struct process *p);
 int process_signal_inherit(struct process *child,
                            const struct process *parent);
 int process_signal_reset(struct process *p);
 int process_signal_enter(struct process *p, u32 sig);
+int process_signal_enter_alt(struct process *p, u32 sig, int on_alt);
 int process_signal_leave(struct process *p);
 int process_signal_in_handler(const struct process *p);
 int process_reparent_children(struct process *parent, struct process *new_parent);

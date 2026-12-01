@@ -17,7 +17,8 @@ SYS_SLEEP` 和默认信号终止，F003.4 增加 `SYS_PROC_PPID`、父进程退�
 F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`，F003.10 增加等待并
 原子取走 blocked pending 的 `SYS_SIGWAIT`，F003.11 让 `SIG_IGN` 在信号生成时
 丢弃并清理已 pending 的同号信号，F003.12 增加 `EINTR(-3)`、
-`SYS_SIGACTION_FLAGS` 和 `SA_RESTART`。
+`SYS_SIGACTION_FLAGS` 和 `SA_RESTART`，F003.13 增加 `SYS_SIGALTSTACK` 和
+`SA_ONSTACK`。
 
 ## 调度接口
 
@@ -118,7 +119,8 @@ F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`，F003.10 增加�
 | 40 | `SYS_SIGSUSPEND` | `a0=mask` | 等到可投递信号后返回 -1；无效进程 -1 |
 | 41 | `SYS_SIGPENDING` | `a0=u32 *set` | 0；空指针/越界指针/无效进程 -1 |
 | 42 | `SYS_SIGWAIT` | `a0=set`，`a1=u32 *sig` | 取到信号返回 0；非法集合/指针/被其他信号打断 -1 |
-| 43 | `SYS_SIGACTION_FLAGS` | `a0=sig`，`a1=handler`，`a2=flags` | 0；只接受 `SA_RESTART=1`，非法参数 -1 |
+| 43 | `SYS_SIGACTION_FLAGS` | `a0=sig`，`a1=handler`，`a2=flags` | 0；接受 `SA_RESTART=1`/`SA_ONSTACK=2`，非法参数 -1 |
+| 44 | `SYS_SIGALTSTACK` | `a0=base`，`a1=size`，`a2=oldp` | 0；`base=size=0` 关闭；非空区间非法/`oldp` 非法 -1 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
 `0x81000000..0x81004fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
@@ -159,8 +161,8 @@ name 最多 18 个字符）。
 `SIG_IGN` 时排除 SIGCHLD，有真实 handler 时不排除；ticks 上限 1,000,000。ticks 上限 1,000,000。
 F003.5 增加最小用户 handler、`SYS_SIGACTION/SYS_SIGRETURN`，F003.6 增加屏蔽字、
 `SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7 增加无读端 pipe 的 `SIGPIPE(13)`；
-F003.12 增加 `EINTR(-3)`、`SYS_SIGACTION_FLAGS` 和 `SA_RESTART`；仍没有
-备用信号栈、嵌套异步抢占和 `EPIPE` errno。
+F003.12 增加 `EINTR(-3)`、`SYS_SIGACTION_FLAGS` 和 `SA_RESTART`；F003.13
+增加 `SYS_SIGALTSTACK` 和 `SA_ONSTACK`；仍没有嵌套异步抢占和 `EPIPE` errno。
 
 `SYS_GETPID` 返回当前进程 PID；`SYS_THREAD_PID` 返回线程槽绑定的 PID，
 idle 线程没有进程返回 0。`SYS_PROC_STATE` 返回绑定进程的状态，
@@ -199,12 +201,23 @@ BLOCKED”时子进程退出的丢唤醒窗口。回收会释放子线程槽、�
 时直接丢弃，不进入 pending；把已有信号改为 `SIG_IGN` 时也会清掉该信号的
 pending。`SIG_LAST` 仍记录最近一次发送。不影响 SIGKILL。
 `SYS_SIGACTION_FLAGS(sig, handler, flags)` 与 `SYS_SIGACTION` 的同参数部分
-一致，额外只接受 `SA_RESTART=1`，其他位返回 -1；设成 `SIG_DFL/SIG_IGN` 时
-内核把 flags 清 0。`fork` 复制每信号 flags，`exec` 清空。
+一致，额外接受 `SA_RESTART=1` 和 `SA_ONSTACK=2`，其他位返回 -1；设成
+`SIG_DFL/SIG_IGN` 时内核把 flags 清 0。`fork` 复制每信号 flags，`exec` 清空。
 `signal_frame` 为 148 B：除 regs/sepc/magic 外还带 `restart_pc/restart_a0/flags`。
 系统调用返回 `-3` 时 `restart_pc` 指向该 `ecall`、`restart_a0` 是原始 `a0`；
 `sigreturn` 若该信号带 `SA_RESTART`，把 `sepc` 指回 `restart_pc`、恢复原始
 `a0` 重执行，否则保留 `-3`。
+
+`SYS_SIGALTSTACK(base, size, oldp)` 为当前进程设置备用信号栈。
+`base=size=0` 表示关闭；非空区间要求 `base`/`size` 都 16 B 对齐、`size`
+至少 256 B、完全落在 `0x81004000..0x81005000` 的用户栈页内。`oldp` 非空时
+必须是用户栈上容纳两个 `u32` 的可写范围，成功时依次写回旧 `base`、`size`。
+handler 正在备用栈上运行时修改返回 -1。成功返回 0，无效进程、非法区间、
+非法 `oldp` 或修改发生在 handler 期间返回 -1。
+带 `SA_ONSTACK` 的 handler 把 148 B 信号帧放到 `base+size` 顶部，handler
+内的 `sp` 从该帧下方开始；`sigreturn` 恢复原 `sp` 后回到普通栈。未设置备用
+栈或信号不带 `SA_ONSTACK` 时仍使用原用户栈。`fork` 复制区间，子进程
+`active=0`；`exec` 清空。
 
 `SYS_SIGPROCMASK(how, mask, oldp)` 修改当前进程的信号屏蔽字。`how`：
 `SIG_BLOCK=0` 并集、`SIG_UNBLOCK=1` 差集、`SIG_SETMASK=2` 替换；`mask`
@@ -222,7 +235,8 @@ pending。`SIG_LAST` 仍记录最近一次发送。不影响 SIGKILL。
 真实 handler、默认终止和 `SIGKILL` 会结束等待。`SIGINT` 在
 handler 中运行后，`sigreturn` 回到 `SIGSUSPEND` 的下一条用户指令，`a0=-1`。
 没有 `errno`，也没有超时。`sigwait` 见下节；`SIGSUSPEND` 不是可重启系统
-调用，`SA_RESTART` 不改变它返回 -1 的约定；仍没有备用信号栈或嵌套异步抢占。
+调用，`SA_RESTART` 不改变它返回 -1 的约定；备用信号栈由
+`SYS_SIGALTSTACK` 配置，只影响带 `SA_ONSTACK` 的 handler。
 
 `SYS_SIGPENDING(set)` 把当前进程的 `pending & sig_blocked` 写到用户栈上的
 `u32`，成功返回 0。它只读、不消费信号；`SIG_IGN` 信号在生成时已被丢弃，
@@ -261,7 +275,10 @@ handler 中运行后，`sigreturn` 回到 `SIGSUSPEND` 的下一条用户指令�
   `SIG_DFL` 为 0，`SIG_IGN` 为 1。F003.12 起帧为 148 B，带
   `restart_pc/restart_a0/flags`。
 - `user_sigaction_flags(sig, handler, flags)`：F003.12 走
-  `SYS_SIGACTION_FLAGS`，`SA_RESTART=1u` 表示阻塞调用被该信号打断后自动重执行。
+  `SYS_SIGACTION_FLAGS`，`SA_RESTART=1u` 表示阻塞调用被该信号打断后自动重执行；
+  F003.13 增加 `SA_ONSTACK=2u`，表示 handler 使用备用栈。
+- `user_sigaltstack(base, size, oldp)`：F003.13 走 `SYS_SIGALTSTACK`，设置或
+  关闭备用栈；`oldp` 可为 0，或用户栈上容纳两个 `u32` 的可写范围。
 - `user_sigprocmask(how, mask, oldp)`：F003.6 修改信号屏蔽字，`SIG_BLOCK/
   SIG_UNBLOCK/SIG_SETMASK` 为 0/1/2；`oldp` 可为 0 或用户栈上的 `u32`。
 - `user_sigsuspend(mask)`：F003.8 原子替换屏蔽字并等待可投递信号，返回 -1。
@@ -271,8 +288,8 @@ handler 中运行后，`sigreturn` 回到 `SIGSUSPEND` 的下一条用户指令�
   成功 0 并把信号号写入用户栈 `u32`；非法集合/指针或被其他信号打断 -1。
 - `SIGINT/SIGKILL/SIGPIPE/SIGTERM/SIGCHLD/SIGSTOP`：F003.7 的用户信号常量
   与内核 `FORTUNA_SIG*` 对齐；`SIGPIPE` 由无读端 pipe 写入触发。
-- `SYS_WRITE..SYS_PIPE_COUNT`、`SYS_SIGACTION_FLAGS` 常量；`FD_RDONLY/FD_WRONLY/FD_RDWR`
-  flags；`SA_RESTART` 为 1。
+- `SYS_WRITE..SYS_PIPE_COUNT`、`SYS_SIGACTION_FLAGS`、`SYS_SIGALTSTACK` 常量；
+  `FD_RDONLY/FD_WRONLY/FD_RDWR` flags；`SA_RESTART` 为 1、`SA_ONSTACK` 为 2。
 
 shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件。
 

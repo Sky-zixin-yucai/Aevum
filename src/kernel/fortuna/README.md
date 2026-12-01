@@ -1,6 +1,6 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
@@ -24,7 +24,9 @@ pending 查询；F003.10 增加 `SYS_SIGWAIT(42)` 的等待和原子取走，以
 `/sigwaittest`；F003.11 让 `SIG_IGN` 在发送时丢弃并清理已 pending 的同号信号；
 F003.12 给阻塞系统调用补 `EINTR(-3)`，新增 `SYS_SIGACTION_FLAGS(43)` 和
 `SA_RESTART`，由 `sigreturn` 按信号注册时的 flags 决定返回用户态还是重执行
-原 `ecall`，并用独立 `/restarttest` 验收。
+原 `ecall`，并用独立 `/restarttest` 验收；F003.13 增加 `SYS_SIGALTSTACK(44)`
+和 `SA_ONSTACK`，把带该标志的 handler 放到用户栈页内的备用栈上运行，
+并用独立 `/altstacktest` 验证备用栈和回退路径。
 
 ## 已接通
 
@@ -101,12 +103,20 @@ F003.12 给阻塞系统调用补 `EINTR(-3)`，新增 `SYS_SIGACTION_FLAGS(43)` 
   `-3`。`SIGKILL` 即使在 handler 中也会打断阻塞调用。独立 `/restarttest`
   用 `SIGCHLD` 打断 pipe read：flags=0 得 `-3` 后第二次读到 EOF，`SA_RESTART`
   下同一次 read 自动重启后读 EOF，handler 只运行一次。
+- F003.13 在每个进程保存 `sig_alt_base/size/valid/active`，新增
+  `SYS_SIGALTSTACK(44)` 和 `SA_ONSTACK(2)`。`base=size=0` 关闭备用栈；
+  非空区间必须 16 B 对齐、至少 256 B，并完全落在唯一可写用户栈页
+  `0x81004000..0x81005000` 内；handler 运行期间拒绝修改。`deliver_handler`
+  在信号带 `SA_ONSTACK` 且备用栈有效时把 148 B 用户信号帧放到
+  `base+size` 顶部，否则退回原用户栈；`sigreturn` 恢复原 `sp` 后回到原栈。
+  `fork` 复制区间但子进程 `active=0`，`exec` 清空。独立 `/altstacktest`
+  验证备用栈 handler、`oldp` 回写和禁用后的普通栈回退。
 - F003.4 的 `process_reparent_orphans()` 在 `SYS_EXIT` 和信号默认终止路径把
   直接子进程移到 PID 1；PID 1 自己退出/不可用时父指针清 0。`SYS_PROC_PPID(36)`
   按线程槽返回父 PID。`SYS_SLEEP` 进入阻塞前检查会终止的 pending，`SYS_WAIT` 用
   1 tick 重查兜住丢唤醒窗口。
 - `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C。
-- `vfs.c` + `ramfs.c`：12 个静态节点；ramfs 注册九个 `.rodata` 文件。
+- `vfs.c` + `ramfs.c`：12 个静态节点；ramfs 注册十个 `.rodata` 文件。
 - `fortunafs.c`：解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录条目
   以 `disk/<name>` 形式注册到 VFS；文件按 512 字节块从磁盘按需读取，
   允许在既有文件大小内按 offset 覆盖写；P4.4 增加空文件创建、追加/扩展、
@@ -121,7 +131,7 @@ F003.12 给阻塞系统调用补 `EINTR(-3)`，新增 `SYS_SIGACTION_FLAGS(43)` 
 
 ```bash
 make          # RV32 S-mode + U-mode 内核
-make test     # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.12 进程/信号单测 + F003.2/F003.7 fd/pipe 单测；未覆盖 F003.8-F003.10 syscall
+make test     # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.13 进程/信号单测 + F003.2/F003.7 fd/pipe 单测；未覆盖 F003.8-F003.10 syscall
 make run      # OpenSBI + QEMU virt，无块设备
 make disk     # mkffs 生成 1 MiB FortunaFS build/rv32/disk.img
 make run-disk # QEMU + virtio-blk，挂上面的 disk.img
@@ -349,6 +359,24 @@ restarttest: PASS
 读到 EOF 0；`SA_RESTART` 时同一个 read 在 handler 返回后自动重执行并读到 0。
 每段只打印一次 `restarttest: handler`，说明没有重复投递。
 
+F003.13 的备用信号栈用独立 `/altstacktest` 验收；另起一轮启动：
+
+```text
+fortuna> exec /altstacktest
+altstack: start
+altstack: config PASS
+altstack: handler on alt
+altstack: alt PASS
+altstack: handler normal
+altstack: fallback PASS
+altstack: PASS
+```
+
+程序把 `SIGINT` handler 注册为 `SA_ONSTACK`，配置 `0x81004000 + 0x800`
+备用栈；handler 通过信号帧地址判断自己是否落在备用栈区间，并把
+`sigreturn` 恢复的 `a0` 写成不同标记。关闭备用栈后再次发 `SIGINT`，handler
+必须回退普通栈；`oldp` 同时验证旧区间为 `base=0x81004000, size=0x800`。
+
 F003.7 的无读端 pipe 用独立 `/pipetest` 验收；另起一轮启动，因为 `exec`
 会替换 shell：
 
@@ -408,7 +436,7 @@ fortuna/
 ├─ block_cache.c / block_cache.h
 ├─ mkffs.c                    # host 端镜像生成器，不链接内核
 ├─ process.c / process.h      # 16 个进程槽、fd/vm/父子/退出码/pending 信号；已链接内核
-├─ test_process.c              # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.12 进程/信号单测
+├─ test_process.c              # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.13 进程/信号单测
 ├─ test_fd.c                  # P5.0/F002.1/F003.2/F003.7 fd/pipe host 单测
 ├─ Makefile
 ├─ arch/riscv/
@@ -430,7 +458,8 @@ fortuna/
    ├─ suspendtest.c            # F003.8 SIGSUSPEND 等待、忽略信号和掩码恢复测试程序
    ├─ sigwaittest.c            # F003.10 SIGWAIT 等待、原子取走和掩码保持测试程序
    ├─ restarttest.c            # F003.12 EINTR 返回 -3 与 SA_RESTART 自动重执行测试程序
-   ├─ user.ld                  # exec/sigtest/pipetest/suspendtest/sigwaittest/restarttest 镜像链接到 0x81000004
+   ├─ altstacktest.c           # F003.13 SA_ONSTACK 备用栈与禁用后普通栈回退测试程序
+   ├─ user.ld                  # 七个用户测试镜像链接到 0x81000004
    └─ README.md
 ```
 
@@ -446,11 +475,13 @@ fortuna/
 `fork` 复制五页。`exec.c`/`sigtest.c`/`pipetest.c`/`suspendtest.c`/`sigwaittest.c`/
 `restarttest.c` 单独链接成 `0x81000004` 的 ELF，`llvm-objcopy -O binary` 得到正文，前面加
 4 字节 `FEXE` 头，再用 `xxd -i` 嵌进内核 `.rodata`，分别注册为 `/exec`、
-`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`。
-F003.12 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,608 B，
+`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、
+`/altstacktest`。
+F003.13 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,608 B，
 `suspendtest.bin` 为 1,684 B，`sigwaittest.bin` 为 2,324 B，
-`restarttest.bin` 为 1,128 B；`kernel.elf` 为 79,064 B；`llvm-size`
-text 45,046 / data 10,656 / bss 548,048 / dec 603,750 / hex 93666。
+`restarttest.bin` 为 1,128 B，`altstacktest.bin` 为 844 B；`kernel.elf` 为
+83,684 B；`llvm-size` text 45,682 / data 11,504 / bss 548,176 / dec 605,362 /
+hex 93cb2。
 
 ## 当前边界
 
@@ -466,9 +497,9 @@ text 45,046 / data 10,656 / bss 548,048 / dec 603,750 / hex 93666。
   和旧掩码恢复；F003.9 增加 `SYS_SIGPENDING` 的 blocked pending 查询；
   F003.10 增加 `SYS_SIGWAIT` 的等待和原子取走；F003.11 让 `SIG_IGN` 在发送
   时丢弃 pending，并清理改成忽略前的同号 pending；F003.12 增加 per-signal
-  flags、`SYS_SIGACTION_FLAGS` 和 `SA_RESTART`，可打断的阻塞点返回 `-3`。
-  仍没有备用信号栈、嵌套异步抢占、
-  `SIGSTOP/SIGCONT`。`kill` 只允许
+  flags、`SYS_SIGACTION_FLAGS` 和 `SA_RESTART`，可打断的阻塞点返回 `-3`；
+  F003.13 增加 `SYS_SIGALTSTACK` 和 `SA_ONSTACK`，handler 可用备用栈。
+  仍没有嵌套异步抢占、`SIGSTOP/SIGCONT`。`kill` 只允许
   自己或直接子进程；不能向祖先进程或无关进程发送。管道写端关闭后写会收到
   `SIGPIPE`，默认终止，`SIG_IGN` 下返回 -1；没有 `EPIPE` errno。
   `SIGSUSPEND` 和 `SIGWAIT` 都用 1 tick 轮询，不是信号等待队列。
@@ -476,6 +507,9 @@ text 45,046 / data 10,656 / bss 548,048 / dec 603,750 / hex 93666。
   以 `-3` 打断；已经 `PIPE_WOULD_BLOCK` 的 pipe 操作会检查信号，普通文件
   与已有数据不因 pending 信号被误 interrupt。`SA_RESTART` 只重启原始
   `ecall`，不恢复已写入的局部状态；没有 `ERESTARTSYS` 内部返回。
+- 备用信号栈没有独立页：它必须落在当前唯一可写的用户栈页
+  `0x81004000..0x81005000` 内，至少 256 B、16 B 对齐；handler 运行期间不能
+  修改，`SA_ONSTACK` 且未配置时回退普通栈。用户信号帧仍固定 148 B。
 - 管道只有 4 个、每个 64 B，端点上限受 8 槽 fd 表限制；`|` 只支持一段，
   右侧固定为 `sink`，没有任务并发执行、没有 `pipe2`。`wait` 没有 timeout
   和非阻塞模式；有可投递信号时返回 `-3`，重查只用于兜底丢唤醒。
@@ -507,6 +541,6 @@ text 45,046 / data 10,656 / bss 548,048 / dec 603,750 / hex 93666。
 
 ## 下一步
 
-F003.12 已补齐 `EINTR` 与 `SA_RESTART`。下一步可以补备用信号栈、
+F003.12 已补齐 `EINTR` 与 `SA_RESTART`，F003.13 已补齐备用信号栈。下一步可以补
 `SIGSTOP/SIGCONT`；再补进程组/会话和 `<`/`>>` 重定向。
 FortunaFS 的删除、块位图和 fsck 可以独立推进。

@@ -341,7 +341,7 @@ static void test_signal_handler_state(void)
     CHECK(process_signal_flags(parent, FORTUNA_SIGTERM) ==
           FORTUNA_SA_RESTART);
     CHECK(process_sigaction_flags(parent, FORTUNA_SIGINT, 0x81000100u,
-                                  0x2u) == -1);
+                                  0x4u) == -1);
     CHECK(process_sigaction_flags(parent, FORTUNA_SIGINT, FORTUNA_SIG_DFL,
                                   FORTUNA_SA_RESTART) == 0);
     CHECK(process_signal_flags(parent, FORTUNA_SIGINT) == 0);
@@ -398,6 +398,32 @@ static void test_signal_handler_state(void)
     CHECK(process_signal_reset(child) == 0);
     CHECK(process_signal_handler(child, FORTUNA_SIGTERM) == FORTUNA_SIG_DFL);
     CHECK(process_signal_reset(0) == -1);
+
+    u32 alt_base = 1u;
+    u32 alt_size = 1u;
+    CHECK(process_signal_altstack_get(child, &alt_base, &alt_size) == 0);
+    CHECK(alt_base == 0 && alt_size == 0);
+    CHECK(process_signal_altstack_set(child, 0x81004400u, 0x400u) == 0);
+    CHECK(process_signal_altstack_get(child, &alt_base, &alt_size) == 0);
+    CHECK(alt_base == 0x81004400u && alt_size == 0x400u);
+    CHECK(process_signal_altstack_set(child, 0x81004408u, 0x400u) == -1);
+    CHECK(process_signal_altstack_set(child, 0x81004400u, 0x80u) == -1);
+    CHECK(process_signal_altstack_set(child, 0x81004d00u, 0x400u) == -1);
+    CHECK(process_signal_altstack_set(child, 0x81005000u, 0x400u) == -1);
+    CHECK(process_signal_enter_alt(child, FORTUNA_SIGINT, 1) == 0);
+    CHECK(process_signal_altstack_active(child) == 1);
+    CHECK(process_signal_altstack_set(child, 0, 0) == -1);
+    CHECK(process_signal_leave(child) == 0);
+    CHECK(process_signal_altstack_active(child) == 0);
+    CHECK(process_signal_altstack_set(child, 0, 0) == 0);
+    CHECK(process_signal_altstack_get(child, &alt_base, &alt_size) == 0);
+    CHECK(alt_base == 0 && alt_size == 0);
+
+    CHECK(process_signal_altstack_set(parent, 0x81004400u, 0x400u) == 0);
+    CHECK(process_signal_inherit(child, parent) == 0);
+    CHECK(process_signal_altstack_get(child, &alt_base, &alt_size) == 0);
+    CHECK(alt_base == 0x81004400u && alt_size == 0x400u);
+    CHECK(process_signal_altstack_active(child) == 0);
 
     CHECK(process_signal_send(child, FORTUNA_SIGTERM) == 0);
     CHECK(process_signal_send(child, FORTUNA_SIGINT) == 0);

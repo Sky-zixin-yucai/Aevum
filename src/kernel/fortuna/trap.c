@@ -88,16 +88,32 @@ static int deliver_handler(struct trap_frame *frame, struct process *p,
     struct signal_frame *sf;
     u32 sp = frame->regs[1];
     u32 ssp;
+    u32 flags = process_signal_flags(p, sig);
+    u32 alt_base = 0;
+    u32 alt_size = 0;
     u32 restart_pc = 0;
     u32 restart_a0 = 0;
     u32 i;
+    int on_alt = 0;
 
+    /*
+     * F003.13：SA_ONSTACK 且配置了合法备用栈时，把信号帧放到备用栈顶；
+     * 备用栈不可用时退回当前用户栈，不改变 handler ABI。
+     */
+    if ((flags & FORTUNA_SA_ONSTACK) != 0) {
+        (void)process_signal_altstack_get(p, &alt_base, &alt_size);
+        if (alt_size >= sizeof(*sf) && alt_base >= VM_USER_STACK_BASE &&
+            alt_base + alt_size <= VM_USER_TOP) {
+            on_alt = 1;
+            sp = alt_base + alt_size;
+        }
+    }
     if (sp < VM_USER_STACK_BASE + sizeof(*sf) || sp > VM_USER_TOP)
         return -1;
     ssp = (sp - (u32)sizeof(*sf)) & ~15u;
-    if (ssp < VM_USER_STACK_BASE)
+    if (ssp < (on_alt != 0 ? alt_base : VM_USER_STACK_BASE))
         return -1;
-    if (process_signal_enter(p, sig) != 0)
+    if (process_signal_enter_alt(p, sig, on_alt) != 0)
         return -1;
 
     sf = (struct signal_frame *)ssp;
@@ -106,7 +122,7 @@ static int deliver_handler(struct trap_frame *frame, struct process *p,
         sf->regs[i] = frame->regs[i];
     sf->sepc = frame->sepc;
     sf->sstatus = frame->sstatus;
-    sf->flags = process_signal_flags(p, sig);
+    sf->flags = flags;
     (void)process_syscall_restart_take(p, &restart_pc, &restart_a0);
     sf->restart_pc = restart_pc;
     sf->restart_a0 = restart_a0;

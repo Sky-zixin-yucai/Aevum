@@ -1838,7 +1838,8 @@ shell 回归 `orphan`/`orphan 15` 均 `adopted ... ppid 1`，`wait 2` 得
 - 只覆盖 `SYS_FD_READ/WRITE`（已进入 `PIPE_WOULD_BLOCK`）、`SYS_WAIT`、
   `SYS_SLEEP` 和 TTY 行读；`SIGSUSPEND`/`SIGWAIT` 仍是轮询等待。
 - `SA_RESTART` 只重启原始 `ecall`，不恢复用户局部变量，也没有 `ERESTARTSYS`
-  内部返回；没有备用信号栈、信号队列、`SIGSTOP/SIGCONT` 或进程组。
+  内部返回；F003.12 当时没有备用信号栈、信号队列、`SIGSTOP/SIGCONT` 或
+  进程组，备用信号栈由 F003.13 补上。
 
 验收：
 
@@ -1876,9 +1877,86 @@ restarttest: PASS
 `kernel.elf` 79,064 B，`llvm-size` text 45,046 / data 10,656 / bss 548,048 /
 dec 603,750 / hex 93666。
 
+## F003.13 备用信号栈与 SA_ONSTACK
+
+状态：已完成（QEMU `virt` 无盘启动）。
+
+目标：F003.12 的 handler 始终在被打断的普通用户栈上运行。若 handler 本身
+很深或普通栈已接近耗尽，继续压栈会溢出到不可写区域。本任务增加备用信号栈，
+让注册了 `SA_ONSTACK` 的 handler 在独立区间运行，并在 `sigreturn` 后回到原栈。
+
+实现：
+
+- `FORTUNA_SA_ONSTACK=2`，`process_sigaction_flags()` 接受
+  `SA_RESTART|SA_ONSTACK`，设成 `SIG_DFL/SIG_IGN` 时 flags 清 0。
+- `struct process` 增加 `sig_alt_base/sig_alt_size/sig_alt_valid/sig_alt_active`，
+  复用原 `reserved[2]` 位置；`signal_handlers_clear()`、`process_clear()`、
+  `process_signal_reset()` 都清空。
+- `process_signal_altstack_set/get/active`：`base=size=0` 关闭；非空区间要求
+  16 B 对齐、`size >= FORTUNA_SIG_ALT_MIN=256`、完全落在唯一可写用户栈页
+  `0x81004000..0x81005000` 内；active 时拒绝修改。
+- `process_signal_inherit()` 复制 base/size/valid，子进程 active=0。
+- `process_signal_enter_alt(p,sig,on_alt)` 替代原 `process_signal_enter`；
+  `process_signal_leave` 同时清 `sig_alt_active`。
+- 新增 `SYS_SIGALTSTACK=44`：`a0=base`、`a1=size`、`a2=oldp`。`oldp` 非空时
+  必须是用户栈上两个 `u32` 的可写范围，成功写回旧 base/size。
+- `deliver_handler` 取该信号 flags；带 `SA_ONSTACK` 且备用栈有效时把
+  `sp = base + size`，148 B 信号帧放在备用栈顶，否则退回 `frame->regs[1]`
+  的普通栈；`sf->flags` 写完整 flags，`sigreturn` 恢复 `regs[1]` 回原栈。
+- 新增 `/altstacktest`：配置 `0x81004000 + 0x800` 备用栈，SIGINT handler
+  带 `SA_ONSTACK`，根据信号帧地址判断实际栈，把 `sigreturn` 恢复的 `a0`
+  写成不同标记；关闭备用栈后再发 SIGINT，验证普通栈回退。测试程序不放
+  可变全局，避免 `.bss` 落在 RX 用户代码页触发 store page fault。
+
+范围：
+
+- 备用栈没有独立用户页，只能落在现有唯一可写用户栈页内；不支持
+  `SS_AUTODISARM`、`SS_ONSTACK/SS_DISABLE` 状态字查询、嵌套 handler、
+  `SIGSTOP/SIGCONT` 或进程组。
+- 用户信号帧仍为 148 B，handler ABI 不变；未配置备用栈时带 `SA_ONSTACK`
+  也只是回退普通栈，不报错。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make -B
+make test
+```
+
+`make test` 仍输出：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+QEMU 输入 `exec /altstacktest`：
+
+```text
+altstack: start
+altstack: config PASS
+altstack: handler on alt
+altstack: alt PASS
+altstack: handler normal
+altstack: fallback PASS
+altstack: PASS
+```
+
+回归：`/restarttest` 完整 PASS；`/sigtest` 11 行含 `pending PASS`、
+`SIGCHLD PASS calls 1`；`/pipetest` 两行；`/suspendtest` 输出
+`suspendtest: PASS`；`/sigwaittest` 四行 PASS；`ls` 含
+`/altstacktest 844 bytes`；`ps` 正常，无 panic。
+
+尺寸：shell `.user` 仍 16,016 B（`0x3e90`），16 KiB 余 368 B；
+`altstacktest.bin` 844 B（含 4 B `FEXE` 头）；`restarttest.bin` 1,128 B，
+`sigtest.bin` 3,809 B，`pipetest.bin` 1,608 B，`suspendtest.bin` 1,684 B，
+`sigwaittest.bin` 2,324 B；`kernel.elf` 83,684 B，`llvm-size` text 45,682 /
+data 11,504 / bss 548,176 / dec 605,362 / hex 93cb2。
+
 ## 后续
 
-- F003 剩余：备用信号栈、`SIGSTOP/SIGCONT`、进程组和会话。
+- F003 剩余：`SIGSTOP/SIGCONT`、进程组和会话。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。

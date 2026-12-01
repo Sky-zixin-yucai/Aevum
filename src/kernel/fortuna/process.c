@@ -31,6 +31,10 @@ static void signal_handlers_clear(struct process *p)
     p->restart_valid = 0;
     p->restart_pc = 0;
     p->restart_a0 = 0;
+    p->sig_alt_base = 0;
+    p->sig_alt_size = 0;
+    p->sig_alt_valid = 0;
+    p->sig_alt_active = 0;
 }
 
 static void process_clear(struct process *p)
@@ -335,7 +339,7 @@ int process_sigaction_flags(struct process *p, u32 sig, u32 handler, u32 flags)
     if (sig == 0 || sig > FORTUNA_SIG_MAX ||
         sig == FORTUNA_SIGKILL || sig == FORTUNA_SIGSTOP)
         return -1;
-    if ((flags & ~FORTUNA_SA_RESTART) != 0)
+    if ((flags & ~(FORTUNA_SA_RESTART | FORTUNA_SA_ONSTACK)) != 0)
         return -1;
     if (handler != FORTUNA_SIG_DFL && handler != FORTUNA_SIG_IGN) {
         if (handler < VM_USER_CODE_BASE ||
@@ -366,6 +370,58 @@ u32 process_signal_flags(const struct process *p, u32 sig)
         sig == 0 || sig > FORTUNA_SIG_MAX)
         return 0;
     return p->sig_flags[sig];
+}
+
+/*
+ * F003.13：备用信号栈必须落在当前唯一可写的用户栈页内，且不与
+ * 正在执行 handler 的备用栈重叠。base/size 都是 16 B 对齐，
+ * 最少 FORTUNA_SIG_ALT_MIN；disabled 状态用 base=size=0 表示。
+ */
+int process_signal_altstack_set(struct process *p, u32 base, u32 size)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+        p->state == PROCESS_ZOMBIE)
+        return -1;
+    if (p->sig_alt_active != 0)
+        return -1;
+    if (base == 0 && size == 0) {
+        p->sig_alt_base = 0;
+        p->sig_alt_size = 0;
+        p->sig_alt_valid = 0;
+        return 0;
+    }
+    if (base == 0 || size == 0 || size < FORTUNA_SIG_ALT_MIN ||
+        (base & 15u) != 0 || (size & 15u) != 0 ||
+        base < VM_USER_STACK_BASE ||
+        base + size < base || base + size > VM_USER_TOP)
+        return -1;
+    p->sig_alt_base = base;
+    p->sig_alt_size = size;
+    p->sig_alt_valid = 1;
+    return 0;
+}
+
+int process_signal_altstack_get(const struct process *p, u32 *base, u32 *size)
+{
+    if (base != 0)
+        *base = 0;
+    if (size != 0)
+        *size = 0;
+    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+        p->sig_alt_valid == 0)
+        return 0;
+    if (base != 0)
+        *base = p->sig_alt_base;
+    if (size != 0)
+        *size = p->sig_alt_size;
+    return 0;
+}
+
+int process_signal_altstack_active(const struct process *p)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+        return 0;
+    return p->sig_alt_active != 0;
 }
 
 /*
@@ -448,6 +504,10 @@ int process_signal_inherit(struct process *child,
         child->sig_flags[i] = parent->sig_flags[i];
     }
     child->sig_blocked = parent->sig_blocked;
+    child->sig_alt_base = parent->sig_alt_base;
+    child->sig_alt_size = parent->sig_alt_size;
+    child->sig_alt_valid = parent->sig_alt_valid;
+    child->sig_alt_active = 0;
     child->in_handler = 0;
     child->active_sig = 0;
     child->restart_valid = 0;
@@ -465,11 +525,18 @@ int process_signal_reset(struct process *p)
 
 int process_signal_enter(struct process *p, u32 sig)
 {
+    return process_signal_enter_alt(p, sig, 0);
+}
+
+int process_signal_enter_alt(struct process *p, u32 sig, int on_alt)
+{
     if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        p->in_handler != 0 || sig == 0 || sig > FORTUNA_SIG_MAX)
+        p->in_handler != 0 || sig == 0 || sig > FORTUNA_SIG_MAX ||
+        (on_alt != 0 && p->sig_alt_valid == 0))
         return -1;
     p->in_handler = 1;
     p->active_sig = (u8)sig;
+    p->sig_alt_active = on_alt != 0;
     return 0;
 }
 
@@ -480,6 +547,7 @@ int process_signal_leave(struct process *p)
         return -1;
     p->in_handler = 0;
     p->active_sig = 0;
+    p->sig_alt_active = 0;
     return 0;
 }
 

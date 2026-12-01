@@ -1,10 +1,10 @@
 # user
 
-当前有七个 U-mode 程序和一个 header-only 用户库：
+当前有八个 U-mode 程序和一个 header-only 用户库：
 
 - `lib.h`：`syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec/
   user_vfs_write/user_block_stat`，以及 fd/pipe/PID/fork/wait/signal/sleep/ppid
-  /sigaction/sigaction_flags/sigreturn/sigprocmask/sigsuspend/sigpending/sigwait
+  /sigaction/sigaction_flags/sigaltstack/sigreturn/sigprocmask/sigsuspend/sigpending/sigwait
   包装，不链接 libc。
 - `shell.c`：交互 shell，链接 `0x81000000`，代码四页，栈
   `0x81004000..0x81004fff`。
@@ -26,6 +26,10 @@
   `0x81000004`，注册为 `/restarttest`；用 SIGCHLD 打断父进程的 pipe read，
   flags=0 验证返回 -3 后第二次读 EOF，`SA_RESTART` 验证同一个 read 自动
   重启后读 EOF。
+- `altstacktest.c`：F003.13 的独立备用信号栈测试程序，链接 `0x81000004`，
+  注册为 `/altstacktest`；配置 `0x81004000 + 0x800` 备用栈，SIGINT handler
+  带 `SA_ONSTACK`，通过信号帧地址验证备用栈；关闭备用栈后再发 SIGINT，
+  验证退回普通栈。
 
 `shell.c` 提示符 `fortuna> `，命令：
 `help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/
@@ -129,8 +133,26 @@ flags=0 时第一次 read 返回 -3、handler 一次，第二次读到 EOF；`SA
 RX 用户代码页触发 store page fault；handler 只打印一行，用返回值和串口行数
 判断执行次数。
 
+F003.13 的备用信号栈用独立 `/altstacktest`：
+
+```text
+fortuna> exec /altstacktest
+altstack: start
+altstack: config PASS
+altstack: handler on alt
+altstack: alt PASS
+altstack: handler normal
+altstack: fallback PASS
+altstack: PASS
+```
+
+程序把 SIGINT handler 注册为 `SA_ONSTACK`，配置 `0x81004000 + 0x800` 备用栈；
+handler 根据 148 B 信号帧地址判断实际栈，并把 `sigreturn` 恢复的 `a0` 写成
+不同标记。`user_sigaltstack(0,0,&old)` 关闭后确认旧区间，再发 SIGINT 时
+handler 回退普通栈。
+
 handler ABI 是 `handler(sig, frame)`，必须用 `user_sigreturn(frame)` 返回；
-`frame` 由内核放在用户栈上，不能直接 `ret`。`user_sigprocmask(how, mask, oldp)`
+`frame` 由内核放在普通用户栈或备用栈上，不能直接 `ret`。`user_sigprocmask(how, mask, oldp)`
 的 `how` 是 `SIG_BLOCK/SIG_UNBLOCK/SIG_SETMASK`，`oldp` 可为 0 或用户栈上的
 `u32`；`SIGKILL/SIGSTOP` 不能真正屏蔽。
 
@@ -141,12 +163,13 @@ fd1，命令结束后恢复；不 truncate、不支持 `<`。
 
 构建时 `shell.c` 先编译成普通对象，再用 `llvm-objcopy` 把 `.text/.rodata`
 改名为 `.user.text/.user.rodata`，由内核链接器放到 `0x81000000`。
-`exec.c`、`sigtest.c`、`pipetest.c`、`suspendtest.c`、`sigwaittest.c` 和
-`restarttest.c` 用 `user.ld` 分别链接到 `0x81000004`，转成二进制后加 4 字节
-`FEXE` 头，用 `xxd -i` 嵌进内核 `.rodata`，注册为 `/exec`、`/sigtest`、
-`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`。
+`exec.c`、`sigtest.c`、`pipetest.c`、`suspendtest.c`、`sigwaittest.c`、
+`restarttest.c` 和 `altstacktest.c` 用 `user.ld` 分别链接到 `0x81000004`，
+转成二进制后加 4 字节 `FEXE` 头，用 `xxd -i` 嵌进内核 `.rodata`，注册为
+`/exec`、`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、
+`/restarttest` 和 `/altstacktest`。
 
 `SYS_EXEC` 成功后原 shell 已被替换；`exec.c` 打印一行后调用 `SYS_EXIT`，
 `sigtest.c` 跑完测试后调用 `SYS_EXIT`，`pipetest.c`、`suspendtest.c`、
-`sigwaittest.c`、`restarttest.c` 同样退出，都没有 shell 重启。还没有 ELF、
-argv/envp、备用信号栈、`SIGSTOP/SIGCONT` 和 `EPIPE` errno。
+`sigwaittest.c`、`restarttest.c`、`altstacktest.c` 同样退出，都没有 shell 重启。
+还没有 ELF、argv/envp、嵌套 handler、`SIGSTOP/SIGCONT` 和 `EPIPE` errno。

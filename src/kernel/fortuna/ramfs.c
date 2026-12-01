@@ -14,6 +14,8 @@ extern unsigned char sigwaittest_program_bin[];
 extern unsigned int sigwaittest_program_bin_len;
 extern unsigned char restarttest_program_bin[];
 extern unsigned int restarttest_program_bin_len;
+extern unsigned char altstacktest_program_bin[];
+extern unsigned int altstacktest_program_bin_len;
 
 static const char motd[] =
     "Fortuna RV32\n"
@@ -44,4 +46,6 @@ void ramfs_init(void)
                  sigwaittest_program_bin_len);
     vfs_register("/restarttest", (const char *)restarttest_program_bin,
                  restarttest_program_bin_len);
+    vfs_register("/altstacktest", (const char *)altstacktest_program_bin,
+                 altstacktest_program_bin_len);
 }

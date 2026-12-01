@@ -676,6 +676,37 @@ static void sys_sigaction_flags(struct trap_frame *frame)
                                                  frame->regs[11]);
 }
 
+/*
+ * F003.13：a0=base、a1=size、a2=oldp。base=size=0 关闭备用栈；
+ * 否则必须是用户栈页内、16 B 对齐、至少 FORTUNA_SIG_ALT_MIN 的区间。
+ * oldp 非空时写回旧的 base/size 两个 u32。
+ */
+static void sys_sigaltstack(struct trap_frame *frame)
+{
+    struct process *p = process_current();
+    u32 base = frame->regs[9];
+    u32 size = frame->regs[10];
+    u32 oldp = frame->regs[11];
+    u32 old_base = 0;
+    u32 old_size = 0;
+
+    if (p == 0 ||
+        (oldp != 0 && !user_stack_range_ok(oldp, 2u * sizeof(u32)))) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    (void)process_signal_altstack_get(p, &old_base, &old_size);
+    if (process_signal_altstack_set(p, base, size) != 0) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    if (oldp != 0) {
+        ((volatile u32 *)oldp)[0] = old_base;
+        ((volatile u32 *)oldp)[1] = old_size;
+    }
+    frame->regs[9] = 0;
+}
+
 static void sys_sigreturn(struct trap_frame *frame)
 {
     struct process *p = process_current();
@@ -941,6 +972,9 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_SIGACTION_FLAGS:
         sys_sigaction_flags(frame);
+        break;
+    case SYS_SIGALTSTACK:
+        sys_sigaltstack(frame);
         break;
     case SYS_SIGRETURN:
         sys_sigreturn(frame);

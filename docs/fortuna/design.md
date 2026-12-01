@@ -1,7 +1,7 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12：shell 在 U-mode，补了
+当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13：shell 在 U-mode，补了
 `SYS_READ`、VFS syscall、最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
 P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘；
 P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
@@ -22,7 +22,8 @@ F003.9 增加 `SYS_SIGPENDING`、blocked pending 查询和 `/sigtest` 的 `pendi
 F003.10 增加 `SYS_SIGWAIT`、原子取走 blocked pending 和 `/sigwaittest`；
 F003.11 让 `SIG_IGN` 在信号生成时丢弃并清理已 pending 的同号信号；F003.12
 增加 `EINTR(-3)` 与逐信号 `SA_RESTART`，阻塞调用可被打断，`sigreturn` 决定
-返回还是重执行原 `ecall`。
+返回还是重执行原 `ecall`；F003.13 增加 `SYS_SIGALTSTACK` 与 `SA_ONSTACK`，
+handler 可在用户栈页内的备用栈上运行。
 
 ## P2.2.2 边界
 
@@ -237,9 +238,10 @@ F003.5 补最小用户态信号处理路径：进程注册 handler，内核在�
   `a0=signal_frame`。dispatch 在返回 U-mode 前处理 `kill` 置位的 pending。
 - `struct signal_frame` 为 `magic + regs[31] + sepc + sstatus + restart_pc +
   restart_a0 + flags`，F003.12 起共 148 B；
-  `regs[0..30]` 对应 x1..x31，`regs[1]` 是原 sp。帧放用户栈，地址按 16 B
-  向下对齐。进入 handler 时 `a0=sig`、`a1=帧指针`、`sp=帧`、`sepc=handler`，
-  并强制 `sstatus=SPIE|SUM`；handler 通过 `user_sigreturn(frame)` 返回。
+  `regs[0..30]` 对应 x1..x31，`regs[1]` 是原 sp。帧放普通用户栈或备用栈，
+  地址按 16 B 向下对齐。进入 handler 时 `a0=sig`、`a1=帧指针`、`sp=帧`、
+  `sepc=handler`，并强制 `sstatus=SPIE|SUM`；handler 通过
+  `user_sigreturn(frame)` 返回。
 - `sigreturn` 校验帧指针在用户栈 `0x81004000..0x81004fff`、4 B 对齐、magic
   正确；保存的 `sepc` 在用户代码页且 2 B 对齐，保存的 sp 在用户栈范围。
   恢复时重新置 `sstatus=SPIE|SUM`，不直接信任用户帧里的 sstatus。
@@ -457,8 +459,37 @@ F003.12 之前阻塞调用主要靠 `thread_sleep(1)` 轮询，信号只在返�
 
 F003.12 边界：只覆盖上述五个阻塞点；`SIGSUSPEND`/`SIGWAIT` 仍是轮询式等待，
 被信号打断时沿用原有返回约定。`SA_RESTART` 重执行原始 `ecall`，不恢复用户
-局部变量，也不模拟 `ERESTARTSYS` 内部返回；没有备用信号栈、信号队列或
-`SIGSTOP/SIGCONT`。
+局部变量，也不模拟 `ERESTARTSYS` 内部返回；F003.12 当时没有备用信号栈、
+信号队列或 `SIGSTOP/SIGCONT`，备用信号栈由 F003.13 补上。
+
+## 备用信号栈与 SA_ONSTACK（F003.13）
+
+F003.12 让 handler 可以在信号帧里恢复原上下文，但信号帧始终放在原用户栈上。
+F003.13 在不新增用户页的前提下，把唯一可写栈页切成两半：低半区作为备用栈，
+正常栈仍从页顶向下生长。
+
+- `struct process` 增加 `sig_alt_base/size/valid/active`，复用原
+  `reserved[2]` 的位置，不扩大进程描述符尾部。
+- 每个信号 flags 增加 `FORTUNA_SA_ONSTACK=2`；`SYS_SIGACTION_FLAGS(43)` 现在
+  接受 `SA_RESTART|SA_ONSTACK`，设成 `SIG_DFL/SIG_IGN` 时 flags 清 0。
+- 新增 `SYS_SIGALTSTACK(44)`，参数 `a0=base`、`a1=size`、`a2=oldp`。
+  `base=size=0` 关闭；非空区间要求 16 B 对齐、`size >= 256`、完全落在
+  `0x81004000..0x81005000` 内。`oldp` 非空时必须是用户栈上两个 `u32` 的
+  可写范围，成功写回旧区间。handler 运行期间 `active=1`，修改返回 -1。
+- `deliver_handler` 先取该信号 flags；若带 `SA_ONSTACK` 且备用栈有效，就把
+  `sp = base + size`，148 B 信号帧放在备用栈顶，handler 的栈从帧下方开始；
+  否则继续使用 `frame->regs[1]` 的普通用户栈。入口仍走 `process_signal_enter_alt`，
+  记录本次是否在备用栈上。
+- `sys_sigreturn` 的帧范围校验不变，因为备用栈也在
+  `0x81004000..0x81004fff` 这一页内；恢复 `regs[1]` 后自然回到原栈，
+  `process_signal_leave` 同时清 `sig_alt_active`。
+- `fork` 复制 base/size/valid，但子进程 `active=0`；`exec` 经
+  `process_signal_reset` 清空备用栈。
+
+F003.13 边界：备用栈没有独立页，不能超出当前唯一可写用户栈页；不支持
+`SS_AUTODISARM`、`sigaltstack` 查询返回 `SS_ONSTACK/SS_DISABLE` 状态字、
+嵌套 handler 或 `SIGSTOP/SIGCONT`。`/altstacktest` 用信号帧地址判断实际栈，
+覆盖 `SA_ONSTACK` 与禁用后的普通栈回退。
 
 ## virtio-blk（P4.1）
 
@@ -692,10 +723,11 @@ TTY 的空队列轮询每 10 ms 阻塞一次，因此 BLK 是 sleep 次数，不
 
 ## 后续
 
-F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F003.10/F003.11/F003.12 已把 fd 表、进程状态、
+F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F003.10/F003.11/F003.12/F003.13 已把 fd 表、进程状态、
 每进程页表、`fork/wait`、内核 trap 栈、匿名 pipe、基础重定向、信号 pending、
 默认终止、孤儿 reparent、最小用户 handler、屏蔽字、`SIG_IGN` 生成期丢弃、
-`sigsuspend`、blocked pending 查询、`sigwait` 和 `EINTR/SA_RESTART` 纳入进程管理。
-下一步补备用信号栈、`<` 输入、多段管道，
+`sigsuspend`、blocked pending 查询、`sigwait`、`EINTR/SA_RESTART` 和备用信号栈
+纳入进程管理。下一步补 `SIGSTOP/SIGCONT`、`<` 输入、多段管道，
 再补进程组/会话；FortunaFS 的删除、块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的
-`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest` 或 `/exec` 装入，shell 退出后不会重启。
+`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、
+`/altstacktest` 或 `/exec` 装入，shell 退出后不会重启。

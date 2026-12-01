@@ -9,7 +9,8 @@ FortunaFS 挂载、覆盖写、创建、追加/截断和写穿块缓存，P5.0 �
 F003.4 的孤儿 reparent 和 `ppid/orphan`，F003.5 的最小用户信号 handler，
 F003.6 的信号屏蔽字和 `SIG_IGN`，F003.7 的无读端 pipe `SIGPIPE`，F003.8 的
 `SIGSUSPEND`，F003.9 的 `SIGPENDING`，F003.10 的 `SIGWAIT`，F003.11 的
-`SIG_IGN` 生成期丢弃，以及 F003.12 的 `EINTR` 与 `SA_RESTART`：
+`SIG_IGN` 生成期丢弃，F003.12 的 `EINTR` 与 `SA_RESTART`，以及 F003.13 的
+备用信号栈与 `SA_ONSTACK`：
 
 ```bash
 cd src/kernel/fortuna
@@ -228,6 +229,24 @@ restarttest: PASS
 read 读到 EOF；`SA_RESTART` 时同一个 read 在 handler 返回后自动重执行并读到
 EOF。每段只打印一次 handler，说明信号帧没有重复投递。
 
+备用信号栈（另起一轮启动）：
+
+```text
+fortuna> exec /altstacktest
+altstack: start
+altstack: config PASS
+altstack: handler on alt
+altstack: alt PASS
+altstack: handler normal
+altstack: fallback PASS
+altstack: PASS
+```
+
+程序配置 `0x81004000 + 0x800` 的备用栈，把 SIGINT handler 注册为
+`SA_ONSTACK`。handler 根据 148 B 信号帧地址判断自己是否在备用栈内，并把
+`sigreturn` 恢复的 `a0` 写成不同标记；关闭备用栈后再发一次 SIGINT，handler
+退回普通栈。`oldp` 回写也验证了旧区间。
+
 覆盖写：
 
 ```text
@@ -307,9 +326,9 @@ F003.6 已有 `sig_blocked`、`SIG_IGN` 和 `SIGPROCMASK`，F003.7 已有无读�
 pipe 的 `SIGPIPE`，F003.8 已有 `SIGSUSPEND` 的原子等信号和旧掩码恢复，
 F003.9 已有 `SIGPENDING` 的 blocked pending 查询，F003.10 已有 `SIGWAIT`
 的阻塞等待和原子取走，F003.11 让 `SIG_IGN` 在生成时丢弃，F003.12 已有
-`EINTR(-3)` 和逐信号 `SA_RESTART`。但
+`EINTR(-3)` 和逐信号 `SA_RESTART`，F003.13 已有备用信号栈和 `SA_ONSTACK`。但
 `fork` 是深拷贝而不是
-COW，常驻用户进程仍只有 shell，子进程立即退出；信号没有备用信号栈、
-嵌套 handler 和 `SIGSTOP/SIGCONT`；管道没有
+COW，常驻用户进程仍只有 shell，子进程立即退出；信号没有嵌套 handler、
+`SIGSTOP/SIGCONT`，备用栈也只能落在现有用户栈页内；管道没有
 `EPIPE` errno，右侧固定 `sink`，没有 `<`、`>>`、多段管道、作业控制、
 进程组和完整 POSIX 文件语义。

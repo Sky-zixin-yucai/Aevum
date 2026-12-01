@@ -46,6 +46,7 @@
 #define SYS_SIGPENDING 41u
 #define SYS_SIGWAIT 42u
 #define SYS_SIGACTION_FLAGS 43u
+#define SYS_SIGALTSTACK 44u
 
 #define SIGINT 2u
 #define SIGKILL 9u
@@ -59,6 +60,7 @@
 #define SIG_UNBLOCK 1u
 #define SIG_SETMASK 2u
 #define SA_RESTART 1u
+#define SA_ONSTACK 2u
 
 struct user_sigframe {
     u32 magic;
@@ -274,6 +276,11 @@ static inline long user_sigaction_flags(long sig, user_sighandler handler,
 static inline long user_sigreturn(struct user_sigframe *frame)
 {
     return syscall3(SYS_SIGRETURN, (long)frame, 0, 0);
+}
+
+static inline long user_sigaltstack(u32 base, u32 size, u32 *oldp)
+{
+    return syscall3(SYS_SIGALTSTACK, (long)base, (long)size, (long)oldp);
 }
 
 static inline long user_sigprocmask(long how, u32 mask, u32 *oldp)

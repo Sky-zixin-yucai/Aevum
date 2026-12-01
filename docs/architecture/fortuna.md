@@ -3,7 +3,7 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
 并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
 追加/扩展/截断，按进程 fd 表上的 `open/read/write/close`，每进程 Sv32
 页表、`fork`/`wait`、子进程回收和每线程内核 trap 栈，匿名 pipe、`dup2`、
@@ -24,13 +24,13 @@ src/kernel/fortuna/
 ├─ pipe.c / pipe.h    # 4 个 64 B 匿名管道和读写端引用计数
 ├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列
 ├─ vfs.c / vfs.h      # 12 个静态节点，ramfs/磁盘文件统一读写
-├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec、/sigtest、/pipetest、/suspendtest、/sigwaittest、/restarttest
+├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec、/sigtest、/pipetest、/suspendtest、/sigwaittest、/restarttest、/altstacktest
 ├─ fortunafs.c / .h    # FFS1：superblock/inode/根目录/直接块，覆盖/创建/追加/截断
 ├─ block_cache.c / .h  # 8 槽、512B、写穿块缓存
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
 ├─ process.c / .h      # 16 个进程槽、每进程 fd/vm/父子/退出码/pending；已链接
 ├─ test_fd.c          # P5.0/F002.1/F003.2/F003.7 fd/pipe host 单测
-├─ test_process.c     # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.12 进程/信号 host 单测
+├─ test_process.c     # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.13 进程/信号 host 单测
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
 │  ├─ trap.S          # 保存 x1..x31/sepc/sstatus，支持换栈
@@ -50,7 +50,8 @@ src/kernel/fortuna/
    ├─ suspendtest.c    # F003.8 sigsuspend 等待、忽略信号和掩码恢复测试，链接 0x81000004
    ├─ sigwaittest.c    # F003.10 sigwait 阻塞等待、原子取走和掩码保持测试，链接 0x81000004
    ├─ restarttest.c    # F003.12 EINTR 返回 -3 与 SA_RESTART 自动重执行测试，链接 0x81000004
-   ├─ user.ld          # exec/sigtest/pipetest/suspendtest/sigwaittest/restarttest 镜像链接脚本
+   ├─ altstacktest.c   # F003.13 SA_ONSTACK 备用栈与普通栈回退测试，链接 0x81000004
+   ├─ user.ld          # 七个用户测试镜像链接脚本
    └─ README.md
 ```
 
@@ -199,6 +200,15 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   和原始 `a0` 放进 148 B 信号帧；`SYS_SIGRETURN` 若该信号带 `SA_RESTART`，
   把 `sepc` 指回 `ecall` 并恢复 `a0`，否则保留 `-3`。`/restarttest` 用
   SIGCHLD 打断 pipe read 验证两条路径。
+- F003.13 的 `struct process` 增加 `sig_alt_base/size/valid/active`。
+  `SYS_SIGALTSTACK(44)` 用 `a0=base`、`a1=size`、`a2=oldp` 设置备用栈：
+  `base=size=0` 关闭；非空区间必须 16 B 对齐、至少 256 B，且完全落在
+  `0x81004000..0x81005000` 用户栈页内；handler 运行期间拒绝修改。
+  `SYS_SIGACTION_FLAGS(43)` 增加 `SA_ONSTACK=2`；`deliver_handler` 在该信号
+  带 `SA_ONSTACK` 且备用栈有效时，把 148 B 信号帧放到 `base+size` 顶部，
+  handler 的 `sp` 从帧下方开始，否则继续用原用户栈。`SYS_SIGRETURN` 恢复
+  原 `sp` 即回到原栈。`fork` 复制区间但子进程 `active=0`，`exec` 清空。
+  `/altstacktest` 用信号帧地址判断备用栈/普通栈两条路径。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到当前进程
   `0x81000004`，清零通用寄存器（保留 `x2=0x81005000`），设置 `sepc/sstatus`
   后 `sret`。成功后不返回；失败返回 -1。第二个程序退出后只剩 idle，没有
@@ -219,8 +229,8 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
 - `vfs_append_node(node, buf, len)` 以 `node->size` 为 offset 调写回调，成功后
   `vfs_set_size()` 更新节点；`vfs_truncate_node(node, size)` 只允许收缩。
 - `ramfs_init()` 注册 `/motd`、`/README`、`/hello.txt`、`/exec`、`/sigtest`、
-  `/pipetest`、`/suspendtest`、`/sigwaittest` 和 `/restarttest`，内容在内核
-  `.rodata`。
+  `/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest` 和
+  `/altstacktest`，内容在内核 `.rodata`。
 - `fortunafs_mount("disk")` 读 FFS1 superblock、根 inode 和根目录块，把条目
   注册成 `/disk/<name>`；干净镜像初始是 `hello.txt`、`long.txt`、`README`、
   `scratch.txt`，之后可由 `touch` 增加。
@@ -228,9 +238,9 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   TTY/VFS 类型；`cat` 走 `SYS_OPEN → SYS_FD_READ → SYS_CLOSE`，`write` 走
   `SYS_OPEN → SYS_FD_SEEK → SYS_FD_WRITE → SYS_CLOSE`。旧
   `SYS_VFS_OPEN/READ/WRITE` 仍给 `append/truncate/ls` 使用。
-- `/exec`、`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest` 和
-  `/restarttest` 都是 4 字节 `FEXE` 头 + 各 `user/*.c` 的平铺正文，由
-  `xxd -i` 嵌进内核。
+- `/exec`、`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、
+  `/restarttest` 和 `/altstacktest` 都是 4 字节 `FEXE` 头 + 各 `user/*.c` 的
+  平铺正文，由 `xxd -i` 嵌进内核。
 
 FortunaFS v1 的磁盘布局：
 
@@ -279,8 +289,9 @@ inode size；截断重写 size/blocks/direct，不清零被释放块。没有删
 ## 还没接
 
 - COW、页错误处理、按需分页、用户堆和 guard page。
-- 备用信号栈、嵌套 handler、`SIGSTOP/SIGCONT`、进程组和会话；`SIGSUSPEND`/
-  `SIGWAIT` 仍是轮询等待，不属于可重启系统调用。
+- 嵌套 handler、`SIGSTOP/SIGCONT`、进程组和会话；备用信号栈已用
+  `SYS_SIGALTSTACK` 接通但只能落在现有用户栈页内。`SIGSUSPEND`/`SIGWAIT`
+  仍是轮询等待，不属于可重启系统调用。
 - 作业控制、进程组和会话；父进程先退出时直接子进程已 reparent 到 PID 1，
   但没有进程组级信号和自动回收。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
