@@ -104,6 +104,7 @@ u32 process_getsid(const struct process *p);
 int process_setpgid(struct process *p, u32 pgid);
 int process_setsid(struct process *p);
 int process_group_exists(u32 pgid);
+int process_group_in_session(u32 pgid, u32 sid);
 int process_session_exists(u32 sid);
 int process_signal_send(struct process *p, u32 sig);
 u32 process_signal_next(struct process *p);

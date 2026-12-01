@@ -53,6 +53,8 @@
 #define SYS_SETSID 48u
 #define SYS_VFS_REMOVE 49u
 #define SYS_VFS_RENAME 50u
+#define SYS_TCGETPGRP 51u
+#define SYS_TCSETPGRP 52u
 
 #define SIGINT 2u
 #define SIGKILL 9u
@@ -244,6 +246,16 @@ static inline long user_getsid(long pid)
 static inline long user_setsid(void)
 {
     return syscall3(SYS_SETSID, 0, 0, 0);
+}
+
+static inline long user_tcgetpgrp(long fd)
+{
+    return syscall3(SYS_TCGETPGRP, fd, 0, 0);
+}
+
+static inline long user_tcsetpgrp(long fd, long pgid)
+{
+    return syscall3(SYS_TCSETPGRP, fd, pgid, 0);
 }
 
 static inline long user_fork(void)

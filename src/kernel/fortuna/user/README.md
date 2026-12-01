@@ -1,11 +1,12 @@
 # user
 
-当前有十二个 U-mode 程序和一个 header-only 用户库：
+当前有十三个 U-mode 程序和一个 header-only 用户库：
 
 - `lib.h`：`syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec/
   user_vfs_write/user_block_stat`，以及 fd/pipe/PID/fork/wait/signal/sleep/ppid
   /sigaction/sigaction_flags/sigaltstack/sigreturn/sigprocmask/sigsuspend/sigpending/sigwait
-  /getpgid/setpgid/getsid/setsid/vfs_remove/vfs_rename 包装，不链接 libc。
+  /getpgid/setpgid/getsid/setsid/tcgetpgrp/tcsetpgrp/vfs_remove/vfs_rename
+  包装，不链接 libc。
 - `shell.c`：交互 shell，链接 `0x81000000`，代码四页，栈
   `0x81004000..0x81004fff`。
 - `exec.c`：第二个程序，链接 `0x81000004`，由 `SYS_EXEC` 从 ramfs 装入。
@@ -43,6 +44,9 @@
 - `renametest.c`：F003.20 的独立重命名测试程序，链接 `0x81000004`，注册为
   `/renametest`；改名后验证旧名消失、新名内容/追加保持、目标冲突、同名
   no-op 和二次改名，最后留下 `rename_final.txt` 供重启后检查。
+- `jobctltest.c`：F003.21 的独立控制终端测试程序，链接 `0x81000004`，注册为
+  `/jobctltest`；验证 fd0/fd2 前台组、非法 fd/pgid、子组建组后切换、子会话
+  和跨会话拒绝。
 
 `shell.c` 提示符 `fortuna> `，命令：
 `help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/
@@ -250,6 +254,24 @@ renametest: finish PASS
 重启后 `ls` 仍能看到、内容仍是 `KEEP`。无盘运行打印
 `renametest: create FAIL`，不 panic。改名只改目录项和 VFS 节点名，不占用新槽。
 
+F003.21 的 `/jobctltest` 验证控制终端和前台进程组。它先比较 fd0/fd2 的
+`tcgetpgrp` 与 shell 的 `pgid`，再确认 fd9、pipe fd、关闭后的原 fd0、`pgid=0`
+和 9999 都失败；
+子进程 A 自建组后由父进程切前台组，A 收到 pipe 放行后看到自己的组，父进程
+再切回；子进程 B `setsid()` 后 `tcget`/`tcset` 和父进程跨会话设置都返回 -1。
+
+```text
+fortuna> exec /jobctltest
+jobctltest: start
+jobctltest: query PASS
+jobctltest: child foreground PASS
+jobctltest: session PASS
+jobctltest: finish PASS
+```
+
+带盘和无盘输出相同。控制终端的 fd 必须仍是 `FD_TYPE_TTY`，控制会话固定为
+PID 1；当前没有 `SIGTTIN/SIGTTOU/SIGTSTP` 和后台读写拦截。
+
 handler ABI 是 `handler(sig, frame)`，必须用 `user_sigreturn(frame)` 返回；
 `frame` 由内核放在普通用户栈或备用栈上，不能直接 `ret`。`user_sigprocmask(how, mask, oldp)`
 的 `how` 是 `SIG_BLOCK/SIG_UNBLOCK/SIG_SETMASK`，`oldp` 可为 0 或用户栈上的
@@ -258,17 +280,19 @@ handler ABI 是 `handler(sig, frame)`，必须用 `user_sigreturn(frame)` 返回
 构建时 `shell.c` 先编译成普通对象，再用 `llvm-objcopy` 把 `.text/.rodata`
 改名为 `.user.text/.user.rodata`，由内核链接器放到 `0x81000000`。
 `exec.c`、`sigtest.c`、`pipetest.c`、`suspendtest.c`、`sigwaittest.c`、
-`restarttest.c`、`altstacktest.c`、`stopconttest.c`、`pgrptest.c`、`unlinktest.c`
-和 `renametest.c` 用 `user.ld`
+`restarttest.c`、`altstacktest.c`、`stopconttest.c`、`pgrptest.c`、`unlinktest.c`、
+`renametest.c` 和 `jobctltest.c` 用 `user.ld`
 分别链接到 `0x81000004`，转成二进制后加 4 字节 `FEXE` 头，用 `xxd -i` 嵌进内核
 `.rodata`，注册为 `/exec`、`/sigtest`、`/pipetest`、`/suspendtest`、
 `/sigwaittest`、`/restarttest`、`/altstacktest`、`/stopconttest`、`/pgrptest`
-、`/unlinktest` 和 `/renametest`。
+、`/unlinktest`、`/renametest` 和 `/jobctltest`。
 
 `SYS_EXEC` 成功后原 shell 已被替换；`exec.c` 打印一行后调用 `SYS_EXIT`，
 `sigtest.c` 跑完测试后调用 `SYS_EXIT`，`pipetest.c`、`suspendtest.c`、
 `sigwaittest.c`、`restarttest.c`、`altstacktest.c`、`stopconttest.c`、
-`pgrptest.c`、`unlinktest.c`、`renametest.c` 同样退出，都没有 shell 重启。
-还没有 ELF、argv/envp、嵌套 handler、控制终端/前台进程组和完整作业控制；
+`pgrptest.c`、`unlinktest.c`、`renametest.c`、`jobctltest.c` 同样退出，都没有
+shell 重启。
+还没有 ELF、argv/envp、嵌套 handler、`SIGTTIN/SIGTTOU/SIGTSTP`、TTY 前后台
+读写拦截和完整作业控制；F003.21 已有 PID 1 控制会话和同会话前台组查询/设置。
 无读端 pipe 已返回 `EPIPE(-32)`，`cmd >> path` 已支持追加重定向，FortunaFS
 普通文件已可删除和同层重命名。

@@ -15,7 +15,8 @@ pending 的 `SIGWAIT`，`SIG_IGN` 的生成期丢弃，`EINTR`/`SA_RESTART` 的
 冻结与恢复，F003.15 的进程组/会话和组信号，F003.16 的 stdin 文件重定向，
 以及 F003.17 的无读端 `EPIPE(-32)`，F003.18 的 `>>` 追加重定向和
 `FD_APPEND`，F003.19 的 FortunaFS 普通文件删除和 `SYS_VFS_REMOVE`，
-F003.20 的同层普通文件重命名和 `SYS_VFS_RENAME`：
+F003.20 的同层普通文件重命名和 `SYS_VFS_RENAME`，F003.21 的控制终端会话与
+`SYS_TCGETPGRP/SYS_TCSETPGRP`：
 
 ```text
 src/kernel/fortuna/
@@ -24,19 +25,19 @@ src/kernel/fortuna/
 ├─ trap.c / trap.h    # trap 分派、SBI 定时器、PLIC、U-mode ecall
 ├─ sbi.h              # SBI time 调用、rdtime
 ├─ vm.c / vm.h        # 16 份 Sv32 进程页表、页帧 clone/free/activate
-├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS(含 REMOVE/RENAME)/fd/PID/FORK/WAIT/PIPE/DUP2/KILL/SLEEP/SIGPROCMASK/SIGSUSPEND/SIGPENDING/SIGWAIT/GETPGID..SETSID
+├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS(含 REMOVE/RENAME)/fd/PID/FORK/WAIT/PIPE/DUP2/KILL/SLEEP/SIGPROCMASK/SIGSUSPEND/SIGPENDING/SIGWAIT/GETPGID..SETSID/TCGETPGRP/TCSETPGRP
 ├─ fd.c / fd.h        # 8 槽 fd 表对象，每个进程一份，fork 克隆，pipe 端点
 ├─ pipe.c / pipe.h    # 4 个 64 B 匿名管道和读写端引用计数
-├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列
-├─ vfs.c / vfs.h      # 20 个静态节点，ramfs/磁盘文件统一读写
-├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec、/sigtest、/pipetest、/suspendtest、/sigwaittest、/restarttest、/altstacktest、/stopconttest、/pgrptest、/unlinktest、/renametest
+├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列、控制终端会话/前台组
+├─ vfs.c / vfs.h      # 22 个静态节点，ramfs/磁盘文件统一读写
+├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec、/sigtest、/pipetest、/suspendtest、/sigwaittest、/restarttest、/altstacktest、/stopconttest、/pgrptest、/unlinktest、/renametest、/jobctltest
 ├─ fortunafs.c / .h    # FFS1：superblock/inode/根目录/直接块，覆盖/创建/追加/截断/删除/重命名
 ├─ block_cache.c / .h  # 8 槽、512B、写穿块缓存
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
 ├─ process.c / .h      # 16 个进程槽、每进程 fd/vm/父子/退出码/pending；已链接
 ├─ test_fd.c          # P5.0/F002.1/F003.2/F003.7/F003.17/F003.18 fd/pipe/EPIPE/append host 单测
 ├─ test_vfs.c         # F003.19/F003.20 VFS 注册/注销/重命名/容量 host 单测
-├─ test_process.c     # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15 进程/信号 host 单测
+├─ test_process.c     # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15/F003.21 进程/信号 host 单测
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
 │  ├─ trap.S          # 保存 x1..x31/sepc/sstatus，支持换栈
@@ -265,8 +266,20 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   根目录大小和 inode 表都不变。
   `vfs_rename()` 在原槽改 `name`，不新增/释放槽；旧节点不存在、新名过长或
   被其他节点占用返回 -1，同名返回 0。`/renametest` 覆盖旧名消失、内容与
-  追加保留、目标冲突、同名 no-op、二次重命名和重启持久化；ramfs 现有 14 个
-  文件 + 干净磁盘 4 个文件共 18 槽。
+  追加保留、目标冲突、同名 no-op、二次重命名和重启持久化；F003.20 时 ramfs
+  为 14 个文件 + 干净磁盘 4 个文件共 18 槽。
+- F003.21 新增控制终端会话和前台进程组。`tty.c` 增加
+  `console_session/console_fg_pgrp` 两个全局值：`tty_claim_controlling(sid,
+  pgid)` 只允许第一次认领，`main.c` 在 `process_alloc()` 得到 PID 1 后调用；
+  `tty_foreground_pgrp(sid)` 只对 console 会话返回前台组，
+  `tty_set_foreground(sid, pgid)` 只平移该值。`process_group_in_session(pgid,
+  sid)` 扫描非 UNUSED/ZOMBIE 进程，确认目标组在当前会话仍有成员。
+  `SYS_TCGETPGRP(51)` 先检查 `a0` 在当前 fd 表里是 `FD_TYPE_TTY`，再按调用者
+  `sid` 查前台组；`SYS_TCSETPGRP(52)` 还要求 `pgid` 非 0、在控制会话内存在。
+  子会话 `setsid` 后 `sid` 不再匹配，查询/设置返回 -1。`/jobctltest` 覆盖
+  初始前台组、非法 fd/pgid、子组建组后切换、子会话失败和跨会话拒绝。
+  ramfs 增加 `/jobctltest` 后为 15 个文件，加磁盘 4 个共 19 槽；
+  `VFS_MAX_NODES` 从 20 扩到 22。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到当前进程
   `0x81000004`，清零通用寄存器（保留 `x2=0x81005000`），设置 `sepc/sstatus`
   后 `sret`。成功后不返回；失败返回 -1。第二个程序退出后只剩 idle，没有
@@ -274,7 +287,7 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
 
 ## VFS 与两层文件
 
-- `vfs.c` 维护 20 个静态 `vfs_node`，节点名不超过 24 字节，不分配堆。
+- `vfs.c` 维护 22 个静态 `vfs_node`，节点名不超过 24 字节，不分配堆。
 - 节点有两种后端：ramfs 的 `.rodata` 指针，或 FortunaFS 的 inode + 读写/
   截断回调。
 - `vfs_register()` 注册 ramfs 内存节点；`vfs_register_file(name, size, inode,
@@ -360,10 +373,12 @@ inode size；截断重写 size/blocks/direct，不清零被释放块；删除压
   但只冻结一个绑定线程且不保存原阻塞原因。备用信号栈已用
   `SYS_SIGALTSTACK` 接通但只能落在现有用户栈页内。`SIGSUSPEND`/`SIGWAIT`
   仍是轮询等待，不属于可重启系统调用。
-- 控制终端、终端前台进程组和 `SIGTTIN/SIGTTOU`；F003.15 已有 `pgid/sid`
-  和同会话组信号，但父进程先退出时直接子进程只 reparent 到 PID 1，
-  没有孤儿组规则。单进程 `kill` 仍只允许自己或直接子进程。
-- 多段管道、引号/转义、并发命令组和终端前台进程组。
+- F003.21 已有控制终端会话、前台组查询/设置和 `setsid` 解绑，但
+  `SIGTTIN/SIGTTOU/SIGTSTP`、TTY 前后台读写拦截、后台 `tcsetpgrp` 检查
+  仍未实现；F003.15 的 `pgid/sid` 和同会话组信号仍在。父进程先退出时直接
+  子进程只 reparent 到 PID 1，没有孤儿组规则；单进程 `kill` 仍只允许自己或
+  直接子进程。
+- 多段管道、引号/转义、并发命令组和完整作业控制。
 - FortunaFS 的嵌套目录、块位图、fsck 和事务回滚。
 - 优先级继承、硬实时最坏延迟测量。
 

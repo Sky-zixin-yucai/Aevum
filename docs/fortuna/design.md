@@ -28,7 +28,8 @@ STOPPED，冻结只改进程/线程状态，恢复重新竞争 CPU；F003.15 增
 四个进程组/会话 syscall 和 `kill` 的 0/负 PID 组寻址；F003.16 增加 shell
 `cmd < path` 的 fd0 文件重定向；F003.17 把无读端 pipe 写的公开错误码定为
 `EPIPE(-32)`；F003.18 增加 `>>` 追加重定向和 `FD_APPEND`；F003.19 增加
-`SYS_VFS_REMOVE` 的普通文件删除；F003.20 增加 `SYS_VFS_RENAME` 的同层重命名。
+`SYS_VFS_REMOVE` 的普通文件删除；F003.20 增加 `SYS_VFS_RENAME` 的同层重命名；
+F003.21 增加控制终端会话、前台进程组和 `SYS_TCGETPGRP/SYS_TCSETPGRP`。
 
 ## P2.2.2 边界
 
@@ -572,8 +573,9 @@ F003.15 只做第一层，目标是让组信号和会话隔离可用，仍不做
   `SIGCONT` 恢复 A/B；`kill(-C,SIGKILL)` 跨会话必须 -1；`kill(-A,SIGKILL)`
   后 `wait` A/B 都是 `0x80000009`，最后单独杀 C。
 
-F003.15 边界：没有控制终端、终端前台进程组、`SIGTTIN/SIGTTOU/SIGTSTP`、
-孤儿组规则和 `wait` 的 STOPPED/CONTINUED 状态；`setpgid` 不检查 exec，
+F003.15 边界：当时没有控制终端、终端前台进程组、`SIGTTIN/SIGTTOU/SIGTSTP`、
+孤儿组规则和 `wait` 的 STOPPED/CONTINUED 状态；F003.21 后来补了控制终端
+会话和前台组查询/设置，但这三个信号和 I/O 拦截仍无。`setpgid` 不检查 exec，
 `getsid/getpgid` 不能查询任意同会话进程；组信号是逐个 `process_signal_send`，
 不是原子组操作。
 
@@ -702,14 +704,49 @@ F003.20 增加 `SYS_VFS_RENAME(50)`，只在已挂载 FortunaFS 的同一层目�
   再改名成功；最后把 4 B `KEEP` 文件改成 `rename_final.txt` 并留在盘上，
   重启后 `ls` 为 5 个文件、`cat` 内容仍是 `KEEP`。
 - host `test_vfs` 增加 `vfs_rename` 的正向改名、旧名消失、指针不变、改名回旧
-  名、同名 no-op、缺失源和目标冲突。ramfs 增加 `/renametest`，现为 14 个
-  文件；加干净磁盘 4 个文件共 18 个 VFS 槽。
+  名、同名 no-op、缺失源和目标冲突。ramfs 增加 `/renametest`，F003.20 时为
+  14 个文件；加干净磁盘 4 个文件共 18 个 VFS 槽。
 
 F003.20 边界：只在同一个 `/disk` 根目录内改名，不支持跨目录 `move`、目录
 重命名或覆盖已存在目标；名字仍受 24 字节上限。没有打开 fd 表检查，改名后
 旧 fd 继续有效并指向原文件。改名不是事务：目录块写失败会回滚 VFS 名称，
 但若设备已在底层写入后返回错误，重启后可能看到新名；没有 fsck 或日志恢复。
 VFS 节点名和磁盘目录项仍是两套状态，单核调用期间无并发。
+
+## 控制终端与前台进程组（F003.21）
+
+F003.20 之后终端仍只有输入队列，进程的 `pgid/sid` 和终端没有关联。F003.21
+补最小控制终端状态：一个 console 控制会话、一个前台进程组，以及查询/设置
+两个 syscall；不实现 `SIGTTIN/SIGTTOU/SIGTSTP` 和 I/O 拦截。
+
+- `tty.c` 增加 `console_session/console_fg_pgrp`，`tty_init()` 清零。
+  `tty_claim_controlling(sid, pgid)` 只允许第一次调用，参数非 0 才成功；
+  `main.c` 在 `process_alloc()` 得到 PID 1 后立即用 `shell->sid/shell->pgid`
+  认领。认领发生在建立 shell 用户线程之前，因此后续 fork/exec 都继承该会话。
+- `tty_foreground_pgrp(sid)` 只在 `sid` 等于 `console_session` 时返回前台组，
+  其他会话返回 0；`tty_set_foreground(sid, pgid)` 只允许 console 会话平移
+  前台组，参数非法返回 -1。状态是纯内存全局值，不写盘、不随进程退出释放。
+- `process_group_in_session(pgid, sid)` 扫描非 UNUSED/ZOMBIE 进程，要求同时
+  匹配组和会话；用于拒绝已死组、跨会话组和不存在的组。组仍没有独立对象。
+- `SYS_TCGETPGRP(51)`：`a0` 必须在当前进程 fd 表里是 `FD_TYPE_TTY`，然后
+  返回调用者 `sid` 的前台组；fd 越界、pipe fd、fd 已关闭或非控制会话返回 -1。
+- `SYS_TCSETPGRP(52)`：在 `tcgetpgrp` 的检查之外，要求 `a1` 非 0、
+  `process_group_in_session(a1, 调用者 sid)` 为真，再调
+  `tty_set_foreground()`。成功只改 `console_fg_pgrp`，不停止、不唤醒进程。
+- `setsid` 把 `sid/pgid` 都改成自身 PID，之后 `sid != console_session`，
+  `tcgetpgrp/tcsetpgrp` 都返回 -1；父进程也不能把 console 前台组设到该子会话
+  的组。没有 `TIOCSCTTY`，console 不能被第二个会话重新认领。
+- `/jobctltest`：先自查询 fd0/fd2 并设置自身组；检查 fd9、pipe fd、关闭后的
+  原 fd0、`pgid=0` 和 9999 失败。子进程 A 自建组，父进程 `tcsetpgrp` 切到 A
+  组，A 通过 pipe 被放行后看到自己的组，父进程再切回。子进程 B `setsid()`
+  后查询和设置都失败，父进程跨会话设置也失败。带盘/无盘输出相同。
+- host `test_process` 增加 `process_group_in_session()` 的同会话、跨会话和
+  不存在组断言；`test_vfs` 的容量循环跟随 `VFS_MAX_NODES=22`。
+
+F003.21 边界：`tcsetpgrp` 不检查调用组是否在后台，不产生 `SIGTTOU`；TTY
+`read/write` 不按前后台拦截，也不产生 `SIGTTIN`；没有 `SIGTSTP`、作业表、
+`wait` 的 STOPPED/CONTINUED 状态和孤儿组规则。console 会话固定为 PID 1，
+shell 退出/重启后不会重新认领。前台组只影响查询值，不改变调度或信号投递。
 
 ## virtio-blk（P4.1）
 
@@ -827,7 +864,7 @@ sector 3..       文件数据块
 
 边界：有普通文件删除和同层重命名，但没有嵌套目录、权限、fsck 和块位图；
 块分配靠扫描所有 inode 的 4 个直接块引用，单核且没有并发保护。VFS 仍是平铺
-名字表，`/disk` 只是前缀挂载，不是目录树。根目录最多 16 项，VFS 最多 20 个
+名字表，`/disk` 只是前缀挂载，不是目录树。根目录最多 16 项，VFS 最多 22 个
 节点，创建会先受这两个容量限制；`VFS_NAME_MAX=24` 也限制路径长度，
 `/disk/<name>` 最多 24 个字符（带前导斜杠时 name 最多 18 个字符），更长的会在
 `build_path` 前失败。创建/追加/重命名的元数据写入不是事务：创建可能在写
@@ -882,8 +919,16 @@ sector 3..       文件数据块
 | 40 | `SYS_SIGSUSPEND` | `a0=mask` | 等到可投递信号后 -1；无效进程 -1 |
 | 41 | `SYS_SIGPENDING` | `a0=u32 *set` | 0；空/越界指针或无效进程 -1 |
 | 42 | `SYS_SIGWAIT` | `a0=set`，`a1=u32 *sig` | 取到 0；非法集合/指针或被打断 -1 |
+| 43 | `SYS_SIGACTION_FLAGS` | `a0=sig`，`a1=handler`，`a2=flags` | 0；接受 `SA_RESTART/SA_ONSTACK`，非法参数 -1 |
+| 44 | `SYS_SIGALTSTACK` | `a0=base`，`a1=size`，`a2=oldp` | 0；`base=size=0` 关闭；非法区间/oldp -1 |
+| 45 | `SYS_GETPGID` | `a0=pid（0=自己）` | 进程组 ID；非自己或直接子进程 -1 |
+| 46 | `SYS_SETPGID` | `a0=pid（0=自己）`，`a1=pgid（0=目标 pid）` | 0；会话组长/跨会话/不存在组 -1 |
+| 47 | `SYS_GETSID` | `a0=pid（0=自己）` | 会话 ID；非自己或直接子进程 -1 |
+| 48 | `SYS_SETSID` | 无 | 新会话 ID；已是组长 -1 |
 | 49 | `SYS_VFS_REMOVE` | `a0=路径` | 0；非 `/disk` 可写普通文件/未挂载/不存在 -1 |
 | 50 | `SYS_VFS_RENAME` | `a0=旧路径`，`a1=新路径` | 0；非 `/disk` 普通文件/目标已存在/嵌套路径/未挂载 -1 |
+| 51 | `SYS_TCGETPGRP` | `a0=fd` | 控制会话前台组；fd 非 TTY/非控制会话 -1 |
+| 52 | `SYS_TCSETPGRP` | `a0=fd`，`a1=pgid` | 0；fd 非 TTY/非控制会话/跨会话组/不存在组/`pgid=0` -1 |
 
 所有用户指针限定在 `0x81000000..0x81004fff`；路径扫描也在同一范围。
 `SYS_VFS_CREATE` 只接受 `/disk/<name>` 或 `disk/<name>`，名字不能含 `/`。
@@ -892,7 +937,9 @@ sector 3..       文件数据块
 `SYS_VFS_REMOVE` 删除成功后压缩根目录项、清零 inode 并注销 VFS 节点；旧 fd
 仍指向槽但节点已空，后续读写失败。`SYS_VFS_RENAME` 成功后只改目录项名称和
 VFS 节点名，inode、数据块、root size 和 inode 表不变；同名返回 0，目标已存在
-返回 -1，旧 fd 仍指向同一个节点。
+返回 -1，旧 fd 仍指向同一个节点。`SYS_TCGETPGRP` 只检查 `a0` 当前是 TTY，
+返回调用者控制会话的前台组；`SYS_TCSETPGRP` 还要求目标组仍在同会话中，
+成功只改终端内存状态；`setsid` 后两者都返回 -1。
 
 P5.0 + F002.1 的 fd 语义：
 
@@ -956,8 +1003,10 @@ F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F00
 每进程页表、`fork/wait`、内核 trap 栈、匿名 pipe、基础重定向、信号 pending、
 默认终止、孤儿 reparent、最小用户 handler、屏蔽字、`SIG_IGN` 生成期丢弃、
 `sigsuspend`、blocked pending 查询、`sigwait`、`EINTR/SA_RESTART`、备用信号栈、
-`SIGSTOP/SIGCONT`、进程组/会话、stdin 文件重定向、无读端 `EPIPE` 和
-`>>` 追加重定向纳入进程管理。下一步补多段管道，
-再补终端前台进程组/作业控制；FortunaFS 的删除、块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的
+`SIGSTOP/SIGCONT`、进程组/会话、stdin 文件重定向、无读端 `EPIPE`、
+`>>` 追加重定向、普通文件删除、同层重命名和控制终端/前台组纳入进程管理。
+下一步补 `SIGTTIN/SIGTTOU/SIGTSTP` 和 TTY 前后台读写拦截，再补多段管道；
+FortunaFS 的块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的
 `/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、
-`/altstacktest`、`/stopconttest`、`/pgrptest` 或 `/exec` 装入，shell 退出后不会重启。
+`/altstacktest`、`/stopconttest`、`/pgrptest`、`/unlinktest`、`/renametest`、
+`/jobctltest` 或 `/exec` 装入，shell 退出后不会重启。

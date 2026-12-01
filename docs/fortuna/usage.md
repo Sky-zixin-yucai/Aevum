@@ -28,7 +28,9 @@ F003.17 把无读端 pipe 写的公开返回码从 -1 改为 `EPIPE(-32)`，忽�
 SIGPIPE 时可区分 EPIPE 与普通失败；F003.18 增加 `cmd >> path` 追加重定向和
 `FD_APPEND`，`dup2` 后 fd1 仍追加；F003.19 增加 `SYS_VFS_REMOVE(49)`，
 `/unlinktest` 验收普通文件删除、目录项压缩和同名重建；F003.20 增加
-`SYS_VFS_RENAME(50)`，`/renametest` 验收同层重命名、内容保持和重启持久化。
+`SYS_VFS_RENAME(50)`，`/renametest` 验收同层重命名、内容保持和重启持久化；
+F003.21 增加控制终端会话和前台进程组，`/jobctltest` 验收前台组切换、跨会话
+拒绝和 `setsid` 后失去控制终端。
 
 ## 构建与启动
 
@@ -294,6 +296,24 @@ renametest: finish PASS
 目标已存在、源不存在、目录 `/disk`、ramfs `/README` 和带 `/` 的嵌套路径都
 返回 -1。改名不改变 inode、数据块、根目录大小，也不占额外 VFS 槽。
 
+F003.21 的控制终端没有 shell 命令，用独立 `/jobctltest` 验收。程序先查询
+fd0/fd2 的前台组等于 shell 的 `pgid`，越界 fd、pipe fd、`pgid=0` 和 9999
+都失败；再 fork 子进程 A 自建组，父进程把前台组切到 A，A 通过 pipe 被放行后
+看到自己的组，父进程再切回。第二个子进程 B `setsid()` 后查询和设置都返回
+-1，父进程跨会话设置也失败。带盘和无盘输出相同。
+
+```text
+fortuna> exec /jobctltest
+jobctltest: start
+jobctltest: query PASS
+jobctltest: child foreground PASS
+jobctltest: session PASS
+jobctltest: finish PASS
+```
+
+前台组只在 PID 1 的控制会话内有效；`setsid` 后 `sid` 不再等于 console 会话。
+当前只改查询/设置值，不产生 `SIGTTIN/SIGTTOU`，也不拦截后台 TTY 读写。
+
 F003.3 的信号和等待：
 
 ```text
@@ -532,7 +552,7 @@ redirect: not readable: /missing
 | `sig` | 打印当前 pending 位图和 last signal |
 | `ppid [pid]` | 打印指定 PID（默认自己）的父 PID；无父显示 0 |
 | `orphan [child-sig]` | fork 子进程和孙进程，验证父进程退出后的孤儿收养；可指定终止子进程的信号 |
-| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 与 pending 查询测试，`exec /pipetest` 运行 SIGPIPE 测试，`exec /suspendtest` 运行 SIGSUSPEND 测试，`exec /sigwaittest` 运行 SIGWAIT 测试，`exec /restarttest` 运行 EINTR/SA_RESTART 测试，`exec /altstacktest` 运行备用信号栈测试，`exec /stopconttest` 运行 SIGSTOP/SIGCONT 测试，`exec /pgrptest` 运行进程组/会话测试，`exec /unlinktest` 运行删除、目录项压缩和重建测试，`exec /renametest` 运行重命名、目标冲突和持久化测试 |
+| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 与 pending 查询测试，`exec /pipetest` 运行 SIGPIPE 测试，`exec /suspendtest` 运行 SIGSUSPEND 测试，`exec /sigwaittest` 运行 SIGWAIT 测试，`exec /restarttest` 运行 EINTR/SA_RESTART 测试，`exec /altstacktest` 运行备用信号栈测试，`exec /stopconttest` 运行 SIGSTOP/SIGCONT 测试，`exec /pgrptest` 运行进程组/会话测试，`exec /unlinktest` 运行删除、目录项压缩和重建测试，`exec /renametest` 运行重命名、目标冲突和持久化测试，`exec /jobctltest` 运行控制终端和前台组测试 |
 | `sink` | 把 fd0 读到 EOF，逐块写到 fd1 |
 | `a \| sink` | 创建匿名管道，左命令 stdout 接到右命令 stdin；右侧必须是 `sink` |
 | `cmd > path` | 把 stdout `dup2` 到已有可写文件，执行后恢复 |
@@ -551,7 +571,7 @@ redirect: not readable: /missing
 输入行进入 4 行队列；`SYS_READ` 阻塞等待，队列空时每 10 ms 轮询一次。
 `ls` 的 ramfs 文件是 `/motd`、`/README`、`/hello.txt`、`/exec`、`/sigtest`、
 `/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、`/altstacktest`、
-`/stopconttest`、`/pgrptest`、`/unlinktest`、`/renametest`；带盘时还列出
+`/stopconttest`、`/pgrptest`、`/unlinktest`、`/renametest`、`/jobctltest`；带盘时还列出
 `/disk/hello.txt`、`/disk/long.txt`、`/disk/README`、`/disk/scratch.txt`；
 `touch` 成功后会多出对应 `/disk/<name>`。`cat` 每次 `SYS_FD_READ` 读 128 字节，
 由 fd 的 offset 推进，所以多块文件也能完整输出。`write` 先 `SYS_FD_SEEK` 再
@@ -600,7 +620,8 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
 - 常驻用户进程只有 shell 一个；`fork` 子进程会立即退出并被 `wait` 回收，
   没有多线程进程、COW、作业控制和前后台。父进程先退出时直接子进程 reparent
-  到 PID 1，F003.15 起组和会话存在但没有控制终端。
+  到 PID 1，F003.15 起组和会话存在；F003.21 增加 PID 1 控制会话和同会话
+  前台组查询/设置，但没有 `SIGTTIN/SIGTTOU/SIGTSTP` 和 I/O 拦截。
 - F003.3 有 pending 位图和默认动作；F003.5 增加最小用户 handler
   （`sigaction/sigreturn`），F003.6 增加 `SIG_IGN` 和每进程 `sig_blocked`
   位图（`SYS_SIGPROCMASK`），F003.8 增加 `SYS_SIGSUSPEND` 的原子等信号和
@@ -609,7 +630,8 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
   时丢弃并清理同号 pending，F003.12 增加 `EINTR(-3)`、`SYS_SIGACTION_FLAGS`
   和 `SA_RESTART`，F003.13 增加 `SYS_SIGALTSTACK` 和 `SA_ONSTACK`，F003.14
   增加 `SIGSTOP/SIGCONT` 和 STOPPED，F003.15 增加 `pgid/sid`、
-  `getpgid/setpgid/getsid/setsid` 和组信号；仍没有终端前台组和完整作业控制。
+  `getpgid/setpgid/getsid/setsid` 和组信号；F003.21 增加控制会话和前台组，
+  但没有 `SIGTTIN/SIGTTOU/SIGTSTP` 和完整作业控制。
   `SIGKILL/SIGSTOP` 不能注册 handler，也不能真正屏蔽；`SIGKILL` 永远默认终止。
   `SIGCONT` 可注册 handler，默认忽略。单进程 `kill` 只允许自己或直接子进程；
   组信号放宽到同会话，`kill(0,sig)` 发当前组、`kill(-pgid,sig)` 发指定组，
@@ -623,13 +645,14 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
   `0x81004000..0x81005000` 内，至少 256 B、16 B 对齐；handler 运行期间不能
   修改，未配置时带 `SA_ONSTACK` 的 handler 回退普通栈。
 - STOPPED 不保存冻结前的 READY/BLOCKED 原因，SIGCONT 后按 READY 重新竞争；
-  单进程冻结只作用于一个绑定线程；F003.15 的组 STOP 会遍历组内成员，
-  但仍没有控制终端、前台组和 `SIGTSTP/SIGTTIN/SIGTTOU`。
+  单进程冻结只作用于一个绑定线程；F003.15 的组 STOP 会遍历组内成员。
+  F003.21 已有控制终端和前台组，但 `tcsetpgrp` 不检查后台调用，也不发
+  `SIGTTOU/SIGTTIN`；没有 `SIGTSTP` 作业控制。
 - 重定向支持 `cmd > path`、`cmd < path` 和 `cmd >> path`：输出目标必须是已有
   可写文件，`>` 不 truncate，`>>` 从 EOF 追加；输入目标必须是已有可读文件；
   没有引号、转义和重定向组合。
   shell `.user` 已到 16,336 B，16 KiB 只余 48 B，新增命令前必须先减体积。
-- VFS 是平铺名字表，20 个静态节点；没有目录对象、权限和动态挂载。
+- VFS 是平铺名字表，22 个静态节点；没有目录对象、权限和动态挂载。
 - FortunaFS 支持创建空文件、追加/扩展、收缩、删除和同层重命名普通文件；
   16 个固定 inode、单块根目录（最多 16 项）、4 个直接块指针，单文件最大
   2 KiB；没有间接块、块位图和 fsck。不能创建嵌套目录；重命名不能跨目录或

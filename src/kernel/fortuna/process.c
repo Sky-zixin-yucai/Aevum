@@ -288,6 +288,22 @@ int process_group_exists(u32 pgid)
     return 0;
 }
 
+int process_group_in_session(u32 pgid, u32 sid)
+{
+    u32 i;
+
+    if (pgid == 0 || sid == 0)
+        return 0;
+    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
+        struct process *p = &process_table[i];
+
+        if (p->state != PROCESS_UNUSED && p->state != PROCESS_ZOMBIE &&
+            p->pgid == pgid && p->sid == sid)
+            return 1;
+    }
+    return 0;
+}
+
 int process_session_exists(u32 sid)
 {
     u32 i;

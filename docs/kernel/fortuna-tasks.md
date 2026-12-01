@@ -2094,7 +2094,8 @@ bss 548,176 / dec 607,434 / hex 944ca；`stopconttest.bin` 1,617 B
 范围：
 
 - 没有控制终端、终端前台组、`SIGTTIN/SIGTTOU/SIGTSTP` 和孤儿组规则；
-  `wait` 不返回 STOPPED/CONTINUED 状态。
+  `wait` 不返回 STOPPED/CONTINUED 状态。F003.21 后来补了控制终端会话和
+  前台组查询/设置，但上述信号、I/O 拦截和孤儿组规则仍未实现。
 - `setpgid` 不检查子进程是否已 exec；`getpgid/getsid` 只允许自己或直接子进程，
   比 POSIX 更严格。
 - 组信号逐进程投递，不是原子组操作；没有 `kill(-1, sig)` 的“所有进程”语义。
@@ -2464,7 +2465,8 @@ bss 548,720 / dec 618,354 / hex 96f72；`unlinktest.bin` 1,730 B；shell
 - 改名不是事务：目录块写失败会回滚 VFS 名称，但底层设备已写后返回错误时
   重启后可能看到新名；没有 fsck/日志恢复。
 - 没有 shell `rename` 命令；验收走独立 `/renametest`，不占 shell 的 48 B 余量。
-- VFS 上限保持 20；ramfs 现有 14 个文件，加干净磁盘 4 个文件共 18 槽，余 2 槽。
+- F003.20 时 VFS 上限保持 20；ramfs 当时 14 个文件，加干净磁盘 4 个文件共
+  18 槽，余 2 槽。F003.21 增加 `/jobctltest` 后扩到 22，详见后节。
 
 验收：
 
@@ -2501,9 +2503,83 @@ bss 548,720 / dec 622,826 / hex 980ea；`renametest.bin` 2,371 B；`unlinktest.b
 1,730 B；shell `.user` 仍 16,336 B，16 KiB 余 48 B。增幅主要来自新测试程序
 正文和嵌入 blob。
 
+## F003.21 控制终端与前台进程组
+
+目标：让 PID 1 的终端会话成为控制终端，并提供最小前台进程组查询/设置；
+不做 `SIGTTIN/SIGTTOU/SIGTSTP` 和 TTY 前后台 I/O 拦截。
+
+实现：
+
+- `tty.h/tty.c` 增加 `console_session/console_fg_pgrp` 和
+  `tty_claim_controlling(sid, pgid)`、`tty_foreground_pgrp(sid)`、
+  `tty_set_foreground(sid, pgid)`。认领只允许第一次，参数为 0 或已认领返回
+  -1；查询只对 console 会话返回前台组，否则 0；设置只允许 console 会话平移
+  前台组。`tty_init()` 清零这两个值。
+- `process.h/process.c` 增加 `process_group_in_session(pgid, sid)`：扫描非
+  UNUSED/ZOMBIE 进程，要求组和会话同时匹配；用于拒绝已死组、跨会话组。
+- `main.c` 在 `process_alloc()` 得到 shell 后调用
+  `tty_claim_controlling(shell->sid, shell->pgid)`，之后才建立用户线程；shell
+  的 fork/exec 继承该会话。
+- `syscall.h/syscall.c` 增加 `SYS_TCGETPGRP(51)`/`SYS_TCSETPGRP(52)`。
+  两者先检查 `a0` 在当前进程 fd 表里仍是 `FD_TYPE_TTY`；`tcget` 返回调用者
+  会话的前台组，`tcset` 还要求 `pgid` 非 0 且
+  `process_group_in_session(pgid, 调用者 sid)` 为真。成功只改
+  `console_fg_pgrp`，不停止或唤醒进程。`user/lib.h` 增加
+  `user_tcgetpgrp(fd)`/`user_tcsetpgrp(fd, pgid)`。
+- 新增 `user/jobctltest.c`，ramfs 注册 `/jobctltest`；Makefile 增加
+  raw/elf/body/bin/blob 规则和链接项。`test_process.c` 增加
+  `process_group_in_session()` 的同会话、跨会话和不存在组断言。
+
+范围与边界：
+
+- 只实现控制会话、前台组查询/设置和 `setsid` 解绑；`tcsetpgrp` 不检查调用
+  组是否后台，不产生 `SIGTTOU`；TTY 读写不检查前后台，不产生 `SIGTTIN`。
+- 没有 `SIGTSTP`、作业表、后台任务、`wait` 的 STOPPED/CONTINUED 状态和孤儿
+  组规则；console 固定为 PID 1，shell 退出/重启后不会重新认领。
+- 前台组只影响查询值，不改变调度、信号投递或 fd 读写。
+- ramfs 加 `/jobctltest` 后为 15 个文件，加干净磁盘 4 个共 19 槽；
+  `VFS_MAX_NODES` 从 20 扩到 22，留 3 槽。F003.19 的 `/unlinktest` 需要同时
+  创建两个文件，扩容量后回归恢复通过。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make test
+make -B
+```
+
+`make test` 三项 `fortuna process/fd/vfs tests: OK`。带盘和无盘 QEMU 输出
+相同：
+
+```text
+fortuna> exec /jobctltest
+jobctltest: start
+jobctltest: query PASS
+jobctltest: child foreground PASS
+jobctltest: session PASS
+jobctltest: finish PASS
+```
+
+程序先确认 fd0/fd2 的前台组是 shell 的 `pgid`，fd9、pipe fd、`pgid=0` 和
+9999 都返回 -1；再用 `dup` 保存 fd0 后关闭它，确认 `tcget`/`tcset` 都 -1，
+恢复 fd0 后再次查询成功。子进程 A 自建组后，父进程切前台组到 A，A 经 pipe
+放行后查询到自己的组，父进程再切回；子进程 B `setsid()` 后
+`tcget`/`tcset` 都 -1，父进程跨会话设置也 -1。
+
+回归：带盘 `exec /unlinktest` 的 pair/remove/finish 全 PASS，`exec /renametest`
+的 pair/persist/finish 全 PASS；无盘 `exec /pgrptest` 的组 ID、STOP/CONT、
+会话隔离、组 KILL 全 PASS。磁盘恢复基线后 SHA256 仍为
+`6F9B7B9C66D0E62BF20E48484829AC24247E252BF0CB2B60F4F20AEA1156D129`。
+
+尺寸：`kernel.elf` 104,956 B，`llvm-size` text 54,360 / data 22,648 /
+bss 548,832 / dec 625,840 / hex 98cb0；`jobctltest.bin` 2,362 B；shell
+`.user` 仍 16,336 B，16 KiB 余 48 B。增幅来自 tty/process/syscall 代码和
+嵌入的验收 blob。
+
 ## 后续
 
-- F003 剩余：控制终端/前台进程组、`SIGTTIN/SIGTTOU/SIGTSTP` 和作业控制。
+- F003 剩余：`SIGTTIN/SIGTTOU/SIGTSTP`、TTY 前后台读写拦截和完整作业控制。
 - 多段管道、引号/转义和并发命令组；shell 先要减体积。
 - 排查连续 `cat` 大文件触发 `sched_on_trap` 缺页 panic 的问题。
 - COW、页错误处理、按需分页、用户堆和 guard page。

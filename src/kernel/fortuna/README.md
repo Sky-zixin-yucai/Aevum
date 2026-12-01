@@ -1,6 +1,6 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
@@ -39,7 +39,10 @@ F003.18 增加 shell `cmd >> path` 追加重定向和 `FD_APPEND`，`fd_open` �
 删除 FortunaFS 普通文件时压缩根目录项、清零 inode 并注销 VFS 节点，
 `/unlinktest` 验收删除、中间项压缩和同名重建；F003.20 增加
 `SYS_VFS_RENAME(50)`，只改同层目录项名称并在原 VFS 槽改节点名，不占新槽、
-不改 inode/数据，`/renametest` 验收旧名消失、内容保持、目标冲突和重启持久化。
+不改 inode/数据，`/renametest` 验收旧名消失、内容保持、目标冲突和重启持久化；
+F003.21 增加控制终端会话与前台进程组状态，PID 1 的会话认领 console，
+`SYS_TCGETPGRP(51)`/`SYS_TCSETPGRP(52)` 查询/设置同会话前台组，
+`/jobctltest` 验收子组前台切换、跨会话拒绝和 `setsid` 后失去控制终端。
 
 ## 已接通
 
@@ -147,8 +150,10 @@ F003.18 增加 shell `cmd >> path` 追加重定向和 `FD_APPEND`，`fd_open` �
   直接子进程移到 PID 1；PID 1 自己退出/不可用时父指针清 0。`SYS_PROC_PPID(36)`
   按线程槽返回父 PID。`SYS_SLEEP` 进入阻塞前检查会终止的 pending，`SYS_WAIT` 用
   1 tick 重查兜住丢唤醒窗口。
-- `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C。
-- `vfs.c` + `ramfs.c`：20 个静态节点；ramfs 注册十四个 `.rodata` 文件。
+- `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C；F003.21 增加
+  控制终端会话和前台进程组状态，PID 1 的会话在启动时认领 console，子会话
+  只能查询/设置本会话的前台组。
+- `vfs.c` + `ramfs.c`：22 个静态节点；ramfs 注册十五个 `.rodata` 文件。
 - `fortunafs.c`：解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录条目
   以 `disk/<name>` 形式注册到 VFS；文件按 512 字节块从磁盘按需读取，
   允许在既有文件大小内按 offset 覆盖写；P4.4 增加空文件创建、追加/扩展、
@@ -527,6 +532,26 @@ renametest: finish PASS
 inode、数据块、根目录大小，也不额外占用 VFS 槽；目标已存在、目录、ramfs
 文件和嵌套路径都返回 -1。
 
+F003.21 的控制终端与前台组用独立 `/jobctltest` 验收；带盘和无盘输出相同：
+
+```text
+fortuna> exec /jobctltest
+jobctltest: start
+jobctltest: query PASS
+jobctltest: child foreground PASS
+jobctltest: session PASS
+jobctltest: finish PASS
+```
+
+程序先确认 fd0/fd2 查询到的前台组等于 shell 的 `pgid`，`tcsetpgrp(0,自己)`
+成功；越界 fd、pipe fd、关闭后的原 fd0、`pgid=0` 和不存在的 9999 都返回
+-1。随后 fork 一个
+子进程，子进程 `setpgid(0,0)` 自建组，父进程用 `tcsetpgrp(0,子 pid)` 把前台
+组切到子组，子进程通过 pipe 收到放行信号后查询到自己的组，父进程再切回自己。
+第二个子进程 `setsid()` 后 `tcgetpgrp(0)` 和 `tcsetpgrp(0,自己的 sid)` 都返回
+-1，父进程也无法把前台组切到该子会话的组。前台组只在控制会话内有效，没有
+`SIGTTIN/SIGTTOU`、后台读写拦截和 `SIGTSTP` 作业控制；这些留给下一层。
+
 F003.7 的无读端 pipe 用独立 `/pipetest` 验收；另起一轮启动，因为 `exec`
 会替换 shell：
 
@@ -586,7 +611,7 @@ fortuna/
 ├─ block_cache.c / block_cache.h
 ├─ mkffs.c                    # host 端镜像生成器，不链接内核
 ├─ process.c / process.h      # 16 个进程槽、fd/vm/父子/退出码/pending 信号；已链接内核
-├─ test_process.c              # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15 进程/信号单测
+├─ test_process.c              # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15/F003.21 进程/信号单测
 ├─ test_fd.c                   # P5.0/F002.1/F003.2/F003.7/F003.16/F003.17/F003.18 fd/pipe/EPIPE/append 单测
 ├─ test_vfs.c                  # F003.19/F003.20 VFS 注册/注销/重命名/容量单测
 ├─ Makefile
@@ -614,6 +639,7 @@ fortuna/
    ├─ pgrptest.c               # F003.15 进程组、会话隔离与组信号测试程序
    ├─ unlinktest.c             # F003.19 删除、目录项压缩、重建和非法路径测试程序
    ├─ renametest.c             # F003.20 同层重命名、内容保持、目标冲突和持久化测试程序
+   ├─ jobctltest.c             # F003.21 控制终端、前台组切换和跨会话拒绝测试程序
    ├─ user.ld                  # 测试镜像链接到 0x81000004
    └─ README.md
 ```
@@ -628,18 +654,19 @@ fortuna/
 合并去重后 `.user` 输出 16,336 B，16 KiB 只余 48 B。每个进程槽有独立的代码四页和栈一页，
 `fork` 复制五页。`exec.c`/`sigtest.c`/`pipetest.c`/`suspendtest.c`/`sigwaittest.c`/
 `restarttest.c`/`altstacktest.c`/`stopconttest.c`/`pgrptest.c`/`unlinktest.c`/
-`renametest.c`
+`renametest.c`/`jobctltest.c`
 单独链接成 `0x81000004` 的 ELF，`llvm-objcopy -O binary` 得到正文，前面加
 4 字节 `FEXE` 头，再用 `xxd -i` 嵌进内核 `.rodata`，分别注册为 `/exec`、
 `/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、
-`/altstacktest`、`/stopconttest`、`/pgrptest`、`/unlinktest`、`/renametest`。
+`/altstacktest`、`/stopconttest`、`/pgrptest`、`/unlinktest`、`/renametest`、
+`/jobctltest`。
 F003.17 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,614 B，
 `suspendtest.bin` 为 1,684 B，`sigwaittest.bin` 为 2,324 B，
 `restarttest.bin` 为 1,128 B，`altstacktest.bin` 为 844 B，
 `stopconttest.bin` 为 1,617 B，`pgrptest.bin` 为 3,026 B，
-`unlinktest.bin` 为 1,730 B，`renametest.bin` 为 2,371 B；`kernel.elf` 为
-104,340 B；`llvm-size` text 53,826 / data 20,280 / bss 548,720 / dec 622,826 /
-hex 980ea。
+`unlinktest.bin` 为 1,730 B，`renametest.bin` 为 2,371 B，`jobctltest.bin` 为
+2,362 B；`kernel.elf` 为 104,956 B；`llvm-size` text 54,360 / data 22,648 /
+bss 548,832 / dec 625,840 / hex 98cb0。
 
 ## 当前边界
 
@@ -660,10 +687,17 @@ hex 980ea。
   F003.14 增加 `SIGSTOP/SIGCONT` 和 STOPPED，停住的目标可被 SIGCONT 恢复，
   SIGKILL 会先解冻再终止。F003.15 增加 `pgid/sid`、`getpgid/setpgid/getsid/
   setsid` 和组信号；单进程 `kill` 仍只允许自己或直接子进程，组信号放宽到
-  同会话，但仍没有终端前台进程组、控制终端和作业控制。
+  同会话。F003.21 增加控制终端会话和同会话前台组查询/设置，但 `tcsetpgrp`
+  不检查调用者是否处于后台、不产生 `SIGTTOU`，TTY 读写也不按前后台拦截；
+  `SIGTTIN/SIGTTOU/SIGTSTP` 和完整作业控制仍未实现。
   `kill` 的组形式不实现 POSIX “-1 所有进程”。管道写端关闭后写会收到
   `SIGPIPE`，默认终止；忽略或屏蔽 SIGPIPE 时返回 `EPIPE(-32)`。
   `SIGSUSPEND` 和 `SIGWAIT` 都用 1 tick 轮询，不是信号等待队列。
+- F003.21 的控制终端状态只有 `console_session/console_fg_pgrp` 两个全局值：
+  PID 1 的会话在启动时认领 console，`tcgetpgrp` 要求 fd 当前是 TTY，
+  `tcsetpgrp` 要求调用者属于控制会话、目标组也属于同一会话且仍有活成员。
+  `setsid` 后 `sid` 不再等于控制会话，查询/设置都返回 -1。console 认领
+  不随 shell 退出释放，也没有 `TIOCSCTTY` 或重新认领。
 - `SYS_READ`、`SYS_FD_READ/WRITE`、`SYS_WAIT` 和 `SYS_SLEEP` 可被可投递信号
   以 `-3` 打断；已经 `PIPE_WOULD_BLOCK` 的 pipe 操作会检查信号，普通文件
   与已有数据不因 pending 信号被误 interrupt。`SA_RESTART` 只重启原始
@@ -691,7 +725,7 @@ hex 980ea。
   未计入 size 的数据；`truncate` 不清零被释放块。删除只压缩目录项并清零
   inode，不回收根目录 inode，也不检查打开 fd；旧 fd 在删除后读写返回 -1。
   重命名只改目录项名称，inode/数据/root size 不变，旧 fd 仍指向同一节点。
-  VFS 有 20 个节点，创建会在写盘前检查空槽。
+  VFS 有 22 个节点，创建会在写盘前检查空槽。
 - 块缓存 8 槽、写穿、无预读、无回写、无淘汰脏块处理；缓存只按扇区号索引，
   单核且没有并发写者，未实现一致性协议。
 - `cat` 通过 fd 每次读 128 字节，由内核 fd offset 推进；没有页缓存，也没有
@@ -713,6 +747,7 @@ F003.12 已补齐 `EINTR` 与 `SA_RESTART`，F003.13 已补齐备用信号栈，
 F003.14 已补齐 `SIGSTOP/SIGCONT`，F003.15 已补齐进程组/会话和组信号，
 F003.16 已补齐 `<` 输入重定向，F003.17 已补齐无读端写的 `EPIPE(-32)`，
 F003.18 已补齐 `>>` 追加重定向，F003.19 已补齐普通文件删除，F003.20 已补齐
-同层重命名。下一步可以给终端加控制终端与前台进程组，
-实现 `SIGTTIN/SIGTTOU` 和作业控制；再补多段管道（需先减 shell
-体积）。FortunaFS 的块位图、fsck 和根目录 inode 回收可以独立推进。
+同层重命名，F003.21 已补齐控制终端会话和前台组查询/设置。下一步实现
+`SIGTTIN/SIGTTOU`、TTY 前后台读写拦截和 `SIGTSTP` 作业控制；再补多段管道
+（需先减 shell 体积）。FortunaFS 的块位图、fsck 和根目录 inode 回收可以独立
+推进。

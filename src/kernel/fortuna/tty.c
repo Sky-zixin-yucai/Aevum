@@ -15,6 +15,8 @@ static volatile u32 line_lens[TTY_QUEUE_LINES];
 static volatile u32 head;
 static volatile u32 tail;
 static volatile int interrupted;
+static u32 console_session;
+static u32 console_fg_pgrp;
 
 void tty_init(void)
 {
@@ -22,6 +24,32 @@ void tty_init(void)
     head = 0;
     tail = 0;
     interrupted = 0;
+    console_session = 0;
+    console_fg_pgrp = 0;
+}
+
+int tty_claim_controlling(u32 sid, u32 pgid)
+{
+    if (sid == 0 || pgid == 0 || console_session != 0)
+        return -1;
+    console_session = sid;
+    console_fg_pgrp = pgid;
+    return 0;
+}
+
+u32 tty_foreground_pgrp(u32 sid)
+{
+    if (sid == 0 || sid != console_session)
+        return 0;
+    return console_fg_pgrp;
+}
+
+int tty_set_foreground(u32 sid, u32 pgid)
+{
+    if (sid == 0 || pgid == 0 || sid != console_session)
+        return -1;
+    console_fg_pgrp = pgid;
+    return 0;
 }
 
 static void queue_line(void)

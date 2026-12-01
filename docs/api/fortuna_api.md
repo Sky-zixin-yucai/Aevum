@@ -24,7 +24,8 @@ F003.16 增加 shell 的 `cmd > path`/`cmd < path`，复用 fd ABI，没有新 s
 F003.17 把无读端 pipe 写的公开错误码改为 `EPIPE(-32)`，同时保留 `SIGPIPE`；
 F003.18 增加 shell `cmd >> path` 和 `FD_APPEND(4u)`，复用 fd ABI，没有新
 syscall；F003.19 增加 `SYS_VFS_REMOVE(49)`，只删除已挂载的可写普通文件；
-F003.20 增加 `SYS_VFS_RENAME(50)`，在同层目录内重命名普通文件。
+F003.20 增加 `SYS_VFS_RENAME(50)`，在同层目录内重命名普通文件；F003.21 增加
+`SYS_TCGETPGRP(51)`/`SYS_TCSETPGRP(52)`，查询和设置控制终端会话的前台进程组。
 
 ## 调度接口
 
@@ -73,12 +74,14 @@ F003.20 增加 `SYS_VFS_RENAME(50)`，在同层目录内重命名普通文件。
 | `process_setpgid(p, pgid)` | 改组；拒绝会话组长、跨会话组和不存在的组，`pgid==p->pid` 可新建组；0/-1 |
 | `process_setsid(p)` | 新建会话；已是组长返回 -1，成功置 `sid=pgid=pid` |
 | `process_group_exists(pgid)` | 是否有活进程属于该组 |
+| `process_group_in_session(pgid, sid)` | 是否有非 ZOMBIE 成员同时属于该组和该会话 |
 | `process_session_exists(sid)` | 是否有活进程属于该会话 |
 | `process_signal_can_send_group(sender,target)` | 组信号权限：同一会话即可，不要求父子 |
 | `process_signal_can_send(sender,target)` | 单进程信号权限：自己或直接子进程 |
 
 组是 PID 命名空间里的软集合，没有独立 `struct pgrp`；组是否存在靠扫描
-16 个进程槽。会话同理。没有控制终端、终端前台组和孤儿组语义。
+16 个进程槽。会话同理。F003.21 增加控制终端会话和前台组，但组仍然只是
+扫描得到的集合，没有独立作业对象和孤儿组规则。
 
 ## Sv32 接口
 
@@ -155,6 +158,8 @@ F003.20 增加 `SYS_VFS_RENAME(50)`，在同层目录内重命名普通文件。
 | 48 | `SYS_SETSID` | 无 | 新会话 ID；已是组长 -1 |
 | 49 | `SYS_VFS_REMOVE` | `a0=路径` | 0；非 `/disk` 普通文件/未挂载/不存在 -1 |
 | 50 | `SYS_VFS_RENAME` | `a0=旧路径`，`a1=新路径` | 0；非 `/disk` 普通文件/目标已存在/嵌套路径/未挂载 -1 |
+| 51 | `SYS_TCGETPGRP` | `a0=fd` | 控制会话前台组；fd 不是 TTY/非控制会话 -1 |
+| 52 | `SYS_TCSETPGRP` | `a0=fd`，`a1=pgid` | 0；fd 不是 TTY/非控制会话/跨会话组/不存在组/`pgid=0` -1 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
 `0x81000000..0x81004fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
@@ -182,6 +187,13 @@ node size，调用方不再重复设置尺寸。`SYS_VFS_TRUNCATE` 只允许把�
 `vfs_rename()` 在同一个静态槽内改节点名，不消耗额外 VFS 容量。目录、ramfs
 只读节点、不存在源、含 `/` 的嵌套目标和已存在目标都返回 -1。磁盘写失败时
 VFS 名称回滚到旧名；成功路径上没有目录项移动或 inode 改写。
+
+`SYS_TCGETPGRP` 只检查 `a0` 在当前进程 fd 表里是否仍为 TTY 类型，返回调用者
+`sid` 对应的控制终端前台组；调用者不属于 console 控制会话时返回 -1。
+`SYS_TCSETPGRP` 额外要求目标 `pgid` 非 0、仍有非 ZOMBIE 成员且与调用者同
+会话；成功只改 `tty.c` 的 `console_fg_pgrp`，不停止任何进程。`setsid` 后
+`sid` 不再等于 console 会话，两个调用都返回 -1。当前不产生
+`SIGTTIN/SIGTTOU`，也不按前后台拦截 TTY 读写。
 
 `SYS_OPEN` 的 flags 是 `0=FD_RDONLY`、`1=FD_WRONLY`、`2=FD_RDWR`，
 `4=FD_APPEND`。`FD_APPEND` 只能与 `FD_WRONLY` 或 `FD_RDWR` 组合；打开时
@@ -225,7 +237,8 @@ F003.5 增加最小用户 handler、`SYS_SIGACTION/SYS_SIGRETURN`，F003.6 增�
 F003.12 增加 `EINTR(-3)`、`SYS_SIGACTION_FLAGS` 和 `SA_RESTART`；F003.13
 增加 `SYS_SIGALTSTACK` 和 `SA_ONSTACK`；F003.14 增加 `SIGSTOP/SIGCONT` 和
 STOPPED；F003.15 增加进程组/会话 syscall 和组信号；F003.17 增加无读端
-`EPIPE(-32)`。仍没有控制终端、终端前台组、作业控制和信号排队。
+`EPIPE(-32)`。F003.21 增加控制终端会话和前台组，但仍没有
+`SIGTTIN/SIGTTOU/SIGTSTP`、后台读写拦截、作业控制和信号排队。
 
 `SYS_GETPID` 返回当前进程 PID；`SYS_THREAD_PID` 返回线程槽绑定的 PID，
 idle 线程没有进程返回 0。`SYS_PROC_STATE` 返回绑定进程的状态，
@@ -352,13 +365,16 @@ handler 中运行后，`sigreturn` 回到 `SIGSUSPEND` 的下一条用户指令�
 - `user_getpgid(pid)` / `user_setpgid(pid, pgid)` / `user_getsid(pid)` /
   `user_setsid()`：F003.15 走 45–48，`pid=0` 表示自己，`setpgid` 的
   `pgid=0` 表示使用目标 PID。
+- `user_tcgetpgrp(fd)` / `user_tcsetpgrp(fd, pgid)`：F003.21 走 51/52，
+  `fd` 必须是当前仍为 TTY 的 fd；`tcsetpgrp` 只接受控制会话内已存在的组，
+  成功 0，否则 -1。
 - `SIGINT/SIGKILL/SIGPIPE/SIGTERM/SIGCHLD/SIGCONT/SIGSTOP`：用户信号常量
   与内核 `FORTUNA_SIG*` 对齐；`SIGPIPE` 由无读端 pipe 写入触发，`SIGCONT`
   为 18、`SIGSTOP` 为 19，F003.14 由 `kill` 触发冻结/恢复。
 - `EPIPE` 为 -32：F003.17 的无读端 pipe 写返回码；`SIG_IGN` 或屏蔽 SIGPIPE
   时不终止，用户据此区分 EPIPE 与普通 -1。
 - `SYS_WRITE..SYS_PIPE_COUNT`、`SYS_SIGACTION_FLAGS`、`SYS_SIGALTSTACK`、
-  `SYS_GETPGID..SYS_SETSID` 常量；
+  `SYS_GETPGID..SYS_SETSID`、`SYS_TCGETPGRP/SYS_TCSETPGRP` 常量；
   `FD_RDONLY/FD_WRONLY/FD_RDWR/FD_APPEND` flags；`SA_RESTART` 为 1、
 `SA_ONSTACK` 为 2。
 
@@ -368,25 +384,30 @@ shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件�
 
 定义在 `src/kernel/fortuna/tty.h`：
 
-- `tty_init()`：清编辑行、输入队列和中断标志。
+- `tty_init()`：清编辑行、输入队列、中断标志和 console 会话/前台组。
 - `tty_input(c)`：UART IRQ 调用；处理回显、退格、Ctrl-C、回车入队。
 - `tty_read_line(buf, cap)`：`SYS_READ` 调用；返回行长度，Ctrl-C 返回 `-1`。
   队列空时 `thread_sleep(1)`。
+- `tty_claim_controlling(sid, pgid)`：F003.21 由 PID 1 启动时调用，记录
+  console 控制会话和初始前台组；重复认领返回 -1。
+- `tty_foreground_pgrp(sid)`：`sid` 等于 console 会话时返回前台组，否则 0。
+- `tty_set_foreground(sid, pgid)`：只允许 console 会话改前台组；参数非法 -1。
 
-TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成。
+TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成。F003.21 的
+控制终端状态不参与 I/O 路径，后台组仍可直接读写 TTY。
 
 ## VFS/ramfs/FortunaFS 接口
 
 定义在 `src/kernel/fortuna/vfs.h`：
 
-- `vfs_init()`：清空 20 个静态节点。
+- `vfs_init()`：清空 22 个静态节点。
 - `vfs_register(name, data, size)`：注册一个 ramfs 平铺节点；去前导 `/`，
   拒绝重名、超长和表满。
 - `vfs_register_file(name, size, inode, read, write, truncate)`：注册磁盘节点，
   `read/write` 都是 `(inode, offset, buf, len)` 回调，`truncate` 是
   `(inode, size)`；`write`/`truncate` 可为 0。
 - `vfs_lookup(path)`：精确查找，返回节点或 `0`；`/motd` 和 `motd` 等价。
-- `vfs_at(index)`：按槽取已用节点；`vfs_capacity()` 返回 20；
+- `vfs_at(index)`：按槽取已用节点；`vfs_capacity()` 返回 22；
   `vfs_has_free_slot()` 供创建前检查是否有空槽。
 - `vfs_unregister(path)`：清空匹配节点并使槽可复用；找到 0，找不到 -1。
 - `vfs_rename(old_path, new_path)`：在原槽内改节点名，不新增或释放槽；旧节点
@@ -401,10 +422,10 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 - `vfs_set_size(index, size)`：只更新带写回调的节点 size。
 
 `struct vfs_node` 有 `name/data/size/inode/read/write/truncate/used`；没有
-目录对象、权限和动态 inode。`ramfs_init()` 注册 14 个文件：`/motd`、`/README`、
+目录对象、权限和动态 inode。`ramfs_init()` 注册 15 个文件：`/motd`、`/README`、
 `/hello.txt`、`/exec` 以及 `/sigtest`、`/pipetest`、`/suspendtest`、
 `/sigwaittest`、`/restarttest`、`/altstacktest`、`/stopconttest`、`/pgrptest`、
-`/unlinktest`、`/renametest`。`fortunafs_mount("disk")` 把 FFS 根目录条目注册成
+`/unlinktest`、`/renametest`、`/jobctltest`。`fortunafs_mount("disk")` 把 FFS 根目录条目注册成
 `/disk/<name>`；`SYS_VFS_CREATE` 成功后追加注册新节点，`SYS_VFS_REMOVE`
 成功后注销节点，`SYS_VFS_RENAME` 成功后只改节点名。
 

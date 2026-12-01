@@ -13,8 +13,8 @@ F003.6 的信号屏蔽字和 `SIG_IGN`，F003.7 的无读端 pipe `SIGPIPE`，F0
 备用信号栈与 `SA_ONSTACK`，F003.14 的 `SIGSTOP/SIGCONT` 与 STOPPED，
 F003.15 的进程组/会话与组信号，F003.16 的 stdin 文件重定向，F003.17 的
 无读端 `EPIPE(-32)`，F003.18 的 `>>` 追加重定向和 `FD_APPEND`，F003.19 的
-FortunaFS 普通文件删除和 `SYS_VFS_REMOVE`，以及 F003.20 的同层重命名和
-`SYS_VFS_RENAME`：
+FortunaFS 普通文件删除和 `SYS_VFS_REMOVE`，F003.20 的同层重命名和
+`SYS_VFS_RENAME`，以及 F003.21 的控制终端会话和前台进程组：
 
 ```bash
 cd src/kernel/fortuna
@@ -159,6 +159,24 @@ renametest: finish PASS
 重启后 `ls` 为 5 个磁盘文件，`cat /disk/rename_final.txt` 仍是 `KEEP`。改名
 只改 32 B 目录项名称和 VFS 节点名，inode、数据块、根目录大小不变，也不额外
 占用 VFS 槽；目标已存在、目录、ramfs 文件、不存在源和嵌套路径都返回 -1。
+
+`exec /jobctltest` 用 F003.21 的 `SYS_TCGETPGRP(51)`/`SYS_TCSETPGRP(52)`
+验证控制终端：先确认 fd0/fd2 的前台组等于 shell 的 `pgid`，再检查 pipe fd、
+越界 fd、`pgid=0` 和 9999 都失败。随后 fork 子进程 A 自建组，父进程把前台
+组切到 A，A 收到 pipe 放行后查询到自己的组，父进程再切回；最后 fork 子进程
+B `setsid()`，B 的查询/设置和父进程的跨会话设置都失败。带盘和无盘输出相同：
+
+```text
+fortuna> exec /jobctltest
+jobctltest: start
+jobctltest: query PASS
+jobctltest: child foreground PASS
+jobctltest: session PASS
+jobctltest: finish PASS
+```
+
+控制终端固定为 PID 1 的会话；`setsid` 后的新会话失去 console，查询和设置
+返回 -1。当前只实现前台组状态，不产生 `SIGTTIN/SIGTTOU`，也不拦截后台读写。
 
 `fork` 复制当前 shell 的四页代码、一页栈和 fd 表，子进程从同一个 `ecall` 后
 返回 0，父进程拿到子 PID。父进程随后阻塞在 `SYS_WAIT`；子进程打印 PID 并以
@@ -425,10 +443,10 @@ F003.14 已有 `SIGSTOP/SIGCONT` 和 STOPPED，F003.15 已有 `pgid/sid`、
 的 fd0 文件重定向，F003.17 已有无读端 `EPIPE(-32)`，F003.18 已有
 `cmd >> path` 和 `FD_APPEND`，F003.19 已有 `SYS_VFS_REMOVE` 的普通文件
 删除、目录项压缩和同名重建，F003.20 已有 `SYS_VFS_RENAME` 的同层重命名、
-目标冲突拒绝和重启持久化。但
+目标冲突拒绝和重启持久化，F003.21 已有控制终端会话和前台组查询/设置。但
 `fork` 是深拷贝而不是
 COW，常驻用户进程仍只有 shell，子进程立即退出；信号没有嵌套 handler，
-也没有控制终端、终端前台组、完整作业控制和 `SIGTSTP/SIGTTIN/SIGTTOU`；
+也没有 `SIGTTIN/SIGTTOU/SIGTSTP`、TTY 前后台读写拦截和完整作业控制；
 STOPPED 只冻结单个绑定线程，备用栈也只能落在现有用户栈页内；
 管道已返回 `EPIPE`，但右侧固定 `sink`，没有多段管道和完整
 POSIX 文件语义。

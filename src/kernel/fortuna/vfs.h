@@ -3,7 +3,7 @@
 
 #include "types.h"
 
-#define VFS_MAX_NODES 20u
+#define VFS_MAX_NODES 22u
 #define VFS_NAME_MAX 24u
 
 typedef int (*vfs_read_fn)(u32 inode, u32 offset, void *buf, u32 len);

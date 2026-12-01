@@ -599,6 +599,12 @@ static void test_process_groups(void)
     CHECK(process_setsid(c) == 0);
     CHECK(process_getsid(c) == c->pid);
     CHECK(process_getpgid(c) == c->pid);
+    CHECK(process_group_in_session(init->pgid, init->sid) == 1);
+    CHECK(process_group_in_session(a->pid, init->sid) == 1);
+    CHECK(process_group_in_session(c->pid, c->sid) == 1);
+    CHECK(process_group_in_session(a->pid, c->sid) == 0);
+    CHECK(process_group_in_session(c->pid, init->sid) == 0);
+    CHECK(process_group_in_session(999u, init->sid) == 0);
     CHECK(process_setpgid(c, init->pgid) == -1);
     CHECK(process_setpgid(b, c->pid) == -1);
 

@@ -3,7 +3,7 @@
 Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 它从零实现，不复用旧 x86 内核的代码；旧 x86 内核只作为行为对照。
 
-当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20：
+当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21：
 
 - OpenSBI 以 M-mode 引导，内核在 S-mode、`0x80200000` 运行。
 - S-mode trap frame、10 ms 定时器、固定优先级内核线程调度已接通。
@@ -110,7 +110,14 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   成功时原地改写 32 B 目录项名称，不改变 inode、数据块、根目录大小或 inode
   表；`vfs_rename()` 在原静态槽内改节点名，不占额外容量。磁盘写失败时回滚
   VFS 名称。`/renametest` 覆盖旧名消失、内容/追加保留、目标冲突、同名 no-op、
-  二次重命名和重启持久化；ramfs 现为 14 个文件，加磁盘 4 个共 18 槽。
+  二次重命名和重启持久化；F003.20 时 ramfs 为 14 个文件，加磁盘 4 个共 18 槽。
+- F003.21 增加控制终端会话和前台进程组。`tty.c` 保存
+  `console_session/console_fg_pgrp`，PID 1 启动时认领 console；
+  `SYS_TCGETPGRP(51)`/`SYS_TCSETPGRP(52)` 要求 fd 当前是 TTY，且调用者属于
+  控制会话；`tcsetpgrp` 的目标组必须同会话且仍有活成员。`setsid` 后查询和
+  设置返回 -1，跨会话组被拒绝。`/jobctltest` 覆盖自查询、非法 fd/pgid、
+  子组建组后切换、子会话失败和跨会话设置失败。ramfs 加 `/jobctltest` 后为
+  15 个文件，加磁盘 4 个共 19 槽，`VFS_MAX_NODES` 从 20 扩到 22。
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断/删除/重命名、块缓存计数、
   tick、线程槽查询、`SYS_GETPID`、`SYS_THREAD_PID`、`SYS_PROC_STATE`、
   `SYS_PROC_BLOCKS`、`SYS_FORK`、`SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、
@@ -118,9 +125,10 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   `SYS_SIG_LAST`、`SYS_SLEEP`、`SYS_PROC_PPID`、`SYS_SIGACTION`、
   `SYS_SIGRETURN`、`SYS_SIGPROCMASK`、`SYS_SIGSUSPEND`、`SYS_SIGPENDING`、
   `SYS_SIGWAIT`、`SYS_SIGACTION_FLAGS`、`SYS_SIGALTSTACK`、
-  `SYS_GETPGID`、`SYS_SETPGID`、`SYS_GETSID` 和 `SYS_SETSID`；F003.19 另加
+  `SYS_GETPGID`、`SYS_SETPGID`、`SYS_GETSID`、`SYS_SETSID`、
+  `SYS_TCGETPGRP` 和 `SYS_TCSETPGRP`；F003.19 另加
   `SYS_VFS_REMOVE`，F003.20 另加 `SYS_VFS_RENAME`。
-- `vfs.c` 提供 20 个静态节点；`ramfs.c` 注册十四个 `.rodata` 文件。
+- `vfs.c` 提供 22 个静态节点；`ramfs.c` 注册十五个 `.rodata` 文件。
 - `fortunafs.c` 解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录注册到
   `/disk`；已有文件可在 size 内覆盖写，P4.4 增加创建空文件、追加/扩展、
   截断和 inode/目录回写，F003.19 增加目录项压缩和 inode 清零的普通文件删除，
@@ -133,8 +141,10 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 F003.12 已补 `EINTR` 和 `SA_RESTART`，F003.13 已补备用信号栈，F003.14 已补
 `SIGSTOP/SIGCONT`，F003.15 已补进程组/会话和组信号，F003.16 已补 shell
 输入重定向，F003.17 已补无读端 `EPIPE(-32)`，F003.18 已补 `>>` 追加重定向，
-F003.19 已补普通文件删除，F003.20 已补同层重命名；F003 剩余只剩多段管道和
-终端前台进程组/作业控制。P4.5 还剩块位图和根目录 inode 回收，可以独立推进。
+F003.19 已补普通文件删除，F003.20 已补同层重命名，F003.21 已补控制终端会话
+和前台组查询/设置；F003 剩余是 `SIGTTIN/SIGTTOU/SIGTSTP`、TTY 前后台读写
+拦截、完整作业控制和多段管道。P4.5 还剩块位图和根目录 inode 回收，可以独立
+推进。
 
 ## 当前文件
 
@@ -157,6 +167,7 @@ src/kernel/fortuna/
 ├─ process.c / process.h
 ├─ test_process.c
 ├─ test_fd.c
+├─ test_vfs.c
 ├─ Makefile
 ├─ arch/riscv/
 │  ├─ start.S
@@ -180,6 +191,9 @@ src/kernel/fortuna/
    ├─ altstacktest.c
    ├─ stopconttest.c
    ├─ pgrptest.c
+   ├─ unlinktest.c
+   ├─ renametest.c
+   ├─ jobctltest.c
    ├─ user.ld
    └─ README.md
 ```

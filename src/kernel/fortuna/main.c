@@ -60,6 +60,8 @@ int main(void)
     uart_enable_rx_irq();
 
     shell = process_alloc();
+    if (shell != 0)
+        (void)tty_claim_controlling(shell->sid, shell->pgid);
     if (shell == 0 || process_set_state(shell, PROCESS_READY) != 0 ||
         vm_space_create_image(&shell->vm, shell->slot,
                               (const void *)__user_start,

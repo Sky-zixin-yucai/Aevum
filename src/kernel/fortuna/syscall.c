@@ -77,6 +77,16 @@ static struct fd_table *current_fd_table(void)
     return p != 0 ? &p->fds : 0;
 }
 
+static int current_fd_is_tty(int fd)
+{
+    struct process *p = process_current();
+
+    if (p == 0 || fd < 0 || (u32)fd >= FD_MAX)
+        return 0;
+    return p->fds.entries[fd].used &&
+           p->fds.entries[fd].type == FD_TYPE_TTY;
+}
+
 static void sys_write(struct trap_frame *frame)
 {
     u32 ptr = frame->regs[9];
@@ -827,6 +837,34 @@ static void sys_setsid(struct trap_frame *frame)
     frame->regs[9] = p != 0 && process_setsid(p) == 0 ? p->sid : (u32)-1;
 }
 
+static void sys_tcgetpgrp(struct trap_frame *frame)
+{
+    struct process *p = process_current();
+    u32 fg;
+
+    if (p == 0 || !current_fd_is_tty((int)frame->regs[9])) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    fg = tty_foreground_pgrp(p->sid);
+    frame->regs[9] = fg != 0 ? fg : (u32)-1;
+}
+
+static void sys_tcsetpgrp(struct trap_frame *frame)
+{
+    struct process *p = process_current();
+    u32 pgid = frame->regs[10];
+
+    if (p == 0 || !current_fd_is_tty((int)frame->regs[9]) ||
+        tty_foreground_pgrp(p->sid) == 0 || pgid == 0 ||
+        !process_group_in_session(pgid, p->sid) ||
+        tty_set_foreground(p->sid, pgid) != 0) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    frame->regs[9] = 0;
+}
+
 static void sys_sigreturn(struct trap_frame *frame)
 {
     struct process *p = process_current();
@@ -1107,6 +1145,12 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_SETSID:
         sys_setsid(frame);
+        break;
+    case SYS_TCGETPGRP:
+        sys_tcgetpgrp(frame);
+        break;
+    case SYS_TCSETPGRP:
+        sys_tcsetpgrp(frame);
         break;
     case SYS_SIGRETURN:
         sys_sigreturn(frame);
