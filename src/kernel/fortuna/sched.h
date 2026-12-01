@@ -15,7 +15,8 @@ enum thread_state {
     THREAD_READY,
     THREAD_RUNNING,
     THREAD_BLOCKED,
-    THREAD_ZOMBIE
+    THREAD_ZOMBIE,
+    THREAD_STOPPED
 };
 
 struct thread {
@@ -36,6 +37,8 @@ struct thread *thread_fork_user(struct trap_frame *parent,
                                 struct process *process, u8 priority);
 int sched_release_thread(struct thread *t);
 int sched_wake_process(struct process *p);
+int sched_stop_process(struct process *p);
+int sched_continue_process(struct process *p);
 void sched_exit_current(void);
 
 u32 sched_ticks(void);

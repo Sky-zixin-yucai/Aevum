@@ -117,6 +117,9 @@ static void set_thread_state(struct thread *t, u8 state)
     case THREAD_ZOMBIE:
         pstate = PROCESS_ZOMBIE;
         break;
+    case THREAD_STOPPED:
+        pstate = PROCESS_STOPPED;
+        break;
     default:
         return;
     }
@@ -297,6 +300,41 @@ int sched_wake_process(struct process *p)
     return 1;
 }
 
+/*
+ * F003.14：SIGSTOP 把目标线程从 READY/RUNNING/BLOCKED 冻结到 STOPPED。
+ * SIGCONT 只恢复 THREAD_STOPPED；恢复后按 READY 重新竞争，原来的
+ * 阻塞点由内核栈里的系统调用循环自行重新判断。
+ */
+int sched_stop_process(struct process *p)
+{
+    struct thread *t;
+
+    if (p == 0 || p->thread == 0)
+        return -1;
+    t = p->thread;
+    if (t->process != p || t->state == THREAD_ZOMBIE)
+        return -1;
+    if (t->state == THREAD_STOPPED)
+        return 0;
+    set_thread_state(t, THREAD_STOPPED);
+    sched_request();
+    return 1;
+}
+
+int sched_continue_process(struct process *p)
+{
+    struct thread *t;
+
+    if (p == 0 || p->thread == 0)
+        return -1;
+    t = p->thread;
+    if (t->process != p || t->state != THREAD_STOPPED)
+        return 0;
+    set_thread_state(t, THREAD_READY);
+    sched_request();
+    return 1;
+}
+
 int sched_release_thread(struct thread *t)
 {
     u32 i;
@@ -390,6 +428,8 @@ const char *sched_state_name(u8 state)
         return "BLOCKED";
     case THREAD_ZOMBIE:
         return "ZOMBIE";
+    case THREAD_STOPPED:
+        return "STOPPED";
     default:
         return "UNUSED";
     }

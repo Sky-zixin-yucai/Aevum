@@ -161,6 +161,15 @@ static void deliver_signals(struct trap_frame *frame)
         if (sig == FORTUNA_SIGCHLD &&
             (handler == FORTUNA_SIG_DFL || handler == FORTUNA_SIG_IGN))
             continue;
+        if (sig == FORTUNA_SIGSTOP) {
+            (void)sched_stop_process(p);
+            return;
+        }
+        if (sig == FORTUNA_SIGCONT) {
+            (void)sched_continue_process(p);
+            if (handler == FORTUNA_SIG_DFL || handler == FORTUNA_SIG_IGN)
+                continue;
+        }
         if (handler == FORTUNA_SIG_IGN && sig != FORTUNA_SIGKILL)
             continue;
         if (handler != FORTUNA_SIG_DFL && sig != FORTUNA_SIGKILL &&

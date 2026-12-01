@@ -16,6 +16,8 @@ extern unsigned char restarttest_program_bin[];
 extern unsigned int restarttest_program_bin_len;
 extern unsigned char altstacktest_program_bin[];
 extern unsigned int altstacktest_program_bin_len;
+extern unsigned char stopconttest_program_bin[];
+extern unsigned int stopconttest_program_bin_len;
 
 static const char motd[] =
     "Fortuna RV32\n"
@@ -48,4 +50,6 @@ void ramfs_init(void)
                  restarttest_program_bin_len);
     vfs_register("/altstacktest", (const char *)altstacktest_program_bin,
                  altstacktest_program_bin_len);
+    vfs_register("/stopconttest", (const char *)stopconttest_program_bin,
+                 stopconttest_program_bin_len);
 }

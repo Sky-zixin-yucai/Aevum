@@ -71,6 +71,11 @@ static void test_state_machine(void)
     CHECK(process_set_state(p, PROCESS_READY) == 0);
     CHECK(p->state == PROCESS_READY);
     CHECK(p->blocks == 0);
+    CHECK(process_set_state(p, PROCESS_STOPPED) == 0);
+    CHECK(p->state == PROCESS_STOPPED);
+    CHECK(process_set_state(p, PROCESS_RUNNING) == -1);
+    CHECK(process_set_state(p, PROCESS_READY) == 0);
+    CHECK(p->state == PROCESS_READY);
     CHECK(process_set_state(p, PROCESS_BLOCKED) == -1);
     CHECK(p->blocks == 0);
     CHECK(process_set_state(p, PROCESS_ZOMBIE) == 0);
@@ -233,6 +238,7 @@ static void test_state_names(void)
     CHECK(process_state_name(PROCESS_RUNNING)[0] == 'r');
     CHECK(process_state_name(PROCESS_BLOCKED)[0] == 'b');
     CHECK(process_state_name(PROCESS_ZOMBIE)[0] == 'z');
+    CHECK(process_state_name(PROCESS_STOPPED)[0] == 's');
     CHECK(process_state_name((enum process_state)99)[0] == 'u');
 }
 
@@ -365,6 +371,18 @@ static void test_signal_handler_state(void)
     CHECK(process_signal_interrupt_pending(child) == FORTUNA_SIGCHLD);
     CHECK(process_signal_send(child, FORTUNA_SIGINT) == 0);
     CHECK(process_signal_interrupt_pending(child) == FORTUNA_SIGINT);
+    CHECK(process_signal_clear(child, FORTUNA_SIGINT) == 0);
+    CHECK(process_signal_clear(child, FORTUNA_SIGCHLD) == 0);
+
+    CHECK(process_sigaction(child, FORTUNA_SIGCONT, FORTUNA_SIG_DFL) == 0);
+    CHECK(process_signal_send(child, FORTUNA_SIGCONT) == 0);
+    CHECK(process_signal_interrupt_pending(child) == 0);
+    CHECK(process_signal_clear(child, FORTUNA_SIGCONT) == 0);
+    CHECK(process_sigaction(child, FORTUNA_SIGCONT, 0x81000400u) == 0);
+    CHECK(process_signal_send(child, FORTUNA_SIGCONT) == 0);
+    CHECK(process_signal_interrupt_pending(child) == FORTUNA_SIGCONT);
+    CHECK(process_signal_clear(child, FORTUNA_SIGCONT) == 0);
+    CHECK(process_sigaction(child, FORTUNA_SIGSTOP, 0x81000400u) == -1);
 
     CHECK(process_signal_enter(child, FORTUNA_SIGINT) == 0);
     CHECK(process_signal_interrupt_pending(child) == 0);

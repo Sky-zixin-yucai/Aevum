@@ -1,7 +1,7 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13：shell 在 U-mode，补了
+当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14：shell 在 U-mode，补了
 `SYS_READ`、VFS syscall、最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
 P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘；
 P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
@@ -23,7 +23,8 @@ F003.10 增加 `SYS_SIGWAIT`、原子取走 blocked pending 和 `/sigwaittest`�
 F003.11 让 `SIG_IGN` 在信号生成时丢弃并清理已 pending 的同号信号；F003.12
 增加 `EINTR(-3)` 与逐信号 `SA_RESTART`，阻塞调用可被打断，`sigreturn` 决定
 返回还是重执行原 `ecall`；F003.13 增加 `SYS_SIGALTSTACK` 与 `SA_ONSTACK`，
-handler 可在用户栈页内的备用栈上运行。
+handler 可在用户栈页内的备用栈上运行；F003.14 增加 `SIGSTOP/SIGCONT` 和
+STOPPED，冻结只改进程/线程状态，恢复重新竞争 CPU。
 
 ## P2.2.2 边界
 
@@ -184,10 +185,13 @@ F003.3 只做“有信号、能打断阻塞、默认动作终止”，不做用�
   `process_signal_send()` 只允许 1..31，置位并更新 `last_sig`；
   `process_signal_next()` 取最低位并清掉。
 - `SYS_KILL(pid, sig)`：目标必须是发送者自己或直接子进程；`sig=0` 在同
-  一范围内探活。目标 UNUSED/ZOMBIE 拒绝，19（SIGSTOP）拒绝。目标
+  一范围内探活。目标 UNUSED/ZOMBIE 拒绝。F003.14 起 19（SIGSTOP）不再拒绝：
+  立即冻结目标为 STOPPED、清 pending 的 SIGSTOP 位并让调度器切走；18（SIGCONT）
+  把 STOPPED 放回 READY 后投递，9（SIGKILL）先解冻再投递。其他信号在目标
   BLOCKED 时 `sched_wake_process()`，让 `SYS_SLEEP` 提前返回。
 - `trap.c` 在每次准备 `sret` 回 U-mode 前检查 `pending`（S 态嵌套返回不检查）。
-  SIGCHLD 直接丢弃；其他信号按默认动作终止：`exit_code = 0x80000000 | sig`，
+  SIGCHLD 直接丢弃；SIGSTOP 兜底冻结；SIGCONT 有 handler 时投递，DFL/IGN
+  直接忽略；其他信号按默认动作终止：`exit_code = 0x80000000 | sig`，
   关闭 fd 表，给父进程置 SIGCHLD，`sched_exit_current()` 后由调度器切走。
 - `SYS_EXIT` 正常退出也会给父进程置 SIGCHLD，仅当父进程 `waiting_child`
   时唤醒；`SYS_WAIT` 回收后清除父进程的 SIGCHLD pending。
@@ -460,7 +464,8 @@ F003.12 之前阻塞调用主要靠 `thread_sleep(1)` 轮询，信号只在返�
 F003.12 边界：只覆盖上述五个阻塞点；`SIGSUSPEND`/`SIGWAIT` 仍是轮询式等待，
 被信号打断时沿用原有返回约定。`SA_RESTART` 重执行原始 `ecall`，不恢复用户
 局部变量，也不模拟 `ERESTARTSYS` 内部返回；F003.12 当时没有备用信号栈、
-信号队列或 `SIGSTOP/SIGCONT`，备用信号栈由 F003.13 补上。
+信号队列或 `SIGSTOP/SIGCONT`，备用信号栈由 F003.13 补上，`SIGSTOP/SIGCONT`
+由 F003.14 补上。
 
 ## 备用信号栈与 SA_ONSTACK（F003.13）
 
@@ -488,8 +493,40 @@ F003.13 在不新增用户页的前提下，把唯一可写栈页切成两半：
 
 F003.13 边界：备用栈没有独立页，不能超出当前唯一可写用户栈页；不支持
 `SS_AUTODISARM`、`sigaltstack` 查询返回 `SS_ONSTACK/SS_DISABLE` 状态字、
-嵌套 handler 或 `SIGSTOP/SIGCONT`。`/altstacktest` 用信号帧地址判断实际栈，
-覆盖 `SA_ONSTACK` 与禁用后的普通栈回退。
+嵌套 handler 或 `SIGSTOP/SIGCONT`（后两者由 F003.14 补）。`/altstacktest`
+用信号帧地址判断实际栈，覆盖 `SA_ONSTACK` 与禁用后的普通栈回退。
+
+## SIGSTOP/SIGCONT 与 STOPPED（F003.14）
+
+F003.13 之后 F003 只剩作业控制相关项，其中 `SIGSTOP/SIGCONT` 最自包含：
+它复用现有信号、线程状态和 `sched_request()`，不引入新页表、新 syscall 或新
+进程组字段。设计目标是“单线程冻结/恢复”，不是完整作业控制。
+
+- 进程状态在 `PROCESS_ZOMBIE(5)` 后追加 `PROCESS_STOPPED=6`，线程状态在
+  `THREAD_ZOMBIE(4)` 后追加 `THREAD_STOPPED=5`，既有数值不变。状态约束允许
+  READY/RUNNING/BLOCKED -> STOPPED、STOPPED -> READY/ZOMBIE，不允许
+  STOPPED -> RUNNING；恢复必须先 READY 再竞争。
+- `sched_stop_process(p)` 只处理已绑定线程：READY/RUNNING/BLOCKED 时置
+  `THREAD_STOPPED`，`set_thread_state` 同步进程状态，`sched_request()` 让当前
+  CPU 换出；已是 STOPPED 返回 0，无绑定/ZOMBIE/无效返回 -1，新冻结返回 1。
+- `sched_continue_process(p)` 只把 `THREAD_STOPPED` 放回 READY 并请求调度；
+  未停止返回 0。它不恢复被冻结前的 BLOCKED 原因，阻塞 syscall 的内核栈循环
+  会在重新获得 CPU 后自行重判。
+- `SYS_KILL` 去掉对 19 的拒绝：SIGSTOP 清掉 pending 的 SIGSTOP 位后冻结，
+  避免 SIGCONT 后再次停住；SIGCONT 先解冻再投递给 handler，DFL/IGN 忽略；
+  SIGKILL 先解冻再投递，否则 STOPPED 进程永远收不到致命信号。
+- `deliver_signals` 兜底处理“pending 中出现 SIGSTOP”：清位并冻结后直接返回。
+- `process_signal_interrupt_pending` 把默认 SIGCONT 当作默认忽略，不打断
+  阻塞系统调用；有 handler 时仍可打断并投递。`sigaction` 仍拒绝
+  `SIGKILL/SIGSTOP`，允许 SIGCONT。
+- `/stopconttest`：父进程等子进程装好 SIGCONT handler 并同步后 `SIGSTOP`，
+  睡 3 tick 用 `user_proc_state` 确认 PSTATE=6；`SIGCONT` 后确认脱离 6 且
+  handler 打印；再次 `SIGSTOP` 后直接 `SIGKILL`，`wait` 得到
+  `0x80000009`。
+
+F003.14 边界：只冻结绑定线程和进程状态，不冻结同组其他进程；没有作业控制、
+进程组/会话、终端前台进程组和 `SIGTSTP/SIGTTIN/SIGTTOU`；STOPPED 只对
+`kill` 可见，`wait` 不会因 STOPPED 提前返回；恢复不保留原阻塞原因。
 
 ## virtio-blk（P4.1）
 
@@ -705,7 +742,7 @@ F003.1 起，每个线程有自己的 4 KiB 内核栈。U-mode 陷入时 `sscrat
 `0x80000000` 内核大页里，不再借用用户栈。
 
 F002.2 把所有线程状态写入集中到 `set_thread_state()`：线程进入 READY/RUNNING/
-BLOCKED/ZOMBIE 时，同时把绑定进程置为对应状态；进入 BLOCKED 时递增
+BLOCKED/ZOMBIE/STOPPED 时，同时把绑定进程置为对应状态；进入 BLOCKED 时递增
 `process->blocks`。`ps` 通过 `SYS_PROC_STATE` 和 `SYS_PROC_BLOCKS` 读取。
 TTY 的空队列轮询每 10 ms 阻塞一次，因此 BLK 是 sleep 次数，不是逻辑等待次数。
 
@@ -723,11 +760,11 @@ TTY 的空队列轮询每 10 ms 阻塞一次，因此 BLK 是 sleep 次数，不
 
 ## 后续
 
-F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F003.10/F003.11/F003.12/F003.13 已把 fd 表、进程状态、
+F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F003.10/F003.11/F003.12/F003.13/F003.14 已把 fd 表、进程状态、
 每进程页表、`fork/wait`、内核 trap 栈、匿名 pipe、基础重定向、信号 pending、
 默认终止、孤儿 reparent、最小用户 handler、屏蔽字、`SIG_IGN` 生成期丢弃、
-`sigsuspend`、blocked pending 查询、`sigwait`、`EINTR/SA_RESTART` 和备用信号栈
-纳入进程管理。下一步补 `SIGSTOP/SIGCONT`、`<` 输入、多段管道，
+`sigsuspend`、blocked pending 查询、`sigwait`、`EINTR/SA_RESTART`、备用信号栈
+和 `SIGSTOP/SIGCONT` 纳入进程管理。下一步补 `<` 输入、多段管道，
 再补进程组/会话；FortunaFS 的删除、块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的
 `/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、
-`/altstacktest` 或 `/exec` 装入，shell 退出后不会重启。
+`/altstacktest`、`/stopconttest` 或 `/exec` 装入，shell 退出后不会重启。

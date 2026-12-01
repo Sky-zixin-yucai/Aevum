@@ -629,7 +629,7 @@ static void sys_kill(struct trap_frame *frame)
     target = process_find(pid);
     if (sender == 0 || target == 0 ||
         !process_signal_can_send(sender, target) ||
-        sig > FORTUNA_SIG_MAX || sig == 19u) {
+        sig > FORTUNA_SIG_MAX) {
         frame->regs[9] = (u32)-1;
         return;
     }
@@ -643,6 +643,21 @@ static void sys_kill(struct trap_frame *frame)
     }
     if (target != sender)
         (void)sched_wake_process(target);
+
+    /*
+     * F003.14：SIGSTOP 立即冻结目标，SIGCONT 立即解冻；SIGKILL 也要先
+     * 解冻，否则停在 STOPPED 的进程收不到致命信号。SIGSTOP 不进 pending，
+     * 避免 SIGCONT 后又被同一信号停一次。
+     */
+    if (sig == FORTUNA_SIGSTOP) {
+        (void)process_signal_clear(target, FORTUNA_SIGSTOP);
+        if (sched_stop_process(target) < 0) {
+            frame->regs[9] = (u32)-1;
+            return;
+        }
+    } else if (sig == FORTUNA_SIGCONT || sig == FORTUNA_SIGKILL) {
+        (void)sched_continue_process(target);
+    }
     frame->regs[9] = 0;
 }
 

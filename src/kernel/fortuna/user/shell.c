@@ -127,7 +127,7 @@ static void cmd_help(void)
     write_str("exec    replace this image with a raw user program\n");
     write_str("fork    fork and wait: child exits with code 7\n");
     write_str("spawn   fork a sleeping child and return its pid\n");
-    write_str("kill    send a signal: kill <pid> [sig] (default 15)\n");
+    write_str("kill    send a signal: kill <pid> [sig] (default 15, 18 cont, 19 stop)\n");
     write_str("wait    reap a zombie child: wait <pid>\n");
     write_str("sig     print current pending mask and last signal\n");
     write_str("ppid    print parent pid: ppid [pid]\n");
@@ -582,7 +582,7 @@ static void cmd_orphan(char *arg)
 
     if (*p != '\0') {
         if (!parse_u32(&p, &kill_sig) || kill_sig == 0 ||
-            kill_sig == 19u || kill_sig > 31u) {
+            kill_sig > 31u) {
             write_str("orphan: usage: orphan [child-sig 1..31]\n");
             return;
         }
@@ -702,6 +702,8 @@ static const char *state_name(long state)
         return "BLOCKED";
     case 4:
         return "ZOMBIE";
+    case 5:
+        return "STOPPED";
     default:
         return "UNUSED";
     }
@@ -720,6 +722,8 @@ static const char *proc_state_name(long state)
         return "BLOCKED";
     case 5:
         return "ZOMBIE";
+    case 6:
+        return "STOPPED";
     default:
         return "UNUSED";
     }

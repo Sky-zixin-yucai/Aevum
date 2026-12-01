@@ -18,7 +18,7 @@ F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`，F003.10 增加�
 原子取走 blocked pending 的 `SYS_SIGWAIT`，F003.11 让 `SIG_IGN` 在信号生成时
 丢弃并清理已 pending 的同号信号，F003.12 增加 `EINTR(-3)`、
 `SYS_SIGACTION_FLAGS` 和 `SA_RESTART`，F003.13 增加 `SYS_SIGALTSTACK` 和
-`SA_ONSTACK`。
+`SA_ONSTACK`，F003.14 增加 `SIGSTOP/SIGCONT` 的冻结与恢复，没有新增 syscall。
 
 ## 调度接口
 
@@ -44,10 +44,13 @@ F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`，F003.10 增加�
 | `sched_thread_pid(i)` | 返回线程槽绑定的 PID；idle/未绑定返回 0 |
 | `sched_thread_proc_state(i)` | 返回线程槽绑定进程的状态；无进程返回 `PROCESS_UNUSED` |
 | `sched_thread_proc_blocks(i)` | 返回进程进入 BLOCKED 的累计次数；无进程返回 0 |
+| `sched_stop_process(p)` | F003.14 冻结进程和绑定线程为 STOPPED；新冻结返回 1，已停 0，失败 -1 |
+| `sched_continue_process(p)` | F003.14 把 STOPPED 线程放回 READY 并请求调度；未停返回 0 |
 | `sched_state_name(state)` | 返回状态名 |
 
 优先级范围 0..31，数值越大越高；idle 固定 0。线程状态是
-`UNUSED / READY / RUNNING / BLOCKED / ZOMBIE`。
+`UNUSED / READY / RUNNING / BLOCKED / ZOMBIE / STOPPED`。`sched_continue_process`
+不直接置 RUNNING，恢复后仍要竞争 CPU。
 
 `thread_sleep/yield` 在 `wait_interrupt()` 中重新打开 `sstatus.SIE`；
 这是阻塞 syscall 能从 trap 内被唤醒的必要条件。
@@ -108,7 +111,7 @@ F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`，F003.10 增加�
 | 29 | `SYS_DUP` | `a0=fd` | 新 fd；失败 -1 |
 | 30 | `SYS_DUP2` | `a0=fd`，`a1=newfd` | newfd；失败 -1 |
 | 31 | `SYS_PIPE_COUNT` | 无 | 当前存活 pipe 对象数 |
-| 32 | `SYS_KILL` | `a0=pid`，`a1=sig` | 0/-1；sig=0 只探活 |
+| 32 | `SYS_KILL` | `a0=pid`，`a1=sig` | 0/-1；sig=0 只探活；19 冻结目标，18 恢复 STOPPED 并投递，9 先解冻 |
 | 33 | `SYS_SIG_PENDING` | 无 | 当前 pending 位图 |
 | 34 | `SYS_SIG_LAST` | 无 | 最近一次收到的信号号 |
 | 35 | `SYS_SLEEP` | `a0=ticks` | 0；可投递信号在进入或睡眠中到达返回 -3 |
@@ -151,10 +154,13 @@ name 最多 18 个字符）。
 `SYS_PIPE_COUNT` 返回 4 个静态 pipe 对象中的存活数，供 `cache` 验证回收。
 
 `SYS_KILL(a0=pid, a1=sig)` 只允许当前进程给自己或直接子进程发送 1..31 号
-信号；`sig=0` 也在同一范围探活并返回 0/-1。目标 UNUSED/ZOMBIE、信号 19
-（SIGSTOP）和越界号返回 -1。目标 BLOCKED 时内核唤醒它；目标在返回 U-mode
-前处理 pending：SIGCHLD 丢弃，其余（含 SIGPIPE）按默认动作终止，
-`exit_code=0x80000000|sig`。
+信号；`sig=0` 也在同一范围探活并返回 0/-1。目标 UNUSED/ZOMBIE 或越界号返回
+-1。`sig=19(SIGSTOP)` 立即把目标从 READY/RUNNING/BLOCKED 冻结为 STOPPED，
+清理该信号的 pending 位并让调度器切走；`sig=18(SIGCONT)` 把 STOPPED 目标放回
+READY 并投递 SIGCONT，handler 可捕获，DFL/IGN 时忽略；`sig=9(SIGKILL)` 对
+STOPPED 目标先解冻再投递。目标 BLOCKED 时其他信号仍先唤醒它；目标在返回
+U-mode 前处理 pending：SIGCHLD 和默认 SIGCONT 丢弃，其余（含 SIGPIPE）按
+默认动作终止，`exit_code=0x80000000|sig`。
 `SYS_SIG_PENDING` 返回当前进程 pending 位图，`SYS_SIG_LAST` 返回最近信号号。
 `SYS_SLEEP(a0=ticks)` 进入前检查可投递信号，命中返回 `-3`；睡眠结束后再检查
 一次，命中同样返回 `-3`。当前进程没有 SIGCHLD handler 或 handler 为
@@ -162,7 +168,8 @@ name 最多 18 个字符）。
 F003.5 增加最小用户 handler、`SYS_SIGACTION/SYS_SIGRETURN`，F003.6 增加屏蔽字、
 `SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7 增加无读端 pipe 的 `SIGPIPE(13)`；
 F003.12 增加 `EINTR(-3)`、`SYS_SIGACTION_FLAGS` 和 `SA_RESTART`；F003.13
-增加 `SYS_SIGALTSTACK` 和 `SA_ONSTACK`；仍没有嵌套异步抢占和 `EPIPE` errno。
+增加 `SYS_SIGALTSTACK` 和 `SA_ONSTACK`；F003.14 增加 `SIGSTOP/SIGCONT` 和
+STOPPED，仍没有作业控制、进程组和 `EPIPE` errno。
 
 `SYS_GETPID` 返回当前进程 PID；`SYS_THREAD_PID` 返回线程槽绑定的 PID，
 idle 线程没有进程返回 0。`SYS_PROC_STATE` 返回绑定进程的状态，
@@ -286,8 +293,9 @@ handler 中运行后，`sigreturn` 回到 `SIGSUSPEND` 的下一条用户指令�
   成功 0，非法指针或无效进程 -1。
 - `user_sigwait(set, sig)`：F003.10 等待并取走 `set` 中最低的 blocked pending，
   成功 0 并把信号号写入用户栈 `u32`；非法集合/指针或被其他信号打断 -1。
-- `SIGINT/SIGKILL/SIGPIPE/SIGTERM/SIGCHLD/SIGSTOP`：F003.7 的用户信号常量
-  与内核 `FORTUNA_SIG*` 对齐；`SIGPIPE` 由无读端 pipe 写入触发。
+- `SIGINT/SIGKILL/SIGPIPE/SIGTERM/SIGCHLD/SIGCONT/SIGSTOP`：用户信号常量
+  与内核 `FORTUNA_SIG*` 对齐；`SIGPIPE` 由无读端 pipe 写入触发，`SIGCONT`
+  为 18、`SIGSTOP` 为 19，F003.14 由 `kill` 触发冻结/恢复。
 - `SYS_WRITE..SYS_PIPE_COUNT`、`SYS_SIGACTION_FLAGS`、`SYS_SIGALTSTACK` 常量；
   `FD_RDONLY/FD_WRONLY/FD_RDWR` flags；`SA_RESTART` 为 1、`SA_ONSTACK` 为 2。
 
@@ -416,7 +424,10 @@ FFS1 格式：sector 0 superblock，sector 1 是 16 个 32 字节 inode，sector
 `process_state_name()`、`process_bind_thread()`。
 
 `process_alloc()` 初始化独立 fd 表，`process_bind_thread(p, t)` 建立线程绑定；
-`t=0` 是解绑，ZOMBIE 进程允许解绑。`process_release()` 拒绝释放仍绑定线程的
+`t=0` 是解绑，ZOMBIE 进程允许解绑。进程状态数值为 0 UNUSED、1 NEW、
+2 READY、3 RUNNING、4 BLOCKED、5 ZOMBIE、6 STOPPED；F003.14 允许
+READY/RUNNING/BLOCKED -> STOPPED、STOPPED -> READY/ZOMBIE，不允许
+STOPPED -> RUNNING。`process_release()` 拒绝释放仍绑定线程的
 进程。`process_set_parent(child, parent)` 只在 child 为 NEW 时建立父子指针；
 `process_set_exit_code(p, code)` 保存退出码。`struct process` 还保存
 `exit_code/parent/vm/waiting_child`，`process_clear()` 全部清零。

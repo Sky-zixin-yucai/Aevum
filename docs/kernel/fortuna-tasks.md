@@ -1839,7 +1839,7 @@ shell 回归 `orphan`/`orphan 15` 均 `adopted ... ppid 1`，`wait 2` 得
   `SYS_SLEEP` 和 TTY 行读；`SIGSUSPEND`/`SIGWAIT` 仍是轮询等待。
 - `SA_RESTART` 只重启原始 `ecall`，不恢复用户局部变量，也没有 `ERESTARTSYS`
   内部返回；F003.12 当时没有备用信号栈、信号队列、`SIGSTOP/SIGCONT` 或
-  进程组，备用信号栈由 F003.13 补上。
+  进程组，备用信号栈由 F003.13 补上，`SIGSTOP/SIGCONT` 由 F003.14 补上。
 
 验收：
 
@@ -1954,9 +1954,99 @@ altstack: PASS
 `sigwaittest.bin` 2,324 B；`kernel.elf` 83,684 B，`llvm-size` text 45,682 /
 data 11,504 / bss 548,176 / dec 605,362 / hex 93cb2。
 
+## F003.14 SIGSTOP/SIGCONT 与 STOPPED
+
+状态：已完成（QEMU `virt` 无盘启动）。
+
+目标：F003 剩余项中 `SIGSTOP/SIGCONT` 最自包含。它复用现有 pending 位图、
+线程状态机和 `sched_request()`，让父进程能冻结一个正在 sleep 的子进程、
+观察 STOPPED、再恢复或直接终止，不需要新增页表、syscall 或进程组字段。
+
+实现：
+
+- `FORTUNA_SIGCONT=18`；进程状态在 `PROCESS_ZOMBIE=5` 后追加
+  `PROCESS_STOPPED=6`，线程状态在 `THREAD_ZOMBIE=4` 后追加
+  `THREAD_STOPPED=5`，既有数值不变。
+- `process_transition_allowed` 允许 READY/RUNNING/BLOCKED -> STOPPED 和
+  STOPPED -> READY/ZOMBIE，不允许 STOPPED -> RUNNING；`process_state_name(6)`
+  返回 `"stopped"`。`set_thread_state` 增加
+  `THREAD_STOPPED -> PROCESS_STOPPED`，`sched_state_name` 增加 `"STOPPED"`。
+- `sched_stop_process(p)`：绑定线程 READY/RUNNING/BLOCKED 时置
+  `THREAD_STOPPED`，`sched_request()` 请求切换；已达 STOPPED 返回 0，
+  ZOMBIE/无绑定/无效返回 -1，新冻结返回 1。
+- `sched_continue_process(p)`：只把 `THREAD_STOPPED` 放回 READY 并请求调度，
+  未停止返回 0；恢复不直达 RUNNING，也不恢复原 BLOCKED 原因。
+- `sys_kill` 接受 19/18/9：19 清 pending SIGSTOP 位后冻结，返回 -1 仅当
+  `sched_stop_process < 0`；18 和 9 先 `sched_continue_process`，18 再投递
+  pending，9 再走致命信号，避免 STOPPED 进程收不到 SIGKILL。
+- `deliver_signals` 兜底处理 pending 里的 SIGSTOP：清位、冻结并直接返回。
+  SIGCONT 有 handler 时按普通信号投递，DFL/IGN 直接忽略。
+- `process_signal_interrupt_pending` 把默认 SIGCONT 视为默认忽略，不打断阻塞
+  系统调用；有 handler 时仍返回 SIGCONT，可打断并重启。
+- `process_sigaction_flags` 继续拒绝 `SIGKILL/SIGSTOP`，SIGCONT 允许注册。
+- 用户库 `SIGCONT 18u`；shell `state_name` 增加线程 5=STOPPED、
+  `proc_state_name` 增加进程 6=STOPPED；`kill` 帮助改为
+  `default 15, 18 cont, 19 stop`；`orphan` 允许 19。
+- 新增 `/stopconttest`：无可变全局；父进程建 pipe、fork，等子进程装好
+  SIGCONT handler 并写 `R` 后 `SIGSTOP`，睡 3 tick 按线程槽读 PSTATE 必须为
+  6；`SIGCONT` 后确认脱离 6 且 handler 打印；再次 `SIGSTOP` 后直接
+  `SIGKILL`，`wait` 期望 `0x80000009`。
+- `Makefile` 接入 `stopconttest` 的 ELF/BIN/BLOB，`ramfs.c` 注册
+  `/stopconttest`，VFS 使用 11/12 节点。
+- `test_process.c` 增加 READY->STOPPED->READY、状态名字、DFL/handler
+  SIGCONT 的打断判定、SIGSTOP 不可注册 handler 断言。
+
+范围：
+
+- 只冻结一个绑定线程和进程状态，不冻结同组其他进程；没有作业控制、
+  进程组/会话、终端前台进程组和 `SIGTSTP/SIGTTIN/SIGTTOU`。
+- STOPPED 不保存被冻结前的 READY/BLOCKED 原因；SIGCONT 后按 READY 重新
+  竞争 CPU，原阻塞系统调用的内核栈循环自行重判。
+- SIGSTOP 不进入 pending，不能注册 handler；SIGCONT 可注册 handler，
+  DFL/IGN 时忽略。`kill` 仍只允许自己或直接子进程。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make -B
+make test
+```
+
+`make test` 输出：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+QEMU 输入 `exec /stopconttest`：
+
+```text
+stopconttest: start
+stopconttest: child running
+stopconttest: stopped PASS
+stopconttest: child SIGCONT handler
+stopconttest: cont PASS
+stopconttest: kill stopped PASS
+stopconttest: PASS
+```
+
+回归（各自单轮 QEMU）：`/restarttest` 完整 PASS；`/sigtest` 11 行含
+`pending PASS`、`PASS calls 2 pending 0`、`SIGCHLD PASS calls 1`；
+`/pipetest` 输出 `ignore`、`default`；`/suspendtest` 输出
+`suspendtest: PASS`；`/sigwaittest` 四行 PASS；`/altstacktest` 全部 PASS。
+
+尺寸：`kernel.elf` 84,388 B，`llvm-size` text 46,130 / data 13,128 /
+bss 548,176 / dec 607,434 / hex 944ca；`stopconttest.bin` 1,617 B
+（含 4 B `FEXE` 头）；shell `.user` 16,048 B，16 KiB 余 336 B
+（`.user.text` 13,076 B、`.user.rodata` 3,064 + 44 B）。其它测试 bin 不变：
+`sigtest.bin` 3,809 B，`pipetest.bin` 1,608 B，`suspendtest.bin` 1,684 B，
+`sigwaittest.bin` 2,324 B，`restarttest.bin` 1,128 B，`altstacktest.bin` 844 B。
+
 ## 后续
 
-- F003 剩余：`SIGSTOP/SIGCONT`、进程组和会话。
+- F003 剩余：进程组和会话。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。

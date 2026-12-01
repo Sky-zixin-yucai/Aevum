@@ -3,14 +3,16 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
 并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
 追加/扩展/截断，按进程 fd 表上的 `open/read/write/close`，每进程 Sv32
 页表、`fork`/`wait`、子进程回收和每线程内核 trap 栈，匿名 pipe、`dup2`、
 一段管道和输出重定向，每进程 pending 信号和默认终止，孤儿 reparent，
 最小用户信号 handler，每进程信号屏蔽字、`SIG_IGN`、无读端 pipe 的
 `SIGPIPE`、原子屏蔽字替换的 `SIGSUSPEND`/`SIGPENDING`、原子取走 blocked
-pending 的 `SIGWAIT`，以及 `SIG_IGN` 的生成期丢弃：
+pending 的 `SIGWAIT`，`SIG_IGN` 的生成期丢弃，`EINTR`/`SA_RESTART` 的
+可重启阻塞点，`SA_ONSTACK` 备用信号栈，以及 F003.14 的 `SIGSTOP/SIGCONT`
+冻结与恢复：
 
 ```text
 src/kernel/fortuna/
@@ -24,13 +26,13 @@ src/kernel/fortuna/
 ├─ pipe.c / pipe.h    # 4 个 64 B 匿名管道和读写端引用计数
 ├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列
 ├─ vfs.c / vfs.h      # 12 个静态节点，ramfs/磁盘文件统一读写
-├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec、/sigtest、/pipetest、/suspendtest、/sigwaittest、/restarttest、/altstacktest
+├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec、/sigtest、/pipetest、/suspendtest、/sigwaittest、/restarttest、/altstacktest、/stopconttest
 ├─ fortunafs.c / .h    # FFS1：superblock/inode/根目录/直接块，覆盖/创建/追加/截断
 ├─ block_cache.c / .h  # 8 槽、512B、写穿块缓存
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
 ├─ process.c / .h      # 16 个进程槽、每进程 fd/vm/父子/退出码/pending；已链接
 ├─ test_fd.c          # P5.0/F002.1/F003.2/F003.7 fd/pipe host 单测
-├─ test_process.c     # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.13 进程/信号 host 单测
+├─ test_process.c     # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.14 进程/信号 host 单测
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
 │  ├─ trap.S          # 保存 x1..x31/sepc/sstatus，支持换栈
@@ -51,7 +53,8 @@ src/kernel/fortuna/
    ├─ sigwaittest.c    # F003.10 sigwait 阻塞等待、原子取走和掩码保持测试，链接 0x81000004
    ├─ restarttest.c    # F003.12 EINTR 返回 -3 与 SA_RESTART 自动重执行测试，链接 0x81000004
    ├─ altstacktest.c   # F003.13 SA_ONSTACK 备用栈与普通栈回退测试，链接 0x81000004
-   ├─ user.ld          # 七个用户测试镜像链接脚本
+   ├─ stopconttest.c   # F003.14 SIGSTOP/SIGCONT、PSTATE 与冻结后 SIGKILL 测试，链接 0x81000004
+   ├─ user.ld          # 八个用户测试镜像链接脚本
    └─ README.md
 ```
 
@@ -130,7 +133,7 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   `sched_switch()` 切换时同步 current process 和 `satp`，切到 idle 清空。
   `ps` 显示 `PID TID PRI TSTATE PSTATE BLK`。
 - F002.2 在 `set_thread_state()` 里统一写线程状态，并把 READY/RUNNING/
-  BLOCKED/ZOMBIE 映射到进程状态；进入 BLOCKED 时递增 `process->blocks`。
+  BLOCKED/ZOMBIE/STOPPED 映射到进程状态；进入 BLOCKED 时递增 `process->blocks`。
   `ps` 的 BLK 列来自 `SYS_PROC_BLOCKS`，统计 TTY 每 10 ms 轮询产生的 sleep。
 - F003.1 的 `SYS_FORK` 克隆 vm 五页和 fd 表，建立子进程和子线程；父返回子 PID，
   子返回 0。`SYS_WAIT` 阻塞等待 ZOMBIE 子进程，释放线程槽、vm 和 PCB 后返回
@@ -209,6 +212,15 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   handler 的 `sp` 从帧下方开始，否则继续用原用户栈。`SYS_SIGRETURN` 恢复
   原 `sp` 即回到原栈。`fork` 复制区间但子进程 `active=0`，`exec` 清空。
   `/altstacktest` 用信号帧地址判断备用栈/普通栈两条路径。
+- F003.14 在 `sched.c` 增加 `sched_stop_process/sched_continue_process`：前者把
+  绑定线程从 READY/RUNNING/BLOCKED 置 `THREAD_STOPPED`，经 `set_thread_state`
+  同步 `PROCESS_STOPPED`，清掉 pending SIGSTOP 后 `sched_request()` 触发切换；
+  后者只把 STOPPED 放回 READY，恢复是重新竞争而不是直达 RUNNING。
+  `SYS_KILL` 接受 SIGSTOP(19)/SIGCONT(18)：19 直接冻结并返回 -1 仅当冻结失败，
+  18 解冻后投递 pending，9 先解冻再投递，否则停住的进程收不到致命信号。
+  `deliver_signals` 对 SIGSTOP 兜底冻结；SIGCONT 有 handler 时投递，DFL/IGN
+  忽略。`process_signal_interrupt_pending` 不把默认 SIGCONT 算作打断。
+  `/stopconttest` 覆盖冻结、`ps` 的 PSTATE=6、恢复、再次冻结后 SIGKILL。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到当前进程
   `0x81000004`，清零通用寄存器（保留 `x2=0x81005000`），设置 `sepc/sstatus`
   后 `sret`。成功后不返回；失败返回 -1。第二个程序退出后只剩 idle，没有
@@ -289,11 +301,12 @@ inode size；截断重写 size/blocks/direct，不清零被释放块。没有删
 ## 还没接
 
 - COW、页错误处理、按需分页、用户堆和 guard page。
-- 嵌套 handler、`SIGSTOP/SIGCONT`、进程组和会话；备用信号栈已用
+- 嵌套 handler、作业控制和进程组/会话；`SIGSTOP/SIGCONT` 已在 F003.14 接通，
+  但只冻结一个绑定线程且不保存原阻塞原因。备用信号栈已用
   `SYS_SIGALTSTACK` 接通但只能落在现有用户栈页内。`SIGSUSPEND`/`SIGWAIT`
   仍是轮询等待，不属于可重启系统调用。
-- 作业控制、进程组和会话；父进程先退出时直接子进程已 reparent 到 PID 1，
-  但没有进程组级信号和自动回收。
+- 进程组级信号、终端前台进程组；父进程先退出时直接子进程已 reparent 到 PID 1，
+  但没有进程组和会话。`kill` 仍只允许自己或直接子进程。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
 - FortunaFS 的删除/重命名、嵌套目录、块位图、fsck 和事务回滚。
 - 优先级继承、硬实时最坏延迟测量。

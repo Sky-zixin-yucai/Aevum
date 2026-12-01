@@ -63,12 +63,17 @@ static int process_transition_allowed(enum process_state from,
     case PROCESS_NEW:
         return to == PROCESS_READY;
     case PROCESS_READY:
-        return to == PROCESS_RUNNING || to == PROCESS_ZOMBIE;
+        return to == PROCESS_RUNNING || to == PROCESS_STOPPED ||
+               to == PROCESS_ZOMBIE;
     case PROCESS_RUNNING:
         return to == PROCESS_READY ||
                to == PROCESS_BLOCKED ||
+               to == PROCESS_STOPPED ||
                to == PROCESS_ZOMBIE;
     case PROCESS_BLOCKED:
+        return to == PROCESS_READY || to == PROCESS_STOPPED ||
+               to == PROCESS_ZOMBIE;
+    case PROCESS_STOPPED:
         return to == PROCESS_READY || to == PROCESS_ZOMBIE;
     default:
         return 0;
@@ -453,6 +458,9 @@ u32 process_signal_interrupt_pending(const struct process *p)
         if (sig == FORTUNA_SIGCHLD &&
             (handler == FORTUNA_SIG_DFL || handler == FORTUNA_SIG_IGN))
             continue;
+        if (sig == FORTUNA_SIGCONT &&
+            (handler == FORTUNA_SIG_DFL || handler == FORTUNA_SIG_IGN))
+            continue;
         if (handler == FORTUNA_SIG_IGN)
             continue;
         return sig;
@@ -711,6 +719,8 @@ const char *process_state_name(enum process_state state)
         return "blocked";
     case PROCESS_ZOMBIE:
         return "zombie";
+    case PROCESS_STOPPED:
+        return "stopped";
     default:
         return "unknown";
     }

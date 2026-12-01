@@ -53,6 +53,7 @@
 #define SIGPIPE 13u
 #define SIGTERM 15u
 #define SIGCHLD 17u
+#define SIGCONT 18u
 #define SIGSTOP 19u
 #define SIG_DFL 0u
 #define SIG_IGN 1u

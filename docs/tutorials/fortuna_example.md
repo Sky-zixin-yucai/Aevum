@@ -9,8 +9,8 @@ FortunaFS 挂载、覆盖写、创建、追加/截断和写穿块缓存，P5.0 �
 F003.4 的孤儿 reparent 和 `ppid/orphan`，F003.5 的最小用户信号 handler，
 F003.6 的信号屏蔽字和 `SIG_IGN`，F003.7 的无读端 pipe `SIGPIPE`，F003.8 的
 `SIGSUSPEND`，F003.9 的 `SIGPENDING`，F003.10 的 `SIGWAIT`，F003.11 的
-`SIG_IGN` 生成期丢弃，F003.12 的 `EINTR` 与 `SA_RESTART`，以及 F003.13 的
-备用信号栈与 `SA_ONSTACK`：
+`SIG_IGN` 生成期丢弃，F003.12 的 `EINTR` 与 `SA_RESTART`，F003.13 的
+备用信号栈与 `SA_ONSTACK`，以及 F003.14 的 `SIGSTOP/SIGCONT` 与 STOPPED：
 
 ```bash
 cd src/kernel/fortuna
@@ -247,6 +247,24 @@ altstack: PASS
 `sigreturn` 恢复的 `a0` 写成不同标记；关闭备用栈后再发一次 SIGINT，handler
 退回普通栈。`oldp` 回写也验证了旧区间。
 
+冻结与恢复（另起一轮启动）：
+
+```text
+fortuna> exec /stopconttest
+stopconttest: start
+stopconttest: child running
+stopconttest: stopped PASS
+stopconttest: child SIGCONT handler
+stopconttest: cont PASS
+stopconttest: kill stopped PASS
+stopconttest: PASS
+```
+
+父进程等子进程装好 SIGCONT handler 后发 `SIGSTOP(19)`，子进程进入 STOPPED；
+测试按 `ps` 同一来源的 PSTATE 读为 6。`SIGCONT(18)` 让子进程重新竞争 CPU，
+handler 打印后继续 sleep。再次 `SIGSTOP` 后直接 `SIGKILL(9)`，内核先解冻再
+终止，`wait` 得到 `0x80000009`。
+
 覆盖写：
 
 ```text
@@ -326,9 +344,11 @@ F003.6 已有 `sig_blocked`、`SIG_IGN` 和 `SIGPROCMASK`，F003.7 已有无读�
 pipe 的 `SIGPIPE`，F003.8 已有 `SIGSUSPEND` 的原子等信号和旧掩码恢复，
 F003.9 已有 `SIGPENDING` 的 blocked pending 查询，F003.10 已有 `SIGWAIT`
 的阻塞等待和原子取走，F003.11 让 `SIG_IGN` 在生成时丢弃，F003.12 已有
-`EINTR(-3)` 和逐信号 `SA_RESTART`，F003.13 已有备用信号栈和 `SA_ONSTACK`。但
+`EINTR(-3)` 和逐信号 `SA_RESTART`，F003.13 已有备用信号栈和 `SA_ONSTACK`，
+F003.14 已有 `SIGSTOP/SIGCONT` 和 STOPPED。但
 `fork` 是深拷贝而不是
 COW，常驻用户进程仍只有 shell，子进程立即退出；信号没有嵌套 handler、
-`SIGSTOP/SIGCONT`，备用栈也只能落在现有用户栈页内；管道没有
-`EPIPE` errno，右侧固定 `sink`，没有 `<`、`>>`、多段管道、作业控制、
-进程组和完整 POSIX 文件语义。
+作业控制或进程组，STOPPED 只冻结单个绑定线程，备用栈也只能落在现有用户栈页内；
+管道没有
+`EPIPE` errno，右侧固定 `sink`，没有 `<`、`>>`、多段管道、进程组和完整
+POSIX 文件语义。

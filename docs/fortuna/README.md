@@ -3,7 +3,7 @@
 Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 它从零实现，不复用旧 x86 内核的代码；旧 x86 内核只作为行为对照。
 
-当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13：
+当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14：
 
 - OpenSBI 以 M-mode 引导，内核在 S-mode、`0x80200000` 运行。
 - S-mode trap frame、10 ms 定时器、固定优先级内核线程调度已接通。
@@ -75,6 +75,12 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   `base=size=0` 关闭并可通过 `oldp` 回写旧区间。带 `SA_ONSTACK` 的 handler
   把 148 B 信号帧放到备用栈顶，`sigreturn` 恢复原 `sp`；未配置时回退普通栈。
   独立 `/altstacktest` 验证备用栈路径、`oldp` 和禁用后的回退。
+- F003.14 增加 `PROCESS_STOPPED(6)`/`THREAD_STOPPED(5)`、`FORTUNA_SIGCONT(18)`
+  和 `sched_stop_process/sched_continue_process`。`SYS_KILL` 的 19 立即把目标
+  冻结，18 把 STOPPED 放回 READY 并投递 SIGCONT，9 先解冻再终止；SIGSTOP
+  不进入 pending、不能注册 handler，SIGCONT 可注册 handler，DFL/IGN 忽略。
+  `ps` 新增 `stopped`，shell `kill` 帮助列出 15/18/19。独立 `/stopconttest`
+  覆盖冻结、PSTATE=6、恢复、再次冻结后 SIGKILL。
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断、块缓存计数、tick、
   线程槽查询、`SYS_GETPID`、`SYS_THREAD_PID`、`SYS_PROC_STATE`、
   `SYS_PROC_BLOCKS`、`SYS_FORK`、`SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、
@@ -82,7 +88,7 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   `SYS_SIG_LAST`、`SYS_SLEEP`、`SYS_PROC_PPID`、`SYS_SIGACTION`、
   `SYS_SIGRETURN`、`SYS_SIGPROCMASK`、`SYS_SIGSUSPEND`、`SYS_SIGPENDING`、
   `SYS_SIGWAIT`、`SYS_SIGACTION_FLAGS` 和 `SYS_SIGALTSTACK`。
-- `vfs.c` 提供 12 个静态节点；`ramfs.c` 注册十个 `.rodata` 文件。
+- `vfs.c` 提供 12 个静态节点；`ramfs.c` 注册十一个 `.rodata` 文件。
 - `fortunafs.c` 解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录注册到
   `/disk`；已有文件可在 size 内覆盖写，P4.4 增加创建空文件、追加/扩展、
   截断和 inode/目录回写，`mkffs.c` 生成 1 MiB 测试盘。
@@ -90,8 +96,8 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 - `drivers/virtio_blk.c` 接通 QEMU `virtio-blk-device` 的 legacy/modern MMIO，
   8 项队列，单次 512 字节扇区读或写。
 
-F003.12 已补 `EINTR` 和 `SA_RESTART`，F003.13 已补备用信号栈；F003 剩余
-（`SIGSTOP/SIGCONT`、输入重定向、多段管道、进程组/会话）还没有开始；
+F003.12 已补 `EINTR` 和 `SA_RESTART`，F003.13 已补备用信号栈，F003.14 已补
+`SIGSTOP/SIGCONT`；F003 剩余（输入重定向、多段管道、进程组/会话）还没有开始；
 P4.5 的删除/重命名/块位图也可以独立推进。
 
 ## 当前文件
@@ -136,6 +142,7 @@ src/kernel/fortuna/
    ├─ sigwaittest.c
    ├─ restarttest.c
    ├─ altstacktest.c
+   ├─ stopconttest.c
    ├─ user.ld
    └─ README.md
 ```
