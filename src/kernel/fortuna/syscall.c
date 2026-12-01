@@ -693,6 +693,56 @@ static void sys_sigprocmask(struct trap_frame *frame)
     frame->regs[9] = 0;
 }
 
+/*
+ * F003.8：sigsuspend 只等“会被投递”的信号。SIG_IGN 和默认忽略的 SIGCHLD
+ * 先清掉再继续睡，避免它们把等待立刻打断，也避免 pending 位留下空转。
+ */
+static int signal_wakeup_pending(struct process *p)
+{
+    u32 pending = process_signal_pending(p) & ~process_signal_mask(p);
+    u32 sig;
+    int wake = 0;
+
+    for (sig = 1; sig <= FORTUNA_SIG_MAX; sig++) {
+        u32 bit = 1u << (sig - 1u);
+        u32 handler;
+
+        if ((pending & bit) == 0)
+            continue;
+        handler = process_signal_handler(p, sig);
+        if ((sig == FORTUNA_SIGCHLD &&
+             (handler == FORTUNA_SIG_DFL || handler == FORTUNA_SIG_IGN)) ||
+            (sig != FORTUNA_SIGKILL && handler == FORTUNA_SIG_IGN)) {
+            (void)process_signal_clear(p, sig);
+            pending &= ~bit;
+            continue;
+        }
+        wake = 1;
+    }
+    return wake;
+}
+
+static void sys_sigsuspend(struct trap_frame *frame)
+{
+    struct process *p = process_current();
+    u32 mask = frame->regs[9];
+    u32 old;
+
+    if (p == 0) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    old = process_signal_mask(p);
+    if (process_signal_mask_set(p, FORTUNA_SIG_SETMASK, mask) != 0) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    while (!signal_wakeup_pending(p))
+        thread_sleep(1);
+    (void)process_signal_mask_set(p, FORTUNA_SIG_SETMASK, old);
+    frame->regs[9] = (u32)-1;
+}
+
 static void sys_exit(struct trap_frame *frame)
 {
     struct process *p = process_current();
@@ -791,6 +841,9 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_SIGPROCMASK:
         sys_sigprocmask(frame);
+        break;
+    case SYS_SIGSUSPEND:
+        sys_sigsuspend(frame);
         break;
     case SYS_VFS_COUNT:
         frame->regs[9] = vfs_capacity();

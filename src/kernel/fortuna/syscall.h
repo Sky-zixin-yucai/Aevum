@@ -42,6 +42,7 @@
 #define SYS_SIGACTION 37u
 #define SYS_SIGRETURN 38u
 #define SYS_SIGPROCMASK 39u
+#define SYS_SIGSUSPEND 40u
 
 void syscall_dispatch(struct trap_frame *frame);
 

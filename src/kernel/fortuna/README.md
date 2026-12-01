@@ -1,6 +1,6 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
@@ -18,7 +18,8 @@ F003.2 增加 4 个匿名 pipe、`SYS_PIPE/DUP/DUP2`、fd 端点引用计数，�
 `SYS_SIGACTION/SYS_SIGRETURN` 和独立 `/sigtest`；F003.6 增加每进程
 `sig_blocked` 位图、`SIG_IGN` 和 `SYS_SIGPROCMASK`，被屏蔽信号解除后
 在返回 U-mode 时投递；F003.7 增加无读端 pipe 的 `SIGPIPE(13)` 投递和
-独立 `/pipetest`。
+独立 `/pipetest`；F003.8 增加 `SYS_SIGSUSPEND(40)` 的原子等信号、旧掩码
+恢复和独立 `/suspendtest`。
 
 ## 已接通
 
@@ -72,13 +73,16 @@ F003.2 增加 4 个匿名 pipe、`SYS_PIPE/DUP/DUP2`、fd 端点引用计数，�
   返回 U-mode 投递；`fork` 复制掩码，`exec` 保留掩码。子进程退出会给父进程
   置 SIGCHLD，`SYS_WAIT` 回收后清掉。F003.7 让 `pipe_write` 在无读端时返回
   内部 `PIPE_NO_READER`；`SYS_FD_WRITE` 给当前进程置 `SIGPIPE(13)` 后返回 -1，
-  默认动作终止，`SIG_IGN` 清 pending，被屏蔽则留在 pending。
+  默认动作终止，`SIG_IGN` 清 pending，被屏蔽则留在 pending。F003.8 增加
+  `SYS_SIGSUSPEND(40)`：保存旧掩码、原子替换、按 tick 等待可投递信号、
+  恢复旧掩码并返回 -1；`SIG_IGN` 和默认忽略的 SIGCHLD 先清 pending，不打断
+  等待。
 - F003.4 的 `process_reparent_orphans()` 在 `SYS_EXIT` 和信号默认终止路径把
   直接子进程移到 PID 1；PID 1 自己退出/不可用时父指针清 0。`SYS_PROC_PPID(36)`
   按线程槽返回父 PID。`SYS_SLEEP` 进入阻塞前检查会终止的 pending，`SYS_WAIT` 用
   1 tick 重查兜住丢唤醒窗口。
 - `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C。
-- `vfs.c` + `ramfs.c`：12 个静态节点；ramfs 注册六个 `.rodata` 文件。
+- `vfs.c` + `ramfs.c`：12 个静态节点；ramfs 注册七个 `.rodata` 文件。
 - `fortunafs.c`：解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录条目
   以 `disk/<name>` 形式注册到 VFS；文件按 512 字节块从磁盘按需读取，
   允许在既有文件大小内按 offset 覆盖写；P4.4 增加空文件创建、追加/扩展、
@@ -93,7 +97,7 @@ F003.2 增加 4 个匿名 pipe、`SYS_PIPE/DUP/DUP2`、fd 端点引用计数，�
 
 ```bash
 make          # RV32 S-mode + U-mode 内核
-make test     # F001/F002.1/F002.2/F003.1/F003.3/F003.4/F003.5/F003.6 进程/信号单测 + F003.2/F003.7 fd/pipe 单测
+make test     # F001/F002.1/F002.2/F003.1/F003.3/F003.4/F003.5/F003.6 进程/信号单测 + F003.2/F003.7 fd/pipe 单测；未覆盖 F003.8 SIGSUSPEND
 make run      # OpenSBI + QEMU virt，无块设备
 make disk     # mkffs 生成 1 MiB FortunaFS build/rv32/disk.img
 make run-disk # QEMU + virtio-blk，挂上面的 disk.img
@@ -315,6 +319,18 @@ pipetest: default
 子进程把 `SIGPIPE` 恢复 `SIG_DFL` 后写，父进程 `wait` 得到
 `0x8000000d`（`sig 13`）。
 
+F003.8 的 `SIGSUSPEND` 用独立 `/suspendtest` 验收；另起一轮启动：
+
+```text
+fortuna> exec /suspendtest
+suspendtest: PASS
+```
+
+父进程 `fork` 后睡 20 tick，再给子进程发 SIGTERM/SIGINT；子进程把 SIGTERM
+设为 `SIG_IGN`、屏蔽 SIGTERM 后 `user_sigsuspend(0)`。SIGTERM 只清 pending、
+不结束等待；SIGINT handler 运行后返回 -1，子进程确认 pending 0、`last SIGINT`
+和旧掩码恢复，父进程 `wait` 到 0 才打印 PASS。
+
 ## 目录
 
 ```text
@@ -353,24 +369,27 @@ fortuna/
    ├─ exec.c                   # 第二个 U-mode 程序
    ├─ sigtest.c                # F003.5/F003.6 信号 handler、屏蔽字和 SIG_IGN 测试程序
    ├─ pipetest.c               # F003.7 SIGPIPE 忽略和默认终止测试程序
-   ├─ user.ld                  # exec/sigtest/pipetest 镜像链接到 0x81000004
+   ├─ suspendtest.c            # F003.8 SIGSUSPEND 等待、忽略信号和掩码恢复测试程序
+   ├─ user.ld                  # exec/sigtest/pipetest/suspendtest 镜像链接到 0x81000004
    └─ README.md
 ```
 
 汇编用 GNU as / clang 的 `.S`，不是 NASM；工具链是
 `clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`。
 用户 shell 先编译成对象，再由 `llvm-objcopy` 把 `.text/.rodata` 改名为
-`.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.7 的 shell `.user` 为
-`0x3f1c`（16156 B），占 `0x81000000..0x81003fff` 四个代码页，用户栈在
+`.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.8 的 shell `.user` 为
+`0x3e90`（16016 B），占 `0x81000000..0x81003fff` 四个代码页，用户栈在
 `0x81004000..0x81004fff`；syscall 用户指针范围相应扩到
 `0x81000000..0x81004fff`。输入对象 `.user.text` 为 13,082 B、`.user.rodata`
-3,038 + 36 B；链接后 16 KiB 只余 228 B。每个进程槽有独立的代码四页和栈一页，
-`fork` 复制五页。`exec.c`/`sigtest.c`/`pipetest.c` 单独链接成 `0x81000004` 的
-ELF，`llvm-objcopy -O binary` 得到正文，前面加 4 字节 `FEXE` 头，再用
-`xxd -i` 嵌进内核 `.rodata`，分别注册为 `/exec`、`/sigtest`、`/pipetest`。
-F003.7 的 `sigtest.bin` 为 3,479 B，`pipetest.bin` 为 1,303 B；
-`kernel.elf` 为 69,288 B；`llvm-size` text 43,506 / data 4,872 /
-bss 545,808。
+3,038 + 36 B，求和 16,156 B；链接器合并去重后 `.user` 输出 16,016 B，16 KiB
+只余 368 B。每个进程槽有独立的代码四页和栈一页，
+`fork` 复制五页。`exec.c`/`sigtest.c`/`pipetest.c`/`suspendtest.c` 单独链接成
+`0x81000004` 的 ELF，`llvm-objcopy -O binary` 得到正文，前面加 4 字节 `FEXE`
+头，再用 `xxd -i` 嵌进内核 `.rodata`，分别注册为 `/exec`、`/sigtest`、
+`/pipetest`、`/suspendtest`。
+F003.8 的 `sigtest.bin` 为 3,479 B，`pipetest.bin` 为 1,303 B，
+`suspendtest.bin` 为 1,684 B；`kernel.elf` 为 73,748 B；`llvm-size`
+text 43,818 / data 6,560 / bss 545,808 / dec 596,186 / hex 918da。
 
 ## 当前边界
 
@@ -382,10 +401,12 @@ bss 545,808。
 - F003.3 只有 pending 位图和默认动作（SIGCHLD 除外）：没有用户 handler 时
   所有信号都终止进程。F003.5 增加最小用户 handler、`sigaction/sigreturn`；
   F003.6 增加每进程 `sig_blocked`、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7
-  增加无读端 pipe 的 `SIGPIPE`。仍没有 `SA_RESTART`、备用信号栈、嵌套异步
-  抢占、`sigpending/sigsuspend/sigwait` 和 `SIGSTOP/SIGCONT`。`kill` 只允许
+  增加无读端 pipe 的 `SIGPIPE`；F003.8 增加 `SYS_SIGSUSPEND` 的原子等信号
+  和旧掩码恢复。仍没有 `SA_RESTART`、备用信号栈、嵌套异步抢占、
+  `sigpending/sigwait` 和 `SIGSTOP/SIGCONT`。`kill` 只允许
   自己或直接子进程；不能向祖先进程或无关进程发送。管道写端关闭后写会收到
   `SIGPIPE`，默认终止，`SIG_IGN` 下返回 -1；没有 `EPIPE` errno。
+  `SIGSUSPEND` 用 1 tick 轮询，不是信号等待队列。
 - 管道只有 4 个、每个 64 B，端点上限受 8 槽 fd 表限制；`|` 只支持一段，
   右侧固定为 `sink`，没有任务并发执行、没有 `pipe2`。`wait` 没有 timeout、
   信号打断、非阻塞模式；`SYS_WAIT` 的 1 tick 重查只用于兜底丢唤醒。
@@ -417,6 +438,6 @@ bss 545,808。
 
 ## 下一步
 
-F003.7 已把无读端 pipe 的 `SIGPIPE` 接通。下一步可以补 `SA_RESTART`、
-备用信号栈、`sigpending/sigsuspend/sigwait`；再补进程组/会话和
-`<`/`>>` 重定向。FortunaFS 的删除、块位图和 fsck 可以独立推进。
+F003.8 已把 `SIGSUSPEND` 的原子等信号接通。下一步可以补 `SA_RESTART`、
+备用信号栈、`sigpending/sigwait`；再补进程组/会话和 `<`/`>>` 重定向。
+FortunaFS 的删除、块位图和 fsck 可以独立推进。

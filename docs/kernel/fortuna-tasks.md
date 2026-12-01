@@ -1507,10 +1507,81 @@ legacy v1 和 modern v2 带盘分别打印 `v1`/`v2`、`files 4`，两段输出�
 `wait 2 code 2147483663 sig 15`、`wait 3 code 2147483650 sig 2`、
 `sig: pending 0 last 17` 不变；F003.2 的 pipe/重定向/`exec /exec` 不变。
 
+## F003.8 原子屏蔽字等待与 sigsuspend
+
+状态：已完成（QEMU `virt`，无盘 / legacy v1 / modern v2）。
+
+实现：
+
+- `syscall.h`/`user/lib.h` 增加 `SYS_SIGSUSPEND=40` 和
+  `user_sigsuspend(mask)`。
+- `syscall.c` 的 `sys_sigsuspend` 保存旧掩码，用 `SIG_SETMASK` 替换
+  `mask`，每 tick 检查 `pending & ~sig_blocked`；发现可投递信号后恢复旧
+  掩码并返回 -1。
+- `signal_wakeup_pending` 遍历所有未屏蔽 pending：`SIG_IGN` 和默认忽略的
+  SIGCHLD 先清 pending 再继续，真实 handler、默认终止和 SIGKILL 结束等待。
+  SIGINT 和 SIGTERM 同时 pending 时也要先清掉被忽略的 SIGTERM，不能提前
+  return 留下 pending。
+- 信号不在 `SIGSUSPEND` 里消费，仍由返回 U-mode 的统一路径投递；handler
+  运行 `sigreturn` 后回到下一条用户指令，`a0=-1`。
+- 新增 `user/suspendtest.c`：父进程 `fork` 后睡 20 tick，再给子进程发
+  SIGTERM/SIGINT；子进程 `SIGTERM=SIG_IGN`、`SIGINT` 有 handler、
+  屏蔽 SIGTERM 后 `user_sigsuspend(0)`，验证忽略信号不打断、handler
+  calls 1、pending 0、last SIGINT、旧掩码恢复，父进程 `wait` 到 0。
+- `ramfs.c` 注册 `/suspendtest`；`Makefile` 增加 suspendtest 的
+  raw/elf/body/bin/blob 规则并链接进内核。
+
+范围：
+
+- 没有 `sigpending`、`sigwait`、`SA_RESTART`、EINTR、备用信号栈、超时
+  或错误码；`SIGSUSPEND` 除无效进程外总返回 -1。
+- 等待用 1 tick 轮询，没有专用等待队列；信号由 `sys_kill` 唤醒。
+- `kill` 仍只允许自己或直接子进程；测试用父进程发信号给子进程，不依赖
+  子进程向父进程发送。
+- `SIGSUSPEND` 的 mask 和 `SIGPROCMASK` 一样只保留 1..31 位，强制清掉
+  SIGKILL/SIGSTOP 位。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make -B
+make test
+```
+
+`make test`：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+链接后 shell `.user` 16,016 B（`0x3e90`），16 KiB 余 368 B；对象段
+`.user.text 13082 + .user.rodata 3074` 求和为 16,156 B，链接合并后输出
+16,016 B。`sigtest.elf` text 3,475 B，`sigtest.bin` 3,479 B；
+`pipetest.elf` text 1,299 B，`pipetest.bin` 1,303 B；
+`suspendtest.elf` text 1,680 B，`suspendtest.bin` 1,684 B。`kernel.elf`
+73,748 B，`llvm-size` text 43,818 / data 6,560 / bss 545,808 / dec 596,186 /
+hex 918da。
+
+无盘 QEMU 输入 `exec /suspendtest`：
+
+```text
+suspendtest: PASS
+```
+
+legacy v1 和 modern v2 带盘分别打印 `v1`/`v2`、`files 4`，`/suspendtest`
+同样 PASS，无 panic。
+
+回归：F003.7 的 `/pipetest` 两行不变；F003.6 的 `/sigtest` 十行不变；
+F003.4 的 `orphan/orphan 15/ppid 1/cache/ps` 不变；F003.3 的
+`wait 2 code 2147483663 sig 15`、`wait 3 code 2147483650 sig 2`、
+`sig: pending 0 last 17` 不变；F003.2 的 pipe/重定向/`exec /exec` 不变。
+
 ## 后续
 
 - F003 剩余：`SA_RESTART`、备用信号栈、`SIGSTOP/SIGCONT`、
-  `sigpending/sigsuspend/sigwait`、进程组和会话。
+  `sigpending/sigwait`、进程组和会话。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。
