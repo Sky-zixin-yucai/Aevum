@@ -1,7 +1,7 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9：shell 在 U-mode，补了
+当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10：shell 在 U-mode，补了
 `SYS_READ`、VFS syscall、最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
 P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘；
 P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
@@ -19,6 +19,7 @@ F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；
 F003.7 增加无读端 pipe 的 `SIGPIPE` 投递和 `/pipetest`；
 F003.8 增加 `SYS_SIGSUSPEND`、旧掩码恢复和 `/suspendtest`。
 F003.9 增加 `SYS_SIGPENDING`、blocked pending 查询和 `/sigtest` 的 `pending PASS`。
+F003.10 增加 `SYS_SIGWAIT`、原子取走 blocked pending 和 `/sigwaittest`。
 
 ## P2.2.2 边界
 
@@ -287,8 +288,8 @@ F003.6 给每进程增加 `sig_blocked` 位图，并让 `SIG_IGN` 成为可注�
   `ignore`、`blocked`、`block handler`、`mask PASS`。
 
 F003.6 边界：`in_handler` 仍延迟所有非 SIGKILL 信号，不是自动屏蔽当前
-信号；没有 `SA_RESTART`、`sigpending`、`sigsuspend`、`sigwait`、备用信号栈、
-嵌套异步抢占和 `SIGSTOP/SIGCONT`；`SIGSTOP` 仍没有真正的 stop/continue。
+信号；没有 `SA_RESTART`、备用信号栈、嵌套异步抢占和 `SIGSTOP/SIGCONT`；
+`sigpending`、`sigsuspend`、`sigwait` 后来分别由 F003.9、F003.8、F003.10 补上。
 
 ## SIGPIPE 与无读端管道（F003.7）
 
@@ -319,7 +320,7 @@ POSIX `EPIPE`/`SIGPIPE` 语义，而是让写端在读者全部关闭后收到�
 F003.7 边界：没有 `EPIPE` errno、`SA_RESTART`、非 pipe fd 的 `SIGPIPE`、
 部分写后的补发、`SIGPIPE` 的 `sigpending` 查询或 `sigsuspend`。写端只按
 10 ms 轮询发现读者关闭，没有专门的等待队列唤醒。F003.8 补了最小
-`sigsuspend`，F003.9 补了 blocked pending 查询，仍没有 `sigwait`。
+`sigsuspend`，F003.9 补了 blocked pending 查询，F003.10 补了 `sigwait`。
 
 ## 原子等待与旧掩码恢复（F003.8）
 
@@ -344,8 +345,9 @@ F003.8 的目标是让进程能在“临时换一组屏蔽字”的窗口里等�
   验证 SIG_IGN 不打断、SIGINT handler 计数为 1、旧掩码恢复。
 
 F003.8 边界：没有 `sigpending`（POSIX 只返回被屏蔽的 pending 集合）、
-`sigwait`、`SA_RESTART`、EINTR、备用信号栈、超时或错误码；`SIGSUSPEND`
-总是返回 -1（无效进程除外）。blocked pending 查询由 F003.9 补上。
+`SA_RESTART`、EINTR、备用信号栈、超时或错误码；`SIGSUSPEND`
+总是返回 -1（无效进程除外）。blocked pending 查询由 F003.9 补上，
+等待并取走由 F003.10 补上。
 
 ## blocked pending 查询（F003.9）
 
@@ -365,8 +367,41 @@ F003.9 只补“查询哪些被屏蔽的信号已经 pending”，不等待、�
 - `/sigtest` 在 SIGINT block 阶段增加 `pending PASS`：先验证空指针返回 -1，
   再验证屏蔽字的 SIGINT 位与 `SIG_PENDING` 一致。
 
-F003.9 边界：没有 `sigwait`、没有“等待并原子取走集合中信号”、没有
-`SA_RESTART`、EINTR、备用信号栈、超时或 errno；只允许用户栈上的输出指针。
+F003.9 边界：没有“等待并原子取走集合中信号”、没有 `SA_RESTART`、EINTR、
+备用信号栈、超时或 errno；只允许用户栈上的输出指针。等待并取走由
+F003.10 的 `sigwait` 补上。
+
+## 等待并取走 blocked pending（F003.10）
+
+F003.10 补最小 `sigwait`：等待集合里已经 blocked 的 pending 信号，取走一个，
+不改变屏蔽字，也不运行 handler。
+
+- `syscall.h`/`user/lib.h` 增加 `SYS_SIGWAIT=42` 和
+  `user_sigwait(u32 set, u32 *sig)`；`a0=set`，`a1=用户栈上的 4 B 输出指针`。
+- `set` 必须非空，且 `(set & ~sig_blocked) == 0`。如果集合里有未屏蔽信号，
+  直接返回 -1，避免把本该投递给 handler 的信号从投递路径偷走。POSIX 的
+  `sigwait` 要求这些信号先被屏蔽，这里把这个前提做成显式检查。
+- `sig` 必须非零并落在用户栈 `0x81004000..0x81004fff` 的 4 B 范围内；
+  空指针、越界指针、无效进程返回 -1。
+- `process_signal_take(p, set)` 只扫描 `pending & set`，取最低信号号，清对应
+  pending 位并更新 `last_sig`；其他 pending 位不动。内核单核，检查与清除
+  之间没有进程切换，所以这是一次原子取走。
+- 等待循环先 `process_signal_take`，没有命中就调用 `signal_wakeup_pending`
+  检查其他可投递信号；如果有未屏蔽、非 ignored 的信号（含 SIGKILL），
+  返回 -1，让返回 U-mode 的统一投递路径处理。否则 `thread_sleep(1)` 轮询，
+  和 TTY/pipe/`SIGSUSPEND` 一致，没有专用等待队列。
+- 成功时把信号号写到 `*sig` 并返回 0；`sig_blocked` 不变，handler 不运行，
+  信号不会在 `sigreturn` 后再次出现。
+- `/sigwaittest` 分两段：父进程睡 20 tick 后给子进程发 SIGINT，子进程在
+  `sigwait` 中等到并取走；随后子进程给自己发 SIGINT，验证已有 pending 的
+  立即取走。两段都确认 pending 清零、`last SIGINT`、handler 未运行；
+  最后用 `SIG_BLOCK, mask=0, &old` 读回屏蔽字，确认仍是原来的 SIGINT 位。
+
+F003.10 边界：没有 `sigwaitinfo`、超时、`errno`、`SA_RESTART`、EINTR、
+备用信号栈、信号队列或实时信号；标准信号仍只有 32 位 pending，重复发送
+只保留一位。`set` 未屏蔽时直接拒绝，不模拟 POSIX 的“未定义行为”。当前
+pending 模型先保留 ignored pending，直到投递或 `SIGSUSPEND` 检查才清；
+因此 blocked 的 ignored 信号也可能被 `sigwait` 取走。
 
 ## virtio-blk（P4.1）
 
@@ -535,6 +570,7 @@ inode 时失败，追加可能在新块写入后、save_inode 前失败；这些
 | 39 | `SYS_SIGPROCMASK` | `a0=how`，`a1=mask`，`a2=oldp` | 0；非法 how/oldp -1 |
 | 40 | `SYS_SIGSUSPEND` | `a0=mask` | 等到可投递信号后 -1；无效进程 -1 |
 | 41 | `SYS_SIGPENDING` | `a0=u32 *set` | 0；空/越界指针或无效进程 -1 |
+| 42 | `SYS_SIGWAIT` | `a0=set`，`a1=u32 *sig` | 取到 0；非法集合/指针或被打断 -1 |
 
 所有用户指针限定在 `0x81000000..0x81004fff`；路径扫描也在同一范围。
 `SYS_VFS_CREATE` 只接受 `/disk/<name>` 或 `disk/<name>`，名字不能含 `/`。
@@ -599,10 +635,10 @@ TTY 的空队列轮询每 10 ms 阻塞一次，因此 BLK 是 sleep 次数，不
 
 ## 后续
 
-F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9 已把 fd 表、进程状态、
+F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F003.10 已把 fd 表、进程状态、
 每进程页表、`fork/wait`、内核 trap 栈、匿名 pipe、基础重定向、信号 pending、
 默认终止、孤儿 reparent、最小用户 handler、屏蔽字、`SIG_IGN`、
-`sigsuspend` 和 blocked pending 查询纳入进程管理。
-下一步补 `SA_RESTART`、备用信号栈、`sigwait`、`<` 输入、多段管道，
+`sigsuspend`、blocked pending 查询和 `sigwait` 纳入进程管理。
+下一步补 `SA_RESTART`、备用信号栈、`<` 输入、多段管道，
 再补进程组/会话；FortunaFS 的删除、块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的
-`/sigtest`、`/pipetest`、`/suspendtest` 或 `/exec` 装入，shell 退出后不会重启。
+`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest` 或 `/exec` 装入，shell 退出后不会重启。

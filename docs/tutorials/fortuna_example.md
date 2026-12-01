@@ -8,7 +8,7 @@ FortunaFS 挂载、覆盖写、创建、追加/截断和写穿块缓存，P5.0 �
 以及 F003.3 的 pending 信号、`kill` 默认终止和 `spawn/kill/wait/sig`，
 F003.4 的孤儿 reparent 和 `ppid/orphan`，F003.5 的最小用户信号 handler，
 F003.6 的信号屏蔽字和 `SIG_IGN`，F003.7 的无读端 pipe `SIGPIPE`，F003.8 的
-`SIGSUSPEND`，以及 F003.9 的 `SIGPENDING`：
+`SIGSUSPEND`，F003.9 的 `SIGPENDING`，以及 F003.10 的 `SIGWAIT`：
 
 ```bash
 cd src/kernel/fortuna
@@ -192,6 +192,23 @@ SIGTERM 设为 `SIG_IGN`、屏蔽 SIGTERM 后调用 `user_sigsuspend(0)`。SIGTE
 子进程确认 pending 0、`last SIGINT` 和旧掩码恢复，父进程 `wait` 到 0 才
 打印 PASS。
 
+`sigwait`（另起一轮启动）：
+
+```text
+fortuna> exec /sigwaittest
+sigwaittest: wait PASS
+sigwaittest: take PASS
+sigwaittest: mask PASS
+sigwaittest: PASS
+```
+
+父进程 `fork` 后睡 20 tick，再发 SIGINT。子进程先拒绝空集合、未屏蔽集合
+和空输出指针；把 SIGINT 屏蔽后拒绝坏栈指针，再在 `sigwait` 中阻塞等待
+父进程的信号。取到后 pending 清零、`last SIGINT`，handler 不运行。第二段
+给自己发 SIGINT，验证已有 pending 的立即取走；最后读回屏蔽字不变，父进程
+`wait` 到 0 才打印 PASS。`SIGWAIT` 只取 `pending & set` 的最低信号位，不改变
+屏蔽字，也不跑 handler。
+
 覆盖写：
 
 ```text
@@ -269,9 +286,10 @@ F003.1 已有每进程页表、`fork`/`wait`、子进程回收和内核 trap 栈
 PID 1；F003.5 已有最小用户 handler、`SIGACTION/SIGRETURN` 和 `/sigtest`；
 F003.6 已有 `sig_blocked`、`SIG_IGN` 和 `SIGPROCMASK`，F003.7 已有无读端
 pipe 的 `SIGPIPE`，F003.8 已有 `SIGSUSPEND` 的原子等信号和旧掩码恢复，
-F003.9 已有 `SIGPENDING` 的 blocked pending 查询。但
+F003.9 已有 `SIGPENDING` 的 blocked pending 查询，F003.10 已有 `SIGWAIT`
+的阻塞等待和原子取走。但
 `fork` 是深拷贝而不是
 COW，常驻用户进程仍只有 shell，子进程立即退出；信号没有 `SA_RESTART`、
-备用信号栈、嵌套 handler 和 `sigwait`；管道没有
+备用信号栈、嵌套 handler 和 `SIGSTOP/SIGCONT`；管道没有
 `EPIPE` errno，右侧固定 `sink`，没有 `<`、`>>`、多段管道、作业控制、
 进程组和完整 POSIX 文件语义。

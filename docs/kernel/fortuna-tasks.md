@@ -1535,7 +1535,7 @@ legacy v1 和 modern v2 带盘分别打印 `v1`/`v2`、`files 4`，两段输出�
 
 - 没有 `sigpending`、`sigwait`、`SA_RESTART`、EINTR、备用信号栈、超时
   或错误码；`SIGSUSPEND` 除无效进程外总返回 -1。`sigpending` 已由
-  F003.9 补成只读查询，`sigwait` 仍未做。
+  F003.9 补成只读查询，`sigwait` 由 F003.10 补上。
 - 等待用 1 tick 轮询，没有专用等待队列；信号由 `sys_kill` 唤醒。
 - `kill` 仍只允许自己或直接子进程；测试用父进程发信号给子进程，不依赖
   子进程向父进程发送。
@@ -1599,7 +1599,7 @@ F003.4 的 `orphan/orphan 15/ppid 1/cache/ps` 不变；F003.3 的
 范围：
 
 - 没有 `sigwait`、没有“等待并原子取走集合中的信号”、没有 `SA_RESTART`、
-  EINTR、备用信号栈、超时或 errno。
+  EINTR、备用信号栈、超时或 errno；`sigwait` 由 F003.10 另补。
 - 只允许用户栈上的输出指针，因为当前代码页 RX，只有栈页可写。
 - 因为 `process_signal_send` 会先保留 ignored pending，直到投递或
   `SIGSUSPEND` 检查才清，“被忽略且被屏蔽”的位可能在查询中短暂出现；
@@ -1653,10 +1653,86 @@ hex 91a60。
 `sig: pending 0 last 17`；pipe `pid 2/3 code 0`、`PIPELINE-DONE`、
 重定向的 `redirect: not writable` 和 `exec /exec` 正常。
 
+## F003.10 等待并原子取走 blocked pending 与 SIGWAIT
+
+状态：已完成（QEMU `virt`，无盘 / legacy v1 / modern v2）。
+
+实现：
+
+- `syscall.h`/`user/lib.h` 增加 `SYS_SIGWAIT=42` 和
+  `user_sigwait(u32 set, u32 *sig)`；`a0=set`，`a1` 是用户栈上的 4 B 可写指针。
+- `process.c` 增加 `process_signal_take(p, set)`：只扫描 `pending & set`，
+  取最低信号号，清对应 pending 位并更新 `last_sig`；其他 pending 位不动。
+  无效/未用/ZOMBIE 进程、空集合返回 0。内核单核，检查与清除之间不切进程，
+  因此是原子的。
+- `sys_sigwait` 先检查当前进程、非空集合、`set` 全部落在 `sig_blocked` 内、
+  非空 `sig` 和 `user_stack_range_ok`。集合未屏蔽、空指针、越界指针或无效
+  进程返回 -1，避免把本该投递到 handler 的信号偷走。
+- 等待循环先 `process_signal_take`；没有命中时用
+  `signal_wakeup_pending` 检查其他可投递的非 ignored 信号（含 SIGKILL），
+  有就返回 -1，让返回 U-mode 的统一路径处理；否则 `thread_sleep(1)` 轮询。
+  取到后把信号号写到用户栈 `u32`，返回 0；屏蔽字不变，handler 不运行。
+- `ramfs`/Makefile 增加独立 `sigwaittest`，注册为 `/sigwaittest`。
+- host `test_process.c` 增加 `process_signal_take` 的选择、最低位优先、
+  空集合、无效进程和 ZOMBIE 用例。
+
+范围：
+
+- 没有 `sigwaitinfo`、超时、`errno`、`SA_RESTART`、EINTR、备用信号栈、
+  信号队列或实时信号；标准信号仍是 32 位 pending，重复发送只保留一位。
+- `set` 必须全部被屏蔽，未屏蔽时直接返回 -1；不模拟 POSIX 对未屏蔽集合的
+  “未定义行为”。
+- `SIGKILL/SIGSTOP` 不能进入屏蔽字，因此不能作为 `set` 的有效成员。
+- 当前 pending 模型会保留 ignored pending，直到投递或 `SIGSUSPEND` 检查
+  才清；因此 blocked 的 ignored 信号也可能被 `sigwait` 取走。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make -B
+make test
+```
+
+`make test`：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+无盘 QEMU 输入 `exec /sigwaittest` 输出：
+
+```text
+sigwaittest: wait PASS
+sigwaittest: take PASS
+sigwaittest: mask PASS
+sigwaittest: PASS
+```
+
+父进程睡 20 tick 后给子进程发 SIGINT。子进程先验证空集合、未屏蔽集合和
+空输出指针返回 -1；屏蔽 SIGINT 后验证坏栈指针返回 -1，再阻塞等待父进程的
+信号并取走。第二段给自己发 SIGINT，验证已有 pending 的立即取走。两段都
+确认 pending 0、`last SIGINT` 和 handler 未运行；最后读回屏蔽字仍是 SIGINT 位。
+legacy v1 和 modern v2 带盘分别打印 `v1`/`v2`、`files 4`，同一输入通过，
+无 panic。
+
+尺寸：shell `.user` 仍是 16,016 B（`0x3e90`），16 KiB 余 368 B；
+`sigwaittest.elf` text 2,320 B，`sigwaittest.bin` 2,324 B（含 4 B `FEXE` 头），
+正文距 4092 B 上限余 772 B；`sigtest.bin` 3,809 B，`pipetest.bin` 1,303 B，
+`suspendtest.bin` 1,684 B；`kernel.elf` 78,352 B，`llvm-size` text 44,344 /
+data 9,220 / bss 545,808 / dec 599,372 / hex 9254c。
+
+回归：`/sigtest` 11 行不变；`/suspendtest` 仍 `suspendtest: PASS`；
+`/pipetest` 两行不变；`orphan`/`orphan 15` 均为 `adopted ... ppid 1`；
+`wait 2` 得 `code 2147483663 sig 15`，`wait 3` 得
+`code 2147483650 sig 2`，`sig: pending 0 last 17`；pipe
+`pid 2/3 code 0`、`PIPELINE-DONE`、重定向的 `redirect: not writable`
+和 `exec /exec` 正常。
+
 ## 后续
 
-- F003 剩余：`SA_RESTART`、备用信号栈、`SIGSTOP/SIGCONT`、
-  `sigwait`、进程组和会话。
+- F003 剩余：`SA_RESTART`、备用信号栈、`SIGSTOP/SIGCONT`、进程组和会话。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。

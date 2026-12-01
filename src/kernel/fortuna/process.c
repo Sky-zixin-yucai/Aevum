@@ -201,6 +201,29 @@ u32 process_signal_next(struct process *p)
     return 0;
 }
 
+/*
+ * F003.10：只从 set 选中的 pending 里取最低信号号，其他 pending 保持不动。
+ * 内核单核运行，检查与清除之间不会切到另一个进程，因此这是一次原子取走。
+ */
+u32 process_signal_take(struct process *p, u32 set)
+{
+    u32 sig;
+
+    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+        p->state == PROCESS_ZOMBIE || p->pending == 0 || set == 0)
+        return 0;
+    for (sig = 1; sig <= FORTUNA_SIG_MAX; sig++) {
+        u32 bit = 1u << (sig - 1u);
+
+        if ((p->pending & bit) == 0 || (set & bit) == 0)
+            continue;
+        p->pending &= ~bit;
+        p->last_sig = sig;
+        return sig;
+    }
+    return 0;
+}
+
 u32 process_signal_pending(const struct process *p)
 {
     if (!process_valid(p) || p->state == PROCESS_UNUSED)

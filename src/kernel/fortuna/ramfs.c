@@ -10,6 +10,8 @@ extern unsigned char pipetest_program_bin[];
 extern unsigned int pipetest_program_bin_len;
 extern unsigned char suspendtest_program_bin[];
 extern unsigned int suspendtest_program_bin_len;
+extern unsigned char sigwaittest_program_bin[];
+extern unsigned int sigwaittest_program_bin_len;
 
 static const char motd[] =
     "Fortuna RV32\n"
@@ -36,4 +38,6 @@ void ramfs_init(void)
                  pipetest_program_bin_len);
     vfs_register("/suspendtest", (const char *)suspendtest_program_bin,
                  suspendtest_program_bin_len);
+    vfs_register("/sigwaittest", (const char *)sigwaittest_program_bin,
+                 sigwaittest_program_bin_len);
 }

@@ -14,7 +14,8 @@ SYS_SLEEP` 和默认信号终止，F003.4 增加 `SYS_PROC_PPID`、父进程退�
 `SYS_SIGACTION/SYS_SIGRETURN` 和用户态信号 handler，F003.6 增加
 `SYS_SIGPROCMASK`、每进程信号屏蔽字和 `SIG_IGN`，F003.7 增加无读端 pipe 的
 `SIGPIPE(13)` 投递，F003.8 增加原子屏蔽字替换的 `SYS_SIGSUSPEND`，
-F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`。
+F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`，F003.10 增加等待并
+原子取走 blocked pending 的 `SYS_SIGWAIT`。
 
 ## 调度接口
 
@@ -114,6 +115,7 @@ F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`。
 | 39 | `SYS_SIGPROCMASK` | `a0=how`，`a1=mask`，`a2=oldp` | 0；非法 how/oldp -1 |
 | 40 | `SYS_SIGSUSPEND` | `a0=mask` | 等到可投递信号后返回 -1；无效进程 -1 |
 | 41 | `SYS_SIGPENDING` | `a0=u32 *set` | 0；空指针/越界指针/无效进程 -1 |
+| 42 | `SYS_SIGWAIT` | `a0=set`，`a1=u32 *sig` | 取到信号返回 0；非法集合/指针/被其他信号打断 -1 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
 `0x81000000..0x81004fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
@@ -204,14 +206,25 @@ BLOCKED”时子进程退出的丢唤醒窗口。回收会释放子线程槽、�
 调用前的屏蔽字并返回 -1。`SIG_IGN` 和默认忽略的 `SIGCHLD` 先清 pending，
 不打断等待；真实 handler、默认终止和 `SIGKILL` 会结束等待。`SIGINT` 在
 handler 中运行后，`sigreturn` 回到 `SIGSUSPEND` 的下一条用户指令，`a0=-1`。
-没有 `errno`，也没有超时。仍没有 `sigwait`、`SA_RESTART`、
+没有 `errno`，也没有超时。`sigwait` 见下节；仍没有 `SA_RESTART`、
 备用信号栈或嵌套异步抢占。
 
 `SYS_SIGPENDING(set)` 把当前进程的 `pending & sig_blocked` 写到用户栈上的
 `u32`，成功返回 0。它只读、不消费信号，也不清理 ignored pending；因此
 “被忽略但尚未清理”的位如果同时被屏蔽，仍会出现在集合里。空指针、越界
 指针或无效进程返回 -1。`SIGKILL/SIGSTOP` 不会被屏蔽，也不会出现在集合里。
-查询本身不改变调度状态；等待仍需 `SYS_SIGSUSPEND` 或后续 `sigwait`。
+查询本身不改变调度状态；等待由 `SYS_SIGSUSPEND` 或 `SYS_SIGWAIT` 负责。
+
+`SYS_SIGWAIT(set, sig)` 等待并取走 `set` 里最低的 blocked pending 信号。
+`set` 必须非空，且每一位都要被当前 `sig_blocked` 覆盖；否则返回 -1，
+避免把本该投递给 handler 的未屏蔽信号偷走。`sig` 必须指向用户栈上的 4 B
+可写地址，成功时写入信号号并返回 0。内核每 tick 检查 `pending & set`，
+取走时清对应 pending 位并更新 `SIG_LAST`；屏蔽字不变，也不运行 handler。
+如果等待期间出现其他可投递的非 ignored 信号（包括 `SIGKILL`），先返回 -1，
+由返回 U-mode 的统一路径处理。集合为空、包含 `SIGKILL/SIGSTOP`、空指针、
+越界指针或无效进程均返回 -1。它没有超时、`errno`，也不区分 `SIG_DFL`、
+`SIG_IGN`；若 blocked pending 是 ignored 信号，按当前 pending 模型仍会被取走。
+`/sigwaittest` 覆盖阻塞等待、已有 pending 的立即取走和屏蔽字保持不变。
 
 ## 用户库
 
@@ -236,6 +249,8 @@ handler 中运行后，`sigreturn` 回到 `SIGSUSPEND` 的下一条用户指令�
 - `user_sigsuspend(mask)`：F003.8 原子替换屏蔽字并等待可投递信号，返回 -1。
 - `user_sigpending(set)`：F003.9 把 blocked pending 位图写到用户栈 `u32`，
   成功 0，非法指针或无效进程 -1。
+- `user_sigwait(set, sig)`：F003.10 等待并取走 `set` 中最低的 blocked pending，
+  成功 0 并把信号号写入用户栈 `u32`；非法集合/指针或被其他信号打断 -1。
 - `SIGINT/SIGKILL/SIGPIPE/SIGTERM/SIGCHLD/SIGSTOP`：F003.7 的用户信号常量
   与内核 `FORTUNA_SIG*` 对齐；`SIGPIPE` 由无读端 pipe 写入触发。
 - `SYS_WRITE..SYS_PIPE_COUNT` 常量；`FD_RDONLY/FD_WRONLY/FD_RDWR` flags。

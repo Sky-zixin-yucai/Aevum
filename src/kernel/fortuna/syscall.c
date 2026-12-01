@@ -740,6 +740,39 @@ static int signal_wakeup_pending(struct process *p)
     return wake;
 }
 
+/*
+ * F003.10：等待并取走 set 里最低的 blocked pending 信号。set 必须已经被
+ * 当前屏蔽字覆盖，避免偷走本该投递到 handler 的未屏蔽信号。返回 0 并把
+ * 信号号写到用户栈；其他可投递信号先返回 -1，让统一投递路径处理。
+ */
+static void sys_sigwait(struct trap_frame *frame)
+{
+    struct process *p = process_current();
+    u32 set = frame->regs[9];
+    u32 outp = frame->regs[10];
+    u32 sig;
+
+    if (p == 0 || set == 0 || (set & ~process_signal_mask(p)) != 0 ||
+        outp == 0 || !user_stack_range_ok(outp, sizeof(u32))) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+
+    for (;;) {
+        sig = process_signal_take(p, set);
+        if (sig != 0)
+            break;
+        if (signal_wakeup_pending(p)) {
+            frame->regs[9] = (u32)-1;
+            return;
+        }
+        thread_sleep(1);
+    }
+
+    *(volatile u32 *)outp = sig;
+    frame->regs[9] = 0;
+}
+
 static void sys_sigsuspend(struct trap_frame *frame)
 {
     struct process *p = process_current();
@@ -865,6 +898,9 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_SIGPENDING:
         sys_sigpending(frame);
+        break;
+    case SYS_SIGWAIT:
+        sys_sigwait(frame);
         break;
     case SYS_VFS_COUNT:
         frame->regs[9] = vfs_capacity();

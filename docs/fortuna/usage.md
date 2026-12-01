@@ -1,6 +1,6 @@
 # Fortuna 使用
 
-P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
 支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
@@ -14,7 +14,8 @@ F003.2 增加匿名 pipe、`dup2`、`|` 管道和 `>` 输出重定向；F003.3 �
 F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7 增加
 无读端 pipe 的 `SIGPIPE(13)` 投递和独立 `/pipetest`；F003.8 增加
 `SYS_SIGSUSPEND(40)` 的原子等信号和独立 `/suspendtest`；F003.9 增加
-`SYS_SIGPENDING(41)` 的 blocked pending 查询。
+`SYS_SIGPENDING(41)` 的 blocked pending 查询；F003.10 增加
+`SYS_SIGWAIT(42)` 的阻塞等待和原子取走，以及独立 `/sigwaittest`。
 
 ## 构建与启动
 
@@ -323,6 +324,23 @@ SIGINT；子进程把 SIGTERM 设为 `SIG_IGN`、屏蔽 SIGTERM 后调用
 屏蔽字里的 SIGTERM 位，最后 `exit 0`。父进程 `wait` 到 0 才打印 PASS。
 无盘、legacy 和 modern 三种启动都通过。
 
+F003.10 的 `SIGWAIT` 用独立 `/sigwaittest` 验收，另起一轮 QEMU：
+
+```text
+fortuna> exec /sigwaittest
+sigwaittest: wait PASS
+sigwaittest: take PASS
+sigwaittest: mask PASS
+sigwaittest: PASS
+```
+
+父进程 `fork` 后睡 20 tick，再给子进程发 SIGINT。子进程先验证空集合、
+未屏蔽集合和空输出指针都返回 -1；再把 SIGINT 加入屏蔽字，验证坏栈指针
+返回 -1，然后阻塞在 `sigwait` 中，等到父进程的 SIGINT 后取走它。第二段
+由子进程给自己发 SIGINT，验证已有 pending 的立即取走。两段都检查 pending
+清零、`last SIGINT`、handler 未运行；最后读回屏蔽字，确认仍是原来的 SIGINT
+位。无盘、legacy 和 modern 三种启动都通过。
+
 ## shell 命令
 
 | 命令 | 作用 |
@@ -407,12 +425,12 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - F003.3 有 pending 位图和默认动作；F003.5 增加最小用户 handler
   （`sigaction/sigreturn`），F003.6 增加 `SIG_IGN` 和每进程 `sig_blocked`
   位图（`SYS_SIGPROCMASK`），F003.8 增加 `SYS_SIGSUSPEND` 的原子等信号和
-  旧掩码恢复，F003.9 增加 `SYS_SIGPENDING` 的 blocked pending 查询；但仍
-  没有 `SA_RESTART`、备用信号栈、嵌套 handler、`sigwait`、
-  `SIGSTOP/SIGCONT`、进程组和会话。
+  旧掩码恢复，F003.9 增加 `SYS_SIGPENDING` 的 blocked pending 查询，
+  F003.10 增加 `SYS_SIGWAIT` 的等待和原子取走；但仍没有 `SA_RESTART`、
+  备用信号栈、嵌套 handler、`SIGSTOP/SIGCONT`、进程组和会话。
   `SIGKILL/SIGSTOP` 不能注册 handler，也不能真正屏蔽；`SIGKILL` 永远默认终止。
   `kill` 只允许自己或直接子进程，不能发给祖先或无关进程；信号只在返回
-  U-mode 时投递。`SIGSUSPEND` 用 1 tick 轮询，不是信号等待队列。
+  U-mode 时投递。`SIGSUSPEND` 和 `SIGWAIT` 都用 1 tick 轮询，不是信号等待队列。
 - `SYS_READ` 用 10 ms 轮询实现阻塞，不是等待队列；pipe 读写也用同样的轮询。
 - 管道只有 4 个、每个 64 B，fd 表 8 槽；`|` 只支持一段且右侧固定 `sink`，
   没有 `pipe2`、多段管道和并发命令组；向无读端 pipe 写会收到 `SIGPIPE`，

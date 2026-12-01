@@ -3,7 +3,7 @@
 Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 它从零实现，不复用旧 x86 内核的代码；旧 x86 内核只作为行为对照。
 
-当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9：
+当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10：
 
 - OpenSBI 以 M-mode 引导，内核在 S-mode、`0x80200000` 运行。
 - S-mode trap frame、10 ms 定时器、固定优先级内核线程调度已接通。
@@ -53,13 +53,18 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 - F003.9 增加 `SYS_SIGPENDING(41)`：`a0` 是用户栈上的 `u32 *`，内核写入
   `pending & sig_blocked` 并返回 0；空指针、越界指针或无效进程返回 -1。
   查询不消费信号，也不清理 ignored pending；`/sigtest` 新增 `pending PASS`。
+- F003.10 增加 `SYS_SIGWAIT(42)`：`a0=set`、`a1=u32 *sig`。集合必须非空且
+  全部被当前屏蔽字覆盖；内核等待 `pending & set`，取走最低位信号、更新
+  `last_sig` 并写回信号号，返回 0。屏蔽字不变，handler 不运行；其他可投递
+  信号先返回 -1。独立 `/sigwaittest` 覆盖阻塞等待、立即取走和掩码保持。
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断、块缓存计数、tick、
   线程槽查询、`SYS_GETPID`、`SYS_THREAD_PID`、`SYS_PROC_STATE`、
   `SYS_PROC_BLOCKS`、`SYS_FORK`、`SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、
   `SYS_DUP2`、`SYS_PIPE_COUNT`、`SYS_KILL`、`SYS_SIG_PENDING`、
   `SYS_SIG_LAST`、`SYS_SLEEP`、`SYS_PROC_PPID`、`SYS_SIGACTION`、
-  `SYS_SIGRETURN`、`SYS_SIGPROCMASK`、`SYS_SIGSUSPEND` 和 `SYS_SIGPENDING`。
-- `vfs.c` 提供 12 个静态节点；`ramfs.c` 注册七个 `.rodata` 文件。
+  `SYS_SIGRETURN`、`SYS_SIGPROCMASK`、`SYS_SIGSUSPEND`、`SYS_SIGPENDING`
+  和 `SYS_SIGWAIT`。
+- `vfs.c` 提供 12 个静态节点；`ramfs.c` 注册八个 `.rodata` 文件。
 - `fortunafs.c` 解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录注册到
   `/disk`；已有文件可在 size 内覆盖写，P4.4 增加创建空文件、追加/扩展、
   截断和 inode/目录回写，`mkffs.c` 生成 1 MiB 测试盘。
@@ -67,8 +72,8 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 - `drivers/virtio_blk.c` 接通 QEMU `virtio-blk-device` 的 legacy/modern MMIO，
   8 项队列，单次 512 字节扇区读或写。
 
-F003 的剩余部分（`SA_RESTART`、备用信号栈、`sigwait`、输入重定向、
-多段管道、进程组/会话）还没有开始；P4.5 的删除/重命名/块位图也可以独立推进。
+F003 的剩余部分（`SA_RESTART`、备用信号栈、输入重定向、多段管道、
+进程组/会话）还没有开始；P4.5 的删除/重命名/块位图也可以独立推进。
 
 ## 当前文件
 
@@ -109,6 +114,7 @@ src/kernel/fortuna/
    ├─ sigtest.c
    ├─ pipetest.c
    ├─ suspendtest.c
+   ├─ sigwaittest.c
    ├─ user.ld
    └─ README.md
 ```

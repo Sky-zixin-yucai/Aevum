@@ -270,6 +270,20 @@ static void test_signal_state(void)
     CHECK(process_signal_next(child) == FORTUNA_SIGKILL);
     CHECK(process_signal_pending(child) == 0);
 
+    CHECK(process_signal_send(child, FORTUNA_SIGTERM) == 0);
+    CHECK(process_signal_send(child, FORTUNA_SIGINT) == 0);
+    CHECK(process_signal_take(child,
+                              (1u << (FORTUNA_SIGINT - 1u)) |
+                              (1u << (FORTUNA_SIGCHLD - 1u))) ==
+          FORTUNA_SIGINT);
+    CHECK(process_signal_pending(child) == (1u << (FORTUNA_SIGTERM - 1u)));
+    CHECK(process_signal_take(child, 1u << (FORTUNA_SIGINT - 1u)) == 0);
+    CHECK(process_signal_take(child, 0) == 0);
+    CHECK(process_signal_take(0, 1u << (FORTUNA_SIGTERM - 1u)) == 0);
+    CHECK(process_signal_take(child, 1u << (FORTUNA_SIGTERM - 1u)) ==
+          FORTUNA_SIGTERM);
+    CHECK(process_signal_pending(child) == 0);
+
     CHECK(process_signal_send(child, 0) == -1);
     CHECK(process_signal_send(child, 32) == -1);
     CHECK(process_signal_send(0, FORTUNA_SIGTERM) == -1);
@@ -282,6 +296,7 @@ static void test_signal_state(void)
     CHECK(process_set_state(child, PROCESS_ZOMBIE) == 0);
     CHECK(process_signal_can_send(parent, child) == 0);
     CHECK(process_signal_send(child, FORTUNA_SIGTERM) == -1);
+    CHECK(process_signal_take(child, 1u << (FORTUNA_SIGTERM - 1u)) == 0);
 }
 
 static void test_signal_handler_state(void)

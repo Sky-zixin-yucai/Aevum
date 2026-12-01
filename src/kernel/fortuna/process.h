@@ -78,6 +78,7 @@ int process_signal_can_send(const struct process *sender,
                             const struct process *target);
 int process_signal_send(struct process *p, u32 sig);
 u32 process_signal_next(struct process *p);
+u32 process_signal_take(struct process *p, u32 set);
 u32 process_signal_pending(const struct process *p);
 u32 process_signal_last(const struct process *p);
 int process_signal_clear(struct process *p, u32 sig);

@@ -51,6 +51,12 @@ SUSPENDTEST_BODY := $(BUILD)/suspendtest.body
 SUSPENDTEST_BIN := $(BUILD)/suspendtest.bin
 SUSPENDTEST_BLOB_C := $(BUILD)/suspendtest_blob.c
 SUSPENDTEST_BLOB_OBJ := $(BUILD)/suspendtest_blob.o
+SIGWAITTEST_RAW_OBJ := $(BUILD)/sigwaittest_raw.o
+SIGWAITTEST_ELF := $(BUILD)/sigwaittest.elf
+SIGWAITTEST_BODY := $(BUILD)/sigwaittest.body
+SIGWAITTEST_BIN := $(BUILD)/sigwaittest.bin
+SIGWAITTEST_BLOB_C := $(BUILD)/sigwaittest_blob.c
+SIGWAITTEST_BLOB_OBJ := $(BUILD)/sigwaittest_blob.o
 MAIN_OBJ := $(BUILD)/main.o
 KERNEL := $(BUILD)/kernel.elf
 
@@ -214,18 +220,37 @@ $(SUSPENDTEST_BLOB_C): $(SUSPENDTEST_BIN)
 $(SUSPENDTEST_BLOB_OBJ): $(SUSPENDTEST_BLOB_C)
 	$(CC) $(CFLAGS) -c $(SUSPENDTEST_BLOB_C) -o $(SUSPENDTEST_BLOB_OBJ)
 
+$(SIGWAITTEST_RAW_OBJ): user/sigwaittest.c user/lib.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c user/sigwaittest.c -o $(SIGWAITTEST_RAW_OBJ)
+
+$(SIGWAITTEST_ELF): $(SIGWAITTEST_RAW_OBJ) user/user.ld
+	$(LD) $(LDFLAGS) -T user/user.ld $(SIGWAITTEST_RAW_OBJ) -o $(SIGWAITTEST_ELF)
+
+$(SIGWAITTEST_BODY): $(SIGWAITTEST_ELF)
+	llvm-objcopy -O binary $(SIGWAITTEST_ELF) $(SIGWAITTEST_BODY)
+
+$(SIGWAITTEST_BIN): $(SIGWAITTEST_BODY)
+	printf 'FEXE' > $(SIGWAITTEST_BIN)
+	cat $(SIGWAITTEST_BODY) >> $(SIGWAITTEST_BIN)
+
+$(SIGWAITTEST_BLOB_C): $(SIGWAITTEST_BIN)
+	xxd -i -n sigwaittest_program_bin $(SIGWAITTEST_BIN) > $(SIGWAITTEST_BLOB_C)
+
+$(SIGWAITTEST_BLOB_OBJ): $(SIGWAITTEST_BLOB_C)
+	$(CC) $(CFLAGS) -c $(SIGWAITTEST_BLOB_C) -o $(SIGWAITTEST_BLOB_OBJ)
+
 $(MAIN_OBJ): main.c block_cache.h drivers/plic.h drivers/uart.h drivers/virtio_blk.h process.h fortunafs.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c main.c -o $(MAIN_OBJ)
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
            $(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-           $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) arch/riscv/linker.ld
+           $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) -o $(KERNEL)
+		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) -o $(KERNEL)
 
 DISK ?= $(BUILD)/disk.img
 

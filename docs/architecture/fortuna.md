@@ -3,13 +3,14 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
 并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
 追加/扩展/截断，按进程 fd 表上的 `open/read/write/close`，每进程 Sv32
 页表、`fork`/`wait`、子进程回收和每线程内核 trap 栈，匿名 pipe、`dup2`、
 一段管道和输出重定向，每进程 pending 信号和默认终止，孤儿 reparent，
 最小用户信号 handler，每进程信号屏蔽字、`SIG_IGN`、无读端 pipe 的
-`SIGPIPE` 和原子屏蔽字替换的 `SIGSUSPEND`/`SIGPENDING`：
+`SIGPIPE`、原子屏蔽字替换的 `SIGSUSPEND`/`SIGPENDING` 和原子取走 blocked
+pending 的 `SIGWAIT`：
 
 ```text
 src/kernel/fortuna/
@@ -18,12 +19,12 @@ src/kernel/fortuna/
 ├─ trap.c / trap.h    # trap 分派、SBI 定时器、PLIC、U-mode ecall
 ├─ sbi.h              # SBI time 调用、rdtime
 ├─ vm.c / vm.h        # 16 份 Sv32 进程页表、页帧 clone/free/activate
-├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS/fd/PID/FORK/WAIT/PIPE/DUP2/KILL/SLEEP/SIGPROCMASK/SIGSUSPEND/SIGPENDING
+├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS/fd/PID/FORK/WAIT/PIPE/DUP2/KILL/SLEEP/SIGPROCMASK/SIGSUSPEND/SIGPENDING/SIGWAIT
 ├─ fd.c / fd.h        # 8 槽 fd 表对象，每个进程一份，fork 克隆，pipe 端点
 ├─ pipe.c / pipe.h    # 4 个 64 B 匿名管道和读写端引用计数
 ├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列
 ├─ vfs.c / vfs.h      # 12 个静态节点，ramfs/磁盘文件统一读写
-├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec、/sigtest、/pipetest、/suspendtest
+├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec、/sigtest、/pipetest、/suspendtest、/sigwaittest
 ├─ fortunafs.c / .h    # FFS1：superblock/inode/根目录/直接块，覆盖/创建/追加/截断
 ├─ block_cache.c / .h  # 8 槽、512B、写穿块缓存
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
@@ -47,7 +48,8 @@ src/kernel/fortuna/
    ├─ sigtest.c        # F003.5/F003.6 信号 handler、屏蔽字和 SIG_IGN 测试，链接 0x81000004
    ├─ pipetest.c       # F003.7 SIGPIPE 忽略和默认终止测试，链接 0x81000004
    ├─ suspendtest.c    # F003.8 sigsuspend 等待、忽略信号和掩码恢复测试，链接 0x81000004
-   ├─ user.ld          # exec/sigtest/pipetest/suspendtest 镜像链接脚本
+   ├─ sigwaittest.c    # F003.10 sigwait 阻塞等待、原子取走和掩码保持测试，链接 0x81000004
+   ├─ user.ld          # exec/sigtest/pipetest/suspendtest/sigwaittest 镜像链接脚本
    └─ README.md
 ```
 
@@ -108,7 +110,8 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   `SYS_THREAD_PID`、`SYS_PROC_STATE`、`SYS_PROC_BLOCKS`、`SYS_FORK`、
   `SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、`SYS_DUP2`、`SYS_PIPE_COUNT`、
   `SYS_KILL`、`SYS_SIG_PENDING`、`SYS_SIG_LAST`、`SYS_SLEEP`、`SYS_PROC_PPID`、
-  `SYS_SIGACTION`、`SYS_SIGRETURN`、`SYS_SIGPROCMASK`、`SYS_SIGPENDING` 和 `SYS_EXEC`。
+  `SYS_SIGACTION`、`SYS_SIGRETURN`、`SYS_SIGPROCMASK`、`SYS_SIGPENDING`、
+  `SYS_SIGWAIT` 和 `SYS_EXEC`。
 - 每个进程有 8 槽 fd 表；`fd_table_init()` 预置 TTY stdin/stdout/stderr，
   `SYS_OPEN` 把 VFS 节点绑到最小空槽，`SYS_FD_READ/WRITE` 用每个 fd 自己的
   offset 推进，`SYS_FD_SEEK` 只允许文件大小内，`SYS_CLOSE` 释放槽。syscall
@@ -171,6 +174,13 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   `pending & sig_blocked` 并写入用户栈 `u32`；空指针、越界指针或无效进程
   返回 -1。它不消费信号，也不清理 ignored pending；真实等待仍走
   `SIGSUSPEND`。`/sigtest` 在 SIGINT 屏蔽阶段增加 `pending PASS`。
+- F003.10 的 `SYS_SIGWAIT(42)` 用 `a0=set`、`a1=u32 *sig`。`set` 必须非空且
+  全部落在 `sig_blocked` 内；内核每 tick 检查 `pending & set`，用
+  `process_signal_take()` 取走最低信号位，更新 `last_sig` 并把信号号写回
+  用户栈，返回 0。取走与检查之间不切进程，因此是原子快照；屏蔽字不变，
+  handler 不运行。空集合、未屏蔽集合、空/越界输出指针返回 -1；等待期间
+  其他可投递信号先返回 -1，交给返回 U-mode 的统一投递。`/sigwaittest`
+  覆盖阻塞等待、已有 pending 的立即取走和掩码保持。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到当前进程
   `0x81000004`，清零通用寄存器（保留 `x2=0x81005000`），设置 `sepc/sstatus`
   后 `sret`。成功后不返回；失败返回 -1。第二个程序退出后只剩 idle，没有
@@ -191,7 +201,7 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
 - `vfs_append_node(node, buf, len)` 以 `node->size` 为 offset 调写回调，成功后
   `vfs_set_size()` 更新节点；`vfs_truncate_node(node, size)` 只允许收缩。
 - `ramfs_init()` 注册 `/motd`、`/README`、`/hello.txt`、`/exec`、`/sigtest`、
-  `/pipetest` 和 `/suspendtest`，内容在内核 `.rodata`。
+  `/pipetest`、`/suspendtest` 和 `/sigwaittest`，内容在内核 `.rodata`。
 - `fortunafs_mount("disk")` 读 FFS1 superblock、根 inode 和根目录块，把条目
   注册成 `/disk/<name>`；干净镜像初始是 `hello.txt`、`long.txt`、`README`、
   `scratch.txt`，之后可由 `touch` 增加。
@@ -199,8 +209,8 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   TTY/VFS 类型；`cat` 走 `SYS_OPEN → SYS_FD_READ → SYS_CLOSE`，`write` 走
   `SYS_OPEN → SYS_FD_SEEK → SYS_FD_WRITE → SYS_CLOSE`。旧
   `SYS_VFS_OPEN/READ/WRITE` 仍给 `append/truncate/ls` 使用。
-- `/exec` 和 `/sigtest` 都是 4 字节 `FEXE` 头 + `user/exec.c`/`user/sigtest.c`
-  的平铺正文，由 `xxd -i` 嵌进内核。
+- `/exec`、`/sigtest`、`/pipetest`、`/suspendtest` 和 `/sigwaittest` 都是
+  4 字节 `FEXE` 头 + 各 `user/*.c` 的平铺正文，由 `xxd -i` 嵌进内核。
 
 FortunaFS v1 的磁盘布局：
 
@@ -249,8 +259,7 @@ inode size；截断重写 size/blocks/direct，不清零被释放块。没有删
 ## 还没接
 
 - COW、页错误处理、按需分页、用户堆和 guard page。
-- `SA_RESTART`、备用信号栈、嵌套 handler、`sigwait`、
-  `SIGSTOP/SIGCONT`、进程组和会话。
+- `SA_RESTART`、备用信号栈、嵌套 handler、`SIGSTOP/SIGCONT`、进程组和会话。
 - 作业控制、进程组和会话；父进程先退出时直接子进程已 reparent 到 PID 1，
   但没有进程组级信号和自动回收。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
