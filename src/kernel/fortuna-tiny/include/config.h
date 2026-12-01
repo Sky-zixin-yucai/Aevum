@@ -1,0 +1,16 @@
+#ifndef FORTUNA_TINY_CONFIG_H
+#define FORTUNA_TINY_CONFIG_H
+
+#define CONFIG_BOARD_NAME "ESP32-C3 SuperMini"
+#define CONFIG_BOARD_C3_SUPERMINI 1
+
+/* C3 default clock tree: 160 MHz CPU, 80 MHz APB. */
+#define CONFIG_CPU_HZ 160000000u
+#define CONFIG_APB_HZ 80000000u
+
+#define CONFIG_UART_BAUD 115200u
+#define CONFIG_TICK_HZ 100u
+#define CONFIG_TASK_MAX 8u
+#define CONFIG_TASK_STACK_MIN 128u
+
+#endif

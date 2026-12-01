@@ -145,7 +145,21 @@ ESP32-C3 SuperMini（Tiny，100 元）
 - **木头适合做壳，不适合做承重底盘**。电机座、轴座用 3D 打印件、铝板或厚塑料；电池要通风、快拆、加保险丝。
 - **继续 32 位是合理的**。Sv32 的 4 GiB 虚拟地址对玩具车足够；以后 32→64 是一次有准备的移植，不是改个编译参数。现在先把 `vaddr_t/paddr_t/size_t/sysarg_t` 和 `arch/board` 抽象做好。
 
-## 九、文档关系
+## 九、代码落地状态
+
+代码目录已创建为 `src/kernel/fortuna-tiny/`，和 `src/kernel/fortuna/` 平级。第一批只做 P0-1：
+
+- `arch/rv32m/start.S`：C3 M-mode 启动、`.data` 搬运、`.bss` 清零。
+- `arch/rv32m/trap.S`、`trap.c`：最小 trap 帧和异常打印。
+- `board/c3_supermini/uart.c`：UART0 115200 8N1，SuperMini 排针 GPIO21 TX / GPIO20 RX。
+- `core/task.c`：静态任务表、固定优先级选择、同优先级轮转；host 单测通过。
+- `Makefile`：`-march=rv32imc -mabi=ilp32` 的 C3 ELF 构建。
+
+当前产物是 **RAM 链接 ELF**，不是可直接 `esptool` 烧录的 ESP 映像；C3 的
+image header、flash 映射和启动链还没做。SuperMini 的 USB-C 是原生 USB
+（GPIO18/19），不是 UART0；这一版串口控制台需要排针加 USB-TTL。
+
+## 十、文档关系
 
 - `KERNEL_GOAL.md`：已把目标硬件改为“App + Tiny 两条线”，不再写 x86 控制板。
 - `docs/kernel/roadmap.md`：已改为 v2 单车单板路线，旧双板 BOM 废弃。
@@ -153,7 +167,7 @@ ESP32-C3 SuperMini（Tiny，100 元）
 - `docs/design/toy-vehicle.md`：保留 3D 联调门槛，补充当前硬件形态。
 - `docs/hardware/wiring-check.md`、`interface/hardware/aevum-actuator-node/README.md`：旧 3S/AT8236/执行器桥资料，标为历史参考，不再作为采购和接线依据。
 
-## 十、未验证/待定
+## 十一、未验证/待定
 
 - ESP32-C3 的 PMP 区域数量和 U-mode 支持细节，需查手册并做最小验证。
 - SuperMini 实际可用 GPIO 数量、strapping 引脚和 ADC 通道。

@@ -15,7 +15,8 @@
 
 | 目录 | 职责 |
 | --- | --- |
-| `src/kernel/fortuna/` | 引导、内存、调度、文件系统、网络、沙箱 |
+| `src/kernel/fortuna/` | Fortuna App：引导、内存、调度、文件系统、网络、沙箱（S-mode/Sv32） |
+| `src/kernel/fortuna-tiny/` | Fortuna Tiny：ESP32-C3 M-mode 启动、静态任务、直驱 PWM/GPIO/编码器 |
 | `src/kernel/host/bridge/` | 串口帧转 WebSocket |
 | `src/kernel/host/console/robot/` | 引导、状态机、结构化错误、80×25 单元格 |
 

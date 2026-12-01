@@ -1,0 +1,234 @@
+#include "task.h"
+#include "config.h"
+#include "error.h"
+
+static task_t g_tasks[CONFIG_TASK_MAX];
+static uint8_t g_count;
+static uint8_t g_next_id;
+static int g_current = -1;
+static int g_last_pick = -1;
+static uint32_t g_ticks;
+
+static bool task_is_runnable(const task_t *task)
+{
+    return task->state == TASK_READY;
+}
+
+void task_init(void)
+{
+    uint8_t i;
+
+    for (i = 0; i < CONFIG_TASK_MAX; i++) {
+        g_tasks[i].id = i;
+        g_tasks[i].state = TASK_UNUSED;
+        g_tasks[i].priority = 0;
+        g_tasks[i].name = NULL;
+        g_tasks[i].entry = NULL;
+        g_tasks[i].arg = NULL;
+        g_tasks[i].stack = NULL;
+        g_tasks[i].stack_size = 0;
+        g_tasks[i].stack_top = NULL;
+    }
+
+    g_count = 0;
+    g_next_id = 0;
+    g_current = -1;
+    g_last_pick = -1;
+    g_ticks = 0;
+}
+
+int task_create(const char *name, task_entry_t entry, void *arg,
+                task_priority_t priority, void *stack, size_t stack_size)
+{
+    task_t *task;
+
+    if (name == NULL || entry == NULL || stack == NULL) {
+        return ERR_INVAL;
+    }
+    if (stack_size < CONFIG_TASK_STACK_MIN) {
+        return ERR_INVAL;
+    }
+    if (((uintptr_t)stack & 0xfu) != 0u) {
+        return ERR_INVAL;
+    }
+    if (g_next_id >= CONFIG_TASK_MAX) {
+        return ERR_NO_SPACE;
+    }
+
+    task = &g_tasks[g_next_id];
+    task->id = g_next_id;
+    task->state = TASK_CREATED;
+    task->priority = priority;
+    task->name = name;
+    task->entry = entry;
+    task->arg = arg;
+    task->stack = stack;
+    task->stack_size = stack_size;
+    task->stack_top = (uint8_t *)stack + stack_size;
+
+    g_next_id++;
+    g_count++;
+    return (int)task->id;
+}
+
+int task_start(task_id_t id)
+{
+    task_t *task = (task_t *)task_get(id);
+
+    if (task == NULL) {
+        return ERR_INVAL;
+    }
+    if (task->state != TASK_CREATED) {
+        return ERR_NOT_READY;
+    }
+    task->state = TASK_READY;
+    return ERR_OK;
+}
+
+int task_block(task_id_t id)
+{
+    task_t *task = (task_t *)task_get(id);
+
+    if (task == NULL) {
+        return ERR_INVAL;
+    }
+    if (task->state != TASK_READY && task->state != TASK_RUNNING) {
+        return ERR_NOT_READY;
+    }
+    task->state = TASK_BLOCKED;
+    if (g_current == (int)id) {
+        g_current = -1;
+    }
+    return ERR_OK;
+}
+
+int task_unblock(task_id_t id)
+{
+    task_t *task = (task_t *)task_get(id);
+
+    if (task == NULL) {
+        return ERR_INVAL;
+    }
+    if (task->state != TASK_BLOCKED) {
+        return ERR_NOT_READY;
+    }
+    task->state = TASK_READY;
+    return ERR_OK;
+}
+
+int task_exit(task_id_t id)
+{
+    task_t *task = (task_t *)task_get(id);
+
+    if (task == NULL) {
+        return ERR_INVAL;
+    }
+    task->state = TASK_EXITED;
+    if (g_current == (int)id) {
+        g_current = -1;
+    }
+    return ERR_OK;
+}
+
+int sched_pick(void)
+{
+    uint8_t i;
+    uint8_t best_priority = 0;
+    bool found = false;
+
+    for (i = 0; i < g_next_id; i++) {
+        const task_t *task = &g_tasks[i];
+
+        if (!task_is_runnable(task)) {
+            continue;
+        }
+        if (!found || task->priority > best_priority) {
+            best_priority = task->priority;
+            found = true;
+        }
+    }
+
+    if (!found) {
+        return -1;
+    }
+
+    /* Round-robin inside the highest-priority runnable set. */
+    for (i = 1; i <= g_next_id; i++) {
+        int idx = (g_last_pick + (int)i) % (int)g_next_id;
+
+        if (idx < 0) {
+            idx += (int)g_next_id;
+        }
+        if (g_tasks[idx].state == TASK_READY &&
+            g_tasks[idx].priority == best_priority) {
+            g_last_pick = idx;
+            return idx;
+        }
+    }
+
+    return -1;
+}
+
+int sched_tick(void)
+{
+    int next;
+
+    g_ticks++;
+
+    if (g_current >= 0 && g_tasks[g_current].state == TASK_RUNNING) {
+        g_tasks[g_current].state = TASK_READY;
+    }
+
+    next = sched_pick();
+    if (next >= 0) {
+        g_current = next;
+        g_tasks[next].state = TASK_RUNNING;
+    } else {
+        g_current = -1;
+    }
+
+    return next;
+}
+
+int sched_current(void)
+{
+    return g_current;
+}
+
+uint32_t sched_ticks(void)
+{
+    return g_ticks;
+}
+
+const task_t *task_get(task_id_t id)
+{
+    if (id >= g_next_id) {
+        return NULL;
+    }
+    return &g_tasks[id];
+}
+
+uint8_t task_count(void)
+{
+    return g_count;
+}
+
+const char *task_state_name(task_state_t state)
+{
+    switch (state) {
+    case TASK_UNUSED:
+        return "unused";
+    case TASK_CREATED:
+        return "created";
+    case TASK_READY:
+        return "ready";
+    case TASK_RUNNING:
+        return "running";
+    case TASK_BLOCKED:
+        return "blocked";
+    case TASK_EXITED:
+        return "exited";
+    default:
+        return "?";
+    }
+}
