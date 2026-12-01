@@ -1,6 +1,6 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
@@ -10,7 +10,7 @@ shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-
 ZOMBIE，并记录进入 BLOCKED 的累计次数；F003.1 给每个进程独立 Sv32 页表，
 接通 `fork`/`wait` 和子进程退出回收，trap frame 与内核 C 栈搬进每线程内核栈；
 F003.2 增加 4 个匿名 pipe、`SYS_PIPE/DUP/DUP2`、fd 端点引用计数，以及 shell
-的 `a | sink` 管道和 `cmd > path` 输出重定向；F003.3 增加 per-process pending
+的 `a | sink` 管道和 `cmd > path`/`cmd < path` 重定向；F003.3 增加 per-process pending
 位图、`SYS_KILL/SIG_PENDING/SIG_LAST`，在返回 U-mode 前按默认动作终止，并用
 `SYS_SLEEP` + shell `spawn/kill/wait` 验证。用户代码扩到四页，栈移到
 `0x81004000`；F003.4 增加父进程退出时的直接子进程 reparent、`SYS_PROC_PPID`
@@ -30,7 +30,9 @@ F003.12 给阻塞系统调用补 `EINTR(-3)`，新增 `SYS_SIGACTION_FLAGS(43)` 
 `PROCESS_STOPPED`/`THREAD_STOPPED` 和 `SIGSTOP(19)`/`SIGCONT(18)`，`SYS_KILL`
 可冻结/恢复目标，SIGCONT 按 handler/DFL 处理，STOPPED 进程也能被 SIGKILL
 终止，并用独立 `/stopconttest` 验收；F003.15 增加 `pgid/sid`、四个进程组/
-会话 syscall 和 `kill` 的 0/负 PID 组寻址，并用独立 `/pgrptest` 验收。
+会话 syscall 和 `kill` 的 0/负 PID 组寻址，并用独立 `/pgrptest` 验收；F003.16
+增加 shell `cmd < path` 输入重定向，把可读文件 `dup2` 到 fd0，`sink < /README`
+可直接从文件读 stdin。
 
 ## 已接通
 
@@ -212,7 +214,7 @@ orphan  fork a child that leaves a sleeping grandchild
         orphan [child-sig] kills the child instead of exit
 sink    copy stdin fd0 to stdout fd1
 a | b   one anonymous pipe; b must be sink
-cmd > p redirect stdout to a writable file
+cmd > p, cmd < p redirect stdout/stdin
 ls      list ramfs and disk files
 cat     print a file
 write   overwrite bytes: write <path> [@offset] <text>
@@ -286,6 +288,12 @@ fortuna> cat /README > /disk/hello.txt
 redirect: fd1 -> /disk/hello.txt
 fortuna> echo AFTER-REDIRECT
 AFTER-REDIRECT
+fortuna> sink < /README
+This image has no block device yet.
+Files live in kernel .rodata via ramfs.
+redirect: fd0 <- /README
+fortuna> echo AFTER-INPUT
+AFTER-INPUT
 ```
 
 `|` 只支持一个管道，右侧必须是 `sink`：父进程先 `fork`，子进程关闭读端、
@@ -293,7 +301,9 @@ AFTER-REDIRECT
 执行 `sink` 读到 EOF，再 `wait` 子进程。`cat /README` 有 76 B，超过 64 B
 管道容量，因此同时验证了写满阻塞和父进程读取后的唤醒。`> path` 先把 stdout
 `dup` 到临时 fd，再把可写文件 `dup2` 到 fd1，命令结束后恢复 stdout；只对
-已有可写文件有效，不清空文件尾部。`cache` 的 `pipes` 来自
+已有可写文件有效，不清空文件尾部。`< path` 保存 fd0，用 `FD_RDONLY` 打开已有
+可读文件并 `dup2` 到 fd0，命令结束后恢复终端 stdin；`sink` 从 fd0 读到 EOF，
+因此无需把路径当参数。`cache` 的 `pipes` 来自
 `SYS_PIPE_COUNT`，两次管道后回到 0，说明端点引用已释放。
 
 F003.3 的信号默认终止：
@@ -438,6 +448,23 @@ PSTATE 都是 6、C 不受影响；`SIGCONT` 后 A/B 恢复。`kill(-C,SIGKILL)`
 父进程的会话里必须返回 -1；`kill(-A,SIGKILL)` 后 `wait` A/B 都得到
 `0x80000009`，最后单独 SIGKILL C。
 
+F003.16 的输入重定向直接用 shell 验收：
+
+```text
+fortuna> sink < /README
+This image has no block device yet.
+Files live in kernel .rodata via ramfs.
+redirect: fd0 <- /README
+fortuna> sink < /missing
+redirect: not readable: /missing
+```
+
+`run_redirect` 保存 fd0、以 `FD_RDONLY` 打开目标、`dup2` 到 fd0，命令结束后
+恢复终端。`sink` 从 fd0 读到 EOF，所以能验证 stdin 已变成文件；`cat` 自己
+打开路径，不用 fd0，不能作为 `<` 的验收。`make test` 的
+`test_input_redirect()` 在 host 上覆盖同一 fd 序列：保存 fd0、打开 `/ro`、
+`dup2`、读到 A/B/C/D/EOF、恢复 TTY。
+
 F003.7 的无读端 pipe 用独立 `/pipetest` 验收；另起一轮启动，因为 `exec`
 会替换 shell：
 
@@ -498,6 +525,7 @@ fortuna/
 ├─ mkffs.c                    # host 端镜像生成器，不链接内核
 ├─ process.c / process.h      # 16 个进程槽、fd/vm/父子/退出码/pending 信号；已链接内核
 ├─ test_process.c              # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15 进程/信号单测
+├─ test_fd.c                   # fd、pipe、dup/dup2 和 F003.16 输入重定向 host 单测
 ├─ test_fd.c                  # P5.0/F002.1/F003.2/F003.7 fd/pipe host 单测
 ├─ Makefile
 ├─ arch/riscv/
@@ -529,24 +557,24 @@ fortuna/
 汇编用 GNU as / clang 的 `.S`，不是 NASM；工具链是
 `clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`。
 用户 shell 先编译成对象，再由 `llvm-objcopy` 把 `.text/.rodata` 改名为
-`.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.15 的 shell `.user`
-为 16,048 B，占 `0x81000000..0x81003fff` 四个代码页，用户栈在
-`0x81004000..0x81004fff`；syscall 用户指针范围相应扩到
-`0x81000000..0x81004fff`。输入对象 `.user.text` 为 13,076 B、`.user.rodata`
-3,064 + 44 B，求和 16,184 B；链接器合并去重后 `.user` 输出 16,048 B，16 KiB
-只余 336 B。每个进程槽有独立的代码四页和栈一页，
+`.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.16 的 shell `.user`
+为 16,304 B，占 `0x81000000..0x81003faf`，用户栈仍在
+`0x81004000..0x81004fff`；syscall 用户指针范围保持
+`0x81000000..0x81004fff`。输入对象 `.user.text` 为 13,298 B、`.user.rodata`
+3,103 + 44 B，`llvm-size` 合计 16,445 B；链接器合并去重后 `.user` 输出
+16,304 B，16 KiB 只余 80 B。每个进程槽有独立的代码四页和栈一页，
 `fork` 复制五页。`exec.c`/`sigtest.c`/`pipetest.c`/`suspendtest.c`/`sigwaittest.c`/
 `restarttest.c`/`altstacktest.c`/`stopconttest.c`/`pgrptest.c` 单独链接成
 `0x81000004` 的 ELF，`llvm-objcopy -O binary` 得到正文，前面加
 4 字节 `FEXE` 头，再用 `xxd -i` 嵌进内核 `.rodata`，分别注册为 `/exec`、
 `/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、
 `/altstacktest`、`/stopconttest`、`/pgrptest`。
-F003.15 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,608 B，
+F003.16 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,608 B，
 `suspendtest.bin` 为 1,684 B，`sigwaittest.bin` 为 2,324 B，
 `restarttest.bin` 为 1,128 B，`altstacktest.bin` 为 844 B，
 `stopconttest.bin` 为 1,617 B，`pgrptest.bin` 为 3,026 B；`kernel.elf` 为
-89,548 B；`llvm-size` text 48,334 / data 16,160 / bss 548,352 / dec 612,846 /
-hex 959ee。
+89,612 B；`llvm-size` text 48,590 / data 16,160 / bss 548,352 / dec 613,102 /
+hex 95aee。
 
 ## 当前边界
 
@@ -586,8 +614,9 @@ hex 959ee。
   和非阻塞模式；有可投递信号时返回 `-3`，重查只用于兜底丢唤醒。
 - `SYS_READ` 通过 TTY 每 10 ms 轮询实现阻塞，不是真正的等待队列；pipe 读写
   也用同样的 10 ms 轮询，不是 pipe 专用等待队列。
-- 重定向只支持 `cmd > path` 输出，不支持 `<` 输入、追加重定向和引号/转义；
-  目标必须是已有可写文件，不会自动 truncate，尾部旧内容保留。
+- 重定向只支持 `cmd > path` 和 `cmd < path`，不支持 `>>`、追加重定向和
+  引号/转义；输出目标必须是已有可写文件，不会自动 truncate，尾部旧内容保留；
+  输入目标必须是已有可读文件。
 - VFS 是平铺路径表，不是树；`/disk` 是前缀挂载，也没有目录对象和嵌套目录。
 - FortunaFS 支持创建空文件、追加/扩展和截断：16 个固定 inode、单块根目录
   （最多 16 项）、4 个直接块指针，单文件最大 2 KiB；没有间接块、块位图、
@@ -613,6 +642,7 @@ hex 959ee。
 ## 下一步
 
 F003.12 已补齐 `EINTR` 与 `SA_RESTART`，F003.13 已补齐备用信号栈，
-F003.14 已补齐 `SIGSTOP/SIGCONT`，F003.15 已补齐进程组/会话和组信号。
-下一步可以给终端加控制终端与前台进程组，实现 `SIGTTIN/SIGTTOU` 和作业控制；
-再补 `<`/`>>` 重定向。FortunaFS 的删除、块位图和 fsck 可以独立推进。
+F003.14 已补齐 `SIGSTOP/SIGCONT`，F003.15 已补齐进程组/会话和组信号，
+F003.16 已补齐 `<` 输入重定向。下一步可以给终端加控制终端与前台进程组，
+实现 `SIGTTIN/SIGTTOU` 和作业控制；再补 `>>` 和多段管道（需先减 shell
+体积）。FortunaFS 的删除、块位图和 fsck 可以独立推进。

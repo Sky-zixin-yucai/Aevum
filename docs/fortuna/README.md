@@ -3,7 +3,7 @@
 Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 它从零实现，不复用旧 x86 内核的代码；旧 x86 内核只作为行为对照。
 
-当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15：
+当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16：
 
 - OpenSBI 以 M-mode 引导，内核在 S-mode、`0x80200000` 运行。
 - S-mode trap frame、10 ms 定时器、固定优先级内核线程调度已接通。
@@ -22,7 +22,7 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   `SYS_WAIT` 阻塞等待并回收子进程，返回子 PID 和退出码。每线程有独立 4 KiB
   内核栈，trap frame 经 `sscratch` 从用户栈切到内核栈。
 - F003.2 增加 4 个 64 B 匿名 pipe、`SYS_PIPE/SYS_DUP/SYS_DUP2` 和 fd 端点
-  引用计数；shell 支持 `cat /README | sink` 和 `cmd > path`。`SYS_PIPE_COUNT`
+  引用计数；shell 支持 `cat /README | sink`、`cmd > path` 和 `cmd < path`。`SYS_PIPE_COUNT`
   供 `cache` 观察管道对象是否释放。
 - F003.3 给进程增加 pending 位图和 `last_sig`，接通 `SYS_KILL`、
   `SYS_SIG_PENDING`、`SYS_SIG_LAST`、`SYS_SLEEP`。返回 U-mode 前取 pending：
@@ -88,6 +88,11 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   `SYS_KILL` 按有符号 PID 寻址：`pid>0` 单进程、0 当前组、`pid<0` 组 `-pid`；
   组发送要求同会话，跳过 ZOMBIE，至少投递一个才成功。独立 `/pgrptest`
   覆盖自建组、加入组、`setsid`、跨会话拒绝和整组 STOP/CONT/KILL。
+- F003.16 增加 shell 输入重定向 `cmd < path`：保存 fd0，用 `FD_RDONLY` 打开
+  已有可读文件，`dup2` 到 fd0，执行命令后恢复终端 stdin。`sink < /README`
+  从文件读两行并打印 `redirect: fd0 <- /README`；`sink < /missing` 打印
+  `redirect: not readable: /missing`。没有新增 syscall，复用 `SYS_DUP`/
+  `SYS_DUP2`/`SYS_OPEN`。
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断、块缓存计数、tick、
   线程槽查询、`SYS_GETPID`、`SYS_THREAD_PID`、`SYS_PROC_STATE`、
   `SYS_PROC_BLOCKS`、`SYS_FORK`、`SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、
@@ -105,9 +110,9 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   8 项队列，单次 512 字节扇区读或写。
 
 F003.12 已补 `EINTR` 和 `SA_RESTART`，F003.13 已补备用信号栈，F003.14 已补
-`SIGSTOP/SIGCONT`，F003.15 已补进程组/会话和组信号；F003 剩余只剩
-输入重定向、多段管道和终端前台进程组/作业控制。P4.5 的删除/重命名/块位图
-也可以独立推进。
+`SIGSTOP/SIGCONT`，F003.15 已补进程组/会话和组信号，F003.16 已补 shell
+输入重定向；F003 剩余只剩多段管道和终端前台进程组/作业控制。P4.5 的
+删除/重命名/块位图也可以独立推进。
 
 ## 当前文件
 

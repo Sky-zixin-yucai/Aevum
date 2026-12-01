@@ -1,6 +1,6 @@
 # Fortuna 使用
 
-P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
 支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
@@ -22,7 +22,8 @@ F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7
 `SA_ONSTACK`，独立 `/altstacktest` 验证备用栈和普通栈回退；F003.14 增加
 `SIGSTOP/SIGCONT` 和 STOPPED，独立 `/stopconttest` 验证冻结、`ps` 状态、
 恢复和冻结后 SIGKILL；F003.15 增加 `pgid/sid`、四个进程组/会话 syscall 和
-组信号，独立 `/pgrptest` 验证组身份、会话隔离和整组 STOP/CONT/KILL。
+组信号，独立 `/pgrptest` 验证组身份、会话隔离和整组 STOP/CONT/KILL；
+F003.16 增加 shell `cmd < path` 输入重定向，`sink < /README` 从文件读 stdin。
 
 ## 构建与启动
 
@@ -188,7 +189,7 @@ PID TID PRI TSTATE PSTATE BLK
 `stack isolated`。回收后 `ps` 只剩 idle 和 shell，子线程槽、页表和 PCB 都已释放。
 再执行一次 `fork` 会得到 PID 3，证明进程槽和 PID 在复用。
 
-F003.2 的管道和输出重定向：
+F003.2 的管道和输出重定向，以及 F003.16 的输入重定向：
 
 ```text
 fortuna> cat /README | sink
@@ -204,6 +205,10 @@ This image has no block device yet.
 Files live in kernel .rodata via ramfs.
 ed in kernel .rodata.
 ...
+fortuna> sink < /README
+This image has no block device yet.
+Files live in kernel .rodata via ramfs.
+redirect: fd0 <- /README
 ```
 
 `|` 只支持一段，右侧必须写 `sink`：内核创建 pipe 后 `fork`，子进程关闭读端，
@@ -217,7 +222,13 @@ ed in kernel .rodata.
 `dup2` 到 fd1，执行命令后恢复 stdout。目标必须是已有可写文件，写入从 offset 0
 开始，但不 truncate，所以旧文件尾部会保留；`cat /README > /README` 会打印
 `redirect: not writable: /README`，因为 ramfs 只读。`>` 不解析引号，也不支持
-`>>` 和 `<`。
+`>>`。
+
+`cmd < path` 是输入重定向：shell 先 `dup(0)` 保存 stdin，打开已有可读文件，
+`dup2` 到 fd0，执行命令后恢复终端 stdin。`sink` 从 fd0 读到 EOF，所以
+`sink < /README` 把 README 两行送到 `sink`，再打印 `redirect: fd0 <- /README`；
+路径不存在或不可读时打印 `redirect: not readable: /missing`。`<` 同样不解析
+引号，也不支持重定向组合。
 
 F003.3 的信号和等待：
 
@@ -426,6 +437,21 @@ A/B 的 PSTATE 都为 6、C 仍运行；`kill(-A,18)` 恢复。`kill(-C,9)` 因�
 返回 -1；`kill(-A,9)` 后 `wait` A/B 都是 `0x80000009`，最后单独杀 C。
 `/stopconttest` 和其余六个测试在本内核上回归通过。
 
+F003.16 的输入重定向不需要新测试程序，直接用无盘 shell 验收：
+
+```text
+fortuna> sink < /README
+This image has no block device yet.
+Files live in kernel .rodata via ramfs.
+redirect: fd0 <- /README
+fortuna> sink < /missing
+redirect: not readable: /missing
+```
+
+第一条把 `/README` 的 76 B 通过 fd0 送进 `sink`，读到 EOF 后恢复终端；
+第二条在 `open` 阶段失败，不执行 `sink`。`sink` 使用 `SYS_FD_READ(0)`，
+因此能验证重定向本身；`cat` 自己按路径打开文件，不能用 `cat < /README` 验收。
+
 ## shell 命令
 
 | 命令 | 作用 |
@@ -446,6 +472,7 @@ A/B 的 PSTATE 都为 6、C 仍运行；`kill(-A,18)` 恢复。`kill(-C,9)` 因�
 | `sink` | 把 fd0 读到 EOF，逐块写到 fd1 |
 | `a \| sink` | 创建匿名管道，左命令 stdout 接到右命令 stdin；右侧必须是 `sink` |
 | `cmd > path` | 把 stdout `dup2` 到已有可写文件，执行后恢复 |
+| `cmd < path` | 把已有可读文件 `dup2` 到 stdin，执行后恢复终端 |
 | `ls` | 列出 ramfs 和已挂载磁盘文件 |
 | `cat <path>` | `open → read → close`，分块打印文件 |
 | `write <path> [@offset] <text>` | `open → seek → write → close`，覆盖已有磁盘文件的字节 |
@@ -531,8 +558,9 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - STOPPED 不保存冻结前的 READY/BLOCKED 原因，SIGCONT 后按 READY 重新竞争；
   单进程冻结只作用于一个绑定线程；F003.15 的组 STOP 会遍历组内成员，
   但仍没有控制终端、前台组和 `SIGTSTP/SIGTTIN/SIGTTOU`。
-- 重定向只支持 `cmd > path`，目标必须是已有可写文件，不 truncate；没有 `<`、
-  `>>`、引号和转义。
+- 重定向支持 `cmd > path` 和 `cmd < path`：输出目标必须是已有可写文件，
+  不 truncate；输入目标必须是已有可读文件；没有 `>>`、引号和转义。
+  shell `.user` 已到 16,304 B，16 KiB 只余 80 B，新增命令前必须先减体积。
 - VFS 是平铺名字表，13 个静态节点；没有目录对象、权限和动态挂载。
 - FortunaFS 支持创建空文件、追加/扩展和收缩；16 个固定 inode、单块根目录
   （最多 16 项）、4 个直接块指针，单文件最大 2 KiB；没有间接块、块位图和

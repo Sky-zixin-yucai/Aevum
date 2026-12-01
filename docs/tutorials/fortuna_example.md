@@ -4,14 +4,14 @@
 FortunaFS 挂载、覆盖写、创建、追加/截断和写穿块缓存，P5.0 的 fd
 `open/read/write/close`，F002.1 的每进程 fd 和 PID 1，F002.2 的进程
 状态跟随和 `ps` 的 `PSTATE/BLK` 观测，F003.1 的每进程页表、
-`fork`/`wait` 和子进程回收，F003.2 的匿名 pipe、`dup2` 管道与输出重定向，
+`fork`/`wait` 和子进程回收，F003.2 的匿名 pipe、`dup2` 管道与重定向，
 以及 F003.3 的 pending 信号、`kill` 默认终止和 `spawn/kill/wait/sig`，
 F003.4 的孤儿 reparent 和 `ppid/orphan`，F003.5 的最小用户信号 handler，
 F003.6 的信号屏蔽字和 `SIG_IGN`，F003.7 的无读端 pipe `SIGPIPE`，F003.8 的
 `SIGSUSPEND`，F003.9 的 `SIGPENDING`，F003.10 的 `SIGWAIT`，F003.11 的
 `SIG_IGN` 生成期丢弃，F003.12 的 `EINTR` 与 `SA_RESTART`，F003.13 的
-备用信号栈与 `SA_ONSTACK`，F003.14 的 `SIGSTOP/SIGCONT` 与 STOPPED，以及
-F003.15 的进程组/会话与组信号：
+备用信号栈与 `SA_ONSTACK`，F003.14 的 `SIGSTOP/SIGCONT` 与 STOPPED，
+F003.15 的进程组/会话与组信号，以及 F003.16 的 stdin 文件重定向：
 
 ```bash
 cd src/kernel/fortuna
@@ -97,6 +97,12 @@ fortuna> cat /README > /disk/hello.txt
 redirect: fd1 -> /disk/hello.txt
 fortuna> echo BACK
 BACK
+fortuna> sink < /README
+This image has no block device yet.
+Files live in kernel .rodata via ramfs.
+redirect: fd0 <- /README
+fortuna> echo BACK
+BACK
 fortuna> nosuch
 sh: nosuch: not found
 fortuna> exec /exec
@@ -106,6 +112,8 @@ exec: U-mode program from ramfs
 `cat /disk/hello.txt` 走 `SYS_OPEN → SYS_FD_READ → SYS_CLOSE`，每次读 128
 字节，由 fd 的 offset 推进，所以 991 B（2 块）能完整输出；`cat
 /disk/long.txt` 的 1520 B（3 块）同理。`cat /motd` 仍来自 ramfs。
+`sink < /README` 由 shell 保存 fd0、打开只读 `/README` 并 `dup2` 到 fd0，
+`sink` 读到 EOF 后 shell 恢复终端，所以下一条 `echo` 仍从键盘读。
 
 `fork` 复制当前 shell 的四页代码、一页栈和 fd 表，子进程从同一个 `ecall` 后
 返回 0，父进程拿到子 PID。父进程随后阻塞在 `SYS_WAIT`；子进程打印 PID 并以
@@ -357,7 +365,7 @@ fortuna fd tests: OK
 和收缩，但仍没有删除、重命名、嵌套目录、块位图、fsck 和事务回滚；fd 已按
 进程隔离，shell 是 PID 1，进程状态跟随线程，`ps` 显示 `PSTATE` 和 `BLK`。
 F003.1 已有每进程页表、`fork`/`wait`、子进程回收和内核 trap 栈；F003.2 已有
-4 个 64 B pipe、`dup2`、一段管道和 `>` 输出重定向；F003.3 已有 pending 位图、
+4 个 64 B pipe、`dup2`、一段管道和 `>`/`<` 重定向；F003.3 已有 pending 位图、
 `kill` 默认终止和 SIGCHLD；F003.4 已有父进程退出后的直接子进程 reparent 到
 PID 1；F003.5 已有最小用户 handler、`SIGACTION/SIGRETURN` 和 `/sigtest`；
 F003.6 已有 `sig_blocked`、`SIG_IGN` 和 `SIGPROCMASK`，F003.7 已有无读端
@@ -366,11 +374,12 @@ F003.9 已有 `SIGPENDING` 的 blocked pending 查询，F003.10 已有 `SIGWAIT`
 的阻塞等待和原子取走，F003.11 让 `SIG_IGN` 在生成时丢弃，F003.12 已有
 `EINTR(-3)` 和逐信号 `SA_RESTART`，F003.13 已有备用信号栈和 `SA_ONSTACK`，
 F003.14 已有 `SIGSTOP/SIGCONT` 和 STOPPED，F003.15 已有 `pgid/sid`、
-`getpgid/setpgid/getsid/setsid` 和同会话组信号。但
+`getpgid/setpgid/getsid/setsid` 和同会话组信号，F003.16 已有 `cmd < path`
+的 fd0 文件重定向。但
 `fork` 是深拷贝而不是
 COW，常驻用户进程仍只有 shell，子进程立即退出；信号没有嵌套 handler，
 也没有控制终端、终端前台组、完整作业控制和 `SIGTSTP/SIGTTIN/SIGTTOU`；
 STOPPED 只冻结单个绑定线程，备用栈也只能落在现有用户栈页内；
 管道没有
-`EPIPE` errno，右侧固定 `sink`，没有 `<`、`>>`、多段管道和完整
+`EPIPE` errno，右侧固定 `sink`，没有 `>>`、多段管道和完整
 POSIX 文件语义。

@@ -40,9 +40,10 @@
 
 `shell.c` 提示符 `fortuna> `，命令：
 `help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/
-touch/append/truncate/exec/clear`，并支持 `cat /README | sink` 和
-`cat /README > /disk/hello.txt`。
+touch/append/truncate/exec/clear`，并支持 `cat /README | sink`、`cat /README > /disk/hello.txt` 和
+`sink < /README`。
 `SYS_READ` 阻塞等待终端行；shell 输出走 fd1，因此可以被 `dup2` 重定向。
+`< path` 把已有可读文件 `dup2` 到 fd0，命令结束后恢复终端 stdin。
 `write` 用 fd `open/seek/write/close` 覆盖已有磁盘文件，`cache` 打印块缓存
 计数和 `SYS_PIPE_COUNT` 的存活 pipe 数。
 
@@ -194,15 +195,26 @@ A `setpgid(0,0)` 自建组，C `setsid()` 新会话，B `setpgid(0,A_pid)` 加�
 `kill(-A,19)` 后 A/B 为 PSTATE 6、C 不受影响，`18` 恢复；`kill(-C,9)` 跨会话
 返回 -1；`kill(-A,9)` 后 A/B 都以 `0x80000009` 退出。
 
-handler ABI 是 `handler(sig, frame)`，必须用 `user_sigreturn(frame)` 返回；
-`frame` 由内核放在普通用户栈或备用栈上，不能直接 `ret`。`user_sigprocmask(how, mask, oldp)`
-的 `how` 是 `SIG_BLOCK/SIG_UNBLOCK/SIG_SETMASK`，`oldp` 可为 0 或用户栈上的
-`u32`；`SIGKILL/SIGSTOP` 不能真正屏蔽。
+F003.16 的输入重定向直接用 `sink` 验收：
+
+```text
+fortuna> sink < /README
+This image has no block device yet.
+Files live in kernel .rodata via ramfs.
+redirect: fd0 <- /README
+```
 
 `|` 由 shell 自己 `fork`：子进程把 pipe 写端 `dup2` 到 fd1 后执行左侧命令；
 父进程把读端 `dup2` 到 fd0 后执行 `sink`，读到 EOF 再 `wait`。当前只支持一段，
 右侧固定 `sink`。`>` 先 `dup(1)` 保存 stdout，打开已有可写文件并 `dup2` 到
-fd1，命令结束后恢复；不 truncate、不支持 `<`。
+fd1，命令结束后恢复；不 truncate。`<` 先 `dup(0)` 保存 stdin，打开已有可读
+文件并 `dup2` 到 fd0，命令结束后恢复终端；`sink < /missing` 报
+`redirect: not readable: /missing`。
+
+handler ABI 是 `handler(sig, frame)`，必须用 `user_sigreturn(frame)` 返回；
+`frame` 由内核放在普通用户栈或备用栈上，不能直接 `ret`。`user_sigprocmask(how, mask, oldp)`
+的 `how` 是 `SIG_BLOCK/SIG_UNBLOCK/SIG_SETMASK`，`oldp` 可为 0 或用户栈上的
+`u32`；`SIGKILL/SIGSTOP` 不能真正屏蔽。
 
 构建时 `shell.c` 先编译成普通对象，再用 `llvm-objcopy` 把 `.text/.rodata`
 改名为 `.user.text/.user.rodata`，由内核链接器放到 `0x81000000`。

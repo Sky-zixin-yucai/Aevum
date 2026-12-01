@@ -3,16 +3,16 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
 并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
 追加/扩展/截断，按进程 fd 表上的 `open/read/write/close`，每进程 Sv32
 页表、`fork`/`wait`、子进程回收和每线程内核 trap 栈，匿名 pipe、`dup2`、
-一段管道和输出重定向，每进程 pending 信号和默认终止，孤儿 reparent，
+一段管道和 stdout/stdin 重定向，每进程 pending 信号和默认终止，孤儿 reparent，
 最小用户信号 handler，每进程信号屏蔽字、`SIG_IGN`、无读端 pipe 的
 `SIGPIPE`、原子屏蔽字替换的 `SIGSUSPEND`/`SIGPENDING`、原子取走 blocked
 pending 的 `SIGWAIT`，`SIG_IGN` 的生成期丢弃，`EINTR`/`SA_RESTART` 的
 可重启阻塞点，`SA_ONSTACK` 备用信号栈，F003.14 的 `SIGSTOP/SIGCONT`
-冻结与恢复，以及 F003.15 的进程组/会话和组信号：
+冻结与恢复，F003.15 的进程组/会话和组信号，以及 F003.16 的 stdin 文件重定向：
 
 ```text
 src/kernel/fortuna/
@@ -33,6 +33,7 @@ src/kernel/fortuna/
 ├─ process.c / .h      # 16 个进程槽、每进程 fd/vm/父子/退出码/pending；已链接
 ├─ test_fd.c          # P5.0/F002.1/F003.2/F003.7 fd/pipe host 单测
 ├─ test_process.c     # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15 进程/信号 host 单测
+├─ test_fd.c          # fd/pipe/dup2 和 F003.16 stdin 重定向 host 单测
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
 │  ├─ trap.S          # 保存 x1..x31/sepc/sstatus，支持换栈
@@ -128,7 +129,8 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   睡眠重试；写端全关读到 0，读端全关写返回 -1。
 - shell 的 `|` 只支持一段，右侧固定 `sink`；子进程执行左侧命令并写 pipe，
   父进程读 pipe 到 EOF 后 wait。`>` 保存 stdout、打开已有可写文件并 `dup2`
-  到 fd1，命令后恢复；不 truncate、不支持 `<`。
+  到 fd1，命令后恢复；不 truncate。`<` 保存 stdin、打开已有可读文件并
+  `dup2` 到 fd0，命令后恢复终端。
 - `process.c` 有 16 个静态进程槽，每个进程持有 fd 表、绑定线程、父子指针和
   一份 vm space。shell 启动时分配 PID 1、置 READY、绑定 U-mode 线程；
   `sched_switch()` 切换时同步 current process 和 `satp`，切到 idle 清空。
@@ -319,7 +321,7 @@ inode size；截断重写 size/blocks/direct，不清零被释放块。没有删
 - 控制终端、终端前台进程组和 `SIGTTIN/SIGTTOU`；F003.15 已有 `pgid/sid`
   和同会话组信号，但父进程先退出时直接子进程只 reparent 到 PID 1，
   没有孤儿组规则。单进程 `kill` 仍只允许自己或直接子进程。
-- `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
+- `>>`、多段管道、引号/转义、并发命令组和终端前台进程组。
 - FortunaFS 的删除/重命名、嵌套目录、块位图、fsck 和事务回滚。
 - 优先级继承、硬实时最坏延迟测量。
 

@@ -1,7 +1,7 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15：shell 在 U-mode，补了
+当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16：shell 在 U-mode，补了
 `SYS_READ`、VFS syscall、最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
 P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘；
 P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
@@ -25,7 +25,8 @@ F003.11 让 `SIG_IGN` 在信号生成时丢弃并清理已 pending 的同号信�
 返回还是重执行原 `ecall`；F003.13 增加 `SYS_SIGALTSTACK` 与 `SA_ONSTACK`，
 handler 可在用户栈页内的备用栈上运行；F003.14 增加 `SIGSTOP/SIGCONT` 和
 STOPPED，冻结只改进程/线程状态，恢复重新竞争 CPU；F003.15 增加 `pgid/sid`、
-四个进程组/会话 syscall 和 `kill` 的 0/负 PID 组寻址。
+四个进程组/会话 syscall 和 `kill` 的 0/负 PID 组寻址；F003.16 增加 shell
+`cmd < path` 的 fd0 文件重定向。
 
 ## P2.2.2 边界
 
@@ -54,7 +55,7 @@ P2.2.2 不做：
 - `user/lib.h` 提供 `syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec` 等最小包装。
 - shell 只使用栈上 `line[128]`、`name[24]`、`buf[128]`。
 - 命令：`help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/touch/append/truncate/exec/clear`，
-  另有 `a | sink` 和 `cmd > path` 两种行内语法。
+  另有 `a | sink`、`cmd > path` 和 `cmd < path` 三种行内语法。
 
 ## 阻塞 read
 
@@ -176,7 +177,15 @@ shell 的 `|` 只支持一段：
 1. `SYS_DUP(1)` 保存 stdout；`SYS_OPEN(path, WRONLY)` 打开已有可写文件。
 2. `SYS_DUP2(file, 1)`，关闭原 file fd，执行命令。
 3. `SYS_DUP2(saved, 1)` 恢复 stdout，关闭 saved。
-4. 不 truncate 目标文件，旧尾部保留；不支持 `<`、`>>`、引号和转义。
+4. 不 truncate 目标文件，旧尾部保留；不支持 `>>`、引号和转义。
+
+输入重定向 `cmd < path`：
+
+1. `SYS_DUP(0)` 保存 stdin；`SYS_OPEN(path, RDONLY)` 打开已有可读文件。
+2. `SYS_DUP2(file, 0)`，关闭原 file fd，执行命令。
+3. `SYS_DUP2(saved, 0)` 恢复终端 stdin，关闭 saved。
+4. `sink` 从 fd0 读到 EOF，因此 `sink < /README` 不需要路径参数；打开失败
+   打印 `redirect: not readable: <path>`，不会继续执行命令。
 
 ## 信号 pending 与默认终止（F003.3）
 
@@ -563,6 +572,27 @@ F003.15 边界：没有控制终端、终端前台进程组、`SIGTTIN/SIGTTOU/S
 `getsid/getpgid` 不能查询任意同会话进程；组信号是逐个 `process_signal_send`，
 不是原子组操作。
 
+## shell 输入重定向（F003.16）
+
+F003.16 只补 shell 的 `<`，不改系统调用：fd 表、`SYS_OPEN`、`SYS_DUP` 和
+`SYS_DUP2` 已足够。
+
+- 行解析把 `|`、`>`、`<` 都当操作符，遇到第一个即截断；左右为空时统一报
+  `sh: incomplete redirection`。
+- `run_redirect(text, path, output)` 用 `output` 同时选择目标 fd 1/0 和打开
+  权限 `FD_WRONLY/FD_RDONLY`，因为这两个常量正好是 1/0。
+- 输入路径：`SYS_DUP(0)` 保存 stdin，`SYS_OPEN(path, RDONLY)` 打开已有可读
+  文件，失败打印 `redirect: not readable: <path>` 并返回；成功则
+  `SYS_DUP2(file,0)`、关闭原 fd、执行左侧命令，再 `SYS_DUP2(saved,0)` 恢复。
+- 成功提示保留输出路径的 `redirect: fd1 -> <path>`，输入路径打印
+  `redirect: fd0 <- <path>`；恢复 fd0 后下一条 shell 命令仍从终端读。
+- `sink` 从 fd0 读到 EOF，因此 `sink < /README` 是最直接的验收；`cat` 自己
+  `open` 路径，不用 fd0，不能用来验证 `<`。`/missing` 走打开失败路径。
+- 只接受已有可读文件，没有 truncate、`>>`、引号/转义和重定向组合。
+
+F003.16 边界：shell `.user` 已到 16,304 B，16 KiB 代码页只余 80 B；再加
+命令或解析逻辑前必须先减体积。多段管道仍未做，右侧仍固定 `sink`。
+
 ## virtio-blk（P4.1）
 
 `drivers/virtio_blk.c` 是 VFS 持久层的硬件底座，不直接解析文件。
@@ -795,11 +825,11 @@ TTY 的空队列轮询每 10 ms 阻塞一次，因此 BLK 是 sleep 次数，不
 
 ## 后续
 
-F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F003.10/F003.11/F003.12/F003.13/F003.14/F003.15 已把 fd 表、进程状态、
+F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F003.10/F003.11/F003.12/F003.13/F003.14/F003.15/F003.16 已把 fd 表、进程状态、
 每进程页表、`fork/wait`、内核 trap 栈、匿名 pipe、基础重定向、信号 pending、
 默认终止、孤儿 reparent、最小用户 handler、屏蔽字、`SIG_IGN` 生成期丢弃、
 `sigsuspend`、blocked pending 查询、`sigwait`、`EINTR/SA_RESTART`、备用信号栈、
-`SIGSTOP/SIGCONT` 和进程组/会话纳入进程管理。下一步补 `<` 输入、多段管道，
+`SIGSTOP/SIGCONT`、进程组/会话和 stdin 文件重定向纳入进程管理。下一步补多段管道，
 再补终端前台进程组/作业控制；FortunaFS 的删除、块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的
 `/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、
 `/altstacktest`、`/stopconttest`、`/pgrptest` 或 `/exec` 装入，shell 退出后不会重启。

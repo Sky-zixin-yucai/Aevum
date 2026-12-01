@@ -283,6 +283,33 @@ void test_dup_and_dup2(void)
     CHECK(pipe_live_count() == 0);
 }
 
+void test_input_redirect(void)
+{
+    struct fd_table table;
+    char buf[4];
+    long saved;
+    long fd;
+
+    fd_table_init(&table);
+    saved = fd_dup(&table, 0);
+    CHECK(saved >= 0);
+    fd = fd_open(&table, "/ro", FD_RDONLY);
+    CHECK(fd >= 0);
+    CHECK(fd_dup2(&table, fd, 0) == 0);
+    CHECK(fd_close(&table, fd) == 0);
+    CHECK(fd_read(&table, 0, buf, 2) == 2);
+    CHECK(buf[0] == 'A' && buf[1] == 'B');
+    CHECK(fd_read(&table, 0, buf, 1) == 1);
+    CHECK(buf[0] == 'C');
+    CHECK(fd_read(&table, 0, buf, 1) == 1);
+    CHECK(buf[0] == 'D');
+    CHECK(fd_read(&table, 0, buf, 1) == 0);
+    CHECK(fd_dup2(&table, saved, 0) == 0);
+    CHECK(fd_close(&table, saved) == 0);
+    CHECK(fd_read(&table, 0, buf, 2) == 2);
+    CHECK(buf[0] == 'T' && buf[1] == 'T');
+}
+
 void test_table_close(void)
 {
     struct fd_table table;
@@ -301,6 +328,7 @@ int main(void)
     test_open_write();
     test_table_limit();
     test_tables_isolated();
+    test_input_redirect();
     test_pipe_basic();
     test_pipe_full();
     test_pipe_clone();

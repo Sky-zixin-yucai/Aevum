@@ -19,7 +19,8 @@ F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`，F003.10 增加�
 丢弃并清理已 pending 的同号信号，F003.12 增加 `EINTR(-3)`、
 `SYS_SIGACTION_FLAGS` 和 `SA_RESTART`，F003.13 增加 `SYS_SIGALTSTACK` 和
 `SA_ONSTACK`，F003.14 增加 `SIGSTOP/SIGCONT` 的冻结与恢复，F003.15 增加
-`SYS_GETPGID/SYS_SETPGID/SYS_GETSID/SYS_SETSID` 和 `SYS_KILL` 的组寻址。
+`SYS_GETPGID/SYS_SETPGID/SYS_GETSID/SYS_SETSID` 和 `SYS_KILL` 的组寻址，
+F003.16 增加 shell 的 `cmd > path`/`cmd < path`，复用 fd ABI，没有新 syscall。
 
 ## 调度接口
 
@@ -395,7 +396,10 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 类型是 `FREE/VFS/TTY/PIPE`；进程持有
 `struct fd_table { struct fd_entry entries[FD_MAX]; }`。pipe 有读端/写端引用计数，
 两端都关闭后对象回到空闲池。没有 `O_APPEND/O_CREAT/O_TRUNC`；无读端写会
-触发 `SIGPIPE`，没有 `EPIPE` errno。
+触发 `SIGPIPE`，没有 `EPIPE` errno。shell 的 `cmd > path` 用 `fd_dup(1)`、
+`fd_open(...FD_WRONLY)`、`fd_dup2(fd,1)` 和恢复实现；`cmd < path` 用
+`fd_dup(0)`、`fd_open(...FD_RDONLY)`、`fd_dup2(fd,0)` 和恢复实现，内核
+没有新增重定向 syscall。
 
 ## FortunaFS 接口
 

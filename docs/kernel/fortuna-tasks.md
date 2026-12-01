@@ -996,7 +996,8 @@ modern 带盘回归通过。
   和 `poll/select`。
 - `|` 只支持一段，右侧固定 `sink`，否则 shell 直接拒绝；没有并发命令组、
   引号、转义和多段管道。
-- `>` 目标必须是已有可写文件，不 truncate，旧尾部保留；没有 `<`、`>>`。
+- `>` 目标必须是已有可写文件，不 truncate，旧尾部保留；本步当时没有 `<`
+  （F003.16 已补）和 `>>`。
 - `dup2` 只接 pipe 场景需要的 fd0/fd1；fork 复制端点引用，但不共享打开文件
   描述；没有 `SIGPIPE`、信号和进程家族树。
 
@@ -2130,10 +2131,83 @@ bss 548,352 / dec 612,846 / hex 959ee；`pgrptest.bin` 3,026 B
 `sigwaittest.bin` 2,324 B，`restarttest.bin` 1,128 B，`altstacktest.bin` 844 B，
 `stopconttest.bin` 1,617 B。
 
+## F003.16 shell 输入重定向
+
+状态：已完成（QEMU `virt` 无盘启动 + 带盘输出回归）。
+
+目标：补 shell 的 `cmd < path`，把已有可读文件接到 fd0，命令结束后恢复
+终端 stdin。不新增 syscall，复用 F003.2 的 `SYS_DUP/SYS_DUP2/SYS_OPEN`
+和 fd 表。
+
+实现：
+
+- `user/shell.c` 行解析把 `|`、`>`、`<` 都当操作符；`op` 为 `<` 时调用
+  `run_redirect(left, right, 0)`，`>` 传 1。
+- `run_redirect(text, path, output)` 用 `target=output` 选择 fd1/fd0；
+  `user_open(path, output)` 直接用 `FD_WRONLY=1`/`FD_RDONLY=0`。先
+  `user_dup(target)` 保存，再打开、`user_dup2(fd,target)`、关闭原 fd、
+  执行命令、恢复并关闭 saved。
+- 输出路径保持 `redirect: fd1 -> <path>` 和 `redirect: not writable: <path>`；
+  输入路径打印 `redirect: fd0 <- <path>` 和
+  `redirect: not readable: <path>`；打开失败不执行命令。
+- help 合并为 `cmd > p, cmd < p redirect stdout/stdin`，控制 shell 体积。
+- `test_fd.c` 增加 `test_input_redirect()`：保存 fd0，打开 `/ro`，`fd_dup2`
+  到 fd0，依次读到 A/B、C、D、EOF，再恢复 fd0 并确认 TTY 的 `TT` 可读。
+- 没有新增 ramfs 程序、VFS 节点或 syscall；shell `.user` 仍是四页。
+
+范围：
+
+- 只接受已有可读文件，不支持 `>>`、引号/转义、重定向组合和多段管道。
+- `cat` 自己按路径打开文件，不用 fd0，验收必须用 `sink`。
+- shell `.user` 只剩 80 B，新增命令或解析逻辑前必须先减体积。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make -B
+make test
+```
+
+`make test` 输出：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+QEMU 输入 `sink < /README`：
+
+```text
+fortuna> sink < /README
+This image has no block device yet.
+Files live in kernel .rodata via ramfs.
+redirect: fd0 <- /README
+fortuna>
+```
+
+QEMU 输入 `sink < /missing`：
+
+```text
+fortuna> sink < /missing
+redirect: not readable: /missing
+fortuna>
+```
+
+带盘回归 `cat /README > /disk/hello.txt` 仍输出
+`redirect: fd1 -> /disk/hello.txt`；无盘回归 `exec /pgrptest` 仍完整 PASS。
+
+尺寸：`kernel.elf` 89,612 B，`llvm-size` text 48,590 / data 16,160 /
+bss 548,352 / dec 613,102 / hex 95aee；shell `.user` 16,304 B，16 KiB 余
+80 B（`.user.text` 13,298 B、`.user.rodata` 3,103 + 44 B）。测试 bin 不变：
+`pgrptest.bin` 3,026 B，`sigtest.bin` 3,809 B，`pipetest.bin` 1,608 B，
+`suspendtest.bin` 1,684 B，`sigwaittest.bin` 2,324 B，`restarttest.bin`
+1,128 B，`altstacktest.bin` 844 B，`stopconttest.bin` 1,617 B。
+
 ## 后续
 
 - F003 剩余：控制终端/前台进程组、`SIGTTIN/SIGTTOU/SIGTSTP` 和作业控制。
-- `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
+- `>>`、多段管道、引号/转义和并发命令组；shell 先要减体积。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。
 - FortunaFS 的删除/重命名、块位图和 fsck 可以独立推进。
