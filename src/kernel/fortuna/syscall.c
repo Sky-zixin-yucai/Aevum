@@ -374,10 +374,6 @@ static void sys_vfs_append(struct trap_frame *frame)
     }
 
     count = vfs_append_node(node, (const void *)ptr, len);
-    if (count > 0) {
-        if (vfs_set_size(index, node->size + (u32)count) != 0)
-            count = -1;
-    }
     frame->regs[9] = (u32)count;
 }
 

@@ -1,6 +1,6 @@
 # Fortuna 使用
 
-P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
 支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
@@ -25,7 +25,8 @@ F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7
 组信号，独立 `/pgrptest` 验证组身份、会话隔离和整组 STOP/CONT/KILL；
 F003.16 增加 shell `cmd < path` 输入重定向，`sink < /README` 从文件读 stdin；
 F003.17 把无读端 pipe 写的公开返回码从 -1 改为 `EPIPE(-32)`，忽略或屏蔽
-SIGPIPE 时可区分 EPIPE 与普通失败。
+SIGPIPE 时可区分 EPIPE 与普通失败；F003.18 增加 `cmd >> path` 追加重定向和
+`FD_APPEND`，`dup2` 后 fd1 仍追加。
 
 ## 构建与启动
 
@@ -223,8 +224,26 @@ redirect: fd0 <- /README
 `cmd > path` 是输出重定向：shell 先 `dup(1)` 保存 stdout，打开目标文件，
 `dup2` 到 fd1，执行命令后恢复 stdout。目标必须是已有可写文件，写入从 offset 0
 开始，但不 truncate，所以旧文件尾部会保留；`cat /README > /README` 会打印
-`redirect: not writable: /README`，因为 ramfs 只读。`>` 不解析引号，也不支持
-`>>`。
+`redirect: not writable: /README`，因为 ramfs 只读。`>` 不解析引号。
+
+`cmd >> path` 是追加重定向：shell 用 `FD_WRONLY|FD_APPEND` 打开已有可写文件，
+`dup2` 到 fd1，命令后恢复 stdout。append fd 的 offset 在打开时设到 EOF，
+`fd_write` 走 `vfs_append_node`，所以旧内容保留、新内容接在末尾。示例：
+
+```text
+fortuna> ls /disk/hello.txt
+/disk/hello.txt  991 bytes
+fortuna> echo APPEND-MARK >> /disk/hello.txt
+redirect: fd1 >> /disk/hello.txt
+fortuna> ls /disk/hello.txt
+/disk/hello.txt  1005 bytes
+fortuna> cat /disk/hello.txt
+...
+APPEND-MARK
+```
+
+`>>` 同样不创建文件、不 truncate，目标只读时打印
+`redirect: not writable: /README`。
 
 `cmd < path` 是输入重定向：shell 先 `dup(0)` 保存 stdin，打开已有可读文件，
 `dup2` 到 fd0，执行命令后恢复终端 stdin。`sink` 从 fd0 读到 EOF，所以
@@ -560,9 +579,10 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - STOPPED 不保存冻结前的 READY/BLOCKED 原因，SIGCONT 后按 READY 重新竞争；
   单进程冻结只作用于一个绑定线程；F003.15 的组 STOP 会遍历组内成员，
   但仍没有控制终端、前台组和 `SIGTSTP/SIGTTIN/SIGTTOU`。
-- 重定向支持 `cmd > path` 和 `cmd < path`：输出目标必须是已有可写文件，
-  不 truncate；输入目标必须是已有可读文件；没有 `>>`、引号和转义。
-  shell `.user` 已到 16,304 B，16 KiB 只余 80 B，新增命令前必须先减体积。
+- 重定向支持 `cmd > path`、`cmd < path` 和 `cmd >> path`：输出目标必须是已有
+  可写文件，`>` 不 truncate，`>>` 从 EOF 追加；输入目标必须是已有可读文件；
+  没有引号、转义和重定向组合。
+  shell `.user` 已到 16,336 B，16 KiB 只余 48 B，新增命令前必须先减体积。
 - VFS 是平铺名字表，13 个静态节点；没有目录对象、权限和动态挂载。
 - FortunaFS 支持创建空文件、追加/扩展和收缩；16 个固定 inode、单块根目录
   （最多 16 项）、4 个直接块指针，单文件最大 2 KiB；没有间接块、块位图和

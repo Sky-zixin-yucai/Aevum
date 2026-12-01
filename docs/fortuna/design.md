@@ -1,7 +1,7 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17：shell 在 U-mode，补了
+当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18：shell 在 U-mode，补了
 `SYS_READ`、VFS syscall、最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
 P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘；
 P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
@@ -27,7 +27,7 @@ handler 可在用户栈页内的备用栈上运行；F003.14 增加 `SIGSTOP/SIG
 STOPPED，冻结只改进程/线程状态，恢复重新竞争 CPU；F003.15 增加 `pgid/sid`、
 四个进程组/会话 syscall 和 `kill` 的 0/负 PID 组寻址；F003.16 增加 shell
 `cmd < path` 的 fd0 文件重定向；F003.17 把无读端 pipe 写的公开错误码定为
-`EPIPE(-32)`。
+`EPIPE(-32)`；F003.18 增加 `>>` 追加重定向和 `FD_APPEND`。
 
 ## P2.2.2 边界
 
@@ -178,7 +178,8 @@ shell 的 `|` 只支持一段：
 1. `SYS_DUP(1)` 保存 stdout；`SYS_OPEN(path, WRONLY)` 打开已有可写文件。
 2. `SYS_DUP2(file, 1)`，关闭原 file fd，执行命令。
 3. `SYS_DUP2(saved, 1)` 恢复 stdout，关闭 saved。
-4. 不 truncate 目标文件，旧尾部保留；不支持 `>>`、引号和转义。
+4. 不 truncate 目标文件，旧尾部保留；F003.16 当时不支持 `>>`、引号和转义，
+   F003.18 已补 `>>`。
 
 输入重定向 `cmd < path`：
 
@@ -617,6 +618,34 @@ F003.17 边界：只覆盖匿名 pipe；零长度写仍先返回 0，不生成 S
 `EPIPE` 的 errno 全局变量或 `errno.h`，错误码直接由 syscall 返回；默认
 SIGPIPE 终止路径不返回 -32。
 
+## 追加重定向（F003.18）
+
+F003.18 只补 shell `cmd >> path`，仍复用 `SYS_OPEN/SYS_DUP/SYS_DUP2` 和
+VFS，不新增 syscall。
+
+- `fd.h` 增加 `FD_APPEND(4u)`，`fd_entry` 增加 `append`。`fd_open` 先校验
+  `mode = flags & 3`，拒绝 `mode > FD_RDWR`、未知位和
+  `FD_APPEND|FD_RDONLY`；append fd 的 offset 设为 `node->size`。
+- `fd_write` 对 append fd 调 `vfs_append_node`，否则仍调 `vfs_write_node`。
+- `vfs_append_node` 以 node size 为 offset 调底层写回调，成功后自己递增
+  `node->size`；`sys_vfs_append` 不再重复 `vfs_set_size`，避免尺寸加两次。
+- `fd_dup/dup2/fork` 的 `entry_copy` 必须复制 `append`。shell 重定向会
+  `user_dup2(fd, 1)` 后关闭临时 fd；如果不复制，fd1 变成普通写，offset 已在
+  EOF 时写失败，表现为“提示成功但文件不变”。
+- shell parser 把 `>>` 识别为模式 2，`run_redirect` 用
+  `FD_WRONLY|FD_APPEND` 打开，成功后打印 `redirect: fd1 >>`。
+- host `test_fd` 新增独立 `/ap` 节点、增长写回调、`vfs_append_node` stub，
+  覆盖 offset=EOF、连续追加、`FD_RDWR|FD_APPEND` 读到 0、非法组合和
+  `dup2` 后仍 append。
+
+F003.18 边界：只支持已有普通文件，没有 `O_CREAT/O_TRUNC`；ramfs 只读节点
+在 `fd_open` 阶段失败。`>>` 只支持单文件单命令，不支持多段管道、引号、转义
+或重定向组合。shell `.user` 到 16,336 B，16 KiB 余 48 B。
+
+已知限制：同一镜像连续执行两次 `cat /disk/hello.txt` 会在第二次输出末尾触发
+`sched_on_trap` 缺页 panic；F003.18 修复前已能复现，和 append 写入路径没有
+直接关系，未纳入本次提交。
+
 ## virtio-blk（P4.1）
 
 `drivers/virtio_blk.c` 是 VFS 持久层的硬件底座，不直接解析文件。
@@ -849,11 +878,12 @@ TTY 的空队列轮询每 10 ms 阻塞一次，因此 BLK 是 sleep 次数，不
 
 ## 后续
 
-F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F003.10/F003.11/F003.12/F003.13/F003.14/F003.15/F003.16/F003.17 已把 fd 表、进程状态、
+F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F003.10/F003.11/F003.12/F003.13/F003.14/F003.15/F003.16/F003.17/F003.18 已把 fd 表、进程状态、
 每进程页表、`fork/wait`、内核 trap 栈、匿名 pipe、基础重定向、信号 pending、
 默认终止、孤儿 reparent、最小用户 handler、屏蔽字、`SIG_IGN` 生成期丢弃、
 `sigsuspend`、blocked pending 查询、`sigwait`、`EINTR/SA_RESTART`、备用信号栈、
-`SIGSTOP/SIGCONT`、进程组/会话、stdin 文件重定向和无读端 `EPIPE` 纳入进程管理。下一步补多段管道，
+`SIGSTOP/SIGCONT`、进程组/会话、stdin 文件重定向、无读端 `EPIPE` 和
+`>>` 追加重定向纳入进程管理。下一步补多段管道，
 再补终端前台进程组/作业控制；FortunaFS 的删除、块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的
 `/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、
 `/altstacktest`、`/stopconttest`、`/pgrptest` 或 `/exec` 装入，shell 退出后不会重启。

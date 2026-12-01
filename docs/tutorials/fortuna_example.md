@@ -11,8 +11,8 @@ F003.6 的信号屏蔽字和 `SIG_IGN`，F003.7 的无读端 pipe `SIGPIPE`，F0
 `SIGSUSPEND`，F003.9 的 `SIGPENDING`，F003.10 的 `SIGWAIT`，F003.11 的
 `SIG_IGN` 生成期丢弃，F003.12 的 `EINTR` 与 `SA_RESTART`，F003.13 的
 备用信号栈与 `SA_ONSTACK`，F003.14 的 `SIGSTOP/SIGCONT` 与 STOPPED，
-F003.15 的进程组/会话与组信号，F003.16 的 stdin 文件重定向，以及 F003.17 的
-无读端 `EPIPE(-32)`：
+F003.15 的进程组/会话与组信号，F003.16 的 stdin 文件重定向，F003.17 的
+无读端 `EPIPE(-32)`，以及 F003.18 的 `>>` 追加重定向和 `FD_APPEND`：
 
 ```bash
 cd src/kernel/fortuna
@@ -102,6 +102,11 @@ fortuna> sink < /README
 This image has no block device yet.
 Files live in kernel .rodata via ramfs.
 redirect: fd0 <- /README
+fortuna> echo APPEND-MARK >> /disk/hello.txt
+redirect: fd1 >> /disk/hello.txt
+fortuna> cat /disk/hello.txt
+...
+APPEND-MARK
 fortuna> echo BACK
 BACK
 fortuna> nosuch
@@ -115,6 +120,9 @@ exec: U-mode program from ramfs
 /disk/long.txt` 的 1520 B（3 块）同理。`cat /motd` 仍来自 ramfs。
 `sink < /README` 由 shell 保存 fd0、打开只读 `/README` 并 `dup2` 到 fd0，
 `sink` 读到 EOF 后 shell 恢复终端，所以下一条 `echo` 仍从键盘读。
+`echo APPEND-MARK >> /disk/hello.txt` 用 `FD_WRONLY|FD_APPEND` 打开文件，
+`dup2` 到 fd1，`fd_write` 走 `vfs_append_node`，文件从 991 B 增到 1,005 B，
+原内容保留，末尾多出 `APPEND-MARK`。
 
 `fork` 复制当前 shell 的四页代码、一页栈和 fd 表，子进程从同一个 `ecall` 后
 返回 0，父进程拿到子 PID。父进程随后阻塞在 `SYS_WAIT`；子进程打印 PID 并以
@@ -376,10 +384,11 @@ F003.9 已有 `SIGPENDING` 的 blocked pending 查询，F003.10 已有 `SIGWAIT`
 `EINTR(-3)` 和逐信号 `SA_RESTART`，F003.13 已有备用信号栈和 `SA_ONSTACK`，
 F003.14 已有 `SIGSTOP/SIGCONT` 和 STOPPED，F003.15 已有 `pgid/sid`、
 `getpgid/setpgid/getsid/setsid` 和同会话组信号，F003.16 已有 `cmd < path`
-的 fd0 文件重定向，F003.17 已有无读端 `EPIPE(-32)`。但
+的 fd0 文件重定向，F003.17 已有无读端 `EPIPE(-32)`，F003.18 已有
+`cmd >> path` 和 `FD_APPEND`。但
 `fork` 是深拷贝而不是
 COW，常驻用户进程仍只有 shell，子进程立即退出；信号没有嵌套 handler，
 也没有控制终端、终端前台组、完整作业控制和 `SIGTSTP/SIGTTIN/SIGTTOU`；
 STOPPED 只冻结单个绑定线程，备用栈也只能落在现有用户栈页内；
-管道已返回 `EPIPE`，但右侧固定 `sink`，没有 `>>`、多段管道和完整
+管道已返回 `EPIPE`，但右侧固定 `sink`，没有多段管道和完整
 POSIX 文件语义。

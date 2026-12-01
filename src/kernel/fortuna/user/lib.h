@@ -83,6 +83,7 @@ struct user_sigframe {
 #define FD_RDONLY 0u
 #define FD_WRONLY 1u
 #define FD_RDWR 2u
+#define FD_APPEND 4u
 
 static inline long syscall4(long number, long a0, long a1, long a2, long a3)
 {

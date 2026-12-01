@@ -108,7 +108,7 @@ static void split_cmd(char *text, char **cmd, char **arg)
 
 static void run_command(char *cmd, char *arg);
 static void run_pipeline(char *left, char *right);
-static void run_redirect(char *text, char *path, int output);
+static void run_redirect(char *text, char *path, int mode);
 
 static void cmd_help(void)
 {
@@ -135,7 +135,7 @@ static void cmd_help(void)
     write_str("        orphan [child-sig] kills the child instead of exit\n");
     write_str("sink    copy fd0 to fd1\n");
     write_str("a | b   one pipe: left stdout -> right stdin (b=sink)\n");
-    write_str("cmd > p, cmd < p redirect stdout/stdin\n");
+    write_str("cmd > p, cmd < p, cmd >> p redirect\n");
     write_str("clear   clear the terminal\n");
 }
 
@@ -896,13 +896,13 @@ static void run_pipeline(char *left, char *right)
     write_char('\n');
 }
 
-static void run_redirect(char *text, char *path, int output)
+static void run_redirect(char *text, char *path, int mode)
 {
     char *cmd;
     char *arg;
     long saved;
     long fd;
-    int target = output;
+    int target = mode != 0;
 
     trim_tail(path);
     if (*path == '\0') {
@@ -920,11 +920,11 @@ static void run_redirect(char *text, char *path, int output)
         write_str("redirect: no fd\n");
         return;
     }
-    /* output is 0 (FD_RDONLY) or 1 (FD_WRONLY). */
-    fd = user_open(path, output);
+    fd = user_open(path, mode == 2 ? FD_WRONLY | FD_APPEND :
+                  mode ? FD_WRONLY : FD_RDONLY);
     if (fd < 0) {
         user_close(saved);
-        write_str(output ? "redirect: not writable: " :
+        write_str(target ? "redirect: not writable: " :
                            "redirect: not readable: ");
         write_str(path);
         write_char('\n');
@@ -941,7 +941,8 @@ static void run_redirect(char *text, char *path, int output)
     user_dup2(saved, target);
     user_close(saved);
 
-    write_str(output ? "redirect: fd1 -> " : "redirect: fd0 <- ");
+    write_str(mode == 2 ? "redirect: fd1 >> " :
+              target ? "redirect: fd1 -> " : "redirect: fd0 <- ");
     write_str(path);
     write_char('\n');
 }
@@ -973,6 +974,10 @@ static void user_main(void)
         for (p = cmd; *p != '\0'; p++) {
             if (*p == '|' || *p == '>' || *p == '<') {
                 op = *p;
+                if (op == '>' && p[1] == '>') {
+                    op = 'A';
+                    p++;
+                }
                 *p = '\0';
                 left = skip_spaces(cmd);
                 right = skip_spaces(p + 1);
@@ -990,7 +995,7 @@ static void user_main(void)
             if (op == '|')
                 run_pipeline(left, right);
             else
-                run_redirect(left, right, op == '>');
+                run_redirect(left, right, op == 'A' ? 2 : op == '>');
             continue;
         }
 

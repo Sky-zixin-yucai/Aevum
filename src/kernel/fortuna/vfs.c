@@ -151,13 +151,18 @@ int vfs_write_node(const struct vfs_node *node, u32 offset, const void *buf,
 
 int vfs_append_node(const struct vfs_node *node, const void *buf, u32 len)
 {
+    int count;
+
     if (node == 0 || !node->used)
         return -1;
     if (len == 0)
         return 0;
     if (buf == 0 || node->write == 0)
         return -1;
-    return node->write(node->inode, node->size, buf, len);
+    count = node->write(node->inode, node->size, buf, len);
+    if (count > 0)
+        ((struct vfs_node *)node)->size += (u32)count;
+    return count;
 }
 
 int vfs_truncate_node(const struct vfs_node *node, u32 size)

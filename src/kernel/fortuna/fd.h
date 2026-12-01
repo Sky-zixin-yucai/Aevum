@@ -11,6 +11,7 @@ struct vfs_node;
 #define FD_RDONLY 0u
 #define FD_WRONLY 1u
 #define FD_RDWR 2u
+#define FD_APPEND 4u
 
 enum {
     FD_TYPE_FREE = 0,
@@ -28,7 +29,8 @@ struct fd_entry {
     u8 readable;
     u8 writable;
     u8 side;
-    u8 reserved[3];
+    u8 append;
+    u8 reserved[2];
 };
 
 struct fd_table {
@@ -45,9 +47,9 @@ static inline void fd_entry_clear(struct fd_entry *entry)
     entry->readable = 0;
     entry->writable = 0;
     entry->side = 0;
+    entry->append = 0;
     entry->reserved[0] = 0;
     entry->reserved[1] = 0;
-    entry->reserved[2] = 0;
 }
 
 static inline void fd_entry_set_tty(struct fd_entry *entry, int writable)
@@ -60,9 +62,9 @@ static inline void fd_entry_set_tty(struct fd_entry *entry, int writable)
     entry->readable = (u8)!writable;
     entry->writable = (u8)writable;
     entry->side = 0;
+    entry->append = 0;
     entry->reserved[0] = 0;
     entry->reserved[1] = 0;
-    entry->reserved[2] = 0;
 }
 
 static inline void fd_entry_release(struct fd_entry *entry)
@@ -108,9 +110,9 @@ static inline void fd_table_clone(struct fd_table *dst,
         to->readable = from->readable;
         to->writable = from->writable;
         to->side = from->side;
+        to->append = from->append;
         to->reserved[0] = 0;
         to->reserved[1] = 0;
-        to->reserved[2] = 0;
         if (from->used && from->type == FD_TYPE_PIPE && from->pipe != 0)
             pipe_acquire(from->pipe, from->side);
     }

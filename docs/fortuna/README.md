@@ -3,7 +3,7 @@
 Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 它从零实现，不复用旧 x86 内核的代码；旧 x86 内核只作为行为对照。
 
-当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17：
+当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18：
 
 - OpenSBI 以 M-mode 引导，内核在 S-mode、`0x80200000` 运行。
 - S-mode trap frame、10 ms 定时器、固定优先级内核线程调度已接通。
@@ -96,6 +96,10 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 - F003.17 把无读端 pipe 写的公开返回码从 -1 改为 `EPIPE(-32)`。默认 SIGPIPE
   仍终止；`SIG_IGN` 或屏蔽 SIGPIPE 时 `SYS_FD_WRITE` 返回 -32，`/pipetest`
   输出 `pipetest: ignore EPIPE`。host `test_fd` 直接断言 -32。
+- F003.18 增加 `FD_APPEND(4u)` 和 shell `cmd >> path`。append 只允许与
+  `FD_WRONLY/FD_RDWR` 组合，打开时 offset 设到 EOF；`fd_write` 走
+  `vfs_append_node`，`vfs_append_node` 成功后递增 node size。`dup/dup2`
+  复制 append，shell `dup2(fd,1)` 后 fd1 仍追加。`>>` 不 truncate、不建文件。
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断、块缓存计数、tick、
   线程槽查询、`SYS_GETPID`、`SYS_THREAD_PID`、`SYS_PROC_STATE`、
   `SYS_PROC_BLOCKS`、`SYS_FORK`、`SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、
@@ -114,8 +118,8 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 
 F003.12 已补 `EINTR` 和 `SA_RESTART`，F003.13 已补备用信号栈，F003.14 已补
 `SIGSTOP/SIGCONT`，F003.15 已补进程组/会话和组信号，F003.16 已补 shell
-输入重定向，F003.17 已补无读端 `EPIPE(-32)`；F003 剩余只剩多段管道和终端
-前台进程组/作业控制。P4.5 的删除/重命名/块位图也可以独立推进。
+输入重定向，F003.17 已补无读端 `EPIPE(-32)`，F003.18 已补 `>>` 追加重定向；
+F003 剩余只剩多段管道和终端前台进程组/作业控制。P4.5 的删除/重命名/块位图也可以独立推进。
 
 ## 当前文件
 

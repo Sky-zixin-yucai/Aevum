@@ -17,6 +17,7 @@ static int failures;
 
 static char ro_data[] = "ABCD";
 static char rw_data[] = "WXYZ";
+static char append_data[16] = "AB";
 
 static int rw_write_cb(u32 inode, u32 offset, const void *buf, u32 len)
 {
@@ -27,11 +28,26 @@ static int rw_write_cb(u32 inode, u32 offset, const void *buf, u32 len)
     return 0;
 }
 
+static int append_write_cb(u32 inode, u32 offset, const void *buf, u32 len)
+{
+    u32 i;
+
+    (void)inode;
+    if (offset + len > sizeof(append_data))
+        return -1;
+    for (i = 0; i < len; i++)
+        append_data[offset + i] = ((const char *)buf)[i];
+    return (int)len;
+}
+
 static struct vfs_node ro_node = {
     "ro", ro_data, 4, 1, 0, 0, 0, 1
 };
 static struct vfs_node rw_node = {
     "rw", rw_data, 4, 2, 0, rw_write_cb, 0, 1
+};
+static struct vfs_node append_node = {
+    "ap", append_data, 2, 3, 0, append_write_cb, 0, 1
 };
 static int tty_writes;
 
@@ -52,6 +68,8 @@ const struct vfs_node *vfs_lookup(const char *path)
         return &ro_node;
     if (name_eq(path, "rw"))
         return &rw_node;
+    if (name_eq(path, "ap"))
+        return &append_node;
     return 0;
 }
 
@@ -78,6 +96,19 @@ int vfs_write_node(const struct vfs_node *node, u32 offset, const void *buf,
     for (u32 i = 0; i < len; i++)
         ((char *)node->data)[offset + i] = ((const char *)buf)[i];
     return (int)len;
+}
+
+int vfs_append_node(const struct vfs_node *node, const void *buf, u32 len)
+{
+    int count;
+
+    if (node == 0 || node->data == 0 || node->write == 0 ||
+        node->size + len > sizeof(append_data))
+        return -1;
+    count = node->write(node->inode, node->size, buf, len);
+    if (count > 0)
+        ((struct vfs_node *)node)->size += (u32)count;
+    return count;
 }
 
 int tty_read_line(char *buf, u32 cap)
@@ -150,6 +181,47 @@ void test_open_write(void)
     CHECK(fd_write(&table, fd, "Z", 1) == 1);
     CHECK(fd_write(&table, fd, "Q", 1) == -1);
     CHECK(fd_close(&table, fd) == 0);
+}
+
+void test_open_append(void)
+{
+    struct fd_table table;
+    char buf[2];
+    long fd;
+
+    fd_table_init(&table);
+    CHECK(fd_open(&table, "/ro", FD_APPEND) == -1);
+    CHECK(fd_open(&table, "/ap", 3u) == -1);
+    fd = fd_open(&table, "/ap", FD_WRONLY | FD_APPEND);
+    CHECK(fd == 3);
+    CHECK(table.entries[fd].offset == 2);
+    CHECK(fd_write(&table, fd, "CD", 2) == 2);
+    CHECK(append_node.size == 4);
+    CHECK(append_data[2] == 'C' && append_data[3] == 'D');
+    CHECK(fd_write(&table, fd, "EF", 2) == 2);
+    CHECK(append_node.size == 6);
+    CHECK(append_data[4] == 'E' && append_data[5] == 'F');
+    CHECK(fd_write(&table, fd, "GH", 2) == 2);
+    CHECK(fd_write(&table, fd, "I", 1) == 1);
+    CHECK(append_node.size == 9);
+    CHECK(append_data[8] == 'I');
+    CHECK(fd_close(&table, fd) == 0);
+
+    fd = fd_open(&table, "/ap", FD_RDWR | FD_APPEND);
+    CHECK(fd == 3);
+    CHECK(table.entries[fd].offset == 9);
+    CHECK(fd_read(&table, fd, buf, 1) == 0);
+    CHECK(fd_close(&table, fd) == 0);
+
+    fd = fd_open(&table, "/ap", FD_WRONLY | FD_APPEND);
+    CHECK(fd == 3);
+    CHECK(fd_dup2(&table, fd, 5) == 5);
+    CHECK(table.entries[5].append);
+    CHECK(fd_close(&table, fd) == 0);
+    CHECK(fd_write(&table, 5, "J", 1) == 1);
+    CHECK(append_node.size == 10);
+    CHECK(append_data[9] == 'J');
+    CHECK(fd_close(&table, 5) == 0);
 }
 
 void test_table_limit(void)
@@ -326,6 +398,7 @@ int main(void)
     test_default_fds();
     test_open_read();
     test_open_write();
+    test_open_append();
     test_table_limit();
     test_tables_isolated();
     test_input_redirect();

@@ -21,7 +21,9 @@ F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`，F003.10 增加�
 `SA_ONSTACK`，F003.14 增加 `SIGSTOP/SIGCONT` 的冻结与恢复，F003.15 增加
 `SYS_GETPGID/SYS_SETPGID/SYS_GETSID/SYS_SETSID` 和 `SYS_KILL` 的组寻址，
 F003.16 增加 shell 的 `cmd > path`/`cmd < path`，复用 fd ABI，没有新 syscall；
-F003.17 把无读端 pipe 写的公开错误码改为 `EPIPE(-32)`，同时保留 `SIGPIPE`。
+F003.17 把无读端 pipe 写的公开错误码改为 `EPIPE(-32)`，同时保留 `SIGPIPE`；
+F003.18 增加 shell `cmd >> path` 和 `FD_APPEND(4u)`，复用 fd ABI，没有新
+syscall。
 
 ## 调度接口
 
@@ -159,10 +161,13 @@ F003.17 把无读端 pipe 写的公开错误码改为 `EPIPE(-32)`，同时保�
 `SYS_VFS_CREATE` 只接受 `/disk/<name>` 或 `disk/<name>`，名字不能含 `/`；
 路径受 `VFS_NAME_MAX=24` 限制，`/disk/<name>` 最多 24 个字符（带前导斜杠时
 name 最多 18 个字符）。
-`SYS_VFS_APPEND` 从当前 node size 追加，单文件上限 2048 B；
-`SYS_VFS_TRUNCATE` 只允许把文件缩短到新大小，不能扩大。
+`SYS_VFS_APPEND` 从当前 node size 追加，单文件上限 2048 B；成功后由 VFS 递增
+node size，调用方不再重复设置尺寸。`SYS_VFS_TRUNCATE` 只允许把文件缩短到新
+大小，不能扩大。
 
-`SYS_OPEN` 的 flags 是 `0=FD_RDONLY`、`1=FD_WRONLY`、`2=FD_RDWR`。每个进程有
+`SYS_OPEN` 的 flags 是 `0=FD_RDONLY`、`1=FD_WRONLY`、`2=FD_RDWR`，
+`4=FD_APPEND`。`FD_APPEND` 只能与 `FD_WRONLY` 或 `FD_RDWR` 组合；打开时
+offset 设到 EOF，写操作从文件末尾追加，不修改已有内容。每个进程有
 固定 8 槽 fd 表，`0/1/2` 在进程分配时预置为 TTY stdin/stdout/stderr；打开成功
 返回最小空槽，失败 -1。`SYS_FD_READ/WRITE` 用 fd 自己的 offset，成功返回字节数，
 越界/权限不符返回 -1；`SYS_FD_SEEK` 只允许 `offset <= 文件大小`。`SYS_CLOSE` 关闭后，
@@ -336,7 +341,8 @@ handler 中运行后，`sigreturn` 回到 `SIGSUSPEND` 的下一条用户指令�
   时不终止，用户据此区分 EPIPE 与普通 -1。
 - `SYS_WRITE..SYS_PIPE_COUNT`、`SYS_SIGACTION_FLAGS`、`SYS_SIGALTSTACK`、
   `SYS_GETPGID..SYS_SETSID` 常量；
-  `FD_RDONLY/FD_WRONLY/FD_RDWR` flags；`SA_RESTART` 为 1、`SA_ONSTACK` 为 2。
+  `FD_RDONLY/FD_WRONLY/FD_RDWR/FD_APPEND` flags；`SA_RESTART` 为 1、
+`SA_ONSTACK` 为 2。
 
 shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件。
 
@@ -398,13 +404,15 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 
 `struct fd_entry` 保存 `node/pipe/offset/used/type/readable/writable/side`，
 类型是 `FREE/VFS/TTY/PIPE`；进程持有
-`struct fd_table { struct fd_entry entries[FD_MAX]; }`。pipe 有读端/写端引用计数，
-两端都关闭后对象回到空闲池。没有 `O_APPEND/O_CREAT/O_TRUNC`；无读端写会
+`struct fd_table { struct fd_entry entries[FD_MAX]; }`。`fd_entry.append` 标记
+append fd，`dup/dup2/fork` 克隆时一并复制。pipe 有读端/写端引用计数，
+两端都关闭后对象回到空闲池。没有 `O_CREAT/O_TRUNC`；无读端写会
 投递 `SIGPIPE`，进程若继续执行则返回 `EPIPE(-32)`（`FORTUNA_EPIPE`，与
 Linux EPIPE 对齐）。
 shell 的 `cmd > path` 用 `fd_dup(1)`、
 `fd_open(...FD_WRONLY)`、`fd_dup2(fd,1)` 和恢复实现；`cmd < path` 用
-`fd_dup(0)`、`fd_open(...FD_RDONLY)`、`fd_dup2(fd,0)` 和恢复实现，内核
+`fd_dup(0)`、`fd_open(...FD_RDONLY)`、`fd_dup2(fd,0)` 和恢复实现；`cmd >> path`
+用 `FD_WRONLY|FD_APPEND` 打开，`dup2` 后 fd1 仍保留 append 标志，内核
 没有新增重定向 syscall。
 
 ## FortunaFS 接口

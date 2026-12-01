@@ -2166,7 +2166,8 @@ bss 548,352 / dec 612,846 / hex 959ee；`pgrptest.bin` 3,026 B
 
 范围：
 
-- 只接受已有可读文件，不支持 `>>`、引号/转义、重定向组合和多段管道。
+- 只接受已有可读文件，不支持 `>>`（F003.18 已补）、引号/转义、重定向组合和
+  多段管道。
 - `cat` 自己按路径打开文件，不用 fd0，验收必须用 `sink`。
 - shell `.user` 只剩 80 B，新增命令或解析逻辑前必须先减体积。
 
@@ -2270,10 +2271,88 @@ bss 548,352 / dec 613,110 / hex 95af6；shell `.user` 16,304 B，16 KiB 余
 80 B。`pipetest.bin` 1,614 B（+6 B），`sigtest.bin` 3,809 B，
 `pgrptest.bin` 3,026 B。
 
+## F003.18 `>>` 追加重定向
+
+状态：已完成（host 单测、QEMU `virt` 带盘验收和进程/管道回归）。
+
+目标：shell 支持 `cmd >> path`，把命令的 fd1 追加到已有文件末尾，不截断
+原内容；无盘 ramfs 的只读文件仍返回不可写错误。
+
+实现：
+
+- `fd.h` 增加 `FD_APPEND(4u)`，`fd_entry` 增加 `append` 字节；访问模式仍由
+  低两位表示，`FD_APPEND` 只能与 `FD_WRONLY` 或 `FD_RDWR` 组合。
+- `fd_open` 拒绝 `FD_APPEND|FD_RDONLY` 和未知标志；打开 append fd 时把
+  offset 设到 `node->size`，并记录 `append=1`。
+- `fd_write` 对 append fd 走 `vfs_append_node`，成功后把 `file->offset` 同步到
+  新文件大小，普通写仍走 `vfs_write_node`。
+- `vfs_append_node` 在底层写入成功后自行递增 `node->size`；
+  `sys_vfs_append` 去掉重复的 `vfs_set_size`，避免尺寸被加两次。
+- `entry_copy` 补上 `append` 复制。`fd_dup2` 走该函数，shell 的
+  `user_dup2(fd, 1)` 原先会丢掉 append 语义；这是 QEMU 首次验收“打印成功但
+  文件不变”的直接原因。
+- `user/lib.h` 增加用户侧 `FD_APPEND`；shell parser 把 `>>` 识别为模式 2，
+  `run_redirect` 用 `FD_WRONLY|FD_APPEND` 打开，并打印 `redirect: fd1 >>`。
+- host `test_fd.c` 新增独立 append 节点 `/ap`、增长写回调、
+  `vfs_append_node` stub 和 `test_open_append`，覆盖 offset=EOF、连续追加、
+  `FD_RDWR|FD_APPEND` 读到 EOF、非法组合，以及 `dup2` 后 append 仍生效。
+- 不新增 syscall、shell 命令或 ramfs 节点；帮助文本压缩为一行。
+
+范围：
+
+- append 只对已有普通文件生效；没有 `O_CREAT`，也不做 truncate/rename。
+- 追加写入按 VFS 节点的底层 `write` 回调落盘；ramfs 只读节点在 `fd_open`
+  阶段就被拒绝。
+- `>>` 只支持单文件、单条命令，不支持多段管道、引号/转义或并发命令组。
+- shell `.user` 只剩 48 B，后续任何解析器或帮助文本扩展都要先减体积。
+- 已知限制：同一镜像连续执行两次 `cat /disk/hello.txt` 会在第二次输出末尾
+  触发 `sched_on_trap` 缺页 panic；该问题在 F003.18 修复前已复现，和 `>>`
+  写入路径无直接关系，未纳入本次提交范围。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make test
+make -B
+```
+
+`make test` 输出：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+QEMU 带盘：
+
+```text
+fortuna> echo APPEND-MARK >> /disk/hello.txt
+redirect: fd1 >> /disk/hello.txt
+fortuna> ls
+/disk/hello.txt  1005 bytes
+fortuna> cat /disk/hello.txt
+...
+APPEND-MARK
+```
+
+原始文件 991 B，追加后 1,005 B；`cat` 末尾出现 `APPEND-MARK`。无盘
+`echo X >> /README` 输出 `redirect: not writable: /README`，没有 panic。
+
+回归：`exec /pipetest` 输出 `pipetest: ignore EPIPE` 和
+`pipetest: default`；`cat /README | sink` 仍输出两行 README 和
+`pipe: pid 2 code 0`；`exec /pgrptest`、`exec /stopconttest`、
+`exec /restarttest` 完整 PASS。
+
+尺寸：`kernel.elf` 89,696 B，`llvm-size` text 48,692 / data 16,168 /
+bss 548,352 / dec 613,212 / hex 95b5c；shell `.user` 16,336 B，16 KiB 余
+48 B；shell object 16,476 B。
+
 ## 后续
 
 - F003 剩余：控制终端/前台进程组、`SIGTTIN/SIGTTOU/SIGTSTP` 和作业控制。
-- `>>`、多段管道、引号/转义和并发命令组；shell 先要减体积。
+- 多段管道、引号/转义和并发命令组；shell 先要减体积。
+- 排查连续 `cat` 大文件触发 `sched_on_trap` 缺页 panic 的问题。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。
 - FortunaFS 的删除/重命名、块位图和 fsck 可以独立推进。

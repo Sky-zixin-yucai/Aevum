@@ -34,6 +34,7 @@ static void entry_copy(struct fd_entry *dst, const struct fd_entry *src)
     dst->readable = src->readable;
     dst->writable = src->writable;
     dst->side = src->side;
+    dst->append = src->append;
     if (src->used && src->type == FD_TYPE_PIPE && src->pipe != 0)
         pipe_acquire(src->pipe, src->side);
 }
@@ -42,14 +43,17 @@ int fd_open(struct fd_table *table, const char *path, u32 flags)
 {
     const struct vfs_node *node;
     struct fd_entry *file;
+    u32 mode = flags & 3u;
     u32 i;
 
-    if (table == 0 || path == 0 || path[0] == '\0' || flags > FD_RDWR)
+    if (table == 0 || path == 0 || path[0] == '\0' ||
+        mode > FD_RDWR || (flags & ~(3u | FD_APPEND)) != 0 ||
+        ((flags & FD_APPEND) && mode == FD_RDONLY))
         return -1;
     node = vfs_lookup(path);
     if (node == 0)
         return -1;
-    if ((flags == FD_WRONLY || flags == FD_RDWR) && node->write == 0)
+    if ((mode == FD_WRONLY || mode == FD_RDWR) && node->write == 0)
         return -1;
 
     for (i = 0; i < FD_MAX; i++) {
@@ -57,11 +61,12 @@ int fd_open(struct fd_table *table, const char *path, u32 flags)
             continue;
         file = &table->entries[i];
         file->node = node;
-        file->offset = 0;
+        file->offset = (flags & FD_APPEND) ? node->size : 0;
         file->used = 1;
         file->type = FD_TYPE_VFS;
-        file->readable = (u8)(flags != FD_WRONLY);
-        file->writable = (u8)(flags != FD_RDONLY);
+        file->readable = (u8)(mode != FD_WRONLY);
+        file->writable = (u8)(mode != FD_RDONLY);
+        file->append = (u8)((flags & FD_APPEND) != 0);
         return (int)i;
     }
     return -1;
@@ -119,6 +124,12 @@ int fd_write(struct fd_table *table, int fd, const void *buf, u32 len)
     if (file->type != FD_TYPE_VFS || file->node == 0)
         return -1;
 
+    if (file->append) {
+        count = vfs_append_node(file->node, buf, len);
+        if (count > 0)
+            file->offset = file->node->size;
+        return count;
+    }
     count = vfs_write_node(file->node, file->offset, buf, len);
     if (count > 0)
         file->offset += (u32)count;

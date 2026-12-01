@@ -207,9 +207,12 @@ redirect: fd0 <- /README
 `|` 由 shell 自己 `fork`：子进程把 pipe 写端 `dup2` 到 fd1 后执行左侧命令；
 父进程把读端 `dup2` 到 fd0 后执行 `sink`，读到 EOF 再 `wait`。当前只支持一段，
 右侧固定 `sink`。`>` 先 `dup(1)` 保存 stdout，打开已有可写文件并 `dup2` 到
-fd1，命令结束后恢复；不 truncate。`<` 先 `dup(0)` 保存 stdin，打开已有可读
+fd1，命令结束后恢复；不 truncate。`>>` 用 `FD_WRONLY|FD_APPEND` 打开已有
+可写文件，`fd_open` 把 offset 设到 EOF，`dup2` 复制 append，fd1 的写走
+`vfs_append_node`，旧内容保留。`<` 先 `dup(0)` 保存 stdin，打开已有可读
 文件并 `dup2` 到 fd0，命令结束后恢复终端；`sink < /missing` 报
-`redirect: not readable: /missing`。
+`redirect: not readable: /missing`。`>>` 也不 truncate、不创建文件，目标只读
+时报 `redirect: not writable`。
 
 handler ABI 是 `handler(sig, frame)`，必须用 `user_sigreturn(frame)` 返回；
 `frame` 由内核放在普通用户栈或备用栈上，不能直接 `ret`。`user_sigprocmask(how, mask, oldp)`
@@ -228,4 +231,5 @@ handler ABI 是 `handler(sig, frame)`，必须用 `user_sigreturn(frame)` 返回
 `sigtest.c` 跑完测试后调用 `SYS_EXIT`，`pipetest.c`、`suspendtest.c`、
 `sigwaittest.c`、`restarttest.c`、`altstacktest.c`、`stopconttest.c`、
 `pgrptest.c` 同样退出，都没有 shell 重启。还没有 ELF、argv/envp、嵌套 handler、
-控制终端/前台进程组和完整作业控制；无读端 pipe 已返回 `EPIPE(-32)`。
+控制终端/前台进程组和完整作业控制；无读端 pipe 已返回 `EPIPE(-32)`，
+`cmd >> path` 已支持追加重定向。

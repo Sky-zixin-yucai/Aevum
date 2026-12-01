@@ -1,6 +1,6 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
@@ -33,7 +33,9 @@ F003.12 给阻塞系统调用补 `EINTR(-3)`，新增 `SYS_SIGACTION_FLAGS(43)` 
 会话 syscall 和 `kill` 的 0/负 PID 组寻址，并用独立 `/pgrptest` 验收；F003.16
 增加 shell `cmd < path` 输入重定向，把可读文件 `dup2` 到 fd0，`sink < /README`
 可直接从文件读 stdin；F003.17 把无读端 pipe 写的公开返回码从 -1 改为
-`EPIPE(-32)`，`SIGPIPE` 被忽略或屏蔽时用户能区分 EPIPE 与普通失败。
+`EPIPE(-32)`，`SIGPIPE` 被忽略或屏蔽时用户能区分 EPIPE 与普通失败；
+F003.18 增加 shell `cmd >> path` 追加重定向和 `FD_APPEND`，`fd_open` 从 EOF
+开始写，`dup2` 后 fd1 仍保留 append。
 
 ## 已接通
 
@@ -467,6 +469,24 @@ redirect: not readable: /missing
 `test_input_redirect()` 在 host 上覆盖同一 fd 序列：保存 fd0、打开 `/ro`、
 `dup2`、读到 A/B/C/D/EOF、恢复 TTY。
 
+F003.18 的 `>>` 用同一台带盘 QEMU 验收：
+
+```text
+fortuna> echo APPEND-MARK >> /disk/hello.txt
+redirect: fd1 >> /disk/hello.txt
+fortuna> ls
+/disk/hello.txt  1005 bytes
+fortuna> cat /disk/hello.txt
+...
+APPEND-MARK
+```
+
+`run_redirect` 用 `FD_WRONLY|FD_APPEND` 打开，`fd_open` 把 offset 设到 EOF；
+`dup2(fd,1)` 后 `entry_copy` 复制 append 标志，`echo` 的每个写调用都走
+`vfs_append_node`，文件从 991 B 增到 1,005 B。`echo X >> /README` 在无盘
+启动下打印 `redirect: not writable: /README`。host `test_open_append` 覆盖
+offset、连续追加、非法组合和 append fd 被 `dup2` 后仍追加。
+
 F003.7 的无读端 pipe 用独立 `/pipetest` 验收；另起一轮启动，因为 `exec`
 会替换 shell：
 
@@ -527,7 +547,7 @@ fortuna/
 ├─ mkffs.c                    # host 端镜像生成器，不链接内核
 ├─ process.c / process.h      # 16 个进程槽、fd/vm/父子/退出码/pending 信号；已链接内核
 ├─ test_process.c              # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15 进程/信号单测
-├─ test_fd.c                   # P5.0/F002.1/F003.2/F003.7/F003.16/F003.17 fd/pipe/EPIPE 单测
+├─ test_fd.c                   # P5.0/F002.1/F003.2/F003.7/F003.16/F003.17/F003.18 fd/pipe/EPIPE/append 单测
 ├─ Makefile
 ├─ arch/riscv/
 │  ├─ start.S
@@ -558,12 +578,11 @@ fortuna/
 汇编用 GNU as / clang 的 `.S`，不是 NASM；工具链是
 `clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`。
 用户 shell 先编译成对象，再由 `llvm-objcopy` 把 `.text/.rodata` 改名为
-`.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.16 的 shell `.user`
-为 16,304 B，占 `0x81000000..0x81003faf`，用户栈仍在
+`.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.18 的 shell `.user`
+为 16,336 B，占 `0x81000000..0x81003fcf`，16 KiB 仅余 48 B；用户栈仍在
 `0x81004000..0x81004fff`；syscall 用户指针范围保持
-`0x81000000..0x81004fff`。输入对象 `.user.text` 为 13,298 B、`.user.rodata`
-3,103 + 44 B，`llvm-size` 合计 16,445 B；链接器合并去重后 `.user` 输出
-16,304 B，16 KiB 只余 80 B。每个进程槽有独立的代码四页和栈一页，
+`0x81000000..0x81004fff`。shell 输入对象 `llvm-size` 合计 16,476 B；链接器
+合并去重后 `.user` 输出 16,336 B，16 KiB 只余 48 B。每个进程槽有独立的代码四页和栈一页，
 `fork` 复制五页。`exec.c`/`sigtest.c`/`pipetest.c`/`suspendtest.c`/`sigwaittest.c`/
 `restarttest.c`/`altstacktest.c`/`stopconttest.c`/`pgrptest.c` 单独链接成
 `0x81000004` 的 ELF，`llvm-objcopy -O binary` 得到正文，前面加
@@ -574,8 +593,8 @@ F003.17 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,614 B，
 `suspendtest.bin` 为 1,684 B，`sigwaittest.bin` 为 2,324 B，
 `restarttest.bin` 为 1,128 B，`altstacktest.bin` 为 844 B，
 `stopconttest.bin` 为 1,617 B，`pgrptest.bin` 为 3,026 B；`kernel.elf` 为
-89,612 B；`llvm-size` text 48,590 / data 16,168 / bss 548,352 / dec 613,110 /
-hex 95af6。
+89,696 B；`llvm-size` text 48,692 / data 16,168 / bss 548,352 / dec 613,212 /
+hex 95b5c。
 
 ## 当前边界
 
@@ -644,7 +663,8 @@ hex 95af6。
 
 F003.12 已补齐 `EINTR` 与 `SA_RESTART`，F003.13 已补齐备用信号栈，
 F003.14 已补齐 `SIGSTOP/SIGCONT`，F003.15 已补齐进程组/会话和组信号，
-F003.16 已补齐 `<` 输入重定向，F003.17 已补齐无读端写的 `EPIPE(-32)`。
+F003.16 已补齐 `<` 输入重定向，F003.17 已补齐无读端写的 `EPIPE(-32)`，
+F003.18 已补齐 `>>` 追加重定向。
 下一步可以给终端加控制终端与前台进程组，
-实现 `SIGTTIN/SIGTTOU` 和作业控制；再补 `>>` 和多段管道（需先减 shell
+实现 `SIGTTIN/SIGTTOU` 和作业控制；再补多段管道（需先减 shell
 体积）。FortunaFS 的删除、块位图和 fsck 可以独立推进。
