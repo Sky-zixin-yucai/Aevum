@@ -34,6 +34,15 @@
 #define SYS_DUP 29u
 #define SYS_DUP2 30u
 #define SYS_PIPE_COUNT 31u
+#define SYS_KILL 32u
+#define SYS_SIG_PENDING 33u
+#define SYS_SIG_LAST 34u
+#define SYS_SLEEP 35u
+
+#define SIGINT 2u
+#define SIGKILL 9u
+#define SIGTERM 15u
+#define SIGCHLD 17u
 
 #define FD_RDONLY 0u
 #define FD_WRONLY 1u
@@ -196,6 +205,26 @@ static inline long user_dup2(long fd, long newfd)
 static inline long user_pipe_count(void)
 {
     return syscall3(SYS_PIPE_COUNT, 0, 0, 0);
+}
+
+static inline long user_kill(long pid, long sig)
+{
+    return syscall3(SYS_KILL, pid, sig, 0);
+}
+
+static inline long user_sig_pending(void)
+{
+    return syscall3(SYS_SIG_PENDING, 0, 0, 0);
+}
+
+static inline long user_sig_last(void)
+{
+    return syscall3(SYS_SIG_LAST, 0, 0, 0);
+}
+
+static inline long user_sleep(long ticks)
+{
+    return syscall3(SYS_SLEEP, ticks, 0, 0);
 }
 
 #endif

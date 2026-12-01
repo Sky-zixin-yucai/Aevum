@@ -34,6 +34,10 @@
 #define SYS_DUP 29u
 #define SYS_DUP2 30u
 #define SYS_PIPE_COUNT 31u
+#define SYS_KILL 32u
+#define SYS_SIG_PENDING 33u
+#define SYS_SIG_LAST 34u
+#define SYS_SLEEP 35u
 
 void syscall_dispatch(struct trap_frame *frame);
 

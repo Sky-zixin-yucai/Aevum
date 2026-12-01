@@ -126,6 +126,10 @@ static void cmd_help(void)
     write_str("truncate shrink a disk file: truncate <path> <size>\n");
     write_str("exec    replace this image with a raw user program\n");
     write_str("fork    fork and wait: child exits with code 7\n");
+    write_str("spawn   fork a sleeping child and return its pid\n");
+    write_str("kill    send a signal: kill <pid> [sig] (default 15)\n");
+    write_str("wait    reap a zombie child: wait <pid>\n");
+    write_str("sig     print current pending mask and last signal\n");
     write_str("sink    copy fd0 to fd1\n");
     write_str("a | b   one pipe: left stdout -> right stdin (b=sink)\n");
     write_str("cmd > p redirect stdout to a writable file\n");
@@ -432,6 +436,90 @@ static void cmd_fork(void)
     write_str(guard == 0x1234 ? " stack isolated\n" : " stack shared\n");
 }
 
+static void cmd_spawn(void)
+{
+    long pid = user_fork();
+
+    if (pid < 0) {
+        write_str("spawn: failed\n");
+        return;
+    }
+    if (pid == 0) {
+        user_sleep(1200);
+        user_exit(0);
+        for (;;)
+            ;
+    }
+    write_str("spawn: pid ");
+    write_u32((u32)pid);
+    write_char('\n');
+}
+
+static void cmd_kill(char *arg)
+{
+    u32 pid;
+    u32 sig = SIGTERM;
+    char *p = skip_spaces(arg);
+
+    if (!parse_u32(&p, &pid)) {
+        write_str("kill: usage: kill <pid> [sig]\n");
+        return;
+    }
+    p = skip_spaces(p);
+    if (*p != '\0' && !parse_u32(&p, &sig)) {
+        write_str("kill: bad signal\n");
+        return;
+    }
+    if (user_kill((long)pid, (long)sig) < 0) {
+        write_str("kill: failed\n");
+        return;
+    }
+    write_str("kill: pid ");
+    write_u32(pid);
+    write_str(" sig ");
+    write_u32(sig);
+    write_char('\n');
+}
+
+static void cmd_wait(char *arg)
+{
+    u32 pid;
+    u32 code = 0;
+    long reaped;
+    char *p = skip_spaces(arg);
+
+    if (!parse_u32(&p, &pid)) {
+        write_str("wait: usage: wait <pid>\n");
+        return;
+    }
+    reaped = user_wait((long)pid, (long *)&code);
+    if (reaped < 0) {
+        write_str("wait: failed\n");
+        return;
+    }
+    write_str("wait: pid ");
+    write_u32((u32)reaped);
+    write_str(" code ");
+    write_u32(code);
+    if ((code & 0x80000000u) != 0) {
+        write_str(" sig ");
+        write_u32(code & 0x7fffffffu);
+    }
+    write_char('\n');
+}
+
+static void cmd_sig(void)
+{
+    u32 pending = (u32)user_sig_pending();
+    u32 last = (u32)user_sig_last();
+
+    write_str("sig: pending ");
+    write_u32(pending);
+    write_str(" last ");
+    write_u32(last);
+    write_char('\n');
+}
+
 static const char *state_name(long state)
 {
     switch (state) {
@@ -542,6 +630,14 @@ static void run_command(char *cmd, char *arg)
         cmd_exec(arg);
     } else if (streq(cmd, "fork")) {
         cmd_fork();
+    } else if (streq(cmd, "spawn")) {
+        cmd_spawn();
+    } else if (streq(cmd, "kill")) {
+        cmd_kill(arg);
+    } else if (streq(cmd, "wait")) {
+        cmd_wait(arg);
+    } else if (streq(cmd, "sig")) {
+        cmd_sig();
     } else if (streq(cmd, "sink")) {
         cmd_sink();
     } else if (streq(cmd, "clear")) {

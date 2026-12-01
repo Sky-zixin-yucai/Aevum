@@ -4,7 +4,8 @@
 FortunaFS 挂载、覆盖写、创建、追加/截断和写穿块缓存，P5.0 的 fd
 `open/read/write/close`，F002.1 的每进程 fd 和 PID 1，F002.2 的进程
 状态跟随和 `ps` 的 `PSTATE/BLK` 观测，F003.1 的每进程页表、
-`fork`/`wait` 和子进程回收，以及 F003.2 的匿名 pipe、`dup2` 管道与输出重定向：
+`fork`/`wait` 和子进程回收，F003.2 的匿名 pipe、`dup2` 管道与输出重定向，
+以及 F003.3 的 pending 信号、`kill` 默认终止和 `spawn/kill/wait/sig`：
 
 ```bash
 cd src/kernel/fortuna
@@ -73,6 +74,19 @@ Files live in kernel .rodata via ramfs.
 pipe: pid 3 code 0
 fortuna> cache
 cache hits 4 misses 3 writes 0 pipes 0
+fortuna> spawn
+spawn: pid 4
+fortuna> ps
+PID TID PRI TSTATE PSTATE BLK
+0 0 0 READY UNUSED 0
+1 1 7 RUNNING RUNNING <n>
+4 4 7 BLOCKED BLOCKED 1
+fortuna> kill 4 15
+kill: pid 4 sig 15
+fortuna> wait 4
+wait: pid 4 code 2147483663 sig 15
+fortuna> sig
+sig: pending 0 last 17
 fortuna> cat /README > /disk/hello.txt
 redirect: fd1 -> /disk/hello.txt
 fortuna> echo BACK
@@ -87,7 +101,7 @@ exec: U-mode program from ramfs
 字节，由 fd 的 offset 推进，所以 991 B（2 块）能完整输出；`cat
 /disk/long.txt` 的 1520 B（3 块）同理。`cat /motd` 仍来自 ramfs。
 
-`fork` 复制当前 shell 的三页代码、一页栈和 fd 表，子进程从同一个 `ecall` 后
+`fork` 复制当前 shell 的四页代码、一页栈和 fd 表，子进程从同一个 `ecall` 后
 返回 0，父进程拿到子 PID。父进程随后阻塞在 `SYS_WAIT`；子进程打印 PID 并以
 7 退出，父进程回收后打印 `code 7`。`stack isolated` 说明父子栈页是深拷贝：
 父进程的 guard 仍是 `0x1234`，子进程改写的是自己的副本。`ps` 在回收后只剩
@@ -99,6 +113,12 @@ fd1 后执行 `cat`，父进程把读端 `dup2` 到 fd0 后执行 `sink`，读�
 阻塞。`cat /README > /disk/hello.txt` 保存 stdout、打开已有可写文件、
 `dup2` 到 fd1，命令结束后恢复 stdout；`echo BACK` 仍输出到终端，说明恢复
 成功。`cache` 的 `pipes 0` 说明管道对象已回收。
+
+`spawn` 的子进程调用 `SYS_SLEEP(1200)`，`ps` 显示 BLOCKED；`kill 4 15`
+只允许父进程给自己的直接子进程发信号，子进程被唤醒后在返回 U-mode 前看到
+pending SIGTERM，按默认动作退出，退出码 `0x8000000f`。`wait` 打印
+`code 2147483663 sig 15`，`sig` 的 `pending 0` 说明 SIGCHLD 已被回收清除，
+`last 17` 是刚处理的 SIGCHLD。
 
 覆盖写：
 
@@ -172,6 +192,7 @@ fortuna fd tests: OK
 和收缩，但仍没有删除、重命名、嵌套目录、块位图、fsck 和事务回滚；fd 已按
 进程隔离，shell 是 PID 1，进程状态跟随线程，`ps` 显示 `PSTATE` 和 `BLK`。
 F003.1 已有每进程页表、`fork`/`wait`、子进程回收和内核 trap 栈；F003.2 已有
-4 个 64 B pipe、`dup2`、一段管道和 `>` 输出重定向。但 `fork` 是深拷贝而不是
-COW，常驻用户进程仍只有 shell，子进程立即退出；管道右侧固定 `sink`，没有
-`<`、`>>`、多段管道、`SIGPIPE`、信号、作业控制、reparent 和完整 POSIX 文件语义。
+4 个 64 B pipe、`dup2`、一段管道和 `>` 输出重定向；F003.3 已有 pending 位图、
+`kill` 默认终止和 SIGCHLD。但 `fork` 是深拷贝而不是 COW，常驻用户进程仍只有
+shell，子进程立即退出；信号没有用户 handler、屏蔽字和 `SIGPIPE`；管道右侧固定
+`sink`，没有 `<`、`>>`、多段管道、作业控制、reparent 和完整 POSIX 文件语义。

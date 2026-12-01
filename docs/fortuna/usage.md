@@ -1,13 +1,14 @@
 # Fortuna 使用
 
-P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
 支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
 F002.1 之后 shell 绑定 PID 1，fd 表属于进程而不是内核全局单表；F002.2 让
 进程状态跟随线程 READY/RUNNING/BLOCKED/ZOMBIE，并记录进入 BLOCKED 的次数；
 F003.1 给每个进程独立 Sv32 页表，接通 `fork`/`wait`、子进程回收和每线程内核栈；
-F003.2 增加匿名 pipe、`dup2`、`|` 管道和 `>` 输出重定向。
+F003.2 增加匿名 pipe、`dup2`、`|` 管道和 `>` 输出重定向；F003.3 增加 pending
+位图、`kill` 默认终止、SIGCHLD 和 shell `spawn/kill/wait/sig`。
 
 ## 构建与启动
 
@@ -130,7 +131,8 @@ EOF；`write` 走 `SYS_OPEN`、`SYS_FD_SEEK`、`SYS_FD_WRITE`、`SYS_CLOSE`。
 以及进程进入 BLOCKED 时递增 `blocks`。F003.1 新增父子关系、退出码、ZOMBIE
 解绑和释放后父指针失效断言。F003.2 增加 pipe 基本读写、64 B 满/空、
 `PIPE_WOULD_BLOCK`、写端关闭 EOF、读端关闭写失败、fork 式 `fd_table_clone`
-引用计数、`dup/dup2` 和 `fd_table_close_all` 后 pipe 计数归零断言。
+引用计数、`dup/dup2` 和 `fd_table_close_all` 后 pipe 计数归零断言。F003.3
+增加 pending 置位/清除、最低位投递、非法信号、ZOMBIE 拒绝和父子发送权限断言。
 
 F002.1/F002.2 的进程绑定和状态可以直接看：
 
@@ -203,6 +205,34 @@ ed in kernel .rodata.
 `redirect: not writable: /README`，因为 ramfs 只读。`>` 不解析引号，也不支持
 `>>` 和 `<`。
 
+F003.3 的信号和等待：
+
+```text
+fortuna> spawn
+spawn: pid 2
+fortuna> ps
+PID TID PRI TSTATE PSTATE BLK
+0 0 0 READY UNUSED 0
+1 1 7 RUNNING RUNNING 93
+2 2 7 BLOCKED BLOCKED 1
+fortuna> kill 2 15
+kill: pid 2 sig 15
+fortuna> ps
+2 2 7 ZOMBIE ZOMBIE 1
+fortuna> wait 2
+wait: pid 2 code 2147483663 sig 15
+fortuna> sig
+sig: pending 0 last 17
+```
+
+`spawn` 的子进程调用 `SYS_SLEEP(1200)`，在 `ps` 里是 BLOCKED。`kill 2 15`
+只允许父进程给自己的直接子进程发信号，目标会被唤醒；子进程在返回 U-mode
+前看到 pending SIGTERM，按默认动作终止，退出码是 `0x8000000f`
+（2147483663），`wait` 解码为 `sig 15`。再 `spawn` 一次得到 PID 3，
+`kill 3 2` 用 SIGINT 验证同样路径，退出码为 `0x80000002`。子进程退出会给
+父进程置 SIGCHLD，`wait` 回收时清掉 pending；`sig` 仍显示 `last 17`，
+因为刚刚处理过 SIGCHLD。
+
 ## shell 命令
 
 | 命令 | 作用 |
@@ -213,6 +243,10 @@ ed in kernel .rodata.
 | `ps` | 列出 `PID TID PRI TSTATE PSTATE BLK`、进程/线程状态和阻塞计数 |
 | `pid` | 打印当前进程 PID |
 | `fork` | 复制当前进程，父进程阻塞 `wait`，打印子 PID、退出码和栈隔离结果 |
+| `spawn` | 复制一个调用 `SYS_SLEEP(1200)` 的子进程，打印 PID 后返回 |
+| `kill <pid> [sig]` | 给直接子进程或自己发信号，默认 15；`sig=0` 只探活 |
+| `wait <pid>` | 回收 ZOMBIE 子进程，打印退出码；高位置 1 时附 `sig N` |
+| `sig` | 打印当前 pending 位图和 last signal |
 | `sink` | 把 fd0 读到 EOF，逐块写到 fd1 |
 | `a \| sink` | 创建匿名管道，左命令 stdout 接到右命令 stdin；右侧必须是 `sink` |
 | `cmd > path` | 把 stdout `dup2` 到已有可写文件，执行后恢复 |
@@ -265,7 +299,9 @@ Windows 下用 WSL：
 wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 ```
 
-`build/` 是本地产物，已由 `.gitignore` 挡掉。验证后可以 `make clean` 删除。
+`build/` 是本地产物，已由 `.gitignore` 挡掉。不要直接 `make clean`：它会删除
+整个 `build`，包括 `qemu_feed.py` 和已有的 QEMU 输入文件；只清构建产物时
+手动删目标文件。
 
 ## 边界
 
@@ -273,7 +309,11 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - `SYS_EXEC` 只支持 `FEXE` + 平铺 RV32 镜像，不是 ELF 加载器；没有参数和环境。
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
 - 常驻用户进程只有 shell 一个；`fork` 子进程会立即退出并被 `wait` 回收，
-  没有多线程进程、COW、信号、作业控制和前后台。父进程先退出时没有 reparent。
+  没有多线程进程、COW、作业控制和前后台。父进程先退出时没有 reparent。
+- F003.3 只有 pending 位图和默认动作：除 SIGCHLD 外所有信号都终止进程，
+  没有用户 handler、`sigaction/sigreturn`、屏蔽字、嵌套投递、`SIGSTOP/
+  SIGCONT`、进程组和会话。`kill` 只允许自己或直接子进程，不能发给祖先或
+  无关进程；信号只在返回 U-mode 时投递。
 - `SYS_READ` 用 10 ms 轮询实现阻塞，不是等待队列；pipe 读写也用同样的轮询。
 - 管道只有 4 个、每个 64 B，fd 表 8 槽；`|` 只支持一段且右侧固定 `sink`，
   没有 `pipe2`、`SIGPIPE`、多段管道和并发命令组。
@@ -289,6 +329,6 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
   带前导斜杠时 name 最多 18 个字符。
 - 块缓存 8 槽、写穿、轮询块设备；没有 dirty 回写、预读和并发一致性。
 - virtio-blk 只做单扇区读/写和轮询完成，没有批量请求和分区扫描。
-- 每线程内核栈固定 4 KiB；用户地址空间固定三页代码加一页栈，没有按需分页、
+- 每线程内核栈固定 4 KiB；用户地址空间固定四页代码加一页栈，没有按需分页、
   页错误处理、堆增长和 guard page。
 - 没有优先级继承和硬实时最坏延迟统计。

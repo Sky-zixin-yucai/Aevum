@@ -80,6 +80,29 @@ void timer_start(void)
                      : "memory");
 }
 
+static void deliver_signals(void)
+{
+    struct process *p = process_current();
+    u32 sig;
+
+    if (p == 0 || p->state == PROCESS_ZOMBIE)
+        return;
+    while ((sig = process_signal_next(p)) != 0) {
+        struct process *parent = p->parent;
+
+        if (sig == FORTUNA_SIGCHLD)
+            continue;
+        (void)process_set_exit_code(p, 0x80000000u | sig);
+        fd_table_close_all(&p->fds);
+        if (parent != 0 &&
+            process_signal_send(parent, FORTUNA_SIGCHLD) == 0 &&
+            parent->waiting_child)
+            (void)sched_wake_process(parent);
+        sched_exit_current();
+        return;
+    }
+}
+
 struct trap_frame *trap_handler(struct trap_frame *frame)
 {
     u32 scause;
@@ -110,6 +133,9 @@ struct trap_frame *trap_handler(struct trap_frame *frame)
             panic_code("unexpected exception", scause, frame->sepc, frame);
         }
     }
+
+    if ((frame->sstatus & 0x100u) == 0)
+        deliver_signals();
 
     return sched_on_trap(frame);
 }

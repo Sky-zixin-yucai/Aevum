@@ -24,6 +24,8 @@ static void process_clear(struct process *p)
     p->pid = FORTUNA_PID_NONE;
     p->blocks = 0;
     p->exit_code = 0;
+    p->pending = 0;
+    p->last_sig = 0;
     p->parent = 0;
     p->thread = 0;
     fd_table_init(&p->fds);
@@ -82,6 +84,8 @@ struct process *process_alloc(void)
 
         p->blocks = 0;
         p->exit_code = 0;
+        p->pending = 0;
+        p->last_sig = 0;
         p->parent = 0;
         p->thread = 0;
         fd_table_init(&p->fds);
@@ -141,6 +145,71 @@ int process_set_exit_code(struct process *p, u32 code)
     if (!process_valid(p) || p->state == PROCESS_UNUSED)
         return -1;
     p->exit_code = code;
+    return 0;
+}
+
+int process_signal_can_send(const struct process *sender,
+                            const struct process *target)
+{
+    if (!process_valid(sender) || !process_valid(target))
+        return 0;
+    if (sender->state == PROCESS_UNUSED || target->state == PROCESS_UNUSED)
+        return 0;
+    if (target->state == PROCESS_ZOMBIE)
+        return 0;
+    return sender == target || target->parent == sender;
+}
+
+int process_signal_send(struct process *p, u32 sig)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+        p->state == PROCESS_ZOMBIE)
+        return -1;
+    if (sig == 0 || sig > FORTUNA_SIG_MAX)
+        return -1;
+    p->pending |= 1u << (sig - 1u);
+    p->last_sig = sig;
+    return 0;
+}
+
+u32 process_signal_next(struct process *p)
+{
+    u32 sig;
+
+    if (!process_valid(p) || p->state == PROCESS_UNUSED || p->pending == 0)
+        return 0;
+    for (sig = 1; sig <= FORTUNA_SIG_MAX; sig++) {
+        u32 bit = 1u << (sig - 1u);
+
+        if ((p->pending & bit) == 0)
+            continue;
+        p->pending &= ~bit;
+        p->last_sig = sig;
+        return sig;
+    }
+    return 0;
+}
+
+u32 process_signal_pending(const struct process *p)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+        return 0;
+    return p->pending;
+}
+
+u32 process_signal_last(const struct process *p)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+        return 0;
+    return p->last_sig;
+}
+
+int process_signal_clear(struct process *p, u32 sig)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+        sig == 0 || sig > FORTUNA_SIG_MAX)
+        return -1;
+    p->pending &= ~(1u << (sig - 1u));
     return 0;
 }
 

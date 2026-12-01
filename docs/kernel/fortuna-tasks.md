@@ -1054,9 +1054,99 @@ cat /README > /README/cache/cat /README | sink/ps/exec /exec`：重定向打印
 `ps` BLK 485；`exec` 正常。modern 带盘同样 `v2`、`files 4`、写入 76 字节、
 `pipes 0` 和 `exec` 正常，`ps` BLK 492。三模式均无 panic。
 
+## F003.3 信号 pending、kill 与默认终止
+
+状态：已完成；Windows host 测试、WSL 构建、QEMU RV32 `virt` 无盘/legacy 带盘/
+modern 带盘通过。
+
+实现：
+
+- `process.h` 增加 `FORTUNA_SIGINT/KILL/TERM/CHLD` 和 1..31 上限；`struct
+  process` 增加 `pending`、`last_sig`，分配/清零时复位。
+- `process.c` 增加 `process_signal_can_send()`、`process_signal_send()`、
+  `process_signal_next()`、`process_signal_pending/last/clear()`。发送只置位，
+  `next` 取最低位并清掉；权限是“自己或直接子进程”，ZOMBIE 目标拒绝。
+- `syscall.c` 增加 `SYS_KILL=32`、`SYS_SIG_PENDING=33`、`SYS_SIG_LAST=34`、
+  `SYS_SLEEP=35`。`kill` 的 `sig=0` 只探活，19（SIGSTOP）和 32+ 拒绝；目标
+  BLOCKED 时唤醒。`SYS_EXIT` 给父进程置 SIGCHLD，`SYS_WAIT` 回收后清除。
+- `trap.c` 在返回 U-mode 前取 pending：SIGCHLD 丢弃，其余按默认动作终止，
+  `exit_code=0x80000000|sig`，关闭 fd 表，给父进程置 SIGCHLD，再
+  `sched_exit_current()` 让调度器切走。S-mode 嵌套返回不投递。
+- `user/lib.h` 增加 `user_kill/user_sig_pending/user_sig_last/user_sleep`；
+  `user/shell.c` 增加 `spawn/kill/wait/sig`，`wait` 解码退出码高位的信号号。
+- `test_process.c` 增加 pending 置位、最低位顺序、非法号、ZOMBIE 拒绝、
+  自/子/无关进程权限和 clear 断言。
+- 用户代码从三页扩到四页：`VM_USER_CODE_SIZE=0x4000`，栈移到
+  `0x81004000..0x81004fff`，`USER_END=0x81005000`，`linker.ld` 断言
+  `.user_end <= 0x81004000`。BSS 因每槽多一页代码增加 64 KiB。
+
+范围：
+
+- 没有用户 handler、`sigaction/sigreturn`、屏蔽字、嵌套投递、信号栈。
+- 没有 `SIGPIPE`、`SIGSTOP/SIGCONT`、进程组、会话和作业控制。
+- `kill` 不能发给祖先进程或无关进程；信号只在返回 U-mode 时投递，
+  内核态长循环不会被打断。
+- 父进程先退出时子进程没有 reparent；SIGCHLD 只置 pending，不提供
+  `siginfo`、排队计数或自动回收。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make
+make test
+```
+
+`make test`：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+`.user` 为 `0x33b3`（13235 B），四页 16 KiB 断言通过，余 3149 B；
+`.user.text 10706`、`.user.rodata 2493 + 36`。`kernel.elf` 62,824 B，
+`llvm-size` text 38,182 / data 80 / bss 543,696 / dec 581,958 / hex 8e146。
+
+无盘 QEMU 输入 `spawn/ps/kill 2 15/ps/wait 2/spawn/kill 3 2/ps/wait 3/sig/ps`：
+
+```text
+fortuna> spawn
+spawn: pid 2
+fortuna> ps
+0 0 0 READY UNUSED 0
+1 1 7 RUNNING RUNNING 93
+2 2 7 BLOCKED BLOCKED 1
+fortuna> kill 2 15
+kill: pid 2 sig 15
+fortuna> ps
+2 2 7 ZOMBIE ZOMBIE 1
+fortuna> wait 2
+wait: pid 2 code 2147483663 sig 15
+fortuna> spawn
+spawn: pid 3
+fortuna> kill 3 2
+kill: pid 3 sig 2
+fortuna> ps
+3 2 7 ZOMBIE ZOMBIE 1
+fortuna> wait 3
+wait: pid 3 code 2147483650 sig 2
+fortuna> sig
+sig: pending 0 last 17
+fortuna> ps
+0 0 0 READY UNUSED 0
+1 1 7 RUNNING RUNNING 541
+```
+
+两次 `spawn` 的子进程都在 `SYS_SLEEP(1200)` 里 BLOCKED；`kill` 唤醒后分别在
+返回 U-mode 时按 SIGTERM(15)、SIGINT(2) 默认终止，退出码为 `0x8000000f` 和
+`0x80000002`。`wait` 回收并清除 SIGCHLD，`ps` 最后只剩 idle 和 shell。
+legacy/modern 带盘同样通过，分别打印 `v1/v2`、`files 4`，`ps` BLK 544/544，
+无 panic。F003.2 的 `cat /README | sink` 和 `exec /exec` 也做了回归。
+
 ## 后续
 
-- F003 剩余：信号、进程家族树和 reparent、`SIGPIPE`。
+- F003 剩余：用户信号 handler、屏蔽字、`SIGPIPE`、进程家族树和 reparent。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。

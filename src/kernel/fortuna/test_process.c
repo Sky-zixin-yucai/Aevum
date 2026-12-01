@@ -236,6 +236,54 @@ static void test_state_names(void)
     CHECK(process_state_name((enum process_state)99)[0] == 'u');
 }
 
+static void test_signal_state(void)
+{
+    struct process *parent;
+    struct process *child;
+    struct process *other;
+
+    process_system_init();
+    parent = process_alloc();
+    child = process_alloc();
+    other = process_alloc();
+    CHECK(parent != 0 && child != 0 && other != 0);
+    CHECK(process_set_parent(child, parent) == 0);
+    CHECK(parent->pending == 0);
+    CHECK(parent->last_sig == 0);
+
+    CHECK(process_signal_can_send(parent, parent) == 1);
+    CHECK(process_signal_can_send(parent, child) == 1);
+    CHECK(process_signal_can_send(child, parent) == 0);
+    CHECK(process_signal_can_send(parent, other) == 0);
+    CHECK(process_signal_can_send(0, child) == 0);
+
+    CHECK(process_signal_send(child, FORTUNA_SIGTERM) == 0);
+    CHECK(process_signal_pending(child) == (1u << 14));
+    CHECK(process_signal_last(child) == FORTUNA_SIGTERM);
+    CHECK(process_signal_next(child) == FORTUNA_SIGTERM);
+    CHECK(process_signal_pending(child) == 0);
+    CHECK(process_signal_next(child) == 0);
+
+    CHECK(process_signal_send(child, FORTUNA_SIGINT) == 0);
+    CHECK(process_signal_send(child, FORTUNA_SIGKILL) == 0);
+    CHECK(process_signal_next(child) == FORTUNA_SIGINT);
+    CHECK(process_signal_next(child) == FORTUNA_SIGKILL);
+    CHECK(process_signal_pending(child) == 0);
+
+    CHECK(process_signal_send(child, 0) == -1);
+    CHECK(process_signal_send(child, 32) == -1);
+    CHECK(process_signal_send(0, FORTUNA_SIGTERM) == -1);
+    CHECK(process_signal_send(child, FORTUNA_SIGTERM) == 0);
+    CHECK(process_signal_clear(child, FORTUNA_SIGTERM) == 0);
+    CHECK(process_signal_pending(child) == 0);
+    CHECK(process_signal_clear(child, 32) == -1);
+
+    CHECK(process_set_state(child, PROCESS_READY) == 0);
+    CHECK(process_set_state(child, PROCESS_ZOMBIE) == 0);
+    CHECK(process_signal_can_send(parent, child) == 0);
+    CHECK(process_signal_send(child, FORTUNA_SIGTERM) == -1);
+}
+
 int main(void)
 {
     test_alloc_and_lookup();
@@ -244,6 +292,7 @@ int main(void)
     test_full_table();
     test_thread_binding();
     test_lineage_and_exit();
+    test_signal_state();
     test_state_names();
 
     if (failures != 0) {

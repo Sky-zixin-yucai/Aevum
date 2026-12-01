@@ -8,7 +8,8 @@ FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进�
 增加 `SYS_GETPID/SYS_THREAD_PID`，F002.2 同步进程状态并增加
 `SYS_PROC_STATE/SYS_PROC_BLOCKS`，F003.1 增加每进程 Sv32 页表、
 `SYS_FORK/SYS_WAIT` 和每线程内核栈，F003.2 增加匿名 pipe、`SYS_DUP/SYS_DUP2`
-和 shell 的 `|`/`>`。
+和 shell 的 `|`/`>`，F003.3 增加 `SYS_KILL/SYS_SIG_PENDING/SYS_SIG_LAST/
+SYS_SLEEP` 和默认信号终止。
 
 ## 调度接口
 
@@ -49,10 +50,10 @@ FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进�
 - `vm_init()`：建立内核根页表 `kernel_pt`，映射 PLIC/UART、`0x80000000` 4 MiB
   内核大页和 `0x81000000` 引导镜像大页。
 - `vm_enable()`：写 `satp`、`sfence.vma`，并设置 `sstatus.SUM`。
-- `vm_space_create_image(space, slot, src, size)`：按进程槽清代码三页和栈页，
-  复制用户镜像，建 4 项二级页表；代码三页 `0x81000000..0x81002fff` 为 U|RX，
-  栈页 `0x81003000..0x81003fff` 为 U|RW。
-- `vm_space_clone(dst, src, slot)`：深拷贝父进程代码三页和栈页到目标槽，
+- `vm_space_create_image(space, slot, src, size)`：按进程槽清代码四页和栈页，
+  复制用户镜像，建 5 项二级页表；代码四页 `0x81000000..0x81003fff` 为 U|RX，
+  栈页 `0x81004000..0x81004fff` 为 U|RW。
+- `vm_space_clone(dst, src, slot)`：深拷贝父进程代码四页和栈页到目标槽，
   建独立根表和二级表；`fork` 使用。
 - `vm_space_free(space)`：清 `used`，页帧留给同槽下一次创建；不释放堆。
 - `vm_space_activate(space)`：切到该进程根表；`space=0` 回内核根表。
@@ -98,9 +99,13 @@ FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进�
 | 29 | `SYS_DUP` | `a0=fd` | 新 fd；失败 -1 |
 | 30 | `SYS_DUP2` | `a0=fd`，`a1=newfd` | newfd；失败 -1 |
 | 31 | `SYS_PIPE_COUNT` | 无 | 当前存活 pipe 对象数 |
+| 32 | `SYS_KILL` | `a0=pid`，`a1=sig` | 0/-1；sig=0 只探活 |
+| 33 | `SYS_SIG_PENDING` | 无 | 当前 pending 位图 |
+| 34 | `SYS_SIG_LAST` | 无 | 最近一次收到的信号号 |
+| 35 | `SYS_SLEEP` | `a0=ticks` | 0；被唤醒提前返回 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
-`0x81000000..0x81003fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
+`0x81000000..0x81004fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
 `SYS_VFS_READ` 的 `a1` 是文件偏移，shell 用 `syscall4` 循环读到 EOF。
 `SYS_VFS_WRITE` 只覆盖已有文件大小内的字节，`a1 + a3` 不能超过文件大小；
 它不改变 inode 的 size/blocks。`SYS_BLOCK_STAT` 用于 `cache` 命令。
@@ -124,6 +129,14 @@ name 最多 18 个字符）。
 不向用户返回 `PIPE_WOULD_BLOCK`；写端全关后读到 0，读端全关后写返回 -1。
 `SYS_PIPE_COUNT` 返回 4 个静态 pipe 对象中的存活数，供 `cache` 验证回收。
 
+`SYS_KILL(a0=pid, a1=sig)` 只允许当前进程给自己或直接子进程发送 1..31 号
+信号；`sig=0` 也在同一范围探活并返回 0/-1。目标 UNUSED/ZOMBIE、信号 19
+（SIGSTOP）和越界号返回 -1。目标 BLOCKED 时内核唤醒它；目标在返回 U-mode
+前处理 pending：SIGCHLD 丢弃，其余按默认动作终止，`exit_code=0x80000000|sig`。
+`SYS_SIG_PENDING` 返回当前进程 pending 位图，`SYS_SIG_LAST` 返回最近信号号。
+`SYS_SLEEP(a0=ticks)` 阻塞到定时 tick，被信号唤醒会提前返回 0；ticks 上限
+1,000,000。没有用户 handler、屏蔽字、`sigaction/sigreturn` 和 `SIGPIPE`。
+
 `SYS_GETPID` 返回当前进程 PID；`SYS_THREAD_PID` 返回线程槽绑定的 PID，
 idle 线程没有进程返回 0。`SYS_PROC_STATE` 返回绑定进程的状态，
 `SYS_PROC_BLOCKS` 返回进入 BLOCKED 的累计次数；两者对 idle/无效槽返回 0。
@@ -131,10 +144,10 @@ TTY 轮询每 10 ms 阻塞一次，所以 `SYS_PROC_BLOCKS` 统计的是 sleep �
 
 `SYS_EXEC` 只接受 `FEXE` 头 + 平铺 RV32 正文，正文最多 4092 字节；
 入口是 `0x81000004`。它清空代码页、写入正文、切换 PTE 权限、清零 trap frame，
-保留 `x2=0x81004000`，然后返回用户态。成功 exec 不返回；路径不存在、文件太大
+保留 `x2=0x81005000`，然后返回用户态。成功 exec 不返回；路径不存在、文件太大
 或缺 `FEXE` 头返回 -1。没有 argv/envp，也没有 ELF 解析。
 
-`SYS_FORK` 深拷贝父进程三页用户代码、一页用户栈和 8 槽 fd 表，给子进程分配
+`SYS_FORK` 深拷贝父进程四页用户代码、一页用户栈和 8 槽 fd 表，给子进程分配
 新 PCB、新页表和新线程；父进程 trap frame 的 `a0` 是子 PID，子进程从 `ecall`
 后继续且 `a0=0`。子线程优先级继承父线程，内核栈是新的 4 KiB 槽。失败返回 -1，
 已分配的页表和 PCB 回滚。
@@ -157,6 +170,8 @@ TTY 轮询每 10 ms 阻塞一次，所以 `SYS_PROC_BLOCKS` 统计的是 sleep �
   与进程状态包装。
 - `user_fork/user_wait`：F003.1 的 fork/wait 包装；`user_wait(pid, &code)`。
 - `user_pipe/user_dup/user_dup2/user_pipe_count`：F003.2 pipe、fd 复制和存活计数。
+- `user_kill/user_sig_pending/user_sig_last/user_sleep`：F003.3 信号发送、状态
+  查询和按 tick 睡眠；`user_kill(pid, 0)` 用来探活。
 - `SYS_WRITE..SYS_PIPE_COUNT` 常量；`FD_RDONLY/FD_WRONLY/FD_RDWR` flags。
 
 shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件。

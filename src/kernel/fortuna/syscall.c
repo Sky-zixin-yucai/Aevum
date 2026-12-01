@@ -12,7 +12,7 @@
 #include "vm.h"
 
 #define USER_BASE 0x81000000u
-#define USER_END 0x81004000u
+#define USER_END 0x81005000u
 #define USER_CODE 0x81000000u
 #define USER_CODE_PAGE 4096u
 #define USER_EXEC_HEADER 4u
@@ -482,6 +482,18 @@ static int child_reap(struct process *child, u32 *pid, u32 *code)
     return process_release(child);
 }
 
+static void notify_parent(struct process *p)
+{
+    struct process *parent = p->parent;
+
+    if (parent == 0 || parent->state == PROCESS_UNUSED ||
+        parent->state == PROCESS_ZOMBIE)
+        return;
+    (void)process_signal_send(parent, FORTUNA_SIGCHLD);
+    if (parent->waiting_child)
+        (void)sched_wake_process(parent);
+}
+
 static void sys_fork(struct trap_frame *frame)
 {
     struct process *parent = process_current();
@@ -549,6 +561,7 @@ static void sys_wait(struct trap_frame *frame)
                 return;
             }
             *(volatile u32 *)code_ptr = code;
+            process_signal_clear(parent, FORTUNA_SIGCHLD);
             frame->regs[9] = child_pid;
             return;
         }
@@ -563,15 +576,51 @@ static void sys_wait(struct trap_frame *frame)
     }
 }
 
+static void sys_kill(struct trap_frame *frame)
+{
+    struct process *sender = process_current();
+    struct process *target;
+    u32 pid = frame->regs[9];
+    u32 sig = frame->regs[10];
+
+    target = process_find(pid);
+    if (sender == 0 || target == 0 ||
+        !process_signal_can_send(sender, target) ||
+        sig > FORTUNA_SIG_MAX || sig == 19u) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    if (sig == 0) {
+        frame->regs[9] = 0;
+        return;
+    }
+    if (process_signal_send(target, sig) != 0) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    if (target != sender)
+        (void)sched_wake_process(target);
+    frame->regs[9] = 0;
+}
+
+static void sys_sleep(struct trap_frame *frame)
+{
+    u32 ticks = frame->regs[9];
+
+    if (ticks > 1000000u)
+        ticks = 1000000u;
+    thread_sleep(ticks);
+    frame->regs[9] = 0;
+}
+
 static void sys_exit(struct trap_frame *frame)
 {
     struct process *p = process_current();
 
     if (p != 0) {
         (void)process_set_exit_code(p, frame->regs[9]);
+        notify_parent(p);
         fd_table_close_all(&p->fds);
-        if (p->parent != 0 && p->parent->waiting_child)
-            (void)sched_wake_process(p->parent);
     }
     sched_exit_current();
 }
@@ -634,6 +683,20 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_PIPE_COUNT:
         frame->regs[9] = pipe_live_count();
+        break;
+    case SYS_KILL:
+        sys_kill(frame);
+        break;
+    case SYS_SIG_PENDING:
+        frame->regs[9] = process_current() != 0 ?
+                         process_signal_pending(process_current()) : 0;
+        break;
+    case SYS_SIG_LAST:
+        frame->regs[9] = process_current() != 0 ?
+                         process_signal_last(process_current()) : 0;
+        break;
+    case SYS_SLEEP:
+        sys_sleep(frame);
         break;
     case SYS_VFS_COUNT:
         frame->regs[9] = vfs_capacity();

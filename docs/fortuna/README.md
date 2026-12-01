@@ -3,12 +3,12 @@
 Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 它从零实现，不复用旧 x86 内核的代码；旧 x86 内核只作为行为对照。
 
-当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2：
+当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3：
 
 - OpenSBI 以 M-mode 引导，内核在 S-mode、`0x80200000` 运行。
 - S-mode trap frame、10 ms 定时器、固定优先级内核线程调度已接通。
-- Sv32 页表启用；shell 在 U-mode `0x81000000` 运行，代码三页，栈在
-  `0x81003000`。
+- Sv32 页表启用；shell 在 U-mode `0x81000000` 运行，代码四页，栈在
+  `0x81004000`。
 - `SYS_READ` 阻塞读终端，`SYS_WRITE` 输出，`SYS_EXIT` 记录退出码并退出。
 - `SYS_EXEC` 从 VFS 装入 `FEXE` 平铺镜像，跳到第二个 U-mode 程序。
 - 每个进程有 8 槽 fd 表，`0/1/2` 预置 TTY stdin/stdout/stderr；P5.0 增加
@@ -17,17 +17,22 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   绑定一个线程；shell 是 PID 1，`ps` 显示 `PID TID PRI TSTATE PSTATE BLK`，
   `pid` 打印当前 PID。F002.2 让进程状态跟随线程状态，BLK 记录进入 BLOCKED
   的累计次数。
-- F003.1 给每个进程独立 Sv32 根页表和用户页帧：当前三页代码、一页栈，按进程槽
-  静态分配。`SYS_FORK` 深拷贝四页和 fd 表，父进程返回子 PID，子进程返回 0；
+- F003.1 给每个进程独立 Sv32 根页表和用户页帧：当前四页代码、一页栈，按进程槽
+  静态分配。`SYS_FORK` 深拷贝五页和 fd 表，父进程返回子 PID，子进程返回 0；
   `SYS_WAIT` 阻塞等待并回收子进程，返回子 PID 和退出码。每线程有独立 4 KiB
   内核栈，trap frame 经 `sscratch` 从用户栈切到内核栈。
 - F003.2 增加 4 个 64 B 匿名 pipe、`SYS_PIPE/SYS_DUP/SYS_DUP2` 和 fd 端点
   引用计数；shell 支持 `cat /README | sink` 和 `cmd > path`。`SYS_PIPE_COUNT`
   供 `cache` 观察管道对象是否释放。
+- F003.3 给进程增加 pending 位图和 `last_sig`，接通 `SYS_KILL`、
+  `SYS_SIG_PENDING`、`SYS_SIG_LAST`、`SYS_SLEEP`。返回 U-mode 前取 pending：
+  SIGCHLD 忽略，其余按默认动作终止，退出码高 8 位编码信号号；子进程退出给
+  父进程置 SIGCHLD，`SYS_WAIT` 回收时清除。shell 增加 `spawn/kill/wait/sig`。
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断、块缓存计数、tick、
   线程槽查询、`SYS_GETPID`、`SYS_THREAD_PID`、`SYS_PROC_STATE`、
   `SYS_PROC_BLOCKS`、`SYS_FORK`、`SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、
-  `SYS_DUP2` 和 `SYS_PIPE_COUNT`。
+  `SYS_DUP2`、`SYS_PIPE_COUNT`、`SYS_KILL`、`SYS_SIG_PENDING`、
+  `SYS_SIG_LAST` 和 `SYS_SLEEP`。
 - `vfs.c` 提供 12 个静态节点；`ramfs.c` 注册四个 `.rodata` 文件。
 - `fortunafs.c` 解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录注册到
   `/disk`；已有文件可在 size 内覆盖写，P4.4 增加创建空文件、追加/扩展、
@@ -36,8 +41,8 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 - `drivers/virtio_blk.c` 接通 QEMU `virtio-blk-device` 的 legacy/modern MMIO，
   8 项队列，单次 512 字节扇区读或写。
 
-F003 的剩余部分（信号、输入重定向、多段管道、进程家族树、reparent）还没有开始；
-P4.5 的删除/重命名/块位图也可以独立推进。
+F003 的剩余部分（用户信号 handler、信号屏蔽字、`SIGPIPE`、输入重定向、多段
+管道、进程家族树、reparent）还没有开始；P4.5 的删除/重命名/块位图也可以独立推进。
 
 ## 当前文件
 

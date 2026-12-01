@@ -8,6 +8,12 @@
 #define FORTUNA_MAX_PROCESSES 16u
 #define FORTUNA_PID_NONE 0u
 
+#define FORTUNA_SIGINT 2u
+#define FORTUNA_SIGKILL 9u
+#define FORTUNA_SIGTERM 15u
+#define FORTUNA_SIGCHLD 17u
+#define FORTUNA_SIG_MAX 31u
+
 struct thread;
 
 enum process_state {
@@ -27,6 +33,8 @@ struct process {
     u32 pid;
     u32 blocks;             /* 进入 BLOCKED 的累计次数 */
     u32 exit_code;
+    u32 pending;            /* F003.3：1..31 号信号的 pending 位图 */
+    u32 last_sig;
     struct process *parent;
     struct fd_table fds;
     struct thread *thread;
@@ -44,6 +52,13 @@ int process_release(struct process *p);
 int process_bind_thread(struct process *p, struct thread *t);
 int process_set_parent(struct process *child, struct process *parent);
 int process_set_exit_code(struct process *p, u32 code);
+int process_signal_can_send(const struct process *sender,
+                            const struct process *target);
+int process_signal_send(struct process *p, u32 sig);
+u32 process_signal_next(struct process *p);
+u32 process_signal_pending(const struct process *p);
+u32 process_signal_last(const struct process *p);
+int process_signal_clear(struct process *p, u32 sig);
 
 struct process *process_find(u32 pid);
 struct process *process_at(u32 index);
