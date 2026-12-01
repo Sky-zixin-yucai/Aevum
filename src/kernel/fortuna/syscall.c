@@ -694,6 +694,24 @@ static void sys_sigprocmask(struct trap_frame *frame)
 }
 
 /*
+ * F003.9：只返回“被屏蔽且 pending”的集合，不消费信号。输出指针必须在
+ * 用户栈上，因为代码页是 RX。
+ */
+static void sys_sigpending(struct trap_frame *frame)
+{
+    struct process *p = process_current();
+    u32 setp = frame->regs[9];
+
+    if (p == 0 || setp == 0 || !user_stack_range_ok(setp, sizeof(u32))) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    *(volatile u32 *)setp = process_signal_pending(p) &
+                             process_signal_mask(p);
+    frame->regs[9] = 0;
+}
+
+/*
  * F003.8：sigsuspend 只等“会被投递”的信号。SIG_IGN 和默认忽略的 SIGCHLD
  * 先清掉再继续睡，避免它们把等待立刻打断，也避免 pending 位留下空转。
  */
@@ -844,6 +862,9 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_SIGSUSPEND:
         sys_sigsuspend(frame);
+        break;
+    case SYS_SIGPENDING:
+        sys_sigpending(frame);
         break;
     case SYS_VFS_COUNT:
         frame->regs[9] = vfs_capacity();

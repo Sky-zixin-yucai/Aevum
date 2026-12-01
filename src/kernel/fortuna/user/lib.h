@@ -43,6 +43,7 @@
 #define SYS_SIGRETURN 38u
 #define SYS_SIGPROCMASK 39u
 #define SYS_SIGSUSPEND 40u
+#define SYS_SIGPENDING 41u
 
 #define SIGINT 2u
 #define SIGKILL 9u
@@ -271,6 +272,11 @@ static inline long user_sigprocmask(long how, u32 mask, u32 *oldp)
 static inline long user_sigsuspend(u32 mask)
 {
     return syscall3(SYS_SIGSUSPEND, (long)mask, 0, 0);
+}
+
+static inline long user_sigpending(u32 *set)
+{
+    return syscall3(SYS_SIGPENDING, (long)set, 0, 0);
 }
 
 #endif

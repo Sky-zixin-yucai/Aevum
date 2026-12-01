@@ -3,13 +3,13 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
 并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
 追加/扩展/截断，按进程 fd 表上的 `open/read/write/close`，每进程 Sv32
 页表、`fork`/`wait`、子进程回收和每线程内核 trap 栈，匿名 pipe、`dup2`、
 一段管道和输出重定向，每进程 pending 信号和默认终止，孤儿 reparent，
 最小用户信号 handler，每进程信号屏蔽字、`SIG_IGN`、无读端 pipe 的
-`SIGPIPE` 和原子屏蔽字替换的 `SIGSUSPEND`：
+`SIGPIPE` 和原子屏蔽字替换的 `SIGSUSPEND`/`SIGPENDING`：
 
 ```text
 src/kernel/fortuna/
@@ -18,7 +18,7 @@ src/kernel/fortuna/
 ├─ trap.c / trap.h    # trap 分派、SBI 定时器、PLIC、U-mode ecall
 ├─ sbi.h              # SBI time 调用、rdtime
 ├─ vm.c / vm.h        # 16 份 Sv32 进程页表、页帧 clone/free/activate
-├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS/fd/PID/FORK/WAIT/PIPE/DUP2/KILL/SLEEP/SIGPROCMASK/SIGSUSPEND
+├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS/fd/PID/FORK/WAIT/PIPE/DUP2/KILL/SLEEP/SIGPROCMASK/SIGSUSPEND/SIGPENDING
 ├─ fd.c / fd.h        # 8 槽 fd 表对象，每个进程一份，fork 克隆，pipe 端点
 ├─ pipe.c / pipe.h    # 4 个 64 B 匿名管道和读写端引用计数
 ├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列
@@ -108,7 +108,7 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   `SYS_THREAD_PID`、`SYS_PROC_STATE`、`SYS_PROC_BLOCKS`、`SYS_FORK`、
   `SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、`SYS_DUP2`、`SYS_PIPE_COUNT`、
   `SYS_KILL`、`SYS_SIG_PENDING`、`SYS_SIG_LAST`、`SYS_SLEEP`、`SYS_PROC_PPID`、
-  `SYS_SIGACTION`、`SYS_SIGRETURN`、`SYS_SIGPROCMASK` 和 `SYS_EXEC`。
+  `SYS_SIGACTION`、`SYS_SIGRETURN`、`SYS_SIGPROCMASK`、`SYS_SIGPENDING` 和 `SYS_EXEC`。
 - 每个进程有 8 槽 fd 表；`fd_table_init()` 预置 TTY stdin/stdout/stderr，
   `SYS_OPEN` 把 VFS 节点绑到最小空槽，`SYS_FD_READ/WRITE` 用每个 fd 自己的
   offset 推进，`SYS_FD_SEEK` 只允许文件大小内，`SYS_CLOSE` 释放槽。syscall
@@ -167,6 +167,10 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   其余可投递信号结束等待。返回前恢复旧屏蔽字并置 `a0=-1`，信号由返回
   U-mode 的统一路径投递；`/suspendtest` 用父进程给子进程发 SIGTERM/SIGINT，
   验证忽略信号不打断、SIGINT handler 运行和旧屏蔽字恢复。
+- F003.9 的 `SYS_SIGPENDING(41)` 用 `a0=set`，只读查询当前进程的
+  `pending & sig_blocked` 并写入用户栈 `u32`；空指针、越界指针或无效进程
+  返回 -1。它不消费信号，也不清理 ignored pending；真实等待仍走
+  `SIGSUSPEND`。`/sigtest` 在 SIGINT 屏蔽阶段增加 `pending PASS`。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到当前进程
   `0x81000004`，清零通用寄存器（保留 `x2=0x81005000`），设置 `sepc/sstatus`
   后 `sret`。成功后不返回；失败返回 -1。第二个程序退出后只剩 idle，没有
@@ -245,7 +249,7 @@ inode size；截断重写 size/blocks/direct，不清零被释放块。没有删
 ## 还没接
 
 - COW、页错误处理、按需分页、用户堆和 guard page。
-- `SA_RESTART`、备用信号栈、嵌套 handler、`sigpending/sigwait`、
+- `SA_RESTART`、备用信号栈、嵌套 handler、`sigwait`、
   `SIGSTOP/SIGCONT`、进程组和会话。
 - 作业控制、进程组和会话；父进程先退出时直接子进程已 reparent 到 PID 1，
   但没有进程组级信号和自动回收。

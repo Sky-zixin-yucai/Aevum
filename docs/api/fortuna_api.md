@@ -13,7 +13,8 @@ SYS_SLEEP` 和默认信号终止，F003.4 增加 `SYS_PROC_PPID`、父进程退�
 直接子进程 reparent 和 shell `ppid/orphan`，F003.5 增加
 `SYS_SIGACTION/SYS_SIGRETURN` 和用户态信号 handler，F003.6 增加
 `SYS_SIGPROCMASK`、每进程信号屏蔽字和 `SIG_IGN`，F003.7 增加无读端 pipe 的
-`SIGPIPE(13)` 投递，F003.8 增加原子屏蔽字替换的 `SYS_SIGSUSPEND`。
+`SIGPIPE(13)` 投递，F003.8 增加原子屏蔽字替换的 `SYS_SIGSUSPEND`，
+F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`。
 
 ## 调度接口
 
@@ -112,6 +113,7 @@ SYS_SLEEP` 和默认信号终止，F003.4 增加 `SYS_PROC_PPID`、父进程退�
 | 38 | `SYS_SIGRETURN` | `a0=signal_frame` | 成功恢复后不返回用户调用点；失败 -1 |
 | 39 | `SYS_SIGPROCMASK` | `a0=how`，`a1=mask`，`a2=oldp` | 0；非法 how/oldp -1 |
 | 40 | `SYS_SIGSUSPEND` | `a0=mask` | 等到可投递信号后返回 -1；无效进程 -1 |
+| 41 | `SYS_SIGPENDING` | `a0=u32 *set` | 0；空指针/越界指针/无效进程 -1 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
 `0x81000000..0x81004fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
@@ -202,8 +204,14 @@ BLOCKED”时子进程退出的丢唤醒窗口。回收会释放子线程槽、�
 调用前的屏蔽字并返回 -1。`SIG_IGN` 和默认忽略的 `SIGCHLD` 先清 pending，
 不打断等待；真实 handler、默认终止和 `SIGKILL` 会结束等待。`SIGINT` 在
 handler 中运行后，`sigreturn` 回到 `SIGSUSPEND` 的下一条用户指令，`a0=-1`。
-没有 `errno`，也没有超时。仍没有 `sigpending`、`sigwait`、`SA_RESTART`、
+没有 `errno`，也没有超时。仍没有 `sigwait`、`SA_RESTART`、
 备用信号栈或嵌套异步抢占。
+
+`SYS_SIGPENDING(set)` 把当前进程的 `pending & sig_blocked` 写到用户栈上的
+`u32`，成功返回 0。它只读、不消费信号，也不清理 ignored pending；因此
+“被忽略但尚未清理”的位如果同时被屏蔽，仍会出现在集合里。空指针、越界
+指针或无效进程返回 -1。`SIGKILL/SIGSTOP` 不会被屏蔽，也不会出现在集合里。
+查询本身不改变调度状态；等待仍需 `SYS_SIGSUSPEND` 或后续 `sigwait`。
 
 ## 用户库
 
@@ -226,6 +234,8 @@ handler 中运行后，`sigreturn` 回到 `SIGSUSPEND` 的下一条用户指令�
 - `user_sigprocmask(how, mask, oldp)`：F003.6 修改信号屏蔽字，`SIG_BLOCK/
   SIG_UNBLOCK/SIG_SETMASK` 为 0/1/2；`oldp` 可为 0 或用户栈上的 `u32`。
 - `user_sigsuspend(mask)`：F003.8 原子替换屏蔽字并等待可投递信号，返回 -1。
+- `user_sigpending(set)`：F003.9 把 blocked pending 位图写到用户栈 `u32`，
+  成功 0，非法指针或无效进程 -1。
 - `SIGINT/SIGKILL/SIGPIPE/SIGTERM/SIGCHLD/SIGSTOP`：F003.7 的用户信号常量
   与内核 `FORTUNA_SIG*` 对齐；`SIGPIPE` 由无读端 pipe 写入触发。
 - `SYS_WRITE..SYS_PIPE_COUNT` 常量；`FD_RDONLY/FD_WRONLY/FD_RDWR` flags。

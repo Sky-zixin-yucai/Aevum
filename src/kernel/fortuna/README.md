@@ -1,6 +1,6 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
@@ -19,7 +19,8 @@ F003.2 增加 4 个匿名 pipe、`SYS_PIPE/DUP/DUP2`、fd 端点引用计数，�
 `sig_blocked` 位图、`SIG_IGN` 和 `SYS_SIGPROCMASK`，被屏蔽信号解除后
 在返回 U-mode 时投递；F003.7 增加无读端 pipe 的 `SIGPIPE(13)` 投递和
 独立 `/pipetest`；F003.8 增加 `SYS_SIGSUSPEND(40)` 的原子等信号、旧掩码
-恢复和独立 `/suspendtest`。
+恢复和独立 `/suspendtest`；F003.9 增加 `SYS_SIGPENDING(41)` 的 blocked
+pending 查询。
 
 ## 已接通
 
@@ -76,7 +77,8 @@ F003.2 增加 4 个匿名 pipe、`SYS_PIPE/DUP/DUP2`、fd 端点引用计数，�
   默认动作终止，`SIG_IGN` 清 pending，被屏蔽则留在 pending。F003.8 增加
   `SYS_SIGSUSPEND(40)`：保存旧掩码、原子替换、按 tick 等待可投递信号、
   恢复旧掩码并返回 -1；`SIG_IGN` 和默认忽略的 SIGCHLD 先清 pending，不打断
-  等待。
+  等待。F003.9 增加 `SYS_SIGPENDING(41)`：把 `pending & sig_blocked` 写到
+  用户栈 `u32`，成功 0，空/越界指针或无效进程 -1；只读、不消费信号。
 - F003.4 的 `process_reparent_orphans()` 在 `SYS_EXIT` 和信号默认终止路径把
   直接子进程移到 PID 1；PID 1 自己退出/不可用时父指针清 0。`SYS_PROC_PPID(36)`
   按线程槽返回父 PID。`SYS_SLEEP` 进入阻塞前检查会终止的 pending，`SYS_WAIT` 用
@@ -97,7 +99,7 @@ F003.2 增加 4 个匿名 pipe、`SYS_PIPE/DUP/DUP2`、fd 端点引用计数，�
 
 ```bash
 make          # RV32 S-mode + U-mode 内核
-make test     # F001/F002.1/F002.2/F003.1/F003.3/F003.4/F003.5/F003.6 进程/信号单测 + F003.2/F003.7 fd/pipe 单测；未覆盖 F003.8 SIGSUSPEND
+make test     # F001/F002.1/F002.2/F003.1/F003.3/F003.4/F003.5/F003.6 进程/信号单测 + F003.2/F003.7 fd/pipe 单测；未覆盖 F003.8/F003.9 syscall
 make run      # OpenSBI + QEMU virt，无块设备
 make disk     # mkffs 生成 1 MiB FortunaFS build/rv32/disk.img
 make run-disk # QEMU + virtio-blk，挂上面的 disk.img
@@ -285,13 +287,14 @@ ppid: pid 1 ppid 0
 发 SIGINT 并 `wait`，退出码为 `0x80000002`。`ppid 1` 说明 shell 自己是
 根进程；最后 `ps` 只剩 idle 和 shell，管道对象也回到 0。
 
-F003.5/F003.6 的用户信号 handler、屏蔽字和 `SIG_IGN`：
+F003.5/F003.6/F003.9 的用户信号 handler、屏蔽字、`SIG_IGN` 和 pending 查询：
 
 ```text
 fortuna> exec /sigtest
 sigtest: start
 sigtest: ignore
 sigtest: blocked
+sigtest: pending PASS
 sigtest: block handler
 sigtest: mask PASS
 sigtest: handler 1 queued
@@ -303,8 +306,9 @@ sigtest: SIGCHLD PASS calls 1
 
 `SIG_IGN` 阶段用 SIGTERM 验证忽略后不终止；block 阶段屏蔽 SIGINT 后
 `kill` 只置 pending，`SIG_UNBLOCK` 返回 U-mode 时 handler 才运行；
-最后两段是 F003.5 的 SIGINT 延迟投递和 SIGCHLD handler。handler 必须
-`user_sigreturn(frame)`，直接 `ret` 会跳到 0。
+`pending PASS` 是 F003.9 的 `SYS_SIGPENDING` 检查，先拒绝空指针，再从栈上
+读回屏蔽中的 SIGINT 位。最后两段是 F003.5 的 SIGINT 延迟投递和 SIGCHLD
+handler。handler 必须 `user_sigreturn(frame)`，直接 `ret` 会跳到 0。
 
 F003.7 的无读端 pipe 用独立 `/pipetest` 验收；另起一轮启动，因为 `exec`
 会替换 shell：
@@ -377,7 +381,7 @@ fortuna/
 汇编用 GNU as / clang 的 `.S`，不是 NASM；工具链是
 `clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`。
 用户 shell 先编译成对象，再由 `llvm-objcopy` 把 `.text/.rodata` 改名为
-`.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.8 的 shell `.user` 为
+`.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.9 的 shell `.user` 为
 `0x3e90`（16016 B），占 `0x81000000..0x81003fff` 四个代码页，用户栈在
 `0x81004000..0x81004fff`；syscall 用户指针范围相应扩到
 `0x81000000..0x81004fff`。输入对象 `.user.text` 为 13,082 B、`.user.rodata`
@@ -387,9 +391,9 @@ fortuna/
 `0x81000004` 的 ELF，`llvm-objcopy -O binary` 得到正文，前面加 4 字节 `FEXE`
 头，再用 `xxd -i` 嵌进内核 `.rodata`，分别注册为 `/exec`、`/sigtest`、
 `/pipetest`、`/suspendtest`。
-F003.8 的 `sigtest.bin` 为 3,479 B，`pipetest.bin` 为 1,303 B，
-`suspendtest.bin` 为 1,684 B；`kernel.elf` 为 73,748 B；`llvm-size`
-text 43,818 / data 6,560 / bss 545,808 / dec 596,186 / hex 918da。
+F003.9 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,303 B，
+`suspendtest.bin` 为 1,684 B；`kernel.elf` 为 73,772 B；`llvm-size`
+text 43,876 / data 6,892 / bss 545,808 / dec 596,576 / hex 91a60。
 
 ## 当前边界
 
@@ -402,8 +406,9 @@ text 43,818 / data 6,560 / bss 545,808 / dec 596,186 / hex 918da。
   所有信号都终止进程。F003.5 增加最小用户 handler、`sigaction/sigreturn`；
   F003.6 增加每进程 `sig_blocked`、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7
   增加无读端 pipe 的 `SIGPIPE`；F003.8 增加 `SYS_SIGSUSPEND` 的原子等信号
-  和旧掩码恢复。仍没有 `SA_RESTART`、备用信号栈、嵌套异步抢占、
-  `sigpending/sigwait` 和 `SIGSTOP/SIGCONT`。`kill` 只允许
+  和旧掩码恢复；F003.9 增加 `SYS_SIGPENDING` 的 blocked pending 查询。
+  仍没有 `SA_RESTART`、备用信号栈、嵌套异步抢占、
+  `sigwait` 和 `SIGSTOP/SIGCONT`。`kill` 只允许
   自己或直接子进程；不能向祖先进程或无关进程发送。管道写端关闭后写会收到
   `SIGPIPE`，默认终止，`SIG_IGN` 下返回 -1；没有 `EPIPE` errno。
   `SIGSUSPEND` 用 1 tick 轮询，不是信号等待队列。
@@ -438,6 +443,6 @@ text 43,818 / data 6,560 / bss 545,808 / dec 596,186 / hex 918da。
 
 ## 下一步
 
-F003.8 已把 `SIGSUSPEND` 的原子等信号接通。下一步可以补 `SA_RESTART`、
-备用信号栈、`sigpending/sigwait`；再补进程组/会话和 `<`/`>>` 重定向。
+F003.9 已把 blocked pending 查询接通。下一步可以补 `SA_RESTART`、
+备用信号栈、`sigwait`；再补进程组/会话和 `<`/`>>` 重定向。
 FortunaFS 的删除、块位图和 fsck 可以独立推进。

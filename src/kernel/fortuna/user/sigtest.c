@@ -81,6 +81,17 @@ void user_entry(void)
     if (user_sig_pending() != (long)mask)
         fail("block pending");
     user_puts("sigtest: blocked\n");
+    {
+        u32 set = 1u;
+
+        if (user_sigpending(0) != -1)
+            fail("pending null");
+        if (user_sigpending(&set) != 0)
+            fail("pending query");
+        if (set != mask)
+            fail("pending set");
+        user_puts("sigtest: pending PASS\n");
+    }
     if (user_sigprocmask(SIG_UNBLOCK, mask, &old) != 0 || old != mask)
         fail("unblock mask");
     if (user_sig_pending() != 0)

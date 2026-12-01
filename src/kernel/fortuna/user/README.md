@@ -4,13 +4,13 @@
 
 - `lib.h`：`syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec/
   user_vfs_write/user_block_stat`，以及 fd/pipe/PID/fork/wait/signal/sleep/ppid
-  /sigaction/sigreturn/sigprocmask/sigsuspend 包装，不链接 libc。
+  /sigaction/sigreturn/sigprocmask/sigsuspend/sigpending 包装，不链接 libc。
 - `shell.c`：交互 shell，链接 `0x81000000`，代码四页，栈
   `0x81004000..0x81004fff`。
 - `exec.c`：第二个程序，链接 `0x81000004`，由 `SYS_EXEC` 从 ramfs 装入。
-- `sigtest.c`：F003.5/F003.6 的独立信号测试程序，链接 `0x81000004`，注册为
-  `/sigtest`；覆盖 `SIG_IGN`、block/unblock、SIGINT handler 内延迟投递、
-  `sigreturn` 和 SIGCHLD handler。
+- `sigtest.c`：F003.5/F003.6/F003.9 的独立信号测试程序，链接 `0x81000004`，
+  注册为 `/sigtest`；覆盖 `SIG_IGN`、block/unblock、SIGINT handler 内延迟
+  投递、`sigreturn`、blocked pending 查询和 SIGCHLD handler。
 - `pipetest.c`：F003.7 的独立 `SIGPIPE` 测试程序，链接 `0x81000004`，注册为
   `/pipetest`；父进程验证 `SIG_IGN` 下无读端写返回 -1，子进程验证
   `SIG_DFL` 下退出码 `0x8000000d`。
@@ -48,6 +48,7 @@ SIGCHLD handler。正常输出：
 sigtest: start
 sigtest: ignore
 sigtest: blocked
+sigtest: pending PASS
 sigtest: block handler
 sigtest: mask PASS
 sigtest: handler 1 queued
@@ -56,6 +57,9 @@ sigtest: PASS calls 2 pending 0
 sigtest: chld
 sigtest: SIGCHLD PASS calls 1
 ```
+
+`pending PASS` 是 F003.9 的 `user_sigpending(&set)` 检查：空指针返回 -1，
+栈上 `u32` 读回屏蔽中的 SIGINT 位，查询本身不消费 pending。
 
 F003.7 的 `SIGPIPE` 用独立 `/pipetest`：
 
@@ -101,4 +105,4 @@ fd1，命令结束后恢复；不 truncate、不支持 `<`。
 `SYS_EXEC` 成功后原 shell 已被替换；`exec.c` 打印一行后调用 `SYS_EXIT`，
 `sigtest.c` 跑完测试后调用 `SYS_EXIT`，`pipetest.c`、`suspendtest.c` 同样退出，
 都没有 shell 重启。还没有 ELF、argv/envp、`SA_RESTART`、备用信号栈、
-`sigpending/sigwait` 和 `EPIPE` errno。
+`sigwait` 和 `EPIPE` errno。

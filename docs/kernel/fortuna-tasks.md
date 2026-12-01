@@ -1534,7 +1534,8 @@ legacy v1 和 modern v2 带盘分别打印 `v1`/`v2`、`files 4`，两段输出�
 范围：
 
 - 没有 `sigpending`、`sigwait`、`SA_RESTART`、EINTR、备用信号栈、超时
-  或错误码；`SIGSUSPEND` 除无效进程外总返回 -1。
+  或错误码；`SIGSUSPEND` 除无效进程外总返回 -1。`sigpending` 已由
+  F003.9 补成只读查询，`sigwait` 仍未做。
 - 等待用 1 tick 轮询，没有专用等待队列；信号由 `sys_kill` 唤醒。
 - `kill` 仍只允许自己或直接子进程；测试用父进程发信号给子进程，不依赖
   子进程向父进程发送。
@@ -1578,10 +1579,84 @@ F003.4 的 `orphan/orphan 15/ppid 1/cache/ps` 不变；F003.3 的
 `wait 2 code 2147483663 sig 15`、`wait 3 code 2147483650 sig 2`、
 `sig: pending 0 last 17` 不变；F003.2 的 pipe/重定向/`exec /exec` 不变。
 
+## F003.9 blocked pending 查询与 SIGPENDING
+
+状态：已完成（QEMU `virt`，无盘 / legacy v1 / modern v2）。
+
+实现：
+
+- `syscall.h`/`user/lib.h` 增加 `SYS_SIGPENDING=41` 和
+  `user_sigpending(u32 *set)`；`a0` 是用户栈上的 4 B 可写指针。
+- `syscall.c` 增加 `sys_sigpending`：检查当前进程、非空指针和
+  `user_stack_range_ok`，把 `pending & sig_blocked` 写入 `*set`，成功返回 0；
+  无效进程、空指针或越界指针返回 -1。
+- 查询只读，不消费信号，也不清理 ignored pending；`SIGKILL/SIGSTOP` 不能
+  进入屏蔽字，结果里不会出现。它不改变调度状态，等待仍是 `SIGSUSPEND`。
+- `/sigtest` 在 SIGINT block 阶段增加 `pending PASS`：先验证空指针返回 -1，
+  再用栈上 `u32` 读回 SIGINT 位；原 ignore、block/unblock、延迟投递和
+  SIGCHLD 四段保留。
+
+范围：
+
+- 没有 `sigwait`、没有“等待并原子取走集合中的信号”、没有 `SA_RESTART`、
+  EINTR、备用信号栈、超时或 errno。
+- 只允许用户栈上的输出指针，因为当前代码页 RX，只有栈页可写。
+- 因为 `process_signal_send` 会先保留 ignored pending，直到投递或
+  `SIGSUSPEND` 检查才清，“被忽略且被屏蔽”的位可能在查询中短暂出现；
+  这是当前 pending 模型的真实快照，不是 POSIX 的 generation-time discard。
+- 查询不区分 `SIG_DFL`、`SIG_IGN` 和真实 handler，只按 blocked 位过滤。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make -B
+make test
+```
+
+`make test`：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+无盘 QEMU 输入 `exec /sigtest` 输出：
+
+```text
+sigtest: start
+sigtest: ignore
+sigtest: blocked
+sigtest: pending PASS
+sigtest: block handler
+sigtest: mask PASS
+sigtest: handler 1 queued
+sigtest: handler 2
+sigtest: PASS calls 2 pending 0
+sigtest: chld
+sigtest: SIGCHLD PASS calls 1
+```
+
+legacy v1 和 modern v2 带盘分别打印 `v1`/`v2`、`files 4`，同一输入通过，
+无 panic。
+
+尺寸：shell `.user` 仍是 16,016 B（`0x3e90`），16 KiB 余 368 B；
+`sigtest.elf` text 3,805 B，`sigtest.bin` 3,809 B（含 4 B `FEXE` 头），
+正文 3,805 B，距 4092 B 正文上限余 287 B；`pipetest.bin` 1,303 B，
+`suspendtest.bin` 1,684 B；`kernel.elf`
+73,772 B，`llvm-size` text 43,876 / data 6,892 / bss 545,808 / dec 596,576 /
+hex 91a60。
+
+回归：`/suspendtest` 仍 `suspendtest: PASS`；`/pipetest` 两行不变；
+`orphan`/`orphan 15` 均为 `adopted ... ppid 1`；`spawn` + `kill 2 15` +
+`wait 2` 得 `code 2147483663 sig 15`，第二次 `code 2147483650 sig 2`，
+`sig: pending 0 last 17`；pipe `pid 2/3 code 0`、`PIPELINE-DONE`、
+重定向的 `redirect: not writable` 和 `exec /exec` 正常。
+
 ## 后续
 
 - F003 剩余：`SA_RESTART`、备用信号栈、`SIGSTOP/SIGCONT`、
-  `sigpending/sigwait`、进程组和会话。
+  `sigwait`、进程组和会话。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。
