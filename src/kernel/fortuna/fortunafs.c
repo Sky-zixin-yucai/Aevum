@@ -464,6 +464,79 @@ static int create_file(const char *path)
     return 0;
 }
 
+static int remove_file(const char *path)
+{
+    char name[FFS_NAME_MAX];
+    char vpath[VFS_NAME_MAX];
+    struct ffs_inode root;
+    struct ffs_inode inode;
+    const struct vfs_node *vn;
+    u32 name_len;
+    u32 offset;
+    u32 ino = 0;
+    u32 i;
+    u32 j;
+
+    if (!fs_mounted || parse_disk_name(path, name) != 0)
+        return -1;
+    if (build_path("disk", name, vpath) < 0)
+        return -1;
+    vn = vfs_lookup(vpath);
+    if (vn == 0 || vn->write == 0)
+        return -1;
+
+    if (load_inode(root_inode, &root) != 0 || root.mode != FFS_MODE_DIR ||
+        root.blocks != 1 || root.direct[0] < data_start ||
+        root.direct[0] >= total_blocks ||
+        root.size > FFS_BLOCK_SIZE ||
+        root.size % FFS_DIR_ENTRY_SIZE != 0)
+        return -1;
+    if (block_read(root.direct[0], dir_buf) != 0)
+        return -2;
+
+    name_len = 0;
+    while (name[name_len] != '\0')
+        name_len++;
+    for (offset = 0; offset < root.size; offset += FFS_DIR_ENTRY_SIZE) {
+        if (get32(dir_buf + offset) != 0 &&
+            dir_has_name(dir_buf + offset, name, name_len)) {
+            ino = get32(dir_buf + offset);
+            break;
+        }
+    }
+    if (ino == 0 || ino >= inode_count)
+        return -1;
+    if (load_inode(ino, &inode) != 0 || inode.mode != FFS_MODE_FILE ||
+        inode.blocks > FFS_DIRECT_BLOCKS)
+        return -1;
+
+    for (i = offset; i + FFS_DIR_ENTRY_SIZE < root.size; i++) {
+        for (j = 0; j < FFS_DIR_ENTRY_SIZE; j++)
+            dir_buf[i + j] = dir_buf[i + FFS_DIR_ENTRY_SIZE + j];
+    }
+    for (j = 0; j < FFS_DIR_ENTRY_SIZE; j++)
+        dir_buf[root.size - FFS_DIR_ENTRY_SIZE + j] = 0;
+    root.size -= FFS_DIR_ENTRY_SIZE;
+    if (block_write(root.direct[0], dir_buf) != 0 ||
+        save_inode(root_inode, &root) != 0)
+        return -2;
+
+    inode.mode = 0;
+    inode.size = 0;
+    inode.blocks = 0;
+    for (i = 0; i < FFS_DIRECT_BLOCKS; i++)
+        inode.direct[i] = 0;
+    if (save_inode(ino, &inode) != 0)
+        return -2;
+
+    return vfs_unregister(vpath);
+}
+
+int fortunafs_remove(const char *path)
+{
+    return remove_file(path);
+}
+
 int fortunafs_create(const char *path)
 {
     return create_file(path);

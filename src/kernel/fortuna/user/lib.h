@@ -51,6 +51,7 @@
 #define SYS_SETPGID 46u
 #define SYS_GETSID 47u
 #define SYS_SETSID 48u
+#define SYS_VFS_REMOVE 49u
 
 #define SIGINT 2u
 #define SIGKILL 9u
@@ -157,6 +158,11 @@ static inline long user_block_stat(long which)
 static inline long user_vfs_create(const char *path)
 {
     return syscall3(SYS_VFS_CREATE, (long)path, 0, 0);
+}
+
+static inline long user_vfs_remove(const char *path)
+{
+    return syscall3(SYS_VFS_REMOVE, (long)path, 0, 0);
 }
 
 static inline long user_vfs_append(long index, const void *buf, u32 len)

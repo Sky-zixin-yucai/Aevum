@@ -2348,6 +2348,88 @@ APPEND-MARK
 bss 548,352 / dec 613,212 / hex 95b5c；shell `.user` 16,336 B，16 KiB 余
 48 B；shell object 16,476 B。
 
+## F003.19 FortunaFS 普通文件删除
+
+状态：已完成（host `test_vfs`、QEMU `virt` 带盘/无盘验收、构建和回归）。
+
+目标：给已挂载的 FortunaFS 增加删除普通文件能力，删除后目录项压缩、inode
+清零、VFS 槽释放，重启后文件不复活；不删除目录，也不动 ramfs 只读文件。
+
+实现：
+
+- `vfs.h/vfs.c` 增加 `vfs_unregister(path)`：去前导 `/` 精确匹配 used 节点，
+  清零 `used/name/data/size/inode/read/write/truncate` 后返回 0，找不到 -1。
+- `fortunafs.h/fortunafs.c` 增加 `remove_file()` 和 `fortunafs_remove()`。
+  校验 mounted、`parse_disk_name`、`vfs_lookup` 且 `write != 0`；读 root inode
+  后要求 `mode=DIR`、`blocks=1`、`direct[0]` 在数据区、`size<=512` 且
+  `size%32==0`。扫描 32 B 目录项找目标，要求目标 inode `mode=FILE`、
+  `blocks<=4`。
+- 删除顺序：后续 32 B 项逐字节前移一项，末项清零，`root.size -= 32`；写回
+  目录块并 `save_inode(root_inode)`；清零目标 inode 的
+  `mode/size/blocks/direct` 并 `save_inode(ino)`；最后 `vfs_unregister()`。
+- `syscall.h/syscall.c` 增加 `SYS_VFS_REMOVE=49` 和 `sys_vfs_remove()`：
+  `copy_user_string` 到 `path[VFS_NAME_MAX+1]`，失败或底层失败写 `a0=-1`，
+  成功写 0，dispatch 增加 case。
+- `user/lib.h` 同步 49 并增加 `user_vfs_remove(path)`；新增
+  `user/unlinktest.c`、ramfs `/unlinktest` blob 和 Makefile raw→elf→blob 规则。
+- 新增 host `test_vfs.c` 和 Makefile `VFS_TEST`；`make test` 从两项变三项。
+- VFS 容量从 13 提到 20。首次带盘验收时 ramfs 13 个文件已占满旧上限，
+  `fortunafs_mount()` 在第一个磁盘项 `vfs_register_file` 失败并返回 -4，
+  `/unlinktest` 创建失败；扩到 20 后 13 + 4 = 17 槽，留 3 个空槽。
+
+范围与边界：
+
+- 只删除 `/disk/<name>` 一层普通文件；目录 `/disk`、ramfs `/README`、不存在
+  路径和未挂载磁盘都返回 -1。
+- 不检查打开 fd；删除后旧 fd 仍存节点槽，但节点已清空，读写返回 -1。
+- FFS1 无块位图，数据块靠 `block_in_use()` 扫描 inode 表自然释放；根目录
+  inode 不回收。删除不是事务：目录块写成功而 inode 清零失败会留下不可见但
+  占用的 inode。
+- 没有 shell `rm` 命令；验收通过独立 `/unlinktest`，不占 shell 的 48 B 余量。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make test
+make -B
+```
+
+`make test`：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+fortuna vfs tests: OK
+```
+
+带盘 QEMU：
+
+```text
+fortuna> exec /unlinktest
+unlinktest: start
+unlinktest: pair PASS
+unlinktest: remove PASS
+unlinktest: finish PASS
+```
+
+程序先创建 `unlink_a.txt` 和 `unlink_b.txt`，各写 4 B；删除 A 后 A 不可打开，
+B 仍能读到 `BBBB`，覆盖中间目录项前移；再删 B。然后对 `unlink.txt` 做
+创建/追加/删除/同名重建/再删除，两次删除后 `open` 都必须失败。开头还检查
+`remove("/disk")`、`remove("/README")`、`remove("/disk/missing")` 都返回
+非 0。删除完成后 `ls` 不再列出三个临时文件；重启 QEMU 后仍不在。
+
+无盘 QEMU `exec /unlinktest` 输出 `unlinktest: start` 和
+`unlinktest: pair create FAIL`，没有 panic。
+
+回归：带盘 `exec /pgrptest`、`exec /stopconttest`、`exec /restarttest` 完整
+PASS；`cat /disk/hello.txt | sink` 完整输出 1,005 B 和 `pipe: pid 2 code 0`；
+`make test` 三项全 OK。
+
+尺寸：`kernel.elf` 99,560 B，`llvm-size` text 51,730 / data 17,904 /
+bss 548,720 / dec 618,354 / hex 96f72；`unlinktest.bin` 1,730 B；shell
+`.user` 仍 16,336 B，16 KiB 余 48 B（本次未改 shell）。
+
 ## 后续
 
 - F003 剩余：控制终端/前台进程组、`SIGTTIN/SIGTTOU/SIGTSTP` 和作业控制。
@@ -2355,4 +2437,4 @@ bss 548,352 / dec 613,212 / hex 95b5c；shell `.user` 16,336 B，16 KiB 余
 - 排查连续 `cat` 大文件触发 `sched_on_trap` 缺页 panic 的问题。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。
-- FortunaFS 的删除/重命名、块位图和 fsck 可以独立推进。
+- FortunaFS 的重命名、块位图、fsck 和根目录 inode 回收可以独立推进。

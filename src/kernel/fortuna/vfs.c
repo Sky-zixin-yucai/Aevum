@@ -183,6 +183,30 @@ int vfs_set_size(u32 index, u32 size)
     return 0;
 }
 
+int vfs_unregister(const char *path)
+{
+    u32 i;
+
+    if (path == 0)
+        return -1;
+    if (path[0] == '/')
+        path++;
+    for (i = 0; i < VFS_MAX_NODES; i++) {
+        if (!nodes[i].used || !name_eq(nodes[i].name, path))
+            continue;
+        nodes[i].used = 0;
+        nodes[i].name[0] = '\0';
+        nodes[i].data = 0;
+        nodes[i].size = 0;
+        nodes[i].inode = 0;
+        nodes[i].read = 0;
+        nodes[i].write = 0;
+        nodes[i].truncate = 0;
+        return 0;
+    }
+    return -1;
+}
+
 u32 vfs_capacity(void)
 {
     return VFS_MAX_NODES;

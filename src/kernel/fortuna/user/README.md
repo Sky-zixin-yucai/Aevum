@@ -1,11 +1,11 @@
 # user
 
-当前有十个 U-mode 程序和一个 header-only 用户库：
+当前有十一个 U-mode 程序和一个 header-only 用户库：
 
 - `lib.h`：`syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec/
   user_vfs_write/user_block_stat`，以及 fd/pipe/PID/fork/wait/signal/sleep/ppid
   /sigaction/sigaction_flags/sigaltstack/sigreturn/sigprocmask/sigsuspend/sigpending/sigwait
-  /getpgid/setpgid/getsid/setsid 包装，不链接 libc。
+  /getpgid/setpgid/getsid/setsid/vfs_remove 包装，不链接 libc。
 - `shell.c`：交互 shell，链接 `0x81000000`，代码四页，栈
   `0x81004000..0x81004fff`。
 - `exec.c`：第二个程序，链接 `0x81000004`，由 `SYS_EXEC` 从 ramfs 装入。
@@ -37,6 +37,9 @@
 - `pgrptest.c`：F003.15 的独立进程组/会话测试程序，链接 `0x81000004`，
   注册为 `/pgrptest`；A 自建组、C `setsid`、B 加入 A 组，父进程校验身份和
   会话组长限制，验证组 STOP/CONT、跨会话 `kill(-C)` 被拒、组 SIGKILL。
+- `unlinktest.c`：F003.19 的独立删除测试程序，链接 `0x81000004`，注册为
+  `/unlinktest`；创建两个文件删一留一验证目录项压缩，再对 `unlink.txt`
+  做创建、删除、同名重建和再删除，并拒绝目录、ramfs 和不存在路径。
 
 `shell.c` 提示符 `fortuna> `，命令：
 `help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/
@@ -214,6 +217,22 @@ fd1，命令结束后恢复；不 truncate。`>>` 用 `FD_WRONLY|FD_APPEND` 打�
 `redirect: not readable: /missing`。`>>` 也不 truncate、不创建文件，目标只读
 时报 `redirect: not writable`。
 
+F003.19 的删除用独立 `/unlinktest`：
+
+```text
+fortuna> exec /unlinktest
+unlinktest: start
+unlinktest: pair PASS
+unlinktest: remove PASS
+unlinktest: finish PASS
+```
+
+程序先对 `remove("/disk")`、`remove("/README")`、`remove("/disk/missing")`
+确认失败；再创建 `unlink_a.txt`/`unlink_b.txt` 各写 4 B，删 A 后 A 不可打开、
+B 仍能读到 `BBBB`，再删 B。第二段创建 `unlink.txt`、写入、删除，确认 reopen
+失败，再同名重建、只读打开、删除并确认不可见。删除后 `ls` 不再列出这些文件，
+重启 QEMU 也不复活；没有打开 fd 检查，删除后旧 fd 读写返回 -1。
+
 handler ABI 是 `handler(sig, frame)`，必须用 `user_sigreturn(frame)` 返回；
 `frame` 由内核放在普通用户栈或备用栈上，不能直接 `ret`。`user_sigprocmask(how, mask, oldp)`
 的 `how` 是 `SIG_BLOCK/SIG_UNBLOCK/SIG_SETMASK`，`oldp` 可为 0 或用户栈上的
@@ -222,14 +241,16 @@ handler ABI 是 `handler(sig, frame)`，必须用 `user_sigreturn(frame)` 返回
 构建时 `shell.c` 先编译成普通对象，再用 `llvm-objcopy` 把 `.text/.rodata`
 改名为 `.user.text/.user.rodata`，由内核链接器放到 `0x81000000`。
 `exec.c`、`sigtest.c`、`pipetest.c`、`suspendtest.c`、`sigwaittest.c`、
-`restarttest.c`、`altstacktest.c`、`stopconttest.c` 和 `pgrptest.c` 用 `user.ld`
+`restarttest.c`、`altstacktest.c`、`stopconttest.c`、`pgrptest.c` 和
+`unlinktest.c` 用 `user.ld`
 分别链接到 `0x81000004`，转成二进制后加 4 字节 `FEXE` 头，用 `xxd -i` 嵌进内核
 `.rodata`，注册为 `/exec`、`/sigtest`、`/pipetest`、`/suspendtest`、
-`/sigwaittest`、`/restarttest`、`/altstacktest`、`/stopconttest` 和 `/pgrptest`。
+`/sigwaittest`、`/restarttest`、`/altstacktest`、`/stopconttest`、`/pgrptest`
+和 `/unlinktest`。
 
 `SYS_EXEC` 成功后原 shell 已被替换；`exec.c` 打印一行后调用 `SYS_EXIT`，
 `sigtest.c` 跑完测试后调用 `SYS_EXIT`，`pipetest.c`、`suspendtest.c`、
 `sigwaittest.c`、`restarttest.c`、`altstacktest.c`、`stopconttest.c`、
-`pgrptest.c` 同样退出，都没有 shell 重启。还没有 ELF、argv/envp、嵌套 handler、
+`pgrptest.c`、`unlinktest.c` 同样退出，都没有 shell 重启。还没有 ELF、argv/envp、嵌套 handler、
 控制终端/前台进程组和完整作业控制；无读端 pipe 已返回 `EPIPE(-32)`，
-`cmd >> path` 已支持追加重定向。
+`cmd >> path` 已支持追加重定向，FortunaFS 普通文件已可删除。

@@ -3,7 +3,7 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
 并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
 追加/扩展/截断，按进程 fd 表上的 `open/read/write/close`，每进程 Sv32
 页表、`fork`/`wait`、子进程回收和每线程内核 trap 栈，匿名 pipe、`dup2`、
@@ -14,7 +14,7 @@ pending 的 `SIGWAIT`，`SIG_IGN` 的生成期丢弃，`EINTR`/`SA_RESTART` 的
 可重启阻塞点，`SA_ONSTACK` 备用信号栈，F003.14 的 `SIGSTOP/SIGCONT`
 冻结与恢复，F003.15 的进程组/会话和组信号，F003.16 的 stdin 文件重定向，
 以及 F003.17 的无读端 `EPIPE(-32)`，F003.18 的 `>>` 追加重定向和
-`FD_APPEND`：
+`FD_APPEND`，F003.19 的 FortunaFS 普通文件删除和 `SYS_VFS_REMOVE`：
 
 ```text
 src/kernel/fortuna/
@@ -23,17 +23,18 @@ src/kernel/fortuna/
 ├─ trap.c / trap.h    # trap 分派、SBI 定时器、PLIC、U-mode ecall
 ├─ sbi.h              # SBI time 调用、rdtime
 ├─ vm.c / vm.h        # 16 份 Sv32 进程页表、页帧 clone/free/activate
-├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS/fd/PID/FORK/WAIT/PIPE/DUP2/KILL/SLEEP/SIGPROCMASK/SIGSUSPEND/SIGPENDING/SIGWAIT/GETPGID..SETSID
+├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS(含 REMOVE)/fd/PID/FORK/WAIT/PIPE/DUP2/KILL/SLEEP/SIGPROCMASK/SIGSUSPEND/SIGPENDING/SIGWAIT/GETPGID..SETSID
 ├─ fd.c / fd.h        # 8 槽 fd 表对象，每个进程一份，fork 克隆，pipe 端点
 ├─ pipe.c / pipe.h    # 4 个 64 B 匿名管道和读写端引用计数
 ├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列
-├─ vfs.c / vfs.h      # 13 个静态节点，ramfs/磁盘文件统一读写
-├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec、/sigtest、/pipetest、/suspendtest、/sigwaittest、/restarttest、/altstacktest、/stopconttest、/pgrptest
-├─ fortunafs.c / .h    # FFS1：superblock/inode/根目录/直接块，覆盖/创建/追加/截断
+├─ vfs.c / vfs.h      # 20 个静态节点，ramfs/磁盘文件统一读写
+├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec、/sigtest、/pipetest、/suspendtest、/sigwaittest、/restarttest、/altstacktest、/stopconttest、/pgrptest、/unlinktest
+├─ fortunafs.c / .h    # FFS1：superblock/inode/根目录/直接块，覆盖/创建/追加/截断/删除
 ├─ block_cache.c / .h  # 8 槽、512B、写穿块缓存
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
 ├─ process.c / .h      # 16 个进程槽、每进程 fd/vm/父子/退出码/pending；已链接
 ├─ test_fd.c          # P5.0/F002.1/F003.2/F003.7/F003.17/F003.18 fd/pipe/EPIPE/append host 单测
+├─ test_vfs.c         # F003.19 VFS 注册/注销/容量 host 单测
 ├─ test_process.c     # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15 进程/信号 host 单测
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
@@ -244,6 +245,15 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   `user_dup2(fd,1)` 会让 fd1 丢失追加语义。shell parser 把 `>>` 映射为
   `mode=2`，`run_redirect` 用 `FD_WRONLY|FD_APPEND` 打开并恢复 stdout。
   `>>` 不 truncate、不创建文件，无盘只读文件在 `fd_open` 阶段失败。
+- F003.19 新增 `SYS_VFS_REMOVE(49)`。`sys_vfs_remove` 把用户路径拷进
+  `VFS_NAME_MAX+1` 缓冲，失败或 `fortunafs_remove` 失败时返回 -1。
+  `remove_file()` 验证已挂载、可写回调、根目录单块和 32 B 对齐后，按目录项
+  32 B 前移压缩，缩短 root size，写回目录块和 root inode；再清零目标 inode
+  的 `mode/size/blocks/direct`，最后 `vfs_unregister()`。`vfs_unregister()`
+  清空 used/name/data/size/inode/回调和 used 标志，槽可复用。
+  VFS 容量从 13 提到 20：ramfs 13 个文件 + 干净磁盘 4 个文件已占 17 槽。
+  `/unlinktest` 覆盖中间项压缩、删一留一、删除后 reopen 失败、同名重建、
+  目录/只读/不存在路径拒绝。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到当前进程
   `0x81000004`，清零通用寄存器（保留 `x2=0x81005000`），设置 `sepc/sstatus`
   后 `sret`。成功后不返回；失败返回 -1。第二个程序退出后只剩 idle，没有
@@ -251,11 +261,13 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
 
 ## VFS 与两层文件
 
-- `vfs.c` 维护 13 个静态 `vfs_node`，节点名不超过 24 字节，不分配堆。
+- `vfs.c` 维护 20 个静态 `vfs_node`，节点名不超过 24 字节，不分配堆。
 - 节点有两种后端：ramfs 的 `.rodata` 指针，或 FortunaFS 的 inode + 读写/
   截断回调。
 - `vfs_register()` 注册 ramfs 内存节点；`vfs_register_file(name, size, inode,
   read, write, truncate)` 注册磁盘节点；`vfs_has_free_slot()` 供创建前检查容量。
+- `vfs_unregister(path)` 精确找到 used 节点后清零名字、数据、size、inode 和
+  三类回调，使槽可复用；找不到返回 -1。
 - `vfs_lookup()` 只做平铺精确匹配；没有目录对象、权限和动态挂载。
 - `vfs_read_node(node, offset, buf, len)` 统一按 offset 读取，ramfs 直接复制，
   磁盘节点调用 `fortunafs` 的块读取。
@@ -264,8 +276,9 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
 - `vfs_append_node(node, buf, len)` 以 `node->size` 为 offset 调写回调，成功后
   自行递增 `node->size`；`vfs_truncate_node(node, size)` 只允许收缩。
 - `ramfs_init()` 注册 `/motd`、`/README`、`/hello.txt`、`/exec`、`/sigtest`、
-  `/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest` 和
-  `/altstacktest`，内容在内核 `.rodata`。
+  `/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、
+  `/altstacktest`、`/stopconttest`、`/pgrptest` 和 `/unlinktest`，内容在内核
+  `.rodata`。
 - `fortunafs_mount("disk")` 读 FFS1 superblock、根 inode 和根目录块，把条目
   注册成 `/disk/<name>`；干净镜像初始是 `hello.txt`、`long.txt`、`README`、
   `scratch.txt`，之后可由 `touch` 增加。
@@ -274,8 +287,9 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   `SYS_OPEN → SYS_FD_SEEK → SYS_FD_WRITE → SYS_CLOSE`。旧
   `SYS_VFS_OPEN/READ/WRITE` 仍给 `append/truncate/ls` 使用。
 - `/exec`、`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、
-  `/restarttest` 和 `/altstacktest` 都是 4 字节 `FEXE` 头 + 各 `user/*.c` 的
-  平铺正文，由 `xxd -i` 嵌进内核。
+  `/restarttest`、`/altstacktest`、`/stopconttest`、`/pgrptest` 和
+  `/unlinktest` 都是 4 字节 `FEXE` 头 + 各 `user/*.c` 的平铺正文，由
+  `xxd -i` 嵌进内核。
 
 FortunaFS v1 的磁盘布局：
 
@@ -289,10 +303,11 @@ FortunaFS v1 的磁盘布局：
 已有字节覆盖、从 EOF 追加/扩展、只收缩的截断。覆盖写按 512 B 块读-改-写，
 经 `block_cache` 写穿；追加缺块时扫描所有 inode 的 4 个直接块引用找空闲块，
 新块先清零，数据落盘后再 `save_inode()`；创建写空 inode、根目录项和 root
-inode size；截断重写 size/blocks/direct，不清零被释放块。没有删除、重命名、
-嵌套目录、块位图、权限、fsck 和事务；创建/追加失败可能留下孤儿 inode、
-不可见目录项或未计入 size 的数据。挂载是前缀式的：根目录项展开为
-`/disk/<name>`，不是 VFS 目录树。
+inode size；截断重写 size/blocks/direct，不清零被释放块；删除压缩目录项、
+缩短 root size 并清零目标 inode，数据块由后续分配扫描释放。删除不检查打开
+fd，旧 fd 指向已注销节点后读写失败。没有重命名、嵌套目录、块位图、权限、
+fsck 和事务；创建/追加失败可能留下孤儿 inode、不可见目录项或未计入 size
+的数据。挂载是前缀式的：根目录项展开为 `/disk/<name>`，不是 VFS 目录树。
 
 ## 块缓存
 

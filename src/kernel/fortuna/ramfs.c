@@ -20,6 +20,8 @@ extern unsigned char stopconttest_program_bin[];
 extern unsigned int stopconttest_program_bin_len;
 extern unsigned char pgrptest_program_bin[];
 extern unsigned int pgrptest_program_bin_len;
+extern unsigned char unlinktest_program_bin[];
+extern unsigned int unlinktest_program_bin_len;
 
 static const char motd[] =
     "Fortuna RV32\n"
@@ -56,4 +58,6 @@ void ramfs_init(void)
                  stopconttest_program_bin_len);
     vfs_register("/pgrptest", (const char *)pgrptest_program_bin,
                  pgrptest_program_bin_len);
+    vfs_register("/unlinktest", (const char *)unlinktest_program_bin,
+                 unlinktest_program_bin_len);
 }

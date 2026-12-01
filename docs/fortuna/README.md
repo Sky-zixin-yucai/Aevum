@@ -3,7 +3,7 @@
 Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 它从零实现，不复用旧 x86 内核的代码；旧 x86 内核只作为行为对照。
 
-当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18：
+当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19：
 
 - OpenSBI 以 M-mode 引导，内核在 S-mode、`0x80200000` 运行。
 - S-mode trap frame、10 ms 定时器、固定优先级内核线程调度已接通。
@@ -100,26 +100,34 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   `FD_WRONLY/FD_RDWR` 组合，打开时 offset 设到 EOF；`fd_write` 走
   `vfs_append_node`，`vfs_append_node` 成功后递增 node size。`dup/dup2`
   复制 append，shell `dup2(fd,1)` 后 fd1 仍追加。`>>` 不 truncate、不建文件。
-- syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断、块缓存计数、tick、
+- F003.19 增加 `SYS_VFS_REMOVE(49)` 和 `user_vfs_remove()`。只删除已挂载
+  `/disk/<name>` 的可写普通文件；目录项按 32 B 前移压缩，root size 缩短，
+  目标 inode 清零，最后 `vfs_unregister()` 释放静态节点。`/unlinktest` 覆盖
+  两个文件删一留一、删除后 reopen 失败、同名重建、目录/只读/不存在路径拒绝。
+  VFS 节点上限扩到 20。
+- syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断/删除、块缓存计数、tick、
   线程槽查询、`SYS_GETPID`、`SYS_THREAD_PID`、`SYS_PROC_STATE`、
   `SYS_PROC_BLOCKS`、`SYS_FORK`、`SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、
   `SYS_DUP2`、`SYS_PIPE_COUNT`、`SYS_KILL`、`SYS_SIG_PENDING`、
   `SYS_SIG_LAST`、`SYS_SLEEP`、`SYS_PROC_PPID`、`SYS_SIGACTION`、
   `SYS_SIGRETURN`、`SYS_SIGPROCMASK`、`SYS_SIGSUSPEND`、`SYS_SIGPENDING`、
   `SYS_SIGWAIT`、`SYS_SIGACTION_FLAGS`、`SYS_SIGALTSTACK`、
-  `SYS_GETPGID`、`SYS_SETPGID`、`SYS_GETSID` 和 `SYS_SETSID`。
-- `vfs.c` 提供 13 个静态节点；`ramfs.c` 注册十二个 `.rodata` 文件。
+  `SYS_GETPGID`、`SYS_SETPGID`、`SYS_GETSID` 和 `SYS_SETSID`；F003.19 另加
+  `SYS_VFS_REMOVE`。
+- `vfs.c` 提供 20 个静态节点；`ramfs.c` 注册十三个 `.rodata` 文件。
 - `fortunafs.c` 解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录注册到
   `/disk`；已有文件可在 size 内覆盖写，P4.4 增加创建空文件、追加/扩展、
-  截断和 inode/目录回写，`mkffs.c` 生成 1 MiB 测试盘。
+  截断和 inode/目录回写，F003.19 增加目录项压缩和 inode 清零的普通文件删除，
+  `mkffs.c` 生成 1 MiB 测试盘。
 - `block_cache.c` 提供 8 槽写穿缓存，`SYS_BLOCK_STAT`/`cache` 可看计数。
 - `drivers/virtio_blk.c` 接通 QEMU `virtio-blk-device` 的 legacy/modern MMIO，
   8 项队列，单次 512 字节扇区读或写。
 
 F003.12 已补 `EINTR` 和 `SA_RESTART`，F003.13 已补备用信号栈，F003.14 已补
 `SIGSTOP/SIGCONT`，F003.15 已补进程组/会话和组信号，F003.16 已补 shell
-输入重定向，F003.17 已补无读端 `EPIPE(-32)`，F003.18 已补 `>>` 追加重定向；
-F003 剩余只剩多段管道和终端前台进程组/作业控制。P4.5 的删除/重命名/块位图也可以独立推进。
+输入重定向，F003.17 已补无读端 `EPIPE(-32)`，F003.18 已补 `>>` 追加重定向，
+F003.19 已补普通文件删除；F003 剩余只剩多段管道和终端前台进程组/作业控制。
+P4.5 还剩重命名、块位图和根目录 inode 回收，可以独立推进。
 
 ## 当前文件
 

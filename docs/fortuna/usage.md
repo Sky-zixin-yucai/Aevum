@@ -1,6 +1,6 @@
 # Fortuna 使用
 
-P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
 支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
@@ -26,7 +26,8 @@ F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7
 F003.16 增加 shell `cmd < path` 输入重定向，`sink < /README` 从文件读 stdin；
 F003.17 把无读端 pipe 写的公开返回码从 -1 改为 `EPIPE(-32)`，忽略或屏蔽
 SIGPIPE 时可区分 EPIPE 与普通失败；F003.18 增加 `cmd >> path` 追加重定向和
-`FD_APPEND`，`dup2` 后 fd1 仍追加。
+`FD_APPEND`，`dup2` 后 fd1 仍追加；F003.19 增加 `SYS_VFS_REMOVE(49)`，
+`/unlinktest` 验收普通文件删除、目录项压缩和同名重建。
 
 ## 构建与启动
 
@@ -231,11 +232,13 @@ redirect: fd0 <- /README
 `fd_write` 走 `vfs_append_node`，所以旧内容保留、新内容接在末尾。示例：
 
 ```text
-fortuna> ls /disk/hello.txt
+fortuna> ls
+...
 /disk/hello.txt  991 bytes
 fortuna> echo APPEND-MARK >> /disk/hello.txt
 redirect: fd1 >> /disk/hello.txt
-fortuna> ls /disk/hello.txt
+fortuna> ls
+...
 /disk/hello.txt  1005 bytes
 fortuna> cat /disk/hello.txt
 ...
@@ -250,6 +253,24 @@ APPEND-MARK
 `sink < /README` 把 README 两行送到 `sink`，再打印 `redirect: fd0 <- /README`；
 路径不存在或不可读时打印 `redirect: not readable: /missing`。`<` 同样不解析
 引号，也不支持重定向组合。
+
+F003.19 的删除没有 shell 命令，用独立 `/unlinktest` 验收。先创建
+`/disk/unlink_a.txt` 和 `/disk/unlink_b.txt`，各写 4 B；删除 A 后重新打开 A
+必须失败，B 仍可读到 `BBBB`，用于验证中间目录项前移；再删 B 并检查不可见。
+随后对 `/disk/unlink.txt` 做创建、追加、删除、同名重建和再删除。无盘启动时
+第一段创建失败并打印 `unlinktest: pair create FAIL`，不 panic。
+
+```text
+fortuna> exec /unlinktest
+unlinktest: start
+unlinktest: pair PASS
+unlinktest: remove PASS
+unlinktest: finish PASS
+```
+
+带盘运行前后 `ls` 都不应出现 `unlink.txt`、`unlink_a.txt`、`unlink_b.txt`；
+删除会持久到镜像，重启后不复活。目录 `/disk`、ramfs 的 `/README` 和不存在
+路径都被拒绝。删除不检查打开 fd，旧 fd 在删除后读写返回 -1。
 
 F003.3 的信号和等待：
 
@@ -489,7 +510,7 @@ redirect: not readable: /missing
 | `sig` | 打印当前 pending 位图和 last signal |
 | `ppid [pid]` | 打印指定 PID（默认自己）的父 PID；无父显示 0 |
 | `orphan [child-sig]` | fork 子进程和孙进程，验证父进程退出后的孤儿收养；可指定终止子进程的信号 |
-| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 与 pending 查询测试，`exec /pipetest` 运行 SIGPIPE 测试，`exec /suspendtest` 运行 SIGSUSPEND 测试，`exec /sigwaittest` 运行 SIGWAIT 测试，`exec /restarttest` 运行 EINTR/SA_RESTART 测试，`exec /altstacktest` 运行备用信号栈测试，`exec /stopconttest` 运行 SIGSTOP/SIGCONT 测试，`exec /pgrptest` 运行进程组/会话测试 |
+| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 与 pending 查询测试，`exec /pipetest` 运行 SIGPIPE 测试，`exec /suspendtest` 运行 SIGSUSPEND 测试，`exec /sigwaittest` 运行 SIGWAIT 测试，`exec /restarttest` 运行 EINTR/SA_RESTART 测试，`exec /altstacktest` 运行备用信号栈测试，`exec /stopconttest` 运行 SIGSTOP/SIGCONT 测试，`exec /pgrptest` 运行进程组/会话测试，`exec /unlinktest` 运行删除、目录项压缩和重建测试 |
 | `sink` | 把 fd0 读到 EOF，逐块写到 fd1 |
 | `a \| sink` | 创建匿名管道，左命令 stdout 接到右命令 stdin；右侧必须是 `sink` |
 | `cmd > path` | 把 stdout `dup2` 到已有可写文件，执行后恢复 |
@@ -506,7 +527,9 @@ redirect: not readable: /missing
 
 终端支持退格和 Ctrl-C：退格删除当前字符，Ctrl-C 丢弃当前编辑行并回到提示符。
 输入行进入 4 行队列；`SYS_READ` 阻塞等待，队列空时每 10 ms 轮询一次。
-`ls` 的 ramfs 文件是 `/motd`、`/README`、`/hello.txt`、`/exec`；带盘时还列出
+`ls` 的 ramfs 文件是 `/motd`、`/README`、`/hello.txt`、`/exec`、`/sigtest`、
+`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、`/altstacktest`、
+`/stopconttest`、`/pgrptest`、`/unlinktest`；带盘时还列出
 `/disk/hello.txt`、`/disk/long.txt`、`/disk/README`、`/disk/scratch.txt`；
 `touch` 成功后会多出对应 `/disk/<name>`。`cat` 每次 `SYS_FD_READ` 读 128 字节，
 由 fd 的 offset 推进，所以多块文件也能完整输出。`write` 先 `SYS_FD_SEEK` 再
@@ -535,6 +558,7 @@ make test
 ```text
 fortuna process tests: OK
 fortuna fd tests: OK
+fortuna vfs tests: OK
 ```
 
 Windows 下用 WSL：
@@ -583,13 +607,14 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
   可写文件，`>` 不 truncate，`>>` 从 EOF 追加；输入目标必须是已有可读文件；
   没有引号、转义和重定向组合。
   shell `.user` 已到 16,336 B，16 KiB 只余 48 B，新增命令前必须先减体积。
-- VFS 是平铺名字表，13 个静态节点；没有目录对象、权限和动态挂载。
-- FortunaFS 支持创建空文件、追加/扩展和收缩；16 个固定 inode、单块根目录
-  （最多 16 项）、4 个直接块指针，单文件最大 2 KiB；没有间接块、块位图和
-  fsck。不能删除、重命名或创建嵌套目录；块分配靠扫描所有 inode，创建/追加
-  的元数据写入没有事务，失败可能留下孤儿 inode 或未计入 size 的数据。
-  `truncate` 不清零被释放块，也不删除目录项；VFS 节点满时创建会在写盘前
-  被拒绝。`VFS_NAME_MAX=24` 限制路径：`/disk/<name>` 最多 24 个字符，
+- VFS 是平铺名字表，20 个静态节点；没有目录对象、权限和动态挂载。
+- FortunaFS 支持创建空文件、追加/扩展、收缩和删除普通文件；16 个固定 inode、
+  单块根目录（最多 16 项）、4 个直接块指针，单文件最大 2 KiB；没有间接块、
+  块位图和 fsck。不能重命名或创建嵌套目录；块分配靠扫描所有 inode，
+  创建/追加/删除的元数据写入没有事务，失败可能留下孤儿 inode 或未计入 size
+  的数据。删除只压缩目录项并清零 inode，不回收根目录 inode，也不检查打开 fd。
+  `truncate` 不清零被释放块；VFS 节点满时创建会在写盘前被拒绝。
+  `VFS_NAME_MAX=24` 限制路径：`/disk/<name>` 最多 24 个字符，
   带前导斜杠时 name 最多 18 个字符。
 - 块缓存 8 槽、写穿、轮询块设备；没有 dirty 回写、预读和并发一致性。
 - virtio-blk 只做单扇区读/写和轮询完成，没有批量请求和分区扫描。

@@ -1,6 +1,6 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
@@ -35,7 +35,9 @@ F003.12 给阻塞系统调用补 `EINTR(-3)`，新增 `SYS_SIGACTION_FLAGS(43)` 
 可直接从文件读 stdin；F003.17 把无读端 pipe 写的公开返回码从 -1 改为
 `EPIPE(-32)`，`SIGPIPE` 被忽略或屏蔽时用户能区分 EPIPE 与普通失败；
 F003.18 增加 shell `cmd >> path` 追加重定向和 `FD_APPEND`，`fd_open` 从 EOF
-开始写，`dup2` 后 fd1 仍保留 append。
+开始写，`dup2` 后 fd1 仍保留 append；F003.19 增加 `SYS_VFS_REMOVE(49)`，
+删除 FortunaFS 普通文件时压缩根目录项、清零 inode 并注销 VFS 节点，
+`/unlinktest` 验收删除、中间项压缩和同名重建。
 
 ## 已接通
 
@@ -50,7 +52,7 @@ F003.18 增加 shell `cmd >> path` 追加重定向和 `FD_APPEND`，`fd_open` �
 - `SYS_EXEC` 接受 `FEXE` 头的平铺镜像，把正文拷到当前进程的用户代码页
   `0x81000004`，重新设置 trap frame 后返回 U-mode。
 - `user/lib.h` 是最小用户库，只含 syscall 包装，不链接 libc。
-- syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断、块缓存计数、tick 和
+- syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断/删除、块缓存计数、tick 和
   线程槽查询。
 - `fd.c` 提供 8 槽文件描述符表：`0/1/2` 预置为 stdin/stdout/stderr，
   其余槽用 `SYS_OPEN` 绑定 VFS 节点，或用 `SYS_PIPE` 绑定匿名管道端点；
@@ -144,11 +146,12 @@ F003.18 增加 shell `cmd >> path` 追加重定向和 `FD_APPEND`，`fd_open` �
   按线程槽返回父 PID。`SYS_SLEEP` 进入阻塞前检查会终止的 pending，`SYS_WAIT` 用
   1 tick 重查兜住丢唤醒窗口。
 - `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C。
-- `vfs.c` + `ramfs.c`：13 个静态节点；ramfs 注册十二个 `.rodata` 文件。
+- `vfs.c` + `ramfs.c`：20 个静态节点；ramfs 注册十三个 `.rodata` 文件。
 - `fortunafs.c`：解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录条目
   以 `disk/<name>` 形式注册到 VFS；文件按 512 字节块从磁盘按需读取，
   允许在既有文件大小内按 offset 覆盖写；P4.4 增加空文件创建、追加/扩展、
-  截断，以及 inode 和根目录回写。
+  截断，以及 inode 和根目录回写；F003.19 增加普通文件删除、目录项压缩和
+  inode 清零。
 - `block_cache.c`：8 个 512 字节槽，读缓存、写穿；`cache` 命令读命中/缺失/
   写次数，块大小固定 512 B。
 - `drivers/virtio_blk.c`：扫描 `0x10001000 + i*0x1000` 的 MMIO 槽，兼容
@@ -159,7 +162,7 @@ F003.18 增加 shell `cmd >> path` 追加重定向和 `FD_APPEND`，`fd_open` �
 
 ```bash
 make          # RV32 S-mode + U-mode 内核
-make test     # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.13 进程/信号单测 + F003.2/F003.7 fd/pipe 单测；未覆盖 F003.8-F003.10 syscall
+make test     # process/fd/vfs 三组 host 单测；未覆盖 F003.8-F003.10 syscall
 make run      # OpenSBI + QEMU virt，无块设备
 make disk     # mkffs 生成 1 MiB FortunaFS build/rv32/disk.img
 make run-disk # QEMU + virtio-blk，挂上面的 disk.img
@@ -487,6 +490,22 @@ APPEND-MARK
 启动下打印 `redirect: not writable: /README`。host `test_open_append` 覆盖
 offset、连续追加、非法组合和 append fd 被 `dup2` 后仍追加。
 
+F003.19 的删除用独立 `/unlinktest` 验收；带盘运行：
+
+```text
+fortuna> exec /unlinktest
+unlinktest: start
+unlinktest: pair PASS
+unlinktest: remove PASS
+unlinktest: finish PASS
+```
+
+程序先创建两个临时文件并各写 4 B，删 A 后 A 不可打开、B 仍能读到 `BBBB`，
+验证中间 32 B 目录项前移；再删 B。随后对 `unlink.txt` 做创建/追加/删除/
+同名重建/再删除。开头还检查 `remove("/disk")`、`remove("/README")` 和
+不存在路径返回非 0。`ls` 不再列出临时文件，重启 QEMU 后也不复活。无盘运行
+在 `unlinktest: pair create FAIL` 结束，没有 panic。
+
 F003.7 的无读端 pipe 用独立 `/pipetest` 验收；另起一轮启动，因为 `exec`
 会替换 shell：
 
@@ -548,6 +567,7 @@ fortuna/
 ├─ process.c / process.h      # 16 个进程槽、fd/vm/父子/退出码/pending 信号；已链接内核
 ├─ test_process.c              # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15 进程/信号单测
 ├─ test_fd.c                   # P5.0/F002.1/F003.2/F003.7/F003.16/F003.17/F003.18 fd/pipe/EPIPE/append 单测
+├─ test_vfs.c                  # F003.19 VFS 注册/注销/容量单测
 ├─ Makefile
 ├─ arch/riscv/
 │  ├─ start.S
@@ -571,6 +591,7 @@ fortuna/
    ├─ altstacktest.c           # F003.13 SA_ONSTACK 备用栈与禁用后普通栈回退测试程序
    ├─ stopconttest.c           # F003.14 SIGSTOP/SIGCONT 与 STOPPED 状态下 SIGKILL 测试程序
    ├─ pgrptest.c               # F003.15 进程组、会话隔离与组信号测试程序
+   ├─ unlinktest.c             # F003.19 删除、目录项压缩、重建和非法路径测试程序
    ├─ user.ld                  # 测试镜像链接到 0x81000004
    └─ README.md
 ```
@@ -584,17 +605,18 @@ fortuna/
 `0x81000000..0x81004fff`。shell 输入对象 `llvm-size` 合计 16,476 B；链接器
 合并去重后 `.user` 输出 16,336 B，16 KiB 只余 48 B。每个进程槽有独立的代码四页和栈一页，
 `fork` 复制五页。`exec.c`/`sigtest.c`/`pipetest.c`/`suspendtest.c`/`sigwaittest.c`/
-`restarttest.c`/`altstacktest.c`/`stopconttest.c`/`pgrptest.c` 单独链接成
-`0x81000004` 的 ELF，`llvm-objcopy -O binary` 得到正文，前面加
+`restarttest.c`/`altstacktest.c`/`stopconttest.c`/`pgrptest.c`/`unlinktest.c`
+单独链接成 `0x81000004` 的 ELF，`llvm-objcopy -O binary` 得到正文，前面加
 4 字节 `FEXE` 头，再用 `xxd -i` 嵌进内核 `.rodata`，分别注册为 `/exec`、
 `/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、
-`/altstacktest`、`/stopconttest`、`/pgrptest`。
+`/altstacktest`、`/stopconttest`、`/pgrptest`、`/unlinktest`。
 F003.17 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,614 B，
 `suspendtest.bin` 为 1,684 B，`sigwaittest.bin` 为 2,324 B，
 `restarttest.bin` 为 1,128 B，`altstacktest.bin` 为 844 B，
-`stopconttest.bin` 为 1,617 B，`pgrptest.bin` 为 3,026 B；`kernel.elf` 为
-89,696 B；`llvm-size` text 48,692 / data 16,168 / bss 548,352 / dec 613,212 /
-hex 95b5c。
+`stopconttest.bin` 为 1,617 B，`pgrptest.bin` 为 3,026 B，
+`unlinktest.bin` 为 1,730 B；`kernel.elf` 为
+99,560 B；`llvm-size` text 51,730 / data 17,904 / bss 548,720 / dec 618,354 /
+hex 96f72。
 
 ## 当前边界
 
@@ -634,16 +656,17 @@ hex 95b5c。
   和非阻塞模式；有可投递信号时返回 `-3`，重查只用于兜底丢唤醒。
 - `SYS_READ` 通过 TTY 每 10 ms 轮询实现阻塞，不是真正的等待队列；pipe 读写
   也用同样的 10 ms 轮询，不是 pipe 专用等待队列。
-- 重定向只支持 `cmd > path` 和 `cmd < path`，不支持 `>>`、追加重定向和
-  引号/转义；输出目标必须是已有可写文件，不会自动 truncate，尾部旧内容保留；
-  输入目标必须是已有可读文件。
+- 重定向支持 `cmd > path`、`cmd < path` 和 `cmd >> path`：输出目标必须是已有
+  可写文件，`>` 不 truncate，`>>` 从 EOF 追加；输入目标必须是已有可读文件；
+  没有引号、转义和重定向组合。
 - VFS 是平铺路径表，不是树；`/disk` 是前缀挂载，也没有目录对象和嵌套目录。
-- FortunaFS 支持创建空文件、追加/扩展和截断：16 个固定 inode、单块根目录
-  （最多 16 项）、4 个直接块指针，单文件最大 2 KiB；没有间接块、块位图、
-  权限和 fsck。不能删除、重命名或创建嵌套目录；块分配靠扫描所有 inode 的
-  直接块引用。创建/追加的元数据写入不是事务，失败可能留下孤儿 inode、
-  不可见目录项或已写但未计入 size 的数据；`truncate` 不清零被释放块。
-  VFS 只有 13 个节点，创建会在写盘前检查空槽。
+- FortunaFS 支持创建空文件、追加/扩展、截断和删除普通文件：16 个固定 inode、
+  单块根目录（最多 16 项）、4 个直接块指针，单文件最大 2 KiB；没有间接块、
+  块位图、权限和 fsck。不能重命名或创建嵌套目录；块分配靠扫描所有 inode 的
+  直接块引用。创建/追加/删除的元数据写入不是事务，失败可能留下孤儿 inode、
+  不可见目录项或已写但未计入 size 的数据；`truncate` 不清零被释放块。删除
+  只压缩目录项并清零 inode，不回收根目录 inode，也不检查打开 fd；旧 fd 在
+  删除后读写返回 -1。VFS 有 20 个节点，创建会在写盘前检查空槽。
 - 块缓存 8 槽、写穿、无预读、无回写、无淘汰脏块处理；缓存只按扇区号索引，
   单核且没有并发写者，未实现一致性协议。
 - `cat` 通过 fd 每次读 128 字节，由内核 fd offset 推进；没有页缓存，也没有
@@ -664,7 +687,7 @@ hex 95b5c。
 F003.12 已补齐 `EINTR` 与 `SA_RESTART`，F003.13 已补齐备用信号栈，
 F003.14 已补齐 `SIGSTOP/SIGCONT`，F003.15 已补齐进程组/会话和组信号，
 F003.16 已补齐 `<` 输入重定向，F003.17 已补齐无读端写的 `EPIPE(-32)`，
-F003.18 已补齐 `>>` 追加重定向。
+F003.18 已补齐 `>>` 追加重定向，F003.19 已补齐普通文件删除。
 下一步可以给终端加控制终端与前台进程组，
 实现 `SIGTTIN/SIGTTOU` 和作业控制；再补多段管道（需先减 shell
-体积）。FortunaFS 的删除、块位图和 fsck 可以独立推进。
+体积）。FortunaFS 的重命名、块位图、fsck 和根目录 inode 回收可以独立推进。

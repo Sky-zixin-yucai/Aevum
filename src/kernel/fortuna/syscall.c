@@ -360,6 +360,19 @@ static void sys_vfs_create(struct trap_frame *frame)
     frame->regs[9] = 0;
 }
 
+static void sys_vfs_remove(struct trap_frame *frame)
+{
+    u32 ptr = frame->regs[9];
+    char path[VFS_NAME_MAX + 1];
+
+    if (copy_user_string(ptr, path, sizeof(path)) != 0 ||
+        fortunafs_remove(path) != 0) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    frame->regs[9] = 0;
+}
+
 static void sys_vfs_append(struct trap_frame *frame)
 {
     u32 index = frame->regs[9];
@@ -1120,6 +1133,9 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_VFS_TRUNCATE:
         sys_vfs_truncate(frame);
+        break;
+    case SYS_VFS_REMOVE:
+        sys_vfs_remove(frame);
         break;
     case SYS_TICKS:
         frame->regs[9] = sched_ticks();

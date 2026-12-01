@@ -3,7 +3,7 @@
 
 #include "types.h"
 
-#define VFS_MAX_NODES 13u
+#define VFS_MAX_NODES 20u
 #define VFS_NAME_MAX 24u
 
 typedef int (*vfs_read_fn)(u32 inode, u32 offset, void *buf, u32 len);
@@ -33,6 +33,7 @@ int vfs_write_node(const struct vfs_node *node, u32 offset, const void *buf,
 int vfs_append_node(const struct vfs_node *node, const void *buf, u32 len);
 int vfs_truncate_node(const struct vfs_node *node, u32 size);
 int vfs_set_size(u32 index, u32 size);
+int vfs_unregister(const char *path);
 u32 vfs_capacity(void);
 int vfs_has_free_slot(void);
 

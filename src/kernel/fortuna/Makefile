@@ -81,17 +81,25 @@ PGRPTEST_BODY := $(BUILD)/pgrptest.body
 PGRPTEST_BIN := $(BUILD)/pgrptest.bin
 PGRPTEST_BLOB_C := $(BUILD)/pgrptest_blob.c
 PGRPTEST_BLOB_OBJ := $(BUILD)/pgrptest_blob.o
+UNLINKTEST_RAW_OBJ := $(BUILD)/unlinktest_raw.o
+UNLINKTEST_ELF := $(BUILD)/unlinktest.elf
+UNLINKTEST_BODY := $(BUILD)/unlinktest.body
+UNLINKTEST_BIN := $(BUILD)/unlinktest.bin
+UNLINKTEST_BLOB_C := $(BUILD)/unlinktest_blob.c
+UNLINKTEST_BLOB_OBJ := $(BUILD)/unlinktest_blob.o
 MAIN_OBJ := $(BUILD)/main.o
 KERNEL := $(BUILD)/kernel.elf
 
 HOST_TEST := $(HOST_BUILD)/test_process
 FD_TEST := $(HOST_BUILD)/test_fd
+VFS_TEST := $(HOST_BUILD)/test_vfs
 MKFFS := $(HOST_BUILD)/mkffs
 
 ifeq ($(OS),Windows_NT)
 HOST_EXE := .exe
 HOST_TEST := $(HOST_TEST)$(HOST_EXE)
 FD_TEST := $(FD_TEST)$(HOST_EXE)
+VFS_TEST := $(VFS_TEST)$(HOST_EXE)
 MKFFS := $(MKFFS)$(HOST_EXE)
 else
 HOST_EXE :=
@@ -339,18 +347,37 @@ $(PGRPTEST_BLOB_C): $(PGRPTEST_BIN)
 $(PGRPTEST_BLOB_OBJ): $(PGRPTEST_BLOB_C)
 	$(CC) $(CFLAGS) -c $(PGRPTEST_BLOB_C) -o $(PGRPTEST_BLOB_OBJ)
 
+$(UNLINKTEST_RAW_OBJ): user/unlinktest.c user/lib.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c user/unlinktest.c -o $(UNLINKTEST_RAW_OBJ)
+
+$(UNLINKTEST_ELF): $(UNLINKTEST_RAW_OBJ) user/user.ld
+	$(LD) $(LDFLAGS) -T user/user.ld $(UNLINKTEST_RAW_OBJ) -o $(UNLINKTEST_ELF)
+
+$(UNLINKTEST_BODY): $(UNLINKTEST_ELF)
+	llvm-objcopy -O binary $(UNLINKTEST_ELF) $(UNLINKTEST_BODY)
+
+$(UNLINKTEST_BIN): $(UNLINKTEST_BODY)
+	printf 'FEXE' > $(UNLINKTEST_BIN)
+	cat $(UNLINKTEST_BODY) >> $(UNLINKTEST_BIN)
+
+$(UNLINKTEST_BLOB_C): $(UNLINKTEST_BIN)
+	xxd -i -n unlinktest_program_bin $(UNLINKTEST_BIN) > $(UNLINKTEST_BLOB_C)
+
+$(UNLINKTEST_BLOB_OBJ): $(UNLINKTEST_BLOB_C)
+	$(CC) $(CFLAGS) -c $(UNLINKTEST_BLOB_C) -o $(UNLINKTEST_BLOB_OBJ)
+
 $(MAIN_OBJ): main.c block_cache.h drivers/plic.h drivers/uart.h drivers/virtio_blk.h process.h fortunafs.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c main.c -o $(MAIN_OBJ)
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
            $(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-           $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) arch/riscv/linker.ld
+           $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) -o $(KERNEL)
+		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) -o $(KERNEL)
 
 DISK ?= $(BUILD)/disk.img
 
@@ -376,9 +403,13 @@ $(HOST_TEST): process.c process.h fd.h pipe.c pipe.h types.h test_process.c | $(
 $(FD_TEST): fd.c fd.h pipe.c pipe.h test_fd.c tty.h vfs.h drivers/uart.h types.h | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) fd.c pipe.c test_fd.c -o $(FD_TEST)
 
-test: $(HOST_TEST) $(FD_TEST)
+$(VFS_TEST): vfs.c vfs.h test_vfs.c types.h | $(HOST_BUILD)
+	$(HOSTCC) $(HOSTCFLAGS) vfs.c test_vfs.c -o $(VFS_TEST)
+
+test: $(HOST_TEST) $(FD_TEST) $(VFS_TEST)
 	./$(HOST_TEST)
 	./$(FD_TEST)
+	./$(VFS_TEST)
 
 clean:
 	rm -rf build
