@@ -29,6 +29,15 @@ static int user_range_ok(u32 ptr, u32 len)
     return ptr >= USER_BASE && end <= USER_END;
 }
 
+static int user_stack_range_ok(u32 ptr, u32 len)
+{
+    u32 end = ptr + len;
+
+    if (end < ptr)
+        return 0;
+    return ptr >= VM_USER_STACK_BASE && end <= VM_USER_TOP;
+}
+
 static int user_string_ok(u32 ptr)
 {
     u32 i;
@@ -401,6 +410,7 @@ static void sys_exec(struct trap_frame *frame)
     for (i = USER_EXEC_HEADER; i < node->size; i++)
         code[i] = image[i];
     (void)vm_space_code_executable(&p->vm);
+    (void)process_signal_reset(p);
 
     for (i = 0; i < sizeof(frame->regs) / sizeof(frame->regs[0]); i++)
         frame->regs[i] = 0;
@@ -512,6 +522,7 @@ static void sys_fork(struct trap_frame *frame)
     }
 
     if (process_set_parent(child, parent) != 0 ||
+        process_signal_inherit(child, parent) != 0 ||
         vm_space_clone(&child->vm, &parent->vm, child->slot) != 0 ||
         process_set_state(child, PROCESS_READY) != 0) {
         vm_space_free(&child->vm);
@@ -605,18 +616,52 @@ static void sys_kill(struct trap_frame *frame)
 
 static void sys_sleep(struct trap_frame *frame)
 {
+    struct process *p = process_current();
     u32 ticks = frame->regs[9];
+    u32 pending;
 
     if (ticks > 1000000u)
         ticks = 1000000u;
-    /* SIGCHLD 默认忽略，不应打断 sleep。 */
-    if ((process_signal_pending(process_current()) &
-         ~(1u << (FORTUNA_SIGCHLD - 1u))) != 0) {
+    pending = process_signal_pending(p);
+    if (process_signal_handler(p, FORTUNA_SIGCHLD) == FORTUNA_SIG_DFL)
+        pending &= ~(1u << (FORTUNA_SIGCHLD - 1u));
+    if (pending != 0) {
         frame->regs[9] = 0;
         return;
     }
     thread_sleep(ticks);
     frame->regs[9] = 0;
+}
+
+static void sys_sigaction(struct trap_frame *frame)
+{
+    frame->regs[9] = (u32)process_sigaction(process_current(),
+                                            frame->regs[9], frame->regs[10]);
+}
+
+static void sys_sigreturn(struct trap_frame *frame)
+{
+    struct process *p = process_current();
+    struct signal_frame *sf = (struct signal_frame *)frame->regs[9];
+    u32 i;
+
+    if (p == 0 || !process_signal_in_handler(p) ||
+        ((u32)sf & 3u) != 0 ||
+        !user_stack_range_ok((u32)sf, sizeof(*sf)) ||
+        sf->magic != FORTUNA_SIGFRAME_MAGIC ||
+        sf->sepc < VM_USER_CODE_BASE ||
+        sf->sepc >= VM_USER_CODE_BASE + VM_USER_CODE_SIZE ||
+        (sf->sepc & 1u) != 0 ||
+        sf->regs[1] < VM_USER_STACK_BASE || sf->regs[1] > VM_USER_TOP ||
+        process_signal_leave(p) != 0) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+
+    for (i = 0; i < sizeof(frame->regs) / sizeof(frame->regs[0]); i++)
+        frame->regs[i] = sf->regs[i];
+    frame->sepc = sf->sepc;
+    frame->sstatus = SSTATUS_SPIE | SSTATUS_SUM;
 }
 
 static void sys_exit(struct trap_frame *frame)
@@ -708,6 +753,12 @@ void syscall_dispatch(struct trap_frame *frame)
     case SYS_PROC_PPID:
         frame->regs[9] = process_parent_pid(
             process_find(sched_thread_pid(frame->regs[9])));
+        break;
+    case SYS_SIGACTION:
+        sys_sigaction(frame);
+        break;
+    case SYS_SIGRETURN:
+        sys_sigreturn(frame);
         break;
     case SYS_VFS_COUNT:
         frame->regs[9] = vfs_capacity();

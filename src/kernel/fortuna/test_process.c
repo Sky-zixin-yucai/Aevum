@@ -284,6 +284,66 @@ static void test_signal_state(void)
     CHECK(process_signal_send(child, FORTUNA_SIGTERM) == -1);
 }
 
+static void test_signal_handler_state(void)
+{
+    struct process *parent;
+    struct process *child;
+
+    process_system_init();
+    parent = process_alloc();
+    child = process_alloc();
+    CHECK(parent != 0 && child != 0);
+    CHECK(process_sigaction(parent, FORTUNA_SIGINT, 0x81000100u) == 0);
+    CHECK(process_signal_handler(parent, FORTUNA_SIGINT) == 0x81000100u);
+    CHECK(process_sigaction(parent, FORTUNA_SIGKILL, 0x81000100u) == -1);
+    CHECK(process_sigaction(parent, 19u, 0x81000100u) == -1);
+    CHECK(process_sigaction(parent, 0, 0x81000100u) == -1);
+    CHECK(process_sigaction(parent, 32u, 0x81000100u) == -1);
+    CHECK(process_sigaction(parent, FORTUNA_SIGINT, 0x80000000u) == -1);
+    CHECK(process_sigaction(parent, FORTUNA_SIGINT, VM_USER_CODE_BASE +
+                            VM_USER_CODE_SIZE) == -1);
+    CHECK(process_sigaction(parent, FORTUNA_SIGINT, 0x81000101u) == -1);
+    CHECK(process_sigaction(parent, 31u, 0x81000300u) == 0);
+    CHECK(process_signal_handler(parent, 31u) == 0x81000300u);
+    CHECK(process_sigaction(parent, 32u, 0x81000300u) == -1);
+    CHECK(process_signal_handler(0, FORTUNA_SIGINT) == FORTUNA_SIG_DFL);
+    CHECK(process_signal_handler(parent, 32u) == FORTUNA_SIG_DFL);
+
+    CHECK(process_sigaction(parent, FORTUNA_SIGTERM, 0x81000200u) == 0);
+    CHECK(process_signal_inherit(child, parent) == 0);
+    CHECK(process_signal_handler(child, FORTUNA_SIGINT) == 0x81000100u);
+    CHECK(process_signal_handler(child, FORTUNA_SIGTERM) == 0x81000200u);
+    CHECK(process_signal_in_handler(child) == 0);
+    CHECK(process_signal_inherit(0, parent) == -1);
+
+    CHECK(process_signal_enter(child) == 0);
+    CHECK(process_signal_in_handler(child) == 1);
+    CHECK(process_signal_enter(child) == -1);
+    CHECK(process_signal_leave(child) == 0);
+    CHECK(process_signal_in_handler(child) == 0);
+    CHECK(process_signal_leave(child) == -1);
+
+    CHECK(process_signal_enter(child) == 0);
+    CHECK(process_signal_reset(child) == 0);
+    CHECK(process_signal_in_handler(child) == 0);
+
+    CHECK(process_sigaction(parent, FORTUNA_SIGINT, FORTUNA_SIG_DFL) == 0);
+    CHECK(process_signal_handler(parent, FORTUNA_SIGINT) == FORTUNA_SIG_DFL);
+    CHECK(process_signal_reset(child) == 0);
+    CHECK(process_signal_handler(child, FORTUNA_SIGTERM) == FORTUNA_SIG_DFL);
+    CHECK(process_signal_reset(0) == -1);
+
+    CHECK(process_signal_send(child, FORTUNA_SIGTERM) == 0);
+    CHECK(process_signal_send(child, FORTUNA_SIGINT) == 0);
+    CHECK(process_signal_peek(child) == FORTUNA_SIGINT);
+    CHECK(process_signal_pending(child) == ((1u << 1) | (1u << 14)));
+    CHECK(process_signal_next(child) == FORTUNA_SIGINT);
+    CHECK(process_signal_peek(child) == FORTUNA_SIGTERM);
+    CHECK(process_signal_next(child) == FORTUNA_SIGTERM);
+    CHECK(process_signal_peek(child) == 0);
+    CHECK(process_signal_peek(0) == 0);
+}
+
 static void test_reparent(void)
 {
     struct process *init;
@@ -335,6 +395,7 @@ int main(void)
     test_thread_binding();
     test_lineage_and_exit();
     test_signal_state();
+    test_signal_handler_state();
     test_reparent();
     test_state_names();
 

@@ -1,7 +1,7 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4：shell 在 U-mode，补了
+当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5：shell 在 U-mode，补了
 `SYS_READ`、VFS syscall、最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
 P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘；
 P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
@@ -13,7 +13,8 @@ F002.2 在调度器的线程状态切换点同步进程状态，并记录进入 
 F003.1 给每个进程一份独立 Sv32 页表和用户页帧，接通 `fork`/`wait`、子进程回收
 和每线程内核 trap 栈；F003.2 增加匿名 pipe、`dup/dup2`、一段管道和输出重定向；
 F003.3 增加每进程 pending 位图、`kill` 默认终止和 SIGCHLD，用户代码扩到四页；
-F003.4 增加父进程退出时的直接子进程 reparent、`SYS_PROC_PPID` 和 shell `ppid/orphan`。
+F003.4 增加父进程退出时的直接子进程 reparent、`SYS_PROC_PPID` 和 shell `ppid/orphan`；
+F003.5 增加最小用户信号 handler、`SYS_SIGACTION/SYS_SIGRETURN` 和 `/sigtest`。
 
 ## P2.2.2 边界
 
@@ -211,11 +212,43 @@ F003.4 把父进程退出后的子进程收口到 PID 1：
 
 F003.4 边界：收养只移动直接子进程，不做进程组/会话；`kill` 仍只允许自己或直接
 子进程，所以 shell 能操作被收养的孙进程，但祖先进程不能反向发信号。
-`SYS_PROC_PPID` 没有父 PID 缓存，每次由 PCB 的 `parent` 指针现算。
+`SYS_PROC_PPID` 没有父 PID 缓存，每次由 PCB 的 `parent` 指针现算。用户信号
+handler 由 F003.5 补上。
 
-边界：没有 `sigaction/sigreturn`、用户 handler、屏蔽字、嵌套投递、
-`SIGSTOP/SIGCONT`、`SIGPIPE`、进程组和会话；`kill` 不能发给祖先进程或
-无关进程。信号只在返回 U-mode 时投递，内核态长时间循环仍不会被异步打断。
+## 用户信号 handler（F003.5）
+
+F003.5 补最小用户态信号处理路径：进程注册 handler，内核在返回 U-mode 前
+把上下文压到用户栈，跳到 handler；handler 调 `sigreturn` 恢复。
+
+- 每进程 `sig_handler[32]` 按信号号存用户 handler，0 表示 `SIG_DFL`；
+  `in_handler` 是单层“正在 handler”标志。`sigaction` 只接受 1..31 中除
+  `SIGKILL(9)`、`SIGSTOP(19)` 之外的信号；handler 非 0 时必须在用户代码
+  `0x81000000..0x81003fff` 内且 2 B 对齐。
+- `SYS_SIGACTION=37`：`a0=sig`、`a1=handler`。`SYS_SIGRETURN=38`：
+  `a0=signal_frame`。dispatch 在返回 U-mode 前处理 `kill` 置位的 pending。
+- `struct signal_frame` 为 `magic + regs[31] + sepc + sstatus`，共 136 B；
+  `regs[0..30]` 对应 x1..x31，`regs[1]` 是原 sp。帧放用户栈，地址按 16 B
+  向下对齐。进入 handler 时 `a0=sig`、`a1=帧指针`、`sp=帧`、`sepc=handler`，
+  并强制 `sstatus=SPIE|SUM`；handler 通过 `user_sigreturn(frame)` 返回。
+- `sigreturn` 校验帧指针在用户栈 `0x81004000..0x81004fff`、4 B 对齐、magic
+  正确；保存的 `sepc` 在用户代码页且 2 B 对齐，保存的 sp 在用户栈范围。
+  恢复时重新置 `sstatus=SPIE|SUM`，不直接信任用户帧里的 sstatus。
+- `in_handler` 非 0 时，除 `SIGKILL` 外不再投递新信号，pending 留到
+  `sigreturn` 后下一次返回 U-mode；`SIGKILL` 优先于其他 pending 信号，
+  永远走默认终止。没有 handler 的信号仍走 F003.3 的默认终止路径：reparent、
+  关闭 fd、通知父进程。
+- `fork` 复制 handler 表，子进程 `in_handler=0`；`exec` 成功后清空 handler
+  表并清 `in_handler`，pending 不清。`SYS_SLEEP` 只有没有 SIGCHLD handler
+  时才在入口排除 SIGCHLD。
+- `user/sigtest.c` 通过 `/sigtest` 独立装入，覆盖：`SIGKILL` 不能注册、
+  非法信号/非法 `sigreturn`、SIGINT handler 内再次 `kill` 触发延迟投递、
+  `sigreturn` 恢复、SIGCHLD handler 在 `fork` 子进程退出后投递。QEMU 输出
+  `PASS calls 2 pending 0` 和 `SIGCHLD PASS calls 1`。
+
+F003.5 边界：没有屏蔽字、`SIG_IGN`、`SA_RESTART`、备用信号栈、嵌套异步
+抢占和 `SIGPIPE`；`SIGSTOP` 只拒绝注册，不实现 stop/continue；handler 内
+`fork/exec` 的 frame 关系没有专门建模。handler 必须显式 `sigreturn`，直接
+`ret` 会返回 0。
 
 ## virtio-blk（P4.1）
 
@@ -379,6 +412,8 @@ inode 时失败，追加可能在新块写入后、save_inode 前失败；这些
 | 34 | `SYS_SIG_LAST` | 无 | 最近一次收到的信号号 |
 | 35 | `SYS_SLEEP` | `a0=ticks` | 0；被唤醒提前返回 |
 | 36 | `SYS_PROC_PPID` | `a0=线程槽` | 绑定进程的父 PID；无父 0 |
+| 37 | `SYS_SIGACTION` | `a0=sig`，`a1=handler` | 0；非法信号/handler -1 |
+| 38 | `SYS_SIGRETURN` | `a0=signal_frame` | 恢复原上下文；非法帧 -1 |
 
 所有用户指针限定在 `0x81000000..0x81004fff`；路径扫描也在同一范围。
 `SYS_VFS_CREATE` 只接受 `/disk/<name>` 或 `disk/<name>`，名字不能含 `/`。
@@ -443,8 +478,9 @@ TTY 的空队列轮询每 10 ms 阻塞一次，因此 BLK 是 sleep 次数，不
 
 ## 后续
 
-F002.1/F002.2/F003.1/F003.2/F003.3/F003.4 已把 fd 表、进程状态、每进程页表、
-`fork/wait`、内核 trap 栈、匿名 pipe、基础重定向、信号 pending、默认终止和
-孤儿 reparent 纳入进程管理。下一步补用户信号 handler（`sigaction/sigreturn`）、
-屏蔽字、`SIGPIPE`、`<` 输入、多段管道，再补进程组/会话；FortunaFS 的删除、
-块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的 `/exec` 装入，shell 退出后不会重启。
+F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5 已把 fd 表、进程状态、每进程
+页表、`fork/wait`、内核 trap 栈、匿名 pipe、基础重定向、信号 pending、默认终止、
+孤儿 reparent 和最小用户 handler 纳入进程管理。下一步补屏蔽字、`SIG_IGN`、
+`SA_RESTART`、备用信号栈、`SIGPIPE`、`<` 输入、多段管道，再补进程组/会话；
+FortunaFS 的删除、块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的 `/sigtest`
+或 `/exec` 装入，shell 退出后不会重启。

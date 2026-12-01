@@ -33,6 +33,12 @@ EXEC_BODY := $(BUILD)/exec.body
 EXEC_BIN := $(BUILD)/exec.bin
 EXEC_BLOB_C := $(BUILD)/exec_blob.c
 EXEC_BLOB_OBJ := $(BUILD)/exec_blob.o
+SIGTEST_RAW_OBJ := $(BUILD)/sigtest_raw.o
+SIGTEST_ELF := $(BUILD)/sigtest.elf
+SIGTEST_BODY := $(BUILD)/sigtest.body
+SIGTEST_BIN := $(BUILD)/sigtest.bin
+SIGTEST_BLOB_C := $(BUILD)/sigtest_blob.c
+SIGTEST_BLOB_OBJ := $(BUILD)/sigtest_blob.o
 MAIN_OBJ := $(BUILD)/main.o
 KERNEL := $(BUILD)/kernel.elf
 
@@ -139,18 +145,37 @@ $(EXEC_BLOB_C): $(EXEC_BIN)
 $(EXEC_BLOB_OBJ): $(EXEC_BLOB_C)
 	$(CC) $(CFLAGS) -c $(EXEC_BLOB_C) -o $(EXEC_BLOB_OBJ)
 
+$(SIGTEST_RAW_OBJ): user/sigtest.c user/lib.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c user/sigtest.c -o $(SIGTEST_RAW_OBJ)
+
+$(SIGTEST_ELF): $(SIGTEST_RAW_OBJ) user/user.ld
+	$(LD) $(LDFLAGS) -T user/user.ld $(SIGTEST_RAW_OBJ) -o $(SIGTEST_ELF)
+
+$(SIGTEST_BODY): $(SIGTEST_ELF)
+	llvm-objcopy -O binary $(SIGTEST_ELF) $(SIGTEST_BODY)
+
+$(SIGTEST_BIN): $(SIGTEST_BODY)
+	printf 'FEXE' > $(SIGTEST_BIN)
+	cat $(SIGTEST_BODY) >> $(SIGTEST_BIN)
+
+$(SIGTEST_BLOB_C): $(SIGTEST_BIN)
+	xxd -i -n sigtest_program_bin $(SIGTEST_BIN) > $(SIGTEST_BLOB_C)
+
+$(SIGTEST_BLOB_OBJ): $(SIGTEST_BLOB_C)
+	$(CC) $(CFLAGS) -c $(SIGTEST_BLOB_C) -o $(SIGTEST_BLOB_OBJ)
+
 $(MAIN_OBJ): main.c block_cache.h drivers/plic.h drivers/uart.h drivers/virtio_blk.h process.h fortunafs.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c main.c -o $(MAIN_OBJ)
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
            $(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-           $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) arch/riscv/linker.ld
+           $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) -o $(KERNEL)
+		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) -o $(KERNEL)
 
 DISK ?= $(BUILD)/disk.img
 

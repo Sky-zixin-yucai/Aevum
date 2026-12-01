@@ -3,11 +3,12 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
 并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
 追加/扩展/截断，按进程 fd 表上的 `open/read/write/close`，每进程 Sv32
 页表、`fork`/`wait`、子进程回收和每线程内核 trap 栈，匿名 pipe、`dup2`、
-一段管道和输出重定向，每进程 pending 信号和默认终止，以及孤儿 reparent：
+一段管道和输出重定向，每进程 pending 信号和默认终止，孤儿 reparent，
+以及最小用户信号 handler：
 
 ```text
 src/kernel/fortuna/
@@ -27,7 +28,7 @@ src/kernel/fortuna/
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
 ├─ process.c / .h      # 16 个进程槽、每进程 fd/vm/父子/退出码/pending；已链接
 ├─ test_fd.c          # P5.0/F002.1/F003.2 fd/pipe host 单测
-├─ test_process.c     # F001/F002.1/F002.2/F003.1/F003.3/F003.4 进程/信号 host 单测
+├─ test_process.c     # F001/F002.1/F002.2/F003.1/F003.3/F003.4/F003.5 进程/信号 host 单测
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
 │  ├─ trap.S          # 保存 x1..x31/sepc/sstatus，支持换栈
@@ -42,7 +43,8 @@ src/kernel/fortuna/
    ├─ lib.h            # header-only syscall 包装
    ├─ shell.c          # U-mode shell，链接 0x81000000
    ├─ exec.c           # 第二个 U-mode 程序，链接 0x81000004
-   ├─ user.ld          # exec 镜像链接脚本
+   ├─ sigtest.c        # F003.5 信号 handler 测试，链接 0x81000004
+   ├─ user.ld          # exec/sigtest 镜像链接脚本
    └─ README.md
 ```
 
@@ -102,8 +104,8 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   打开/读写/定位/关闭、块缓存计数、tick、线程槽查询、`SYS_GETPID`、
   `SYS_THREAD_PID`、`SYS_PROC_STATE`、`SYS_PROC_BLOCKS`、`SYS_FORK`、
   `SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、`SYS_DUP2`、`SYS_PIPE_COUNT`、
-  `SYS_KILL`、`SYS_SIG_PENDING`、`SYS_SIG_LAST`、`SYS_SLEEP`、`SYS_PROC_PPID`
-  和 `SYS_EXEC`。
+  `SYS_KILL`、`SYS_SIG_PENDING`、`SYS_SIG_LAST`、`SYS_SLEEP`、`SYS_PROC_PPID`、
+  `SYS_SIGACTION`、`SYS_SIGRETURN` 和 `SYS_EXEC`。
 - 每个进程有 8 槽 fd 表；`fd_table_init()` 预置 TTY stdin/stdout/stderr，
   `SYS_OPEN` 把 VFS 节点绑到最小空槽，`SYS_FD_READ/WRITE` 用每个 fd 自己的
   offset 推进，`SYS_FD_SEEK` 只允许文件大小内，`SYS_CLOSE` 释放槽。syscall
@@ -136,6 +138,14 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   `sched_thread_pid()` + `process_find()` + `process_parent_pid()` 返回父 PID。
   `SYS_WAIT` 改为 1 tick 重查，兜住 `waiting_child` 已置位但线程尚未 BLOCKED
   时子进程退出的窄窗口。
+- F003.5 的 `struct process` 增加 `sig_handler[32]` 和 `in_handler`。
+  `SYS_SIGACTION(37)` 允许注册 1..31 中除 SIGKILL(9)、SIGSTOP(19) 之外的
+  handler；handler 必须在用户代码页且 2 B 对齐。`trap_handler` 返回 U-mode
+  前若有 handler，就在用户栈上构造 136 B `signal_frame`，令 `a0=sig`、
+  `a1=帧`、`sepc=handler`，强制 `sstatus=SPIE|SUM`；`SYS_SIGRETURN(38)`
+  校验帧 magic/范围/sepc/sp 后恢复原上下文。`in_handler` 内除 SIGKILL 外
+  延迟投递；SIGKILL 优先默认终止。`fork` 继承 handler 表，`exec` 清空；
+  `/sigtest` 覆盖 SIGINT 延迟投递和 SIGCHLD handler。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到当前进程
   `0x81000004`，清零通用寄存器（保留 `x2=0x81005000`），设置 `sepc/sstatus`
   后 `sret`。成功后不返回；失败返回 -1。第二个程序退出后只剩 idle，没有
@@ -163,7 +173,8 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   TTY/VFS 类型；`cat` 走 `SYS_OPEN → SYS_FD_READ → SYS_CLOSE`，`write` 走
   `SYS_OPEN → SYS_FD_SEEK → SYS_FD_WRITE → SYS_CLOSE`。旧
   `SYS_VFS_OPEN/READ/WRITE` 仍给 `append/truncate/ls` 使用。
-- `/exec` 是 4 字节 `FEXE` 头 + `user/exec.c` 的平铺正文，由 `xxd -i` 嵌进内核。
+- `/exec` 和 `/sigtest` 都是 4 字节 `FEXE` 头 + `user/exec.c`/`user/sigtest.c`
+  的平铺正文，由 `xxd -i` 嵌进内核。
 
 FortunaFS v1 的磁盘布局：
 
@@ -212,8 +223,8 @@ inode size；截断重写 size/blocks/direct，不清零被释放块。没有删
 ## 还没接
 
 - COW、页错误处理、按需分页、用户堆和 guard page。
-- 用户信号 handler、`sigaction/sigreturn`、屏蔽字、嵌套投递、`SIGPIPE`、
-  `SIGSTOP/SIGCONT`、进程组和会话。
+- 信号屏蔽字、`SIG_IGN`、`SA_RESTART`、备用信号栈、嵌套 handler、
+  `SIGPIPE`、`SIGSTOP/SIGCONT`、进程组和会话。
 - 作业控制、进程组和会话；父进程先退出时直接子进程已 reparent 到 PID 1，
   但没有进程组级信号和自动回收。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。

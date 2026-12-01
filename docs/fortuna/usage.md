@@ -1,6 +1,6 @@
 # Fortuna 使用
 
-P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
 支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
@@ -9,7 +9,8 @@ F002.1 之后 shell 绑定 PID 1，fd 表属于进程而不是内核全局单表
 F003.1 给每个进程独立 Sv32 页表，接通 `fork`/`wait`、子进程回收和每线程内核栈；
 F003.2 增加匿名 pipe、`dup2`、`|` 管道和 `>` 输出重定向；F003.3 增加 pending
 位图、`kill` 默认终止、SIGCHLD 和 shell `spawn/kill/wait/sig`；F003.4 增加
-父进程退出时的直接子进程 reparent、`ppid` 和 `orphan`。
+父进程退出时的直接子进程 reparent、`ppid` 和 `orphan`；F003.5 增加
+`SYS_SIGACTION/SYS_SIGRETURN` 和独立 `/sigtest` 用户信号 handler 测试。
 
 ## 构建与启动
 
@@ -263,6 +264,26 @@ PID TID PRI TSTATE PSTATE BLK
 和 shell，说明子进程槽和孤儿都被回收。`BLK` 是进入 BLOCKED 的次数，随
 tick 抖动，不是固定值。
 
+F003.5 的用户信号 handler 用独立程序验收：
+
+```text
+fortuna> exec /sigtest
+sigtest: start
+sigtest: handler 1 queued
+sigtest: handler 2
+sigtest: PASS calls 2 pending 0
+sigtest: chld
+sigtest: SIGCHLD PASS calls 1
+```
+
+`sigtest` 先拒绝 `SIGKILL`、信号 0 和 handler 外的 `sigreturn`，再注册
+SIGINT handler；handler 内第二次 `kill(self, SIGINT)` 因 `in_handler` 被延迟，
+`sigreturn` 后回到 U-mode 才进入第二个 handler。随后注册 SIGCHLD handler，
+`fork` 子进程并 `sleep`，子进程退出后 handler 投递，`wait` 回收并确认
+`pending 0`。handler 必须用 `user_sigreturn(frame)` 返回，直接 `ret` 会跳到 0。
+`exec /sigtest` 会替换 shell，测试结束后没有提示符；无盘、legacy v1 和
+modern v2 三种启动都通过。
+
 ## shell 命令
 
 | 命令 | 作用 |
@@ -279,6 +300,7 @@ tick 抖动，不是固定值。
 | `sig` | 打印当前 pending 位图和 last signal |
 | `ppid [pid]` | 打印指定 PID（默认自己）的父 PID；无父显示 0 |
 | `orphan [child-sig]` | fork 子进程和孙进程，验证父进程退出后的孤儿收养；可指定终止子进程的信号 |
+| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 测试 |
 | `sink` | 把 fd0 读到 EOF，逐块写到 fd1 |
 | `a \| sink` | 创建匿名管道，左命令 stdout 接到右命令 stdin；右侧必须是 `sink` |
 | `cmd > path` | 把 stdout `dup2` 到已有可写文件，执行后恢复 |
@@ -343,10 +365,11 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - 常驻用户进程只有 shell 一个；`fork` 子进程会立即退出并被 `wait` 回收，
   没有多线程进程、COW、作业控制和前后台。父进程先退出时直接子进程 reparent
   到 PID 1，但不做进程组/会话。
-- F003.3 只有 pending 位图和默认动作：除 SIGCHLD 外所有信号都终止进程，
-  没有用户 handler、`sigaction/sigreturn`、屏蔽字、嵌套投递、`SIGSTOP/
-  SIGCONT`、进程组和会话。`kill` 只允许自己或直接子进程，不能发给祖先或
-  无关进程；信号只在返回 U-mode 时投递。
+- F003.3 有 pending 位图和默认动作；F003.5 增加最小用户 handler
+  （`sigaction/sigreturn`），但没有屏蔽字、`SIG_IGN`、`SA_RESTART`、备用信号栈、
+  嵌套 handler、`SIGPIPE`、`SIGSTOP/SIGCONT`、进程组和会话。`SIGKILL/SIGSTOP`
+  不能注册 handler，`SIGKILL` 永远默认终止。`kill` 只允许自己或直接子进程，
+  不能发给祖先或无关进程；信号只在返回 U-mode 时投递。
 - `SYS_READ` 用 10 ms 轮询实现阻塞，不是等待队列；pipe 读写也用同样的轮询。
 - 管道只有 4 个、每个 64 B，fd 表 8 槽；`|` 只支持一段且右侧固定 `sink`，
   没有 `pipe2`、`SIGPIPE`、多段管道和并发命令组。

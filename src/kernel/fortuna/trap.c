@@ -18,6 +18,8 @@
 #define SIE_STIE (1u << 5)
 #define SIE_SEIE (1u << 9)
 #define SSTATUS_SIE (1u << 1)
+#define SSTATUS_SPIE (1u << 5)
+#define SSTATUS_SUM (1u << 18)
 #define SIP_SSIP (1u << 1)
 
 #define TIMER_INTERVAL 100000u /* QEMU virt 10 MHz timebase，10 ms */
@@ -80,18 +82,67 @@ void timer_start(void)
                      : "memory");
 }
 
-static void deliver_signals(void)
+static int deliver_handler(struct trap_frame *frame, struct process *p,
+                           u32 sig, u32 handler)
+{
+    struct signal_frame *sf;
+    u32 sp = frame->regs[1];
+    u32 ssp;
+    u32 i;
+
+    if (sp < VM_USER_STACK_BASE + sizeof(*sf) || sp > VM_USER_TOP)
+        return -1;
+    ssp = (sp - (u32)sizeof(*sf)) & ~15u;
+    if (ssp < VM_USER_STACK_BASE)
+        return -1;
+    if (process_signal_enter(p) != 0)
+        return -1;
+
+    sf = (struct signal_frame *)ssp;
+    sf->magic = FORTUNA_SIGFRAME_MAGIC;
+    for (i = 0; i < sizeof(frame->regs) / sizeof(frame->regs[0]); i++)
+        sf->regs[i] = frame->regs[i];
+    sf->sepc = frame->sepc;
+    sf->sstatus = frame->sstatus;
+
+    frame->regs[0] = 0;
+    frame->regs[1] = ssp;
+    frame->regs[9] = sig;
+    frame->regs[10] = ssp;
+    frame->sepc = handler;
+    frame->sstatus = SSTATUS_SPIE | SSTATUS_SUM;
+    return 0;
+}
+
+static void deliver_signals(struct trap_frame *frame)
 {
     struct process *p = process_current();
-    u32 sig;
 
     if (p == 0 || p->state == PROCESS_ZOMBIE)
         return;
-    while ((sig = process_signal_next(p)) != 0) {
-        struct process *parent = p->parent;
+    for (;;) {
+        struct process *parent;
+        u32 handler;
+        u32 pending = process_signal_pending(p);
+        u32 sig = ((pending & (1u << (FORTUNA_SIGKILL - 1u))) != 0) ?
+                  FORTUNA_SIGKILL : process_signal_peek(p);
 
-        if (sig == FORTUNA_SIGCHLD)
+        if (sig == 0)
+            return;
+        if (p->in_handler && sig != FORTUNA_SIGKILL)
+            return;
+        handler = process_signal_handler(p, sig);
+        if (sig == FORTUNA_SIGKILL)
+            (void)process_signal_clear(p, sig);
+        else
+            (void)process_signal_next(p);
+        if (sig == FORTUNA_SIGCHLD && handler == FORTUNA_SIG_DFL)
             continue;
+        if (handler != FORTUNA_SIG_DFL && sig != FORTUNA_SIGKILL &&
+            deliver_handler(frame, p, sig, handler) == 0)
+            return;
+
+        parent = p->parent;
         (void)process_set_exit_code(p, 0x80000000u | sig);
         (void)process_reparent_orphans(p);
         fd_table_close_all(&p->fds);
@@ -136,7 +187,7 @@ struct trap_frame *trap_handler(struct trap_frame *frame)
     }
 
     if ((frame->sstatus & 0x100u) == 0)
-        deliver_signals();
+        deliver_signals(frame);
 
     return sched_on_trap(frame);
 }

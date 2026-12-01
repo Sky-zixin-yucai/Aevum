@@ -1234,9 +1234,110 @@ PID TID PRI TSTATE PSTATE BLK
 的次数，随 tick 抖动。legacy/modern 带盘分别打印 `v1/v2`、
 `cache hits 4 misses 3 pipes 0`，`ps` BLK 247 左右（随 tick 抖动），无 panic。
 
+## F003.5 用户信号 handler 与 sigreturn
+
+状态：已完成；Windows host 测试、WSL 构建、QEMU RV32 `virt` 无盘/legacy 带盘/
+modern 带盘通过，F003.4/F003.3/F003.2 回归通过。
+
+实现：
+
+- `process.h` 增加 `FORTUNA_SIG_DFL=0`、`FORTUNA_SIGSTOP=19`、
+  `FORTUNA_SIGFRAME_MAGIC=0x53494746` 和 `struct signal_frame`。帧为
+  `magic + regs[31] + sepc + sstatus`，共 136 B；`regs[0..30]` 对应 x1..x31，
+  `regs[1]` 是原用户 sp。`struct process` 增加 `sig_handler[32]` 和
+  `in_handler`，原先的 `reserved` 字段被 `in_handler` 取代；进程分配/释放
+  都清零 handler 表和 `in_handler`。
+- `process.c` 增加 `signal_handlers_clear()`、`process_signal_peek()`、
+  `process_sigaction()`、`process_signal_handler()`、`process_signal_inherit()`、
+  `process_signal_reset()`、`process_signal_enter/leave/in_handler()`。
+  `sigaction` 拒绝信号 0、32+、`SIGKILL(9)`、`SIGSTOP(19)`；handler 必须是
+  `0x81000000..0x81003fff` 内且 2 B 对齐的用户代码地址，`0` 表示 `SIG_DFL`。
+- `syscall.h`/`user/lib.h` 增加 `SYS_SIGACTION=37`、`SYS_SIGRETURN=38`；
+  用户库增加 `struct user_sigframe`、`SIG_DFL`、`SIGSTOP`、`user_sighandler`、
+  `user_sigaction()`、`user_sigreturn()`。
+- `syscall.c` 增加 `user_stack_range_ok()`、`sys_sigaction()` 和
+  `sys_sigreturn()`。`sigreturn` 要求指针在用户栈 `0x81004000..0x81004fff`、
+  4 B 对齐、magic 正确；保存的 `sepc` 在用户代码页且 2 B 对齐，保存的 sp 在
+  用户栈范围。恢复时强制 `sstatus=SPIE|SUM`，不直接信任帧里的 sstatus。
+- `trap.c` 增加 `deliver_handler()`：在用户栈上按 16 B 向下对齐构造
+  `signal_frame`，把原 regs/sepc/sstatus 存进去，然后令 `a0=sig`、
+  `a1=帧指针`、`sp=帧`、`sepc=handler`，返回 U-mode 执行 handler。
+  handler 返回前调用 `user_sigreturn(frame)`，内核恢复被信号打断的上下文。
+  `deliver_signals()` 改为接收 `trap_frame`：有 handler 走 handler；无 handler
+  或 handler 构造失败走原默认终止（reparent、关闭 fd、通知父进程）。
+  `SIGKILL` 优先于其他 pending 信号，永远走默认终止；`in_handler` 非 0 时，
+  除 `SIGKILL` 外不再投递新信号，pending 留到 `sigreturn` 后再次返回 U-mode。
+- `sys_fork()` 调用 `process_signal_inherit()` 复制 handler 表，但子进程
+  `in_handler=0`；`sys_exec()` 成功替换镜像后调用 `process_signal_reset()`
+  清空 handler 表并清 `in_handler`，pending 不清。`SYS_SLEEP` 仅在没有
+  SIGCHLD handler 时排除 SIGCHLD；注册了 SIGCHLD handler 后，sleep 入口
+  不再排除 SIGCHLD。
+- `user/sigtest.c` 是独立的 `/sigtest` U-mode 测试程序，避免继续挤 shell 的
+  16 KiB 用户代码预算。Makefile 增加 `sigtest` 的编译、链接、objcopy、xxd
+  和 blob 对象；`ramfs.c` 注册 `/sigtest`，当前 5 个 ramfs 文件。
+- `test_process.c` 增加 `test_signal_handler_state()`：覆盖 handler 注册/复位、
+  非法信号和非法 handler 地址、31 号信号边界、fork 继承、exec 复位语义、
+  `enter/leave/in_handler`、`peek` 不消费 pending 等。
+
+范围：
+
+- 只做最小用户 handler：注册、投递、从 handler 返回；没有屏蔽字、
+  `SIG_IGN`、`SA_RESTART`、备用信号栈、嵌套异步抢占和 `SIGPIPE`。
+- `SIGSTOP` 只拒绝注册 handler，不实现真正的 stop/continue；`SIGCHLD`
+  默认仍丢弃，注册 handler 后才投递。
+- `in_handler` 是单层“正在 handler”标志，不是完整阻塞位图；handler 内再次
+  收到非 SIGKILL 信号会延迟到 `sigreturn` 后，不嵌套。
+- 帧只允许落在用户栈；handler 内 `fork/exec` 的 frame 关系没有专门建模。
+  用户 handler 必须通过 `user_sigreturn()` 返回，直接 `ret` 会跳到 0。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make -B
+make test
+```
+
+`make test`：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+链接后 shell `.user.text 13082`、`.user.rodata 3038 + 36`，合计 16,156 B
+（`0x3f1c`），16 KiB 预算余 228 B。`sigtest.bin` 2,018 B。`kernel.elf`
+68,704 B，`llvm-size` text 43,008 / data 2,104 / bss 545,744 / dec 590,856 /
+hex 90408。
+
+无盘 QEMU 输入 `exec /sigtest`：
+
+```text
+fortuna> exec /sigtest
+sigtest: start
+sigtest: handler 1 queued
+sigtest: handler 2
+sigtest: PASS calls 2 pending 0
+sigtest: chld
+sigtest: SIGCHLD PASS calls 1
+```
+
+SIGINT 阶段先注册 handler，再 `kill(self, SIGINT)`；handler 内再次
+`kill(self, SIGINT)`，因为 `in_handler` 非 0，第二次投递被延迟，`sigreturn`
+后回到 U-mode 才进入第二个 handler。SIGCHLD 阶段注册 handler 后 `fork`，
+子进程正常退出，父进程 `sleep` 返回后进入 SIGCHLD handler，`wait` 回收并
+确认 `pending 0`、`last_sig=SIGCHLD`。legacy/modern 带盘同样打印
+`v1/v2`、`files 4` 和两段 PASS，无 panic。
+
+回归：F003.4 的 `orphan/orphan 15/ppid 1/cache/ps` 输出不变，孤儿仍被
+PID 1 收养；F003.3 的 `wait 2 code 2147483663 sig 15`、
+`wait 3 code 2147483650 sig 2`、`sig: pending 0 last 17` 不变；F003.2 的
+pipe/重定向/`exec /exec` 不变。
+
 ## 后续
 
-- F003 剩余：用户信号 handler、屏蔽字、`SIGPIPE`、进程组和会话。
+- F003 剩余：信号屏蔽字、`SIG_IGN`、`SA_RESTART`、备用信号栈、`SIGPIPE`、
+  `SIGSTOP/SIGCONT`、进程组和会话。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。

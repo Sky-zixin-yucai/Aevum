@@ -18,6 +18,15 @@ static int process_valid(const struct process *p)
            &process_table[p->slot] == p;
 }
 
+static void signal_handlers_clear(struct process *p)
+{
+    u32 i;
+
+    for (i = 0; i <= FORTUNA_SIG_MAX; i++)
+        p->sig_handler[i] = FORTUNA_SIG_DFL;
+    p->in_handler = 0;
+}
+
 static void process_clear(struct process *p)
 {
     fd_table_close_all(&p->fds);
@@ -26,6 +35,7 @@ static void process_clear(struct process *p)
     p->exit_code = 0;
     p->pending = 0;
     p->last_sig = 0;
+    signal_handlers_clear(p);
     p->parent = 0;
     p->thread = 0;
     fd_table_init(&p->fds);
@@ -33,7 +43,6 @@ static void process_clear(struct process *p)
     p->state = PROCESS_UNUSED;
     p->slot = 0;
     p->waiting_child = 0;
-    p->reserved = 0;
 }
 
 static int process_transition_allowed(enum process_state from,
@@ -86,6 +95,7 @@ struct process *process_alloc(void)
         p->exit_code = 0;
         p->pending = 0;
         p->last_sig = 0;
+        signal_handlers_clear(p);
         p->parent = 0;
         p->thread = 0;
         fd_table_init(&p->fds);
@@ -93,7 +103,6 @@ struct process *process_alloc(void)
         p->state = PROCESS_NEW;
         p->slot = (u8)i;
         p->waiting_child = 0;
-        p->reserved = 0;
         return p;
     }
 
@@ -211,6 +220,93 @@ int process_signal_clear(struct process *p, u32 sig)
         return -1;
     p->pending &= ~(1u << (sig - 1u));
     return 0;
+}
+
+u32 process_signal_peek(const struct process *p)
+{
+    u32 sig;
+
+    if (!process_valid(p) || p->state == PROCESS_UNUSED || p->pending == 0)
+        return 0;
+    for (sig = 1; sig <= FORTUNA_SIG_MAX; sig++) {
+        if ((p->pending & (1u << (sig - 1u))) != 0)
+            return sig;
+    }
+    return 0;
+}
+
+int process_sigaction(struct process *p, u32 sig, u32 handler)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+        p->state == PROCESS_ZOMBIE)
+        return -1;
+    if (sig == 0 || sig > FORTUNA_SIG_MAX ||
+        sig == FORTUNA_SIGKILL || sig == FORTUNA_SIGSTOP)
+        return -1;
+    if (handler != FORTUNA_SIG_DFL) {
+        if (handler < VM_USER_CODE_BASE ||
+            handler >= VM_USER_CODE_BASE + VM_USER_CODE_SIZE ||
+            (handler & 1u) != 0)
+            return -1;
+    }
+    p->sig_handler[sig] = handler;
+    return 0;
+}
+
+u32 process_signal_handler(const struct process *p, u32 sig)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+        sig == 0 || sig > FORTUNA_SIG_MAX)
+        return FORTUNA_SIG_DFL;
+    return p->sig_handler[sig];
+}
+
+int process_signal_inherit(struct process *child,
+                           const struct process *parent)
+{
+    u32 i;
+
+    if (!process_valid(child) || child->state == PROCESS_UNUSED ||
+        !process_valid(parent) || parent->state == PROCESS_UNUSED)
+        return -1;
+    for (i = 0; i <= FORTUNA_SIG_MAX; i++)
+        child->sig_handler[i] = parent->sig_handler[i];
+    child->in_handler = 0;
+    return 0;
+}
+
+int process_signal_reset(struct process *p)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+        return -1;
+    signal_handlers_clear(p);
+    p->in_handler = 0;
+    return 0;
+}
+
+int process_signal_enter(struct process *p)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+        p->in_handler != 0)
+        return -1;
+    p->in_handler = 1;
+    return 0;
+}
+
+int process_signal_leave(struct process *p)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+        p->in_handler == 0)
+        return -1;
+    p->in_handler = 0;
+    return 0;
+}
+
+int process_signal_in_handler(const struct process *p)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+        return 0;
+    return p->in_handler != 0;
 }
 
 int process_reparent_children(struct process *parent, struct process *new_parent)

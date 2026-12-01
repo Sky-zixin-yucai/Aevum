@@ -4,6 +4,8 @@
 
 extern unsigned char exec_program_bin[];
 extern unsigned int exec_program_bin_len;
+extern unsigned char sigtest_program_bin[];
+extern unsigned int sigtest_program_bin_len;
 
 static const char motd[] =
     "Fortuna RV32\n"
@@ -24,4 +26,6 @@ void ramfs_init(void)
     vfs_register("/hello.txt", hello, sizeof(hello) - 1u);
     vfs_register("/exec", (const char *)exec_program_bin,
                  exec_program_bin_len);
+    vfs_register("/sigtest", (const char *)sigtest_program_bin,
+                 sigtest_program_bin_len);
 }

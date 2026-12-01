@@ -39,6 +39,8 @@
 #define SYS_SIG_LAST 34u
 #define SYS_SLEEP 35u
 #define SYS_PROC_PPID 36u
+#define SYS_SIGACTION 37u
+#define SYS_SIGRETURN 38u
 
 void syscall_dispatch(struct trap_frame *frame);
 

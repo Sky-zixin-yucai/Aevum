@@ -39,11 +39,22 @@
 #define SYS_SIG_LAST 34u
 #define SYS_SLEEP 35u
 #define SYS_PROC_PPID 36u
+#define SYS_SIGACTION 37u
+#define SYS_SIGRETURN 38u
 
 #define SIGINT 2u
 #define SIGKILL 9u
 #define SIGTERM 15u
 #define SIGCHLD 17u
+#define SIGSTOP 19u
+#define SIG_DFL 0u
+
+struct user_sigframe {
+    u32 magic;
+    u32 regs[31];
+    u32 sepc;
+    u32 sstatus;
+};
 
 #define FD_RDONLY 0u
 #define FD_WRONLY 1u
@@ -231,6 +242,18 @@ static inline long user_sleep(long ticks)
 static inline long user_proc_ppid(long index)
 {
     return syscall3(SYS_PROC_PPID, index, 0, 0);
+}
+
+typedef void (*user_sighandler)(long sig, struct user_sigframe *frame);
+
+static inline long user_sigaction(long sig, user_sighandler handler)
+{
+    return syscall3(SYS_SIGACTION, sig, (long)handler, 0);
+}
+
+static inline long user_sigreturn(struct user_sigframe *frame)
+{
+    return syscall3(SYS_SIGRETURN, (long)frame, 0, 0);
 }
 
 #endif
