@@ -8,7 +8,8 @@ FortunaFS 挂载、覆盖写、创建、追加/截断和写穿块缓存，P5.0 �
 以及 F003.3 的 pending 信号、`kill` 默认终止和 `spawn/kill/wait/sig`，
 F003.4 的孤儿 reparent 和 `ppid/orphan`，F003.5 的最小用户信号 handler，
 F003.6 的信号屏蔽字和 `SIG_IGN`，F003.7 的无读端 pipe `SIGPIPE`，F003.8 的
-`SIGSUSPEND`，F003.9 的 `SIGPENDING`，以及 F003.10 的 `SIGWAIT`：
+`SIGSUSPEND`，F003.9 的 `SIGPENDING`，F003.10 的 `SIGWAIT`，以及 F003.11 的
+`SIG_IGN` 生成期丢弃：
 
 ```bash
 cd src/kernel/fortuna
@@ -174,10 +175,11 @@ pipetest: ignore
 pipetest: default
 ```
 
-父进程把 `SIGPIPE` 设为 `SIG_IGN`，关闭 pipe 读端后写，`SYS_FD_WRITE`
-返回 -1 且 pending 为 0；再 `fork` 子进程，子进程把 `SIGPIPE` 设为
-`SIG_DFL` 后写，父进程 `wait` 得到 `0x8000000d`（`sig 13`）。`/pipetest`
-也是独立 `FEXE` 镜像，避免 `sigtest` 超过 4092 B 正文上限。
+父进程把 `SIGPIPE` 设为 `SIG_IGN`，再屏蔽 SIGPIPE 后关闭 pipe 读端并写，
+`SYS_FD_WRITE` 返回 -1，blocked pending 也立即为 0；解除屏蔽后仍为 0。再
+`fork` 子进程，子进程把 `SIGPIPE` 设为 `SIG_DFL` 后写，父进程 `wait` 得到
+`0x8000000d`（`sig 13`）。`/pipetest` 也是独立 `FEXE` 镜像，避免 `sigtest`
+超过 4092 B 正文上限。
 
 `sigsuspend`（另起一轮启动）：
 
@@ -188,7 +190,7 @@ suspendtest: PASS
 
 父进程 `fork` 后睡 20 tick，再给子进程发 SIGTERM 和 SIGINT；子进程把
 SIGTERM 设为 `SIG_IGN`、屏蔽 SIGTERM 后调用 `user_sigsuspend(0)`。SIGTERM
-只清 pending、不结束等待；SIGINT handler 运行后 `SIGSUSPEND` 返回 -1，
+不进入 pending、不结束等待；SIGINT handler 运行后 `SIGSUSPEND` 返回 -1，
 子进程确认 pending 0、`last SIGINT` 和旧掩码恢复，父进程 `wait` 到 0 才
 打印 PASS。
 

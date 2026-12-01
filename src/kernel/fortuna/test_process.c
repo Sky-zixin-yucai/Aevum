@@ -264,6 +264,17 @@ static void test_signal_state(void)
     CHECK(process_signal_pending(child) == 0);
     CHECK(process_signal_next(child) == 0);
 
+    CHECK(process_signal_send(child, FORTUNA_SIGTERM) == 0);
+    CHECK(process_signal_pending(child) == (1u << 14));
+    CHECK(process_sigaction(child, FORTUNA_SIGTERM, FORTUNA_SIG_IGN) == 0);
+    CHECK(process_signal_pending(child) == 0);
+    CHECK(process_signal_send(child, FORTUNA_SIGTERM) == 0);
+    CHECK(process_signal_pending(child) == 0);
+    CHECK(process_sigaction(child, FORTUNA_SIGTERM, FORTUNA_SIG_DFL) == 0);
+    CHECK(process_signal_send(child, FORTUNA_SIGTERM) == 0);
+    CHECK(process_signal_pending(child) == (1u << 14));
+    CHECK(process_signal_clear(child, FORTUNA_SIGTERM) == 0);
+
     CHECK(process_signal_send(child, FORTUNA_SIGINT) == 0);
     CHECK(process_signal_send(child, FORTUNA_SIGKILL) == 0);
     CHECK(process_signal_next(child) == FORTUNA_SIGINT);

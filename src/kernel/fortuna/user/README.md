@@ -12,8 +12,9 @@
   注册为 `/sigtest`；覆盖 `SIG_IGN`、block/unblock、SIGINT handler 内延迟
   投递、`sigreturn`、blocked pending 查询和 SIGCHLD handler。
 - `pipetest.c`：F003.7 的独立 `SIGPIPE` 测试程序，链接 `0x81000004`，注册为
-  `/pipetest`；父进程验证 `SIG_IGN` 下无读端写返回 -1，子进程验证
-  `SIG_DFL` 下退出码 `0x8000000d`。
+  `/pipetest`；父进程验证 `SIG_IGN` 下无读端写返回 -1，且 F003.11 后屏蔽
+  SIGPIPE 时 blocked pending 仍为 0，子进程验证 `SIG_DFL` 下退出码
+  `0x8000000d`。
 - `suspendtest.c`：F003.8 的独立 `SIGSUSPEND` 测试程序，链接 `0x81000004`，
   注册为 `/suspendtest`；父进程给子进程发 SIGTERM/SIGINT，子进程验证
   `SIG_IGN` 不打断等待、SIGINT handler 运行、pending 清空和旧掩码恢复。
@@ -72,9 +73,10 @@ pipetest: ignore
 pipetest: default
 ```
 
-`pipetest` 的父进程把 `SIGPIPE` 设为 `SIG_IGN`，关闭 pipe 读端后写，
-确认返回 -1 且 pending 为 0；随后 `fork` 子进程，子进程关闭读端、把
-`SIGPIPE` 设为 `SIG_DFL` 后写，父进程 `wait` 得到 `0x8000000d`。
+`pipetest` 的父进程把 `SIGPIPE` 设为 `SIG_IGN`，再屏蔽 SIGPIPE 后关闭 pipe
+读端并写，确认返回 -1 且 blocked pending 立即为 0；解除屏蔽后仍为 0。随后
+`fork` 子进程，子进程关闭读端、把 `SIGPIPE` 设为 `SIG_DFL` 后写，父进程
+`wait` 得到 `0x8000000d`。
 
 F003.8 的 `SIGSUSPEND` 用独立 `/suspendtest`：
 
@@ -85,7 +87,7 @@ suspendtest: PASS
 
 父进程 `fork` 后睡 20 tick，再给子进程发 SIGTERM 和 SIGINT；子进程把
 SIGTERM 设为 `SIG_IGN`、屏蔽 SIGTERM 后 `user_sigsuspend(0)`。SIGTERM
-只清 pending、不结束等待；SIGINT handler 运行后返回 -1，子进程确认
+不进入 pending、不结束等待；SIGINT handler 运行后返回 -1，子进程确认
 pending 0、`last SIGINT` 和旧掩码里的 SIGTERM 位恢复，父进程 `wait` 到 0
 才打印 PASS。
 

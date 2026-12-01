@@ -1354,7 +1354,8 @@ ABI 与语义：
   清掉，不能真正屏蔽。`SIGKILL` 投递仍优先且永远默认终止。
 - 投递入口用 `process_signal_peek_unblocked()` 跳过 blocked 位；被屏蔽信号
   留在 pending，解除后下一次返回 U-mode 再投递。`SIG_IGN` 在投递时清掉
-  pending 并继续处理下一条；`SIGCHLD` 在 `SIG_DFL` 或 `SIG_IGN` 下丢弃。
+  pending 并继续处理下一条（F003.11 后改为信号生成时丢弃）；`SIGCHLD` 在
+  `SIG_DFL` 或 `SIG_IGN` 下丢弃。
 - `SYS_SLEEP` 用 `pending & ~sig_blocked` 判断，`SIGCHLD` 在 `SIG_DFL` 或
   `SIG_IGN` 下不打断睡眠。
 
@@ -1601,9 +1602,9 @@ F003.4 的 `orphan/orphan 15/ppid 1/cache/ps` 不变；F003.3 的
 - 没有 `sigwait`、没有“等待并原子取走集合中的信号”、没有 `SA_RESTART`、
   EINTR、备用信号栈、超时或 errno；`sigwait` 由 F003.10 另补。
 - 只允许用户栈上的输出指针，因为当前代码页 RX，只有栈页可写。
-- 因为 `process_signal_send` 会先保留 ignored pending，直到投递或
-  `SIGSUSPEND` 检查才清，“被忽略且被屏蔽”的位可能在查询中短暂出现；
-  这是当前 pending 模型的真实快照，不是 POSIX 的 generation-time discard。
+- F003.9 时查询只读、不消费，也不主动清理 ignored pending，因此“被忽略且
+  被屏蔽”的位可能在查询中短暂出现；F003.11 已把 `SIG_IGN` 丢弃前移到信号
+  生成时，并清掉改成忽略前的同号 pending。
 - 查询不区分 `SIG_DFL`、`SIG_IGN` 和真实 handler，只按 blocked 位过滤。
 
 验收：
@@ -1683,8 +1684,8 @@ hex 91a60。
 - `set` 必须全部被屏蔽，未屏蔽时直接返回 -1；不模拟 POSIX 对未屏蔽集合的
   “未定义行为”。
 - `SIGKILL/SIGSTOP` 不能进入屏蔽字，因此不能作为 `set` 的有效成员。
-- 当前 pending 模型会保留 ignored pending，直到投递或 `SIGSUSPEND` 检查
-  才清；因此 blocked 的 ignored 信号也可能被 `sigwait` 取走。
+- F003.10 时 pending 模型会保留 ignored pending，blocked 的 ignored 信号也
+  可能被 `sigwait` 取走；F003.11 已在信号生成时丢弃，这个偏差已消除。
 
 验收：
 
@@ -1729,6 +1730,73 @@ data 9,220 / bss 545,808 / dec 599,372 / hex 9254c。
 `code 2147483650 sig 2`，`sig: pending 0 last 17`；pipe
 `pid 2/3 code 0`、`PIPELINE-DONE`、重定向的 `redirect: not writable`
 和 `exec /exec` 正常。
+
+## F003.11 SIG_IGN 生成期丢弃与 pending 清理
+
+状态：已完成（QEMU `virt`，无盘 / legacy v1 / modern v2）。
+
+目标：消除 F003.9/F003.10 记录的偏差——被 `SIG_IGN` 忽略的信号原本会先进入
+pending，直到投递或 `SIGSUSPEND` 检查才清，导致 blocked 查询和 `sigwait`
+仍可能看到或取走它。本任务不加 syscall，只收紧发送和设置动作。
+
+实现：
+
+- `process_signal_send` 先看目标进程该信号的 handler。若为 `FORTUNA_SIG_IGN`，
+  清掉同号 pending、记录 `last_sig` 后返回 0；不置 pending，也不唤醒等待者。
+  `SYS_KILL`、`SIGPIPE` 和 SIGCHLD 的发送都走这条统一路径。
+- `process_sigaction` 在把某信号设置成 `SIG_IGN` 时清掉该信号已有 pending；
+  设置 `SIG_DFL` 或真实 handler 不清理。
+- `SIG_LAST` 仍记录最近一次发送，因此 `/sigtest` 的忽略段检查保持不变；变化
+  只在 pending，ignored 信号在 blocked 时也不再留下位。
+- `user/pipetest.c` 的忽略段在 `SIGPIPE=SIG_IGN` 后先 `SIG_BLOCK` SIGPIPE，
+  再关闭读端写；旧模型会留下 blocked pending，新模型应立即为 0，解除屏蔽
+  后再确认仍为 0。输出行不变。
+- `test_process.c` 增加三段：已有 SIGTERM pending 改成 `SIG_IGN` 后清位；
+  忽略状态下再发送不置位；改回 `SIG_DFL` 后再次发送恢复 pending。
+
+范围：
+
+- 只改变每进程 `SIG_IGN` 的 pending 语义；没有新的进程字段、syscall 或 ABI。
+- 没有信号队列、实时信号、`SIGSTOP/SIGCONT`、备用信号栈或 `SA_RESTART`。
+- 忽略判断按目标进程当前 handler，不做进程组或会话级广播。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make -B
+make test
+```
+
+`make test`：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+无盘、legacy v1、modern v2 三种 QEMU 输入 `exec /pipetest` 均输出：
+
+```text
+pipetest: ignore
+pipetest: default
+```
+
+legacy 打印 `virtio-blk: ... v1 sectors 2048`、modern 打印 `v2`，两者都
+`fortunafs: mounted /disk, files 4`，无 panic。
+
+尺寸：shell `.user` 仍 16,016 B（`0x3e90`），16 KiB 余 368 B；
+`pipetest.elf` text 1,604 B，`pipetest.bin` 1,608 B（含 4 B `FEXE` 头），
+正文距 4092 B 上限余 2,488 B；`sigtest.bin` 3,809 B，`suspendtest.bin`
+1,684 B，`sigwaittest.bin` 2,324 B；`kernel.elf` 78,352 B，`llvm-size`
+text 44,404 / data 9,524 / bss 545,808 / dec 599,736 / hex 926b8。
+
+回归：`/sigtest` 仍 11 行，含 `pending PASS` 和 `SIGCHLD PASS`；
+`/sigwaittest` 四行 PASS；`/suspendtest` 仍 PASS；`/pipetest` 两行不变。
+shell 回归 `orphan`/`orphan 15` 均 `adopted ... ppid 1`，`wait 2` 得
+`code 2147483663 sig 15`、`wait 3` 得 `code 2147483650 sig 2`、
+`sig: pending 0 last 17`；pipe `pid 2/3 code 0`、`PIPELINE-DONE`、legacy
+重定向 `redirect: fd1 -> /disk/hello.txt` 和 `exec /exec` 正常，无 panic。
 
 ## 后续
 

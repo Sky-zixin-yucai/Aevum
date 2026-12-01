@@ -3,14 +3,14 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
 并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
 追加/扩展/截断，按进程 fd 表上的 `open/read/write/close`，每进程 Sv32
 页表、`fork`/`wait`、子进程回收和每线程内核 trap 栈，匿名 pipe、`dup2`、
 一段管道和输出重定向，每进程 pending 信号和默认终止，孤儿 reparent，
 最小用户信号 handler，每进程信号屏蔽字、`SIG_IGN`、无读端 pipe 的
-`SIGPIPE`、原子屏蔽字替换的 `SIGSUSPEND`/`SIGPENDING` 和原子取走 blocked
-pending 的 `SIGWAIT`：
+`SIGPIPE`、原子屏蔽字替换的 `SIGSUSPEND`/`SIGPENDING`、原子取走 blocked
+pending 的 `SIGWAIT`，以及 `SIG_IGN` 的生成期丢弃：
 
 ```text
 src/kernel/fortuna/
@@ -155,25 +155,27 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
 - F003.6 的 `struct process` 增加 `sig_blocked`；`SYS_SIGPROCMASK(39)` 用
   `a0=how`（BLOCK/UNBLOCK/SETMASK）、`a1=mask`、`a2=oldp` 修改屏蔽字，
   `oldp` 可空或指向用户栈 4 B。`SIGKILL/SIGSTOP` 位被强制清掉；
-  `SIG_IGN` 在投递时清 pending 并继续。`trap_handler` 用
+  `SIG_IGN` 在投递时清 pending 并继续；F003.11 把该丢弃前移到信号生成时。
+  `trap_handler` 用
   `process_signal_peek_unblocked()` 跳过 blocked 位；`fork` 复制屏蔽字，
   `exec` 保留；`sys_sleep` 排除 blocked 位，并在 SIGCHLD 为 DFL/IGN 时不
   让 SIGCHLD 打断睡眠。`/sigtest` 增加 SIGTERM 忽略和 SIGINT block/unblock。
 - F003.7：`pipe_write` 在 `readers==0` 时返回内部 `PIPE_NO_READER(-3)`，
   `sys_fd_write` 看到后给当前进程置 `SIGPIPE(13)` 并向用户返回 -1。默认
-  动作走既有终止路径，退出码 `0x8000000d`；`SIG_IGN` 清 pending；被屏蔽时
+  动作走既有终止路径，退出码 `0x8000000d`；`SIG_IGN` 清 pending（F003.11 后
+  不再进入 pending）；被屏蔽时
   留 pending；有 handler 时在返回 U-mode 进入。`/pipetest` 分成父进程
   `SIG_IGN` 和 `fork` 子进程 `SIG_DFL` 两段，避开 `/sigtest` 的 4092 B 上限。
 - F003.8 的 `SYS_SIGSUSPEND(40)` 用 `a0=mask`：保存旧屏蔽字，按
   `SIG_SETMASK` 规则替换（清掉 `SIGKILL/SIGSTOP` 位），每 tick 检查
   `pending & ~sig_blocked`；`SIG_IGN` 和默认忽略的 SIGCHLD 先清 pending，
-  其余可投递信号结束等待。返回前恢复旧屏蔽字并置 `a0=-1`，信号由返回
+  其余可投递信号结束等待。F003.11 后 ignored 信号不再进入 pending。返回前恢复旧屏蔽字并置 `a0=-1`，信号由返回
   U-mode 的统一路径投递；`/suspendtest` 用父进程给子进程发 SIGTERM/SIGINT，
   验证忽略信号不打断、SIGINT handler 运行和旧屏蔽字恢复。
 - F003.9 的 `SYS_SIGPENDING(41)` 用 `a0=set`，只读查询当前进程的
   `pending & sig_blocked` 并写入用户栈 `u32`；空指针、越界指针或无效进程
-  返回 -1。它不消费信号，也不清理 ignored pending；真实等待仍走
-  `SIGSUSPEND`。`/sigtest` 在 SIGINT 屏蔽阶段增加 `pending PASS`。
+  返回 -1。它本身不消费、不清理；`SIG_IGN` 已在 F003.11 的信号生成时丢弃。
+  真实等待仍走 `SIGSUSPEND`。`/sigtest` 在 SIGINT 屏蔽阶段增加 `pending PASS`。
 - F003.10 的 `SYS_SIGWAIT(42)` 用 `a0=set`、`a1=u32 *sig`。`set` 必须非空且
   全部落在 `sig_blocked` 内；内核每 tick 检查 `pending & set`，用
   `process_signal_take()` 取走最低信号位，更新 `last_sig` 并把信号号写回
@@ -181,6 +183,11 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   handler 不运行。空集合、未屏蔽集合、空/越界输出指针返回 -1；等待期间
   其他可投递信号先返回 -1，交给返回 U-mode 的统一投递。`/sigwaittest`
   覆盖阻塞等待、已有 pending 的立即取走和掩码保持。
+- F003.11 在 `process_signal_send()` 中先看目标 handler：若为 `SIG_IGN`，
+  清掉同号 pending、记录 `last_sig` 后成功返回，不再置 pending；`sigaction`
+  把某信号改成 `SIG_IGN` 时也清掉已有 pending。这样 `SIGPENDING` 不会看到、
+  `SIGWAIT` 也不会取走被忽略的 blocked 信号。`/pipetest` 的忽略段先屏蔽
+  `SIGPIPE` 再触发无读端写，验证旧模型会留下的 blocked ignored pending 为 0。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到当前进程
   `0x81000004`，清零通用寄存器（保留 `x2=0x81005000`），设置 `sepc/sstatus`
   后 `sret`。成功后不返回；失败返回 -1。第二个程序退出后只剩 idle，没有

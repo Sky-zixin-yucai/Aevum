@@ -15,9 +15,13 @@ void user_entry(void) __attribute__((section(".user_entry"), noreturn));
 void user_entry(void)
 {
     long pfd[2];
+    u32 mask = 1u << (SIGPIPE - 1u);
+    u32 old = 0;
 
     if (user_sigaction(SIGPIPE, (user_sighandler)SIG_IGN) != 0)
         fail("ignore action");
+    if (user_sigprocmask(SIG_BLOCK, mask, &old) != 0 || old != 0)
+        fail("ignore block");
     if (user_pipe(pfd) != 0)
         fail("ignore pipe");
     if (user_close(pfd[0]) != 0)
@@ -26,6 +30,10 @@ void user_entry(void)
         fail("ignore write");
     if (user_sig_pending() != 0)
         fail("ignore pending");
+    if (user_sigprocmask(SIG_UNBLOCK, mask, 0) != 0)
+        fail("ignore unblock");
+    if (user_sig_pending() != 0)
+        fail("ignore blocked pending");
     if (user_close(pfd[1]) != 0)
         fail("ignore close write");
     user_puts("pipetest: ignore\n");

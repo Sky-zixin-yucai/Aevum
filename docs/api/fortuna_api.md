@@ -15,7 +15,8 @@ SYS_SLEEP` 和默认信号终止，F003.4 增加 `SYS_PROC_PPID`、父进程退�
 `SYS_SIGPROCMASK`、每进程信号屏蔽字和 `SIG_IGN`，F003.7 增加无读端 pipe 的
 `SIGPIPE(13)` 投递，F003.8 增加原子屏蔽字替换的 `SYS_SIGSUSPEND`，
 F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`，F003.10 增加等待并
-原子取走 blocked pending 的 `SYS_SIGWAIT`。
+原子取走 blocked pending 的 `SYS_SIGWAIT`，F003.11 让 `SIG_IGN` 在信号生成时
+丢弃并清理已 pending 的同号信号。
 
 ## 调度接口
 
@@ -188,8 +189,9 @@ BLOCKED”时子进程退出的丢唤醒窗口。回收会释放子线程槽、�
 `sepc`/sp 必须落在用户代码/栈范围。成功时内核恢复帧里的 regs/sepc，并强制
 `sstatus=SPIE|SUM`；失败返回 -1。用户 handler ABI 是 `handler(sig, frame)`，
 返回前必须调 `user_sigreturn(frame)`。`in_handler` 非 0 时除 `SIGKILL` 外的
-新信号延迟到 `sigreturn` 后；`SIGKILL` 始终默认终止。`SIG_IGN` 在投递时
-清掉 pending 并继续，不影响 SIGKILL。
+新信号延迟到 `sigreturn` 后；`SIGKILL` 始终默认终止。`SIG_IGN` 在信号生成
+时直接丢弃，不进入 pending；把已有信号改为 `SIG_IGN` 时也会清掉该信号的
+pending。`SIG_LAST` 仍记录最近一次发送。不影响 SIGKILL。
 
 `SYS_SIGPROCMASK(how, mask, oldp)` 修改当前进程的信号屏蔽字。`how`：
 `SIG_BLOCK=0` 并集、`SIG_UNBLOCK=1` 差集、`SIG_SETMASK=2` 替换；`mask`
@@ -203,16 +205,16 @@ BLOCKED”时子进程退出的丢唤醒窗口。回收会释放子线程槽、�
 
 `SYS_SIGSUSPEND(mask)` 原子地把当前屏蔽字替换为 `mask`（同样清掉
 `SIGKILL/SIGSTOP` 位），阻塞到出现一个“会被投递”的未屏蔽信号，然后恢复
-调用前的屏蔽字并返回 -1。`SIG_IGN` 和默认忽略的 `SIGCHLD` 先清 pending，
-不打断等待；真实 handler、默认终止和 `SIGKILL` 会结束等待。`SIGINT` 在
+调用前的屏蔽字并返回 -1。`SIG_IGN` 信号不进入 pending，不会打断等待；
+真实 handler、默认终止和 `SIGKILL` 会结束等待。`SIGINT` 在
 handler 中运行后，`sigreturn` 回到 `SIGSUSPEND` 的下一条用户指令，`a0=-1`。
 没有 `errno`，也没有超时。`sigwait` 见下节；仍没有 `SA_RESTART`、
 备用信号栈或嵌套异步抢占。
 
 `SYS_SIGPENDING(set)` 把当前进程的 `pending & sig_blocked` 写到用户栈上的
-`u32`，成功返回 0。它只读、不消费信号，也不清理 ignored pending；因此
-“被忽略但尚未清理”的位如果同时被屏蔽，仍会出现在集合里。空指针、越界
-指针或无效进程返回 -1。`SIGKILL/SIGSTOP` 不会被屏蔽，也不会出现在集合里。
+`u32`，成功返回 0。它只读、不消费信号；`SIG_IGN` 信号在生成时已被丢弃，
+不会出现在集合里。空指针、越界指针或无效进程返回 -1。
+`SIGKILL/SIGSTOP` 不会被屏蔽，也不会出现在集合里。
 查询本身不改变调度状态；等待由 `SYS_SIGSUSPEND` 或 `SYS_SIGWAIT` 负责。
 
 `SYS_SIGWAIT(set, sig)` 等待并取走 `set` 里最低的 blocked pending 信号。
@@ -222,8 +224,8 @@ handler 中运行后，`sigreturn` 回到 `SIGSUSPEND` 的下一条用户指令�
 取走时清对应 pending 位并更新 `SIG_LAST`；屏蔽字不变，也不运行 handler。
 如果等待期间出现其他可投递的非 ignored 信号（包括 `SIGKILL`），先返回 -1，
 由返回 U-mode 的统一路径处理。集合为空、包含 `SIGKILL/SIGSTOP`、空指针、
-越界指针或无效进程均返回 -1。它没有超时、`errno`，也不区分 `SIG_DFL`、
-`SIG_IGN`；若 blocked pending 是 ignored 信号，按当前 pending 模型仍会被取走。
+越界指针或无效进程均返回 -1。它没有超时、`errno`；`SIG_IGN` 信号已在生成
+时丢弃，不会留在 `set` 可取的 pending 中。
 `/sigwaittest` 覆盖阻塞等待、已有 pending 的立即取走和屏蔽字保持不变。
 
 ## 用户库

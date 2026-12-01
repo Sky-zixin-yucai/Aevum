@@ -1,7 +1,7 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10：shell 在 U-mode，补了
+当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11：shell 在 U-mode，补了
 `SYS_READ`、VFS syscall、最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
 P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘；
 P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
@@ -19,7 +19,8 @@ F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；
 F003.7 增加无读端 pipe 的 `SIGPIPE` 投递和 `/pipetest`；
 F003.8 增加 `SYS_SIGSUSPEND`、旧掩码恢复和 `/suspendtest`。
 F003.9 增加 `SYS_SIGPENDING`、blocked pending 查询和 `/sigtest` 的 `pending PASS`。
-F003.10 增加 `SYS_SIGWAIT`、原子取走 blocked pending 和 `/sigwaittest`。
+F003.10 增加 `SYS_SIGWAIT`、原子取走 blocked pending 和 `/sigwaittest`；
+F003.11 让 `SIG_IGN` 在信号生成时丢弃并清理已 pending 的同号信号。
 
 ## P2.2.2 边界
 
@@ -302,7 +303,8 @@ POSIX `EPIPE`/`SIGPIPE` 语义，而是让写端在读者全部关闭后收到�
 - `sys_fd_write` 看到 `PIPE_NO_READER` 后调用
   `process_signal_send(process_current(), FORTUNA_SIGPIPE)`，然后向用户返回 -1。
   `SIGPIPE` 仍走既有统一投递路径：默认动作终止，退出码
-  `0x8000000d`；`SIG_IGN` 在返回 U-mode 时清 pending；有 handler 时在返回
+  `0x8000000d`；F003.7 时 `SIG_IGN` 在返回 U-mode 时清 pending，F003.11 已改成
+  信号生成时丢弃；有 handler 时在返回
   U-mode 时进入 handler；被 `sig_blocked` 屏蔽时留在 pending，解除后再终止
   或投递。
 - 写端阻塞在满 pipe 时，`sys_fd_write` 每 10 ms 重试；读者关闭后下一次
@@ -335,7 +337,8 @@ F003.8 的目标是让进程能在“临时换一组屏蔽字”的窗口里等�
   替换 `mask`（同样清掉 SIGKILL/SIGSTOP 位），然后每 tick 检查
   `pending & ~sig_blocked`。
 - 检查函数会遍历所有未屏蔽 pending：`SIG_IGN` 和默认忽略的 SIGCHLD 先
-  `process_signal_clear` 再继续，避免它们结束等待或留下空转；真实 handler、
+  `process_signal_clear` 再继续，避免它们结束等待或留下空转；F003.11 后
+  ignored 信号在生成时就不会进入 pending。真实 handler、
   默认终止和 SIGKILL 都算可投递。
 - 发现可投递信号后恢复旧掩码并返回 -1；信号不在这里消费，仍由返回
   U-mode 的统一投递路径处理。handler 运行完 `sigreturn` 后回到
@@ -359,9 +362,8 @@ F003.9 只补“查询哪些被屏蔽的信号已经 pending”，不等待、�
 - `sys_sigpending` 检查当前进程、非空指针和 `user_stack_range_ok`，把
   `process_signal_pending(p) & process_signal_mask(p)` 写入 `*set`，成功 0；
   无效进程、空指针或越界指针返回 -1。
-- 查询是只读快照，不消费 pending，也不清理 `SIG_IGN`。当前
-  `process_signal_send` 会先保留 ignored pending，直到投递或
-  `sigsuspend` 检查时才清；因此“被忽略且被屏蔽”的位可能在查询里短暂出现。
+- 查询是只读快照，不消费 pending；`SIG_IGN` 已在 F003.11 的信号生成时
+  丢弃，不会以 blocked ignored pending 的形式出现。
 - `SIGKILL/SIGSTOP` 不能进入屏蔽字，所以不会出现在结果里。查询不改变
   调度状态，真实等待仍走 `SIGSUSPEND`。
 - `/sigtest` 在 SIGINT block 阶段增加 `pending PASS`：先验证空指针返回 -1，
@@ -399,9 +401,30 @@ F003.10 补最小 `sigwait`：等待集合里已经 blocked 的 pending 信号�
 
 F003.10 边界：没有 `sigwaitinfo`、超时、`errno`、`SA_RESTART`、EINTR、
 备用信号栈、信号队列或实时信号；标准信号仍只有 32 位 pending，重复发送
-只保留一位。`set` 未屏蔽时直接拒绝，不模拟 POSIX 的“未定义行为”。当前
-pending 模型先保留 ignored pending，直到投递或 `SIGSUSPEND` 检查才清；
-因此 blocked 的 ignored 信号也可能被 `sigwait` 取走。
+只保留一位。`set` 未屏蔽时直接拒绝，不模拟 POSIX 的“未定义行为”。
+F003.10 时 ignored pending 可能被 `sigwait` 取走；F003.11 把 `SIG_IGN` 丢弃
+前移到信号生成时并清理已 pending 的同号信号，这个偏差已消除。
+
+## 忽略信号的生成期丢弃（F003.11）
+
+F003.11 不加 syscall，只收紧 `SIG_IGN` 的 pending 语义。目标是让 F003.9 的
+blocked pending 查询和 F003.10 的 `sigwait` 不再看到或取走“已被忽略”的信号。
+
+- `process_signal_send()` 先检查目标进程该信号的 handler。若为 `SIG_IGN`，
+  清掉同号 pending、记录 `last_sig` 后返回 0；不置 pending，也不唤醒等待者。
+  这样 `SIGPIPE`、`SYS_KILL` 和 SIGCHLD 的发送路径都统一遵守忽略语义。
+- `process_sigaction()` 在把某信号改成 `SIG_IGN` 时清掉该信号已有 pending，
+  覆盖“先 pending、后改成忽略”的顺序。改成 `SIG_DFL` 或真实 handler 不清理。
+- `SIG_LAST` 仍记录最近一次发送，因此 `sigtest` 的忽略段行为不变；变化只
+  在 pending：ignored 信号不再留下位，blocked 时也一样。
+- `/pipetest` 的忽略段先 `SIG_BLOCK` `SIGPIPE`，再关闭读端写。旧模型会留下
+  blocked pending，新模型应立即为 0；随后解除屏蔽再确认仍为 0。输出仍是
+  `pipetest: ignore` 和 `pipetest: default`。
+- `test_process.c` 增加“已有 pending 改成 `SIG_IGN` 清位”“ignored 再发送不
+  置位”“改回 `SIG_DFL` 后恢复 pending”三段 host 覆盖。
+
+F003.11 边界：忽略只按每进程 handler 判断，没有新的进程状态；没有信号队列、
+实时信号、`SIGSTOP/SIGCONT`，也没有改变默认终止路径。
 
 ## virtio-blk（P4.1）
 
@@ -635,9 +658,9 @@ TTY 的空队列轮询每 10 ms 阻塞一次，因此 BLK 是 sleep 次数，不
 
 ## 后续
 
-F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F003.10 已把 fd 表、进程状态、
+F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F003.10/F003.11 已把 fd 表、进程状态、
 每进程页表、`fork/wait`、内核 trap 栈、匿名 pipe、基础重定向、信号 pending、
-默认终止、孤儿 reparent、最小用户 handler、屏蔽字、`SIG_IGN`、
+默认终止、孤儿 reparent、最小用户 handler、屏蔽字、`SIG_IGN` 生成期丢弃、
 `sigsuspend`、blocked pending 查询和 `sigwait` 纳入进程管理。
 下一步补 `SA_RESTART`、备用信号栈、`<` 输入、多段管道，
 再补进程组/会话；FortunaFS 的删除、块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的

@@ -3,7 +3,7 @@
 Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 它从零实现，不复用旧 x86 内核的代码；旧 x86 内核只作为行为对照。
 
-当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10：
+当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11：
 
 - OpenSBI 以 M-mode 引导，内核在 S-mode、`0x80200000` 运行。
 - S-mode trap frame、10 ms 定时器、固定优先级内核线程调度已接通。
@@ -40,23 +40,30 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 - F003.6 增加每进程 `sig_blocked` 位图和 `SIG_IGN`。`SYS_SIGPROCMASK(39)`
   按 `SIG_BLOCK/SIG_UNBLOCK/SIG_SETMASK` 修改掩码，`SIGKILL/SIGSTOP` 位
   被强制清掉；被屏蔽信号留在 pending，解除后下一次返回 U-mode 投递。
-  `SIG_IGN` 在投递时清 pending 并继续。`fork` 复制掩码，`exec` 保留掩码；
+  `SIG_IGN` 在投递时清 pending 并继续；F003.11 把该丢弃前移到生成时。
+  `fork` 复制掩码，`exec` 保留掩码；
   `/sigtest` 增加 SIGTERM 忽略和 SIGINT block/unblock 两段。
 - F003.7 增加无读端 pipe 的 `SIGPIPE(13)`：`pipe_write` 在 `readers==0` 时
   返回内部 `PIPE_NO_READER`，`SYS_FD_WRITE` 给当前进程置 `SIGPIPE` 并返回
-  -1；默认动作终止，`SIG_IGN` 清 pending，被屏蔽则留 pending。独立
+  -1；默认动作终止；F003.11 后被忽略的 SIGPIPE 不进入 pending。独立
   `/pipetest` 覆盖忽略和默认终止两段。
 - F003.8 增加 `SYS_SIGSUSPEND(40)`：`a0` 是临时屏蔽字，内核保存旧掩码、
   原子替换、等待可投递的未屏蔽信号、恢复旧掩码并返回 -1。`SIG_IGN` 和默认
-  忽略的 SIGCHLD 先清 pending，不打断等待。独立 `/suspendtest` 由父进程给
-  子进程发 SIGTERM/SIGINT，验证忽略信号、SIGINT handler 和掩码恢复。
+  忽略的 SIGCHLD 先清 pending，不打断等待；F003.11 后 ignored 不进入
+  pending。独立 `/suspendtest` 由父进程给子进程发 SIGTERM/SIGINT，验证忽略
+  信号、SIGINT handler 和掩码恢复。
 - F003.9 增加 `SYS_SIGPENDING(41)`：`a0` 是用户栈上的 `u32 *`，内核写入
   `pending & sig_blocked` 并返回 0；空指针、越界指针或无效进程返回 -1。
-  查询不消费信号，也不清理 ignored pending；`/sigtest` 新增 `pending PASS`。
+  查询本身不消费；`SIG_IGN` 已在生成时丢弃，不会出现。`/sigtest` 新增
+  `pending PASS`。
 - F003.10 增加 `SYS_SIGWAIT(42)`：`a0=set`、`a1=u32 *sig`。集合必须非空且
   全部被当前屏蔽字覆盖；内核等待 `pending & set`，取走最低位信号、更新
   `last_sig` 并写回信号号，返回 0。屏蔽字不变，handler 不运行；其他可投递
   信号先返回 -1。独立 `/sigwaittest` 覆盖阻塞等待、立即取走和掩码保持。
+- F003.11 收紧 `SIG_IGN`：发送时若目标 handler 已是忽略，就清同号 pending、
+  记录 `last_sig` 后返回 0，不再置位；`sigaction` 改成 `SIG_IGN` 时也清掉
+  已有 pending。`/pipetest` 在屏蔽 SIGPIPE 后触发无读端写，确认 blocked
+  ignored pending 为 0。
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断、块缓存计数、tick、
   线程槽查询、`SYS_GETPID`、`SYS_THREAD_PID`、`SYS_PROC_STATE`、
   `SYS_PROC_BLOCKS`、`SYS_FORK`、`SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、

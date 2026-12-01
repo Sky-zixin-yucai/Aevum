@@ -173,12 +173,20 @@ int process_signal_can_send(const struct process *sender,
 
 int process_signal_send(struct process *p, u32 sig)
 {
+    u32 bit;
+
     if (!process_valid(p) || p->state == PROCESS_UNUSED ||
         p->state == PROCESS_ZOMBIE)
         return -1;
     if (sig == 0 || sig > FORTUNA_SIG_MAX)
         return -1;
-    p->pending |= 1u << (sig - 1u);
+    bit = 1u << (sig - 1u);
+    if (process_signal_handler(p, sig) == FORTUNA_SIG_IGN) {
+        p->pending &= ~bit;
+        p->last_sig = sig;
+        return 0;
+    }
+    p->pending |= bit;
     p->last_sig = sig;
     return 0;
 }
@@ -323,6 +331,8 @@ int process_sigaction(struct process *p, u32 sig, u32 handler)
             return -1;
     }
     p->sig_handler[sig] = handler;
+    if (handler == FORTUNA_SIG_IGN)
+        p->pending &= ~(1u << (sig - 1u));
     return 0;
 }
 
