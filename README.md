@@ -22,7 +22,7 @@ Aevum 是一个开源 3D 角色与世界运行时。当前仓库的重点是两�
 | 渲染引擎 | `engine/` | 可运行；`validate.html` 是主要验证入口 |
 | 32 位裸机内核（旧 x86） | `src/kernel/host/console/robot/` | 原位保留，作为 Fortuna 的行为和测试对照，不再扩展功能 |
 | Forge 工作台 | `interface/web/forge/` | 3D 机械臂结构树、视口、Inspector、身体描述下发、手动目标、GRAB/SWEEP 演示；车辆作为 3R avatar，带四轮关节反馈和四态车相机 |
-| Fortuna 内核（目标 RISC-V） | `src/kernel/fortuna/` | 从零实现；P2.2.2 已在 QEMU RV32 `virt` 上跑通 S-mode、U-mode shell、阻塞 read、只读 ramfs 和最小 `exec`；P4.1 接通 virtio-blk legacy/modern MMIO 的 512B 扇区读；P4.3 增加单扇区写、8 槽写穿缓存和 FortunaFS 既有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`；F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1；F002.2 同步进程/线程状态并增加 `PSTATE/BLK` 观测；F003.1 增加每进程 Sv32 页表、`fork/wait`、子进程回收和每线程内核栈；F003.2 增加匿名 pipe、`dup2`、一段管道 `a | sink` 和输出重定向 `cmd > path`；F003.3 增加每进程 pending 信号、`kill` 默认终止和 SIGCHLD；F003.4 增加父进程退出后的孤儿 reparent、`SYS_PROC_PPID` 和 shell `ppid/orphan`；F003.5 增加最小用户信号 handler、`SYS_SIGACTION/SYS_SIGRETURN` 和 `/sigtest`；F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7 增加无读端 pipe 的 `SIGPIPE` 和 `/pipetest`；F003.8 增加原子屏蔽字替换的 `SYS_SIGSUSPEND` 和 `/suspendtest`；F003.9 增加返回 blocked pending 集合的 `SYS_SIGPENDING`；F003.10 增加等待并原子取走 blocked pending 的 `SYS_SIGWAIT` 和 `/sigwaittest`；F003.11 让 `SIG_IGN` 在信号生成时丢弃并清理已 pending 的同号信号；F003.12 增加 `EINTR(-3)`、`SYS_SIGACTION_FLAGS` 和 `SA_RESTART`，由 `sigreturn` 决定返回还是重执行原系统调用，并用 `/restarttest` 验收；F003.13 增加 `SYS_SIGALTSTACK` 与 `SA_ONSTACK`，注册该标志的 handler 在当前用户栈页内的备用栈上运行，`/altstacktest` 验证备用栈路径与无备用栈时回退普通栈；F003.14 增加 `SIGSTOP`/`SIGCONT` 和 `STOPPED` 进程状态，`SYS_KILL` 可冻结/恢复目标，`/stopconttest` 验证停止、继续、SIGCONT handler 和 STOPPED 状态下 SIGKILL |
+| Fortuna 内核（目标 RISC-V） | `src/kernel/fortuna/` | 从零实现；P2.2.2 已在 QEMU RV32 `virt` 上跑通 S-mode、U-mode shell、阻塞 read、只读 ramfs 和最小 `exec`；P4.1 接通 virtio-blk legacy/modern MMIO 的 512B 扇区读；P4.3 增加单扇区写、8 槽写穿缓存和 FortunaFS 既有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`；F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1；F002.2 同步进程/线程状态并增加 `PSTATE/BLK` 观测；F003.1 增加每进程 Sv32 页表、`fork/wait`、子进程回收和每线程内核栈；F003.2 增加匿名 pipe、`dup2`、一段管道 `a | sink` 和输出重定向 `cmd > path`；F003.3 增加每进程 pending 信号、`kill` 默认终止和 SIGCHLD；F003.4 增加父进程退出后的孤儿 reparent、`SYS_PROC_PPID` 和 shell `ppid/orphan`；F003.5 增加最小用户信号 handler、`SYS_SIGACTION/SYS_SIGRETURN` 和 `/sigtest`；F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7 增加无读端 pipe 的 `SIGPIPE` 和 `/pipetest`；F003.8 增加原子屏蔽字替换的 `SYS_SIGSUSPEND` 和 `/suspendtest`；F003.9 增加返回 blocked pending 集合的 `SYS_SIGPENDING`；F003.10 增加等待并原子取走 blocked pending 的 `SYS_SIGWAIT` 和 `/sigwaittest`；F003.11 让 `SIG_IGN` 在信号生成时丢弃并清理已 pending 的同号信号；F003.12 增加 `EINTR(-3)`、`SYS_SIGACTION_FLAGS` 和 `SA_RESTART`，由 `sigreturn` 决定返回还是重执行原系统调用，并用 `/restarttest` 验收；F003.13 增加 `SYS_SIGALTSTACK` 与 `SA_ONSTACK`，注册该标志的 handler 在当前用户栈页内的备用栈上运行，`/altstacktest` 验证备用栈路径与无备用栈时回退普通栈；F003.14 增加 `SIGSTOP`/`SIGCONT` 和 `STOPPED` 进程状态，`SYS_KILL` 可冻结/恢复目标，`/stopconttest` 验证停止、继续、SIGCONT handler 和 STOPPED 状态下 SIGKILL；F003.15 增加 `pgid/sid`、`getpgid/setpgid/getsid/setsid` 和组信号（`kill(0, sig)` 当前组、`kill(-pgid, sig)` 指定组），`/pgrptest` 验证组管理、会话隔离与整组 STOP/CONT/KILL |
 | 串口桥 | `src/kernel/host/bridge/` | 把内核 COM1 差量帧/状态帧转为 WebSocket，并下发 `B/J/R` 命令 |
 | Web / 桌面呈现层 | `interface/` | world、desktop、console；不属于引擎核心 |
 | 控制平面 | `control/` | 运行时登记、进程启停、状态汇总、纯内存中继 |
@@ -166,7 +166,7 @@ http://127.0.0.1:8766/interface/web/world.html
 仓库里的“内核”分两条线，不能混为一谈：
 
 1. **可运行的裸机内核**：`src/kernel/host/console/robot/`，NASM + C，32 位 x86，当前在 QEMU 中启动。
-2. **Fortuna 新内核**：`src/kernel/fortuna/`，从零实现，目标 RISC-V。P2.2.2 已在 QEMU RV32 `virt` 跑通 S-mode + U-mode shell、阻塞 read 和最小 `exec`；P4.3 在 virtio-blk 上挂 FortunaFS，支持单扇区写、写穿块缓存和已有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`，`cat/write` 已改为 fd 路径；F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1；F002.2 让进程状态跟随线程，`ps` 增加 `PSTATE/BLK`；F003.1 增加每进程 Sv32 页表、`fork/wait`、子进程回收和每线程内核栈；F003.2 增加匿名 pipe、`dup2`、一段管道和输出重定向；F003.3 增加 pending 信号、`kill` 默认终止和 SIGCHLD；F003.4 增加孤儿 reparent、`SYS_PROC_PPID` 和 `ppid/orphan`；F003.5 增加最小用户信号 handler、`SYS_SIGACTION/SYS_SIGRETURN` 和 `/sigtest`；F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7 增加无读端 pipe 的 `SIGPIPE` 和 `/pipetest`；F003.8 增加 `SYS_SIGSUSPEND` 和 `/suspendtest`；F003.9 增加 `SYS_SIGPENDING` 的 blocked pending 查询；F003.10 增加等待并原子取走 blocked pending 的 `SYS_SIGWAIT` 和 `/sigwaittest`；F003.11 让 `SIG_IGN` 在信号生成时丢弃，避免 blocked ignored 信号被查询或取走；F003.12 增加 `EINTR(-3)` 与逐信号 `SA_RESTART`，阻塞的 fd/wait/sleep/TTY 读可被打断，`SYS_SIGRETURN` 决定返回 `-3` 还是重执行原系统调用，并用 `/restarttest` 验收；F003.13 增加 `SYS_SIGALTSTACK`/`SA_ONSTACK`，handler 可在用户栈页内的备用栈上运行，`/altstacktest` 验证备用栈与回退路径；F003.14 增加 `SIGSTOP`/`SIGCONT` 和 `STOPPED` 状态，`kill 19` 冻结目标、`kill 18` 恢复并投递 SIGCONT，STOPPED 进程可被 SIGKILL 终止，`/stopconttest` 验证停/续路径。不是当前 Web 主链路的运行依赖。
+2. **Fortuna 新内核**：`src/kernel/fortuna/`，从零实现，目标 RISC-V。P2.2.2 已在 QEMU RV32 `virt` 跑通 S-mode + U-mode shell、阻塞 read 和最小 `exec`；P4.3 在 virtio-blk 上挂 FortunaFS，支持单扇区写、写穿块缓存和已有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`，`cat/write` 已改为 fd 路径；F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1；F002.2 让进程状态跟随线程，`ps` 增加 `PSTATE/BLK`；F003.1 增加每进程 Sv32 页表、`fork/wait`、子进程回收和每线程内核栈；F003.2 增加匿名 pipe、`dup2`、一段管道和输出重定向；F003.3 增加 pending 信号、`kill` 默认终止和 SIGCHLD；F003.4 增加孤儿 reparent、`SYS_PROC_PPID` 和 `ppid/orphan`；F003.5 增加最小用户信号 handler、`SYS_SIGACTION/SYS_SIGRETURN` 和 `/sigtest`；F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7 增加无读端 pipe 的 `SIGPIPE` 和 `/pipetest`；F003.8 增加 `SYS_SIGSUSPEND` 和 `/suspendtest`；F003.9 增加 `SYS_SIGPENDING` 的 blocked pending 查询；F003.10 增加等待并原子取走 blocked pending 的 `SYS_SIGWAIT` 和 `/sigwaittest`；F003.11 让 `SIG_IGN` 在信号生成时丢弃，避免 blocked ignored 信号被查询或取走；F003.12 增加 `EINTR(-3)` 与逐信号 `SA_RESTART`，阻塞的 fd/wait/sleep/TTY 读可被打断，`SYS_SIGRETURN` 决定返回 `-3` 还是重执行原系统调用，并用 `/restarttest` 验收；F003.13 增加 `SYS_SIGALTSTACK`/`SA_ONSTACK`，handler 可在用户栈页内的备用栈上运行，`/altstacktest` 验证备用栈与回退路径；F003.14 增加 `SIGSTOP`/`SIGCONT` 和 `STOPPED` 状态，`kill 19` 冻结目标、`kill 18` 恢复并投递 SIGCONT，STOPPED 进程可被 SIGKILL 终止，`/stopconttest` 验证停/续路径；F003.15 增加进程组与会话 ID、四个 syscall 和 `kill` 的 0/负 PID 组寻址，`/pgrptest` 验证组 ID、会话隔离和组信号。不是当前 Web 主链路的运行依赖。
 
 > The repository contains two kernel tracks: a runnable 32-bit x86 bare-metal kernel under `host/console/robot`, and the from-scratch Fortuna kernel under `fortuna`. Fortuna is a target RISC-V development track, not a runtime dependency of the Web application.
 
@@ -425,7 +425,7 @@ make debug
 
 ### 2. Fortuna 新内核 / Fortuna kernel
 
-`src/kernel/fortuna/` 从零实现，目标 RV32。P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 当前状态：
+`src/kernel/fortuna/` 从零实现，目标 RV32。P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 当前状态：
 
 - OpenSBI 引导，内核 S-mode `0x80200000`；Sv32 页表，shell 在 U-mode `0x81000000`。
 - U-mode shell：`help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/touch/append/truncate/exec/clear`，提示符 `fortuna> `。
@@ -433,7 +433,7 @@ make debug
 - `SYS_EXEC` 从 VFS 装入 `FEXE` 平铺镜像，跳到 `0x81000004` 的第二个程序。
 - 只读 ramfs 注册 `/motd`、`/README`、`/hello.txt`、`/exec`、`/sigtest`、
   `/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、`/altstacktest`、
-  `/stopconttest`。
+  `/stopconttest`、`/pgrptest`。
 - `drivers/virtio_blk.c` 支持 QEMU virtio-blk legacy/modern MMIO，单次读写
   512 字节扇区；`block_cache.c` 提供 8 槽写穿缓存；`fortunafs.c` 挂
   FortunaFS v1，文件出现在 `/disk/hello.txt`、`/disk/long.txt`、
@@ -528,6 +528,12 @@ make debug
   SIGKILL 也先解冻再投递。`ps` 的 `TSTATE/PSTATE` 增加 `STOPPED`。独立
   `/stopconttest` 用父进程停/续子进程，检查 PSTATE 6、SIGCONT handler 和
   STOPPED 状态下 SIGKILL 的退出码 `0x80000009`。
+- F003.15 给 `struct process` 增加 `pgid/sid`，`fork` 继承父进程的组和会话；
+  `SYS_GETPGID(45)`、`SYS_SETPGID(46)`、`SYS_GETSID(47)` 和
+  `SYS_SETSID(48)` 提供最小进程组/会话管理，会话组长不能改组，跨会话不能
+  合并组。`SYS_KILL` 按有符号 PID 解释：正数单进程、0 当前组、负数指定组；
+  组信号要求发送者与目标同会话，组内所有非 ZOMBIE 成员都会收到。独立
+  `/pgrptest` 覆盖组 ID、会话隔离、整组 STOP/CONT/KILL。
 
 构建与验收：
 
@@ -566,7 +572,9 @@ ZOMBIE，`wait 2` 输出 `wait: pid 2 code 2147483663 sig 15`；`orphan` 输出
 `handler on alt`、`alt PASS`、`handler normal`、`fallback PASS` 和 `PASS`；
 `exec /stopconttest` 输出 `stopconttest: start`、`child running`、
 `stopped PASS`、`child SIGCONT handler`、`cont PASS`、`kill stopped PASS` 和
-`PASS`；`exec /exec` 输出
+`PASS`；`exec /pgrptest` 输出 `pgrptest: start`、`group IDs PASS`、
+`group stop PASS`、`group cont PASS`、`session isolation PASS`、
+`group kill PASS` 和 `PASS`；`exec /exec` 输出
 `exec: U-mode program from ramfs` 后只剩余 idle。
 `make run-disk` 额外输出 `virtio-blk: base ... sectors 2048` 和
 `fortunafs: mounted /disk, files 4`，初始 `ls` 能看到四个 `/disk` 文件。
@@ -577,9 +585,9 @@ ZOMBIE，`wait 2` 输出 `wait: pid 2 code 2147483663 sig 15`；`orphan` 输出
 `fortuna fd tests: OK`；链接后 shell `.user` 为 16,048 B，16 KiB
 链接预算余 336 B；`sigtest.bin` 3,809 B，`pipetest.bin` 1,608 B，
 `suspendtest.bin` 1,684 B，`sigwaittest.bin` 2,324 B，`restarttest.bin` 1,128 B，
-`altstacktest.bin` 844 B，`stopconttest.bin` 1,617 B；
-`kernel.elf` 84,388 B，
-`llvm-size` text 46,130 / data 13,128 / bss 548,176 / dec 607,434 / hex 944ca。
+`altstacktest.bin` 844 B，`stopconttest.bin` 1,617 B，`pgrptest.bin` 3,026 B；
+`kernel.elf` 89,548 B，
+`llvm-size` text 48,334 / data 16,160 / bss 548,352 / dec 612,846 / hex 959ee。
 详细边界见
 `docs/fortuna/usage.md`。
 
@@ -641,11 +649,16 @@ ZOMBIE，`wait 2` 输出 `wait: pid 2 code 2147483663 sig 15`；`orphan` 输出
 > SIGSTOP pending bit, resumes it on SIGCONT (default-ignored unless a handler
 > is installed), and lets SIGKILL terminate a stopped process by resuming it
 > first. `ps` reports `STOPPED`; `/stopconttest` checks stop state, the SIGCONT
-> handler and the `0x80000009` SIGKILL exit status. The
+> handler and the `0x80000009` SIGKILL exit status. F003.15 adds `pgid`/`sid`
+> to every process, `SYS_GETPGID(45)`, `SYS_SETPGID(46)`, `SYS_GETSID(47)` and
+> `SYS_SETSID(48)`, and makes `kill` resolve `pid>0` to one process, `pid=0`
+> to the caller's group and `pid<0` to group `-pid`. Group sends require the
+> same session; `/pgrptest` checks group IDs, session isolation, group
+> STOP/CONT and group SIGKILL. The
 > image still cannot
 > delete, rename or create nested directories; there is no COW, input
 > redirection, multi-stage pipeline,
-> `EPIPE` errno, process group or job control yet.
+> `EPIPE` errno, terminal foreground group or job control yet.
 
 ### 3. 串口桥 / Serial bridge
 

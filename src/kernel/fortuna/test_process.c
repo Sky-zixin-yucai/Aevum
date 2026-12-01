@@ -549,6 +549,78 @@ static void test_reparent(void)
     CHECK(process_parent_pid(grand) == FORTUNA_PID_NONE);
 }
 
+static void test_process_groups(void)
+{
+    struct process *init;
+    struct process *parent;
+    struct process *a;
+    struct process *b;
+    struct process *c;
+
+    process_system_init();
+    init = process_alloc();
+    parent = process_alloc();
+    a = process_alloc();
+    b = process_alloc();
+    c = process_alloc();
+    CHECK(init != 0 && parent != 0 && a != 0 && b != 0 && c != 0);
+
+    /* fork 后的子进程继承父组和会话，而不是 process_alloc 的自开组。 */
+    CHECK(init->pgid == FORTUNA_INIT_PID && init->sid == FORTUNA_INIT_PID);
+    parent->pgid = init->pgid;
+    parent->sid = init->sid;
+    a->pgid = init->pgid;
+    a->sid = init->sid;
+    b->pgid = init->pgid;
+    b->sid = init->sid;
+    c->pgid = init->pgid;
+    c->sid = init->sid;
+    CHECK(process_set_parent(a, parent) == 0);
+    CHECK(process_set_parent(b, parent) == 0);
+    CHECK(process_set_parent(c, parent) == 0);
+    CHECK(process_set_state(parent, PROCESS_READY) == 0);
+    CHECK(process_set_state(a, PROCESS_READY) == 0);
+    CHECK(process_set_state(b, PROCESS_READY) == 0);
+    CHECK(process_set_state(c, PROCESS_READY) == 0);
+
+    CHECK(process_getpgid(a) == FORTUNA_INIT_PID);
+    CHECK(process_getsid(a) == FORTUNA_INIT_PID);
+    CHECK(process_group_exists(init->pgid) == 1);
+    CHECK(process_session_exists(init->sid) == 1);
+
+    CHECK(process_setpgid(a, a->pid) == 0);
+    CHECK(process_getpgid(a) == a->pid);
+    CHECK(process_setpgid(b, a->pid) == 0);
+    CHECK(process_getpgid(b) == a->pid);
+    CHECK(process_group_exists(a->pid) == 1);
+    CHECK(process_setpgid(b, 999u) == -1);
+    CHECK(process_setpgid(init, init->pid) == -1);
+
+    CHECK(process_setsid(c) == 0);
+    CHECK(process_getsid(c) == c->pid);
+    CHECK(process_getpgid(c) == c->pid);
+    CHECK(process_setpgid(c, init->pgid) == -1);
+    CHECK(process_setpgid(b, c->pid) == -1);
+
+    CHECK(process_signal_can_send_group(parent, a) == 1);
+    CHECK(process_signal_can_send_group(a, b) == 1);
+    CHECK(process_signal_can_send_group(c, a) == 0);
+    CHECK(process_signal_can_send_group(parent, c) == 0);
+    CHECK(process_signal_can_send_group(parent, 0) == 0);
+    CHECK(process_signal_can_send(parent, a) == 1);
+    CHECK(process_signal_can_send(a, parent) == 0);
+    CHECK(process_getpgid(0) == 0);
+    CHECK(process_getsid(0) == 0);
+    CHECK(process_setpgid(0, 1) == -1);
+    CHECK(process_setsid(0) == -1);
+
+    /* 组长退出后组仍由成员 B 存在，父进程可加入该组。 */
+    CHECK(process_set_state(a, PROCESS_ZOMBIE) == 0);
+    CHECK(process_group_exists(a->pid) == 1);
+    CHECK(process_setpgid(parent, a->pid) == 0);
+    CHECK(process_getpgid(parent) == a->pid);
+}
+
 int main(void)
 {
     test_alloc_and_lookup();
@@ -561,6 +633,7 @@ int main(void)
     test_signal_handler_state();
     test_signal_mask_state();
     test_reparent();
+    test_process_groups();
     test_state_names();
 
     if (failures != 0) {

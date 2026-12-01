@@ -1,7 +1,7 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14：shell 在 U-mode，补了
+当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15：shell 在 U-mode，补了
 `SYS_READ`、VFS syscall、最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
 P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘；
 P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
@@ -24,7 +24,8 @@ F003.11 让 `SIG_IGN` 在信号生成时丢弃并清理已 pending 的同号信�
 增加 `EINTR(-3)` 与逐信号 `SA_RESTART`，阻塞调用可被打断，`sigreturn` 决定
 返回还是重执行原 `ecall`；F003.13 增加 `SYS_SIGALTSTACK` 与 `SA_ONSTACK`，
 handler 可在用户栈页内的备用栈上运行；F003.14 增加 `SIGSTOP/SIGCONT` 和
-STOPPED，冻结只改进程/线程状态，恢复重新竞争 CPU。
+STOPPED，冻结只改进程/线程状态，恢复重新竞争 CPU；F003.15 增加 `pgid/sid`、
+四个进程组/会话 syscall 和 `kill` 的 0/负 PID 组寻址。
 
 ## P2.2.2 边界
 
@@ -184,8 +185,9 @@ F003.3 只做“有信号、能打断阻塞、默认动作终止”，不做用�
 - `struct process` 增加 `pending` 位图（bit `sig-1`）和 `last_sig`。
   `process_signal_send()` 只允许 1..31，置位并更新 `last_sig`；
   `process_signal_next()` 取最低位并清掉。
-- `SYS_KILL(pid, sig)`：目标必须是发送者自己或直接子进程；`sig=0` 在同
-  一范围内探活。目标 UNUSED/ZOMBIE 拒绝。F003.14 起 19（SIGSTOP）不再拒绝：
+- `SYS_KILL(pid, sig)`：`pid>0` 的目标必须是发送者自己或直接子进程；
+  `pid==0` 是当前组，`pid<0` 是组 `-pid`（F003.15）；组权限只要求同会话。
+  `sig=0` 在同一寻址范围探活。目标 UNUSED/ZOMBIE 拒绝。F003.14 起 19（SIGSTOP）不再拒绝：
   立即冻结目标为 STOPPED、清 pending 的 SIGSTOP 位并让调度器切走；18（SIGCONT）
   把 STOPPED 放回 READY 后投递，9（SIGKILL）先解冻再投递。其他信号在目标
   BLOCKED 时 `sched_wake_process()`，让 `SYS_SLEEP` 提前返回。
@@ -525,8 +527,41 @@ F003.13 之后 F003 只剩作业控制相关项，其中 `SIGSTOP/SIGCONT` 最�
   `0x80000009`。
 
 F003.14 边界：只冻结绑定线程和进程状态，不冻结同组其他进程；没有作业控制、
-进程组/会话、终端前台进程组和 `SIGTSTP/SIGTTIN/SIGTTOU`；STOPPED 只对
-`kill` 可见，`wait` 不会因 STOPPED 提前返回；恢复不保留原阻塞原因。
+控制终端和 `SIGTSTP/SIGTTIN/SIGTTOU`；STOPPED 只对 `kill` 可见，`wait` 不会
+因 STOPPED 提前返回；恢复不保留原阻塞原因。
+
+## 进程组与会话（F003.15）
+
+F003.14 之后剩下的作业控制能力可以拆成两层：先有 PGID/SID，再做终端前台组。
+F003.15 只做第一层，目标是让组信号和会话隔离可用，仍不做完整作业控制。
+
+- `struct process` 增加 `pgid/sid`，`process_alloc()` 置为自身 PID，
+  `process_clear()` 清零；`SYS_FORK` 成功创建子进程后显式把 `pgid/sid`
+  覆盖为父进程值，`exec` 不清除，所以 `exec` 后身份不变。
+- 组和会话都没有独立对象，`process_group_exists()`/`process_session_exists()`
+  扫描 16 个进程槽判断是否有活成员；PID 回收后组可重新出现，不维护引用计数。
+- `SYS_SETPGID(46)`：`a0=0` 取自己，`a1=0` 取目标 PID。拒绝会话组长
+  （`pid==sid`）、`pgid` 与目标不同会话、`pgid` 不存在且不等于目标 PID。
+  允许自己或直接子进程调用，比 POSIX 少了“子进程已 exec”检查。
+- `SYS_SETSID(48)`：拒绝已是组长的进程，成功置 `sid=pgid=pid`；新会话没有
+  控制终端。`SYS_GETPGID(45)`/`SYS_GETSID(47)` 的 `a0=0` 取自己，非零只允许
+  自己或直接子进程，比 POSIX 的“任意同会话进程”更严格。
+- `SYS_KILL` 先按符号解析：`pid>0` 单进程并保持“自己/直接子进程”权限；
+  `pid==0` 取当前组；`pid<0` 取组 `-pid`。组路径用
+  `process_signal_can_send_group()`，只要同会话就允许，逐槽匹配 `pgid`、
+  跳过 UNUSED/ZOMBIE，至少投递一个才返回 0。没有 `pid==-1` 全部进程扩展。
+- 抽出 `kill_deliver(p, sig)`：保留单目标的 SIGSTOP 冻结、SIGCONT 解冻后投递、
+  SIGKILL 先解冻再投递、`sig=0` 探活和 BLOCKED 唤醒；组循环只负责选目标。
+- `/pgrptest`：A `setpgid(0,0)` 自建组，C `setsid()` 开新会话，B
+  `setpgid(0,A_pid)` 加入 A 组；父进程用 pipe 同步后校验三个身份和
+  “会话组长不能改组”。`kill(-A,SIGSTOP)` 后 A/B 为 PSTATE 6、C 不受影响；
+  `SIGCONT` 恢复 A/B；`kill(-C,SIGKILL)` 跨会话必须 -1；`kill(-A,SIGKILL)`
+  后 `wait` A/B 都是 `0x80000009`，最后单独杀 C。
+
+F003.15 边界：没有控制终端、终端前台进程组、`SIGTTIN/SIGTTOU/SIGTSTP`、
+孤儿组规则和 `wait` 的 STOPPED/CONTINUED 状态；`setpgid` 不检查 exec，
+`getsid/getpgid` 不能查询任意同会话进程；组信号是逐个 `process_signal_send`，
+不是原子组操作。
 
 ## virtio-blk（P4.1）
 
@@ -760,11 +795,11 @@ TTY 的空队列轮询每 10 ms 阻塞一次，因此 BLK 是 sleep 次数，不
 
 ## 后续
 
-F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F003.10/F003.11/F003.12/F003.13/F003.14 已把 fd 表、进程状态、
+F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F003.10/F003.11/F003.12/F003.13/F003.14/F003.15 已把 fd 表、进程状态、
 每进程页表、`fork/wait`、内核 trap 栈、匿名 pipe、基础重定向、信号 pending、
 默认终止、孤儿 reparent、最小用户 handler、屏蔽字、`SIG_IGN` 生成期丢弃、
-`sigsuspend`、blocked pending 查询、`sigwait`、`EINTR/SA_RESTART`、备用信号栈
-和 `SIGSTOP/SIGCONT` 纳入进程管理。下一步补 `<` 输入、多段管道，
-再补进程组/会话；FortunaFS 的删除、块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的
+`sigsuspend`、blocked pending 查询、`sigwait`、`EINTR/SA_RESTART`、备用信号栈、
+`SIGSTOP/SIGCONT` 和进程组/会话纳入进程管理。下一步补 `<` 输入、多段管道，
+再补终端前台进程组/作业控制；FortunaFS 的删除、块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的
 `/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、
-`/altstacktest`、`/stopconttest` 或 `/exec` 装入，shell 退出后不会重启。
+`/altstacktest`、`/stopconttest`、`/pgrptest` 或 `/exec` 装入，shell 退出后不会重启。

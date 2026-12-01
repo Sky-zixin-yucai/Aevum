@@ -41,6 +41,8 @@ static void process_clear(struct process *p)
 {
     fd_table_close_all(&p->fds);
     p->pid = FORTUNA_PID_NONE;
+    p->pgid = 0;
+    p->sid = 0;
     p->blocks = 0;
     p->exit_code = 0;
     p->pending = 0;
@@ -107,6 +109,8 @@ struct process *process_alloc(void)
         if (next_pid == FORTUNA_PID_NONE)
             next_pid = 1u;
 
+        p->pgid = p->pid;
+        p->sid = p->pid;
         p->blocks = 0;
         p->exit_code = 0;
         p->pending = 0;
@@ -184,6 +188,120 @@ int process_signal_can_send(const struct process *sender,
     if (target->state == PROCESS_ZOMBIE)
         return 0;
     return sender == target || target->parent == sender;
+}
+
+/*
+ * F003.15：进程组信号的权限比单进程宽：同一会话内的进程可以给组内
+ * 任意成员发信号，不要求父子关系。跨会话一律拒绝。
+ */
+int process_signal_can_send_group(const struct process *sender,
+                                  const struct process *target)
+{
+    if (!process_valid(sender) || !process_valid(target))
+        return 0;
+    if (sender->state == PROCESS_UNUSED || target->state == PROCESS_UNUSED)
+        return 0;
+    if (target->state == PROCESS_ZOMBIE)
+        return 0;
+    return sender->sid == target->sid && target->pgid != 0;
+}
+
+u32 process_getpgid(const struct process *p)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+        return 0;
+    return p->pgid;
+}
+
+u32 process_getsid(const struct process *p)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+        return 0;
+    return p->sid;
+}
+
+/*
+ * F003.15：只允许自己或直接子进程加入组。目标不能是会话组长；
+ * 组必须已存在且与目标同会话，或 pgid 等于目标 pid（新建组）。
+ */
+int process_setpgid(struct process *p, u32 pgid)
+{
+    u32 i;
+    int found = 0;
+
+    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+        p->state == PROCESS_ZOMBIE || pgid == 0)
+        return -1;
+    if (p->pid == p->sid)
+        return -1;
+    if (pgid == p->pid) {
+        p->pgid = pgid;
+        return 0;
+    }
+
+    /*
+     * 组 leader 可能已经退出，但组里还有成员；不能只按 pgid==pid 找 leader。
+     * 任一活成员存在且会话一致，就说明该组可加入。
+     */
+    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
+        struct process *q = &process_table[i];
+
+        if (q->state == PROCESS_UNUSED || q->state == PROCESS_ZOMBIE ||
+            q->pgid != pgid)
+            continue;
+        if (q->sid != p->sid)
+            return -1;
+        found = 1;
+        break;
+    }
+    if (!found)
+        return -1;
+    p->pgid = pgid;
+    return 0;
+}
+
+int process_setsid(struct process *p)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+        p->state == PROCESS_ZOMBIE)
+        return -1;
+    if (p->pid == p->pgid)
+        return -1;
+    p->sid = p->pid;
+    p->pgid = p->pid;
+    return 0;
+}
+
+int process_group_exists(u32 pgid)
+{
+    u32 i;
+
+    if (pgid == 0)
+        return 0;
+    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
+        struct process *p = &process_table[i];
+
+        if (p->state != PROCESS_UNUSED && p->state != PROCESS_ZOMBIE &&
+            p->pgid == pgid)
+            return 1;
+    }
+    return 0;
+}
+
+int process_session_exists(u32 sid)
+{
+    u32 i;
+
+    if (sid == 0)
+        return 0;
+    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
+        struct process *p = &process_table[i];
+
+        if (p->state != PROCESS_UNUSED && p->state != PROCESS_ZOMBIE &&
+            p->sid == sid)
+            return 1;
+    }
+    return 0;
 }
 
 int process_signal_send(struct process *p, u32 sig)

@@ -61,6 +61,8 @@ enum process_state {
  */
 struct process {
     u32 pid;
+    u32 pgid;               /* F003.15：进程组 ID；0 只出现在 UNUSED 槽 */
+    u32 sid;                /* F003.15：会话 ID，组长进程的 sid 等于 pgrp */
     u32 blocks;             /* 进入 BLOCKED 的累计次数 */
     u32 exit_code;
     u32 pending;            /* F003.3：1..31 号信号的 pending 位图 */
@@ -95,6 +97,14 @@ int process_set_parent(struct process *child, struct process *parent);
 int process_set_exit_code(struct process *p, u32 code);
 int process_signal_can_send(const struct process *sender,
                             const struct process *target);
+int process_signal_can_send_group(const struct process *sender,
+                                  const struct process *target);
+u32 process_getpgid(const struct process *p);
+u32 process_getsid(const struct process *p);
+int process_setpgid(struct process *p, u32 pgid);
+int process_setsid(struct process *p);
+int process_group_exists(u32 pgid);
+int process_session_exists(u32 sid);
 int process_signal_send(struct process *p, u32 sig);
 u32 process_signal_next(struct process *p);
 u32 process_signal_take(struct process *p, u32 set);

@@ -1,11 +1,11 @@
 # user
 
-当前有九个 U-mode 程序和一个 header-only 用户库：
+当前有十个 U-mode 程序和一个 header-only 用户库：
 
 - `lib.h`：`syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec/
   user_vfs_write/user_block_stat`，以及 fd/pipe/PID/fork/wait/signal/sleep/ppid
   /sigaction/sigaction_flags/sigaltstack/sigreturn/sigprocmask/sigsuspend/sigpending/sigwait
-  包装，不链接 libc。
+  /getpgid/setpgid/getsid/setsid 包装，不链接 libc。
 - `shell.c`：交互 shell，链接 `0x81000000`，代码四页，栈
   `0x81004000..0x81004fff`。
 - `exec.c`：第二个程序，链接 `0x81000004`，由 `SYS_EXEC` 从 ramfs 装入。
@@ -34,6 +34,9 @@
   注册为 `/stopconttest`；父进程等子进程装好 SIGCONT handler 后 SIGSTOP，
   按线程槽确认 PSTATE=6，再 SIGCONT 确认恢复和 handler 打印，最后再次
   SIGSTOP 后 SIGKILL，`wait` 验证 `0x80000009`。
+- `pgrptest.c`：F003.15 的独立进程组/会话测试程序，链接 `0x81000004`，
+  注册为 `/pgrptest`；A 自建组、C `setsid`、B 加入 A 组，父进程校验身份和
+  会话组长限制，验证组 STOP/CONT、跨会话 `kill(-C)` 被拒、组 SIGKILL。
 
 `shell.c` 提示符 `fortuna> `，命令：
 `help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/
@@ -173,6 +176,24 @@ stopconttest: PASS
 `user_proc_state` 按线程槽确认 PSTATE=6；`kill(18)` 后子进程重新运行并打印
 handler；再次 `kill(19)` 后直接 `kill(9)`，`wait` 得到 `0x80000009`。
 
+F003.15 的进程组/会话用独立 `/pgrptest`：
+
+```text
+fortuna> exec /pgrptest
+pgrptest: start
+pgrptest: group IDs PASS
+pgrptest: group stop PASS
+pgrptest: group cont PASS
+pgrptest: session isolation PASS
+pgrptest: group kill PASS
+pgrptest: PASS
+```
+
+A `setpgid(0,0)` 自建组，C `setsid()` 新会话，B `setpgid(0,A_pid)` 加入 A 组；
+父进程校验 A/B 组为 A、会话为 1，C 的 `pgid/sid` 都为 C 且会话组长改组失败。
+`kill(-A,19)` 后 A/B 为 PSTATE 6、C 不受影响，`18` 恢复；`kill(-C,9)` 跨会话
+返回 -1；`kill(-A,9)` 后 A/B 都以 `0x80000009` 退出。
+
 handler ABI 是 `handler(sig, frame)`，必须用 `user_sigreturn(frame)` 返回；
 `frame` 由内核放在普通用户栈或备用栈上，不能直接 `ret`。`user_sigprocmask(how, mask, oldp)`
 的 `how` 是 `SIG_BLOCK/SIG_UNBLOCK/SIG_SETMASK`，`oldp` 可为 0 或用户栈上的
@@ -186,13 +207,13 @@ fd1，命令结束后恢复；不 truncate、不支持 `<`。
 构建时 `shell.c` 先编译成普通对象，再用 `llvm-objcopy` 把 `.text/.rodata`
 改名为 `.user.text/.user.rodata`，由内核链接器放到 `0x81000000`。
 `exec.c`、`sigtest.c`、`pipetest.c`、`suspendtest.c`、`sigwaittest.c`、
-`restarttest.c`、`altstacktest.c` 和 `stopconttest.c` 用 `user.ld` 分别链接到
-`0x81000004`，转成二进制后加 4 字节 `FEXE` 头，用 `xxd -i` 嵌进内核
+`restarttest.c`、`altstacktest.c`、`stopconttest.c` 和 `pgrptest.c` 用 `user.ld`
+分别链接到 `0x81000004`，转成二进制后加 4 字节 `FEXE` 头，用 `xxd -i` 嵌进内核
 `.rodata`，注册为 `/exec`、`/sigtest`、`/pipetest`、`/suspendtest`、
-`/sigwaittest`、`/restarttest`、`/altstacktest` 和 `/stopconttest`。
+`/sigwaittest`、`/restarttest`、`/altstacktest`、`/stopconttest` 和 `/pgrptest`。
 
 `SYS_EXEC` 成功后原 shell 已被替换；`exec.c` 打印一行后调用 `SYS_EXIT`，
 `sigtest.c` 跑完测试后调用 `SYS_EXIT`，`pipetest.c`、`suspendtest.c`、
-`sigwaittest.c`、`restarttest.c`、`altstacktest.c`、`stopconttest.c` 同样退出，
-都没有 shell 重启。还没有 ELF、argv/envp、嵌套 handler、作业控制、
-进程组和 `EPIPE` errno。
+`sigwaittest.c`、`restarttest.c`、`altstacktest.c`、`stopconttest.c`、
+`pgrptest.c` 同样退出，都没有 shell 重启。还没有 ELF、argv/envp、嵌套 handler、
+控制终端/前台进程组、完整作业控制和 `EPIPE` errno。

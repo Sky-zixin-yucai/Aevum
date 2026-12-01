@@ -3,7 +3,7 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
 并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
 追加/扩展/截断，按进程 fd 表上的 `open/read/write/close`，每进程 Sv32
 页表、`fork`/`wait`、子进程回收和每线程内核 trap 栈，匿名 pipe、`dup2`、
@@ -11,8 +11,8 @@ Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从
 最小用户信号 handler，每进程信号屏蔽字、`SIG_IGN`、无读端 pipe 的
 `SIGPIPE`、原子屏蔽字替换的 `SIGSUSPEND`/`SIGPENDING`、原子取走 blocked
 pending 的 `SIGWAIT`，`SIG_IGN` 的生成期丢弃，`EINTR`/`SA_RESTART` 的
-可重启阻塞点，`SA_ONSTACK` 备用信号栈，以及 F003.14 的 `SIGSTOP/SIGCONT`
-冻结与恢复：
+可重启阻塞点，`SA_ONSTACK` 备用信号栈，F003.14 的 `SIGSTOP/SIGCONT`
+冻结与恢复，以及 F003.15 的进程组/会话和组信号：
 
 ```text
 src/kernel/fortuna/
@@ -21,18 +21,18 @@ src/kernel/fortuna/
 ├─ trap.c / trap.h    # trap 分派、SBI 定时器、PLIC、U-mode ecall
 ├─ sbi.h              # SBI time 调用、rdtime
 ├─ vm.c / vm.h        # 16 份 Sv32 进程页表、页帧 clone/free/activate
-├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS/fd/PID/FORK/WAIT/PIPE/DUP2/KILL/SLEEP/SIGPROCMASK/SIGSUSPEND/SIGPENDING/SIGWAIT
+├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS/fd/PID/FORK/WAIT/PIPE/DUP2/KILL/SLEEP/SIGPROCMASK/SIGSUSPEND/SIGPENDING/SIGWAIT/GETPGID..SETSID
 ├─ fd.c / fd.h        # 8 槽 fd 表对象，每个进程一份，fork 克隆，pipe 端点
 ├─ pipe.c / pipe.h    # 4 个 64 B 匿名管道和读写端引用计数
 ├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列
-├─ vfs.c / vfs.h      # 12 个静态节点，ramfs/磁盘文件统一读写
-├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec、/sigtest、/pipetest、/suspendtest、/sigwaittest、/restarttest、/altstacktest、/stopconttest
+├─ vfs.c / vfs.h      # 13 个静态节点，ramfs/磁盘文件统一读写
+├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec、/sigtest、/pipetest、/suspendtest、/sigwaittest、/restarttest、/altstacktest、/stopconttest、/pgrptest
 ├─ fortunafs.c / .h    # FFS1：superblock/inode/根目录/直接块，覆盖/创建/追加/截断
 ├─ block_cache.c / .h  # 8 槽、512B、写穿块缓存
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
 ├─ process.c / .h      # 16 个进程槽、每进程 fd/vm/父子/退出码/pending；已链接
 ├─ test_fd.c          # P5.0/F002.1/F003.2/F003.7 fd/pipe host 单测
-├─ test_process.c     # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.14 进程/信号 host 单测
+├─ test_process.c     # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15 进程/信号 host 单测
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
 │  ├─ trap.S          # 保存 x1..x31/sepc/sstatus，支持换栈
@@ -54,6 +54,7 @@ src/kernel/fortuna/
    ├─ restarttest.c    # F003.12 EINTR 返回 -3 与 SA_RESTART 自动重执行测试，链接 0x81000004
    ├─ altstacktest.c   # F003.13 SA_ONSTACK 备用栈与普通栈回退测试，链接 0x81000004
    ├─ stopconttest.c   # F003.14 SIGSTOP/SIGCONT、PSTATE 与冻结后 SIGKILL 测试，链接 0x81000004
+   ├─ pgrptest.c       # F003.15 进程组/会话和组信号测试，链接 0x81000004
    ├─ user.ld          # 八个用户测试镜像链接脚本
    └─ README.md
 ```
@@ -221,6 +222,16 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   `deliver_signals` 对 SIGSTOP 兜底冻结；SIGCONT 有 handler 时投递，DFL/IGN
   忽略。`process_signal_interrupt_pending` 不把默认 SIGCONT 算作打断。
   `/stopconttest` 覆盖冻结、`ps` 的 PSTATE=6、恢复、再次冻结后 SIGKILL。
+- F003.15 给 `struct process` 增加 `pgid/sid`，分配时都置为自身 PID；
+  `SYS_FORK` 把子进程改成父进程的组和会话，`exec` 保留。`SYS_GETPGID(45)`/
+  `SYS_GETSID(47)` 的 `a0=0` 表示自己，非零只允许自己或直接子进程；
+  `SYS_SETPGID(46)` 的 `a1=0` 表示目标 PID，拒绝会话组长、跨会话组和不存在
+  的组；`SYS_SETSID(48)` 拒绝已是组长的进程，成功后 `sid=pgid=pid`。
+  `sys_kill` 先按符号解析目标：正数走原有单进程权限，0 取当前组，负数取
+  组 `-pid`；组内逐槽匹配 `pgid`、要求 `sid` 相同、跳过 ZOMBIE，至少投递
+  一个才成功。`kill_deliver` 抽出单目标 STOP/CONT/KILL 语义，组循环复用。
+  `/pgrptest` 覆盖继承、自建组、加入组、setsid、跨会话拒绝和组 STOP/
+  CONT/KILL。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到当前进程
   `0x81000004`，清零通用寄存器（保留 `x2=0x81005000`），设置 `sepc/sstatus`
   后 `sret`。成功后不返回；失败返回 -1。第二个程序退出后只剩 idle，没有
@@ -228,7 +239,7 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
 
 ## VFS 与两层文件
 
-- `vfs.c` 维护 12 个静态 `vfs_node`，节点名不超过 24 字节，不分配堆。
+- `vfs.c` 维护 13 个静态 `vfs_node`，节点名不超过 24 字节，不分配堆。
 - 节点有两种后端：ramfs 的 `.rodata` 指针，或 FortunaFS 的 inode + 读写/
   截断回调。
 - `vfs_register()` 注册 ramfs 内存节点；`vfs_register_file(name, size, inode,
@@ -301,12 +312,13 @@ inode size；截断重写 size/blocks/direct，不清零被释放块。没有删
 ## 还没接
 
 - COW、页错误处理、按需分页、用户堆和 guard page。
-- 嵌套 handler、作业控制和进程组/会话；`SIGSTOP/SIGCONT` 已在 F003.14 接通，
+- 嵌套 handler 和作业控制；`SIGSTOP/SIGCONT` 已在 F003.14 接通，
   但只冻结一个绑定线程且不保存原阻塞原因。备用信号栈已用
   `SYS_SIGALTSTACK` 接通但只能落在现有用户栈页内。`SIGSUSPEND`/`SIGWAIT`
   仍是轮询等待，不属于可重启系统调用。
-- 进程组级信号、终端前台进程组；父进程先退出时直接子进程已 reparent 到 PID 1，
-  但没有进程组和会话。`kill` 仍只允许自己或直接子进程。
+- 控制终端、终端前台进程组和 `SIGTTIN/SIGTTOU`；F003.15 已有 `pgid/sid`
+  和同会话组信号，但父进程先退出时直接子进程只 reparent 到 PID 1，
+  没有孤儿组规则。单进程 `kill` 仍只允许自己或直接子进程。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
 - FortunaFS 的删除/重命名、嵌套目录、块位图、fsck 和事务回滚。
 - 优先级继承、硬实时最坏延迟测量。

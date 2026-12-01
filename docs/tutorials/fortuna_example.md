@@ -10,7 +10,8 @@ F003.4 的孤儿 reparent 和 `ppid/orphan`，F003.5 的最小用户信号 handl
 F003.6 的信号屏蔽字和 `SIG_IGN`，F003.7 的无读端 pipe `SIGPIPE`，F003.8 的
 `SIGSUSPEND`，F003.9 的 `SIGPENDING`，F003.10 的 `SIGWAIT`，F003.11 的
 `SIG_IGN` 生成期丢弃，F003.12 的 `EINTR` 与 `SA_RESTART`，F003.13 的
-备用信号栈与 `SA_ONSTACK`，以及 F003.14 的 `SIGSTOP/SIGCONT` 与 STOPPED：
+备用信号栈与 `SA_ONSTACK`，F003.14 的 `SIGSTOP/SIGCONT` 与 STOPPED，以及
+F003.15 的进程组/会话与组信号：
 
 ```bash
 cd src/kernel/fortuna
@@ -265,6 +266,25 @@ stopconttest: PASS
 handler 打印后继续 sleep。再次 `SIGSTOP` 后直接 `SIGKILL(9)`，内核先解冻再
 终止，`wait` 得到 `0x80000009`。
 
+进程组/会话（另起一轮启动）：
+
+```text
+fortuna> exec /pgrptest
+pgrptest: start
+pgrptest: group IDs PASS
+pgrptest: group stop PASS
+pgrptest: group cont PASS
+pgrptest: session isolation PASS
+pgrptest: group kill PASS
+pgrptest: PASS
+```
+
+A 用 `setpgid(0,0)` 自建组，C 用 `setsid()` 开新会话，B 用
+`setpgid(0,A_pid)` 加入 A 组。父进程确认 A/B 的组是 A、会话是 1，C 的
+`pgid/sid` 都是 C，C 作为会话组长调 `setpgid` 得到 -1。`kill(-A,19)` 后
+A/B 都是 PSTATE 6、C 不受影响；`kill(-A,18)` 恢复。`kill(-C,9)` 跨会话
+被拒；`kill(-A,9)` 后 A/B 都以 `0x80000009` 退出。
+
 覆盖写：
 
 ```text
@@ -345,10 +365,12 @@ pipe 的 `SIGPIPE`，F003.8 已有 `SIGSUSPEND` 的原子等信号和旧掩码�
 F003.9 已有 `SIGPENDING` 的 blocked pending 查询，F003.10 已有 `SIGWAIT`
 的阻塞等待和原子取走，F003.11 让 `SIG_IGN` 在生成时丢弃，F003.12 已有
 `EINTR(-3)` 和逐信号 `SA_RESTART`，F003.13 已有备用信号栈和 `SA_ONSTACK`，
-F003.14 已有 `SIGSTOP/SIGCONT` 和 STOPPED。但
+F003.14 已有 `SIGSTOP/SIGCONT` 和 STOPPED，F003.15 已有 `pgid/sid`、
+`getpgid/setpgid/getsid/setsid` 和同会话组信号。但
 `fork` 是深拷贝而不是
-COW，常驻用户进程仍只有 shell，子进程立即退出；信号没有嵌套 handler、
-作业控制或进程组，STOPPED 只冻结单个绑定线程，备用栈也只能落在现有用户栈页内；
+COW，常驻用户进程仍只有 shell，子进程立即退出；信号没有嵌套 handler，
+也没有控制终端、终端前台组、完整作业控制和 `SIGTSTP/SIGTTIN/SIGTTOU`；
+STOPPED 只冻结单个绑定线程，备用栈也只能落在现有用户栈页内；
 管道没有
-`EPIPE` errno，右侧固定 `sink`，没有 `<`、`>>`、多段管道、进程组和完整
+`EPIPE` errno，右侧固定 `sink`，没有 `<`、`>>`、多段管道和完整
 POSIX 文件语义。

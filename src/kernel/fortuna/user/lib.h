@@ -47,6 +47,10 @@
 #define SYS_SIGWAIT 42u
 #define SYS_SIGACTION_FLAGS 43u
 #define SYS_SIGALTSTACK 44u
+#define SYS_GETPGID 45u
+#define SYS_SETPGID 46u
+#define SYS_GETSID 47u
+#define SYS_SETSID 48u
 
 #define SIGINT 2u
 #define SIGKILL 9u
@@ -204,6 +208,26 @@ static inline long user_proc_state(long index)
 static inline long user_proc_blocks(long index)
 {
     return syscall3(SYS_PROC_BLOCKS, index, 0, 0);
+}
+
+static inline long user_getpgid(long pid)
+{
+    return syscall3(SYS_GETPGID, pid, 0, 0);
+}
+
+static inline long user_setpgid(long pid, long pgid)
+{
+    return syscall3(SYS_SETPGID, pid, pgid, 0);
+}
+
+static inline long user_getsid(long pid)
+{
+    return syscall3(SYS_GETSID, pid, 0, 0);
+}
+
+static inline long user_setsid(void)
+{
+    return syscall3(SYS_SETSID, 0, 0, 0);
 }
 
 static inline long user_fork(void)

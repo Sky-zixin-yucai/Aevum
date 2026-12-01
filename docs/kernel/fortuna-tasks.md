@@ -2044,9 +2044,95 @@ bss 548,176 / dec 607,434 / hex 944ca；`stopconttest.bin` 1,617 B
 `sigtest.bin` 3,809 B，`pipetest.bin` 1,608 B，`suspendtest.bin` 1,684 B，
 `sigwaittest.bin` 2,324 B，`restarttest.bin` 1,128 B，`altstacktest.bin` 844 B。
 
+## F003.15 进程组与会话
+
+状态：已完成（QEMU `virt` 无盘启动）。
+
+目标：F003.14 之后，作业控制可以拆成“PGID/SID”和“终端前台组”两层。
+本步只做第一层：把组和会话纳入进程描述符，提供最小查询/修改 syscall，
+让 `kill` 能用 0/负 PID 向组广播，并用会话隔离限制跨会话发送。
+不做控制终端、前后台和 `SIGTSTP/SIGTTIN/SIGTTOU`。
+
+实现：
+
+- `struct process` 增加 `pgid/sid`；`process_alloc()` 默认
+  `pgid=sid=pid`，`process_clear()` 清零，`sys_fork` 成功后把子进程
+  覆盖为父进程的 `pgid/sid`；`exec` 保留。
+- `process_getpgid/getsid/setpgid/setsid`、`process_group_exists/session_exists`、
+  `process_signal_can_send_group` 加进 `process.c`。组/会话没有独立对象，
+  存在性靠扫描 16 个槽。
+- `process_setpgid(p, pgid)` 拒绝会话组长（`pid==sid`）、不同会话的既有组、
+  不存在的组；`pgid==p->pid` 允许新建组。`process_setsid(p)` 拒绝已是组长的
+  进程，成功后 `sid=pgid=pid`。两者都只允许自己或直接子进程调用。
+- 新增 `SYS_GETPGID=45`、`SYS_SETPGID=46`、`SYS_GETSID=47`、`SYS_SETSID=48`。
+  `getpgid/getsid` 的 `a0=0` 表示自己；`setpgid` 的 `a1=0` 表示目标 PID。
+- `sys_kill` 重写：`pid>0` 单进程、`pid==0` 当前组、`pid<0` 组 `-pid`；
+  没有 `pid==-1` 全部进程扩展。组路径要求同会话，逐槽匹配 `pgid`、
+  跳过 ZOMBIE，至少投递一个才返回 0。
+- 抽出 `kill_deliver(p, sig)`，保留 F003.14 的 STOP/CONT/KILL 语义：
+  SIGSTOP 清 pending 后冻结；SIGCONT 先解冻再投递；SIGKILL 先解冻再投递；
+  `sig=0` 探活；BLOCKED 目标先唤醒。
+- 新增 `/pgrptest`：无可变全局；A `setpgid(0,0)` 自建组，C `setsid()` 新会话，
+  B `setpgid(0,A_pid)` 加入 A 组；pipe 同步后校验身份、会话组长不能改组；
+  `kill(-A,19)` 后 A/B 为 PSTATE 6、C 不受影响，`18` 恢复；
+  `kill(-C,9)` 跨会话返回 -1；`kill(-A,9)` 后 A/B 都 `0x80000009`。
+- `Makefile` 接入 `pgrptest` 的 ELF/BIN/BLOB；`ramfs.c` 注册 `/pgrptest`；
+  VFS `VFS_MAX_NODES=13`。
+- `test_process.c` 增加 `test_process_groups()`：fork 继承、组存在性、自建组、
+  加入组、无效组、会话组长拒绝、setsid、跨会话拒绝、组/单进程权限差异。
+
+范围：
+
+- 没有控制终端、终端前台组、`SIGTTIN/SIGTTOU/SIGTSTP` 和孤儿组规则；
+  `wait` 不返回 STOPPED/CONTINUED 状态。
+- `setpgid` 不检查子进程是否已 exec；`getpgid/getsid` 只允许自己或直接子进程，
+  比 POSIX 更严格。
+- 组信号逐进程投递，不是原子组操作；没有 `kill(-1, sig)` 的“所有进程”语义。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make -B
+make test
+```
+
+`make test` 输出：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+QEMU 输入 `exec /pgrptest`：
+
+```text
+pgrptest: start
+pgrptest: group IDs PASS
+pgrptest: group stop PASS
+pgrptest: group cont PASS
+pgrptest: session isolation PASS
+pgrptest: group kill PASS
+pgrptest: PASS
+```
+
+回归（各自单轮 QEMU）：`/restarttest` 完整 PASS；`/sigtest` 含
+`pending PASS`、`PASS calls 2 pending 0`、`SIGCHLD PASS calls 1`；
+`/pipetest` 输出 `ignore`、`default`；`/suspendtest` 输出
+`suspendtest: PASS`；`/sigwaittest` 四行 PASS；`/altstacktest` 全部 PASS；
+`/stopconttest` 完整 PASS。
+
+尺寸：`kernel.elf` 89,548 B，`llvm-size` text 48,334 / data 16,160 /
+bss 548,352 / dec 612,846 / hex 959ee；`pgrptest.bin` 3,026 B
+（含 4 B `FEXE` 头）；shell `.user` 16,048 B，16 KiB 余 336 B
+（`.user.text` 13,076 B、`.user.rodata` 3,064 + 44 B）。其它测试 bin 不变：
+`sigtest.bin` 3,809 B，`pipetest.bin` 1,608 B，`suspendtest.bin` 1,684 B，
+`sigwaittest.bin` 2,324 B，`restarttest.bin` 1,128 B，`altstacktest.bin` 844 B，
+`stopconttest.bin` 1,617 B。
+
 ## 后续
 
-- F003 剩余：进程组和会话。
+- F003 剩余：控制终端/前台进程组、`SIGTTIN/SIGTTOU/SIGTSTP` 和作业控制。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。

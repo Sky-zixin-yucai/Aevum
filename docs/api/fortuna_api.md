@@ -18,7 +18,8 @@ F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`，F003.10 增加�
 原子取走 blocked pending 的 `SYS_SIGWAIT`，F003.11 让 `SIG_IGN` 在信号生成时
 丢弃并清理已 pending 的同号信号，F003.12 增加 `EINTR(-3)`、
 `SYS_SIGACTION_FLAGS` 和 `SA_RESTART`，F003.13 增加 `SYS_SIGALTSTACK` 和
-`SA_ONSTACK`，F003.14 增加 `SIGSTOP/SIGCONT` 的冻结与恢复，没有新增 syscall。
+`SA_ONSTACK`，F003.14 增加 `SIGSTOP/SIGCONT` 的冻结与恢复，F003.15 增加
+`SYS_GETPGID/SYS_SETPGID/SYS_GETSID/SYS_SETSID` 和 `SYS_KILL` 的组寻址。
 
 ## 调度接口
 
@@ -54,6 +55,25 @@ F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`，F003.10 增加�
 
 `thread_sleep/yield` 在 `wait_interrupt()` 中重新打开 `sstatus.SIE`；
 这是阻塞 syscall 能从 trap 内被唤醒的必要条件。
+
+## 进程组/会话接口
+
+定义在 `src/kernel/fortuna/process.h`。`process` 的 `pgid/sid` 在分配时
+都等于自己的 PID，`fork` 继承父进程值，`process_clear()` 清零。
+
+| 函数 | 作用 |
+| --- | --- |
+| `process_getpgid(p)` | 返回进程组 ID；空进程 0 |
+| `process_getsid(p)` | 返回会话 ID；空进程 0 |
+| `process_setpgid(p, pgid)` | 改组；拒绝会话组长、跨会话组和不存在的组，`pgid==p->pid` 可新建组；0/-1 |
+| `process_setsid(p)` | 新建会话；已是组长返回 -1，成功置 `sid=pgid=pid` |
+| `process_group_exists(pgid)` | 是否有活进程属于该组 |
+| `process_session_exists(sid)` | 是否有活进程属于该会话 |
+| `process_signal_can_send_group(sender,target)` | 组信号权限：同一会话即可，不要求父子 |
+| `process_signal_can_send(sender,target)` | 单进程信号权限：自己或直接子进程 |
+
+组是 PID 命名空间里的软集合，没有独立 `struct pgrp`；组是否存在靠扫描
+16 个进程槽。会话同理。没有控制终端、终端前台组和孤儿组语义。
 
 ## Sv32 接口
 
@@ -111,7 +131,7 @@ F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`，F003.10 增加�
 | 29 | `SYS_DUP` | `a0=fd` | 新 fd；失败 -1 |
 | 30 | `SYS_DUP2` | `a0=fd`，`a1=newfd` | newfd；失败 -1 |
 | 31 | `SYS_PIPE_COUNT` | 无 | 当前存活 pipe 对象数 |
-| 32 | `SYS_KILL` | `a0=pid`，`a1=sig` | 0/-1；sig=0 只探活；19 冻结目标，18 恢复 STOPPED 并投递，9 先解冻 |
+| 32 | `SYS_KILL` | `a0=pid`，`a1=sig` | 0/-1；sig=0 只探活；`pid>0` 单进程、0 当前组、<0 组 `-pid`；19 冻结、18 恢复、9 先解冻 |
 | 33 | `SYS_SIG_PENDING` | 无 | 当前 pending 位图 |
 | 34 | `SYS_SIG_LAST` | 无 | 最近一次收到的信号号 |
 | 35 | `SYS_SLEEP` | `a0=ticks` | 0；可投递信号在进入或睡眠中到达返回 -3 |
@@ -124,6 +144,10 @@ F003.9 增加查询 blocked pending 集合的 `SYS_SIGPENDING`，F003.10 增加�
 | 42 | `SYS_SIGWAIT` | `a0=set`，`a1=u32 *sig` | 取到信号返回 0；非法集合/指针/被其他信号打断 -1 |
 | 43 | `SYS_SIGACTION_FLAGS` | `a0=sig`，`a1=handler`，`a2=flags` | 0；接受 `SA_RESTART=1`/`SA_ONSTACK=2`，非法参数 -1 |
 | 44 | `SYS_SIGALTSTACK` | `a0=base`，`a1=size`，`a2=oldp` | 0；`base=size=0` 关闭；非空区间非法/`oldp` 非法 -1 |
+| 45 | `SYS_GETPGID` | `a0=pid（0=自己）` | 进程组 ID；非自己或直接子进程 -1 |
+| 46 | `SYS_SETPGID` | `a0=pid（0=自己）`，`a1=pgid（0=目标 pid）` | 0；会话组长/跨会话/不存在组 -1 |
+| 47 | `SYS_GETSID` | `a0=pid（0=自己）` | 会话 ID；非自己或直接子进程 -1 |
+| 48 | `SYS_SETSID` | 无 | 新会话 ID；已是组长 -1 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
 `0x81000000..0x81004fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
@@ -153,12 +177,17 @@ name 最多 18 个字符）。
 当前进程置 `SIGPIPE(13)` 并返回 -1，默认终止，`SIG_IGN` 下只返回 -1。
 `SYS_PIPE_COUNT` 返回 4 个静态 pipe 对象中的存活数，供 `cache` 验证回收。
 
-`SYS_KILL(a0=pid, a1=sig)` 只允许当前进程给自己或直接子进程发送 1..31 号
-信号；`sig=0` 也在同一范围探活并返回 0/-1。目标 UNUSED/ZOMBIE 或越界号返回
--1。`sig=19(SIGSTOP)` 立即把目标从 READY/RUNNING/BLOCKED 冻结为 STOPPED，
+`SYS_KILL(a0=pid, a1=sig)` 按有符号 PID 解释目标。`pid>0` 是单进程，
+权限仍是“自己或直接子进程”；`pid==0` 是当前进程所在组；`pid<0` 是组
+`-pid`。组发送要求发送者与目标同会话，逐个匹配 `pgid`、排除 UNUSED/
+ZOMBIE，至少投递一个才返回 0；跨会话、组不存在或全部成员不可投递返回
+-1。没有 POSIX“`pid==-1` 表示所有进程”的扩展，`-1` 只是组 1。
+`sig=0` 也在同一寻址范围探活并返回 0/-1。越界信号号返回 -1。
+`sig=19(SIGSTOP)` 立即把目标从 READY/RUNNING/BLOCKED 冻结为 STOPPED，
 清理该信号的 pending 位并让调度器切走；`sig=18(SIGCONT)` 把 STOPPED 目标放回
 READY 并投递 SIGCONT，handler 可捕获，DFL/IGN 时忽略；`sig=9(SIGKILL)` 对
-STOPPED 目标先解冻再投递。目标 BLOCKED 时其他信号仍先唤醒它；目标在返回
+STOPPED 目标先解冻再投递。组 STOP/CONT/KILL 对组内每个匹配进程重复上述
+单进程动作。目标 BLOCKED 时其他信号仍先唤醒它；目标在返回
 U-mode 前处理 pending：SIGCHLD 和默认 SIGCONT 丢弃，其余（含 SIGPIPE）按
 默认动作终止，`exit_code=0x80000000|sig`。
 `SYS_SIG_PENDING` 返回当前进程 pending 位图，`SYS_SIG_LAST` 返回最近信号号。
@@ -169,7 +198,8 @@ F003.5 增加最小用户 handler、`SYS_SIGACTION/SYS_SIGRETURN`，F003.6 增�
 `SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7 增加无读端 pipe 的 `SIGPIPE(13)`；
 F003.12 增加 `EINTR(-3)`、`SYS_SIGACTION_FLAGS` 和 `SA_RESTART`；F003.13
 增加 `SYS_SIGALTSTACK` 和 `SA_ONSTACK`；F003.14 增加 `SIGSTOP/SIGCONT` 和
-STOPPED，仍没有作业控制、进程组和 `EPIPE` errno。
+STOPPED；F003.15 增加进程组/会话 syscall 和组信号，仍没有控制终端、
+终端前台组、作业控制、信号排队和 `EPIPE` errno。
 
 `SYS_GETPID` 返回当前进程 PID；`SYS_THREAD_PID` 返回线程槽绑定的 PID，
 idle 线程没有进程返回 0。`SYS_PROC_STATE` 返回绑定进程的状态，
@@ -293,10 +323,14 @@ handler 中运行后，`sigreturn` 回到 `SIGSUSPEND` 的下一条用户指令�
   成功 0，非法指针或无效进程 -1。
 - `user_sigwait(set, sig)`：F003.10 等待并取走 `set` 中最低的 blocked pending，
   成功 0 并把信号号写入用户栈 `u32`；非法集合/指针或被其他信号打断 -1。
+- `user_getpgid(pid)` / `user_setpgid(pid, pgid)` / `user_getsid(pid)` /
+  `user_setsid()`：F003.15 走 45–48，`pid=0` 表示自己，`setpgid` 的
+  `pgid=0` 表示使用目标 PID。
 - `SIGINT/SIGKILL/SIGPIPE/SIGTERM/SIGCHLD/SIGCONT/SIGSTOP`：用户信号常量
   与内核 `FORTUNA_SIG*` 对齐；`SIGPIPE` 由无读端 pipe 写入触发，`SIGCONT`
   为 18、`SIGSTOP` 为 19，F003.14 由 `kill` 触发冻结/恢复。
-- `SYS_WRITE..SYS_PIPE_COUNT`、`SYS_SIGACTION_FLAGS`、`SYS_SIGALTSTACK` 常量；
+- `SYS_WRITE..SYS_PIPE_COUNT`、`SYS_SIGACTION_FLAGS`、`SYS_SIGALTSTACK`、
+  `SYS_GETPGID..SYS_SETSID` 常量；
   `FD_RDONLY/FD_WRONLY/FD_RDWR` flags；`SA_RESTART` 为 1、`SA_ONSTACK` 为 2。
 
 shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件。
@@ -316,7 +350,7 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 
 定义在 `src/kernel/fortuna/vfs.h`：
 
-- `vfs_init()`：清空 12 个静态节点。
+- `vfs_init()`：清空 13 个静态节点。
 - `vfs_register(name, data, size)`：注册一个 ramfs 平铺节点；去前导 `/`，
   拒绝重名、超长和表满。
 - `vfs_register_file(name, size, inode, read, write, truncate)`：注册磁盘节点，
@@ -430,7 +464,10 @@ READY/RUNNING/BLOCKED -> STOPPED、STOPPED -> READY/ZOMBIE，不允许
 STOPPED -> RUNNING。`process_release()` 拒绝释放仍绑定线程的
 进程。`process_set_parent(child, parent)` 只在 child 为 NEW 时建立父子指针；
 `process_set_exit_code(p, code)` 保存退出码。`struct process` 还保存
-`exit_code/parent/vm/waiting_child`，`process_clear()` 全部清零。
+`pgid/sid/exit_code/parent/vm/waiting_child`，`process_clear()` 全部清零。
+`process_getpgid()/getsid()/setpgid()/setsid()`、`process_group_exists()`、
+`process_session_exists()` 和 `process_signal_can_send_group()` 提供 F003.15
+的组/会话查询、修改与组权限；组和会话没有独立对象，靠扫描进程表判断存在。
 `sched_switch()` 切到带进程的线程时同步 current process，切到 idle 时清空；
 切页表也在同一处 `vm_space_activate()`。F002.2 的 `sched.c` 在线程状态切换点
 同步进程状态；`process->blocks` 在进入 BLOCKED 时递增。`SYS_FORK` 分配子进程、

@@ -3,7 +3,7 @@
 Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 它从零实现，不复用旧 x86 内核的代码；旧 x86 内核只作为行为对照。
 
-当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14：
+当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15：
 
 - OpenSBI 以 M-mode 引导，内核在 S-mode、`0x80200000` 运行。
 - S-mode trap frame、10 ms 定时器、固定优先级内核线程调度已接通。
@@ -81,14 +81,22 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   不进入 pending、不能注册 handler，SIGCONT 可注册 handler，DFL/IGN 忽略。
   `ps` 新增 `stopped`，shell `kill` 帮助列出 15/18/19。独立 `/stopconttest`
   覆盖冻结、PSTATE=6、恢复、再次冻结后 SIGKILL。
+- F003.15 给 `struct process` 增加 `pgid/sid`，新进程默认 `pgid=sid=pid`，
+  `fork` 继承父进程的组和会话。新增 `SYS_GETPGID(45)`、`SYS_SETPGID(46)`、
+  `SYS_GETSID(47)`、`SYS_SETSID(48)`：查询只允许自己或直接子进程，`setpgid`
+  拒绝会话组长、跨会话组和不存在的组，`setsid` 拒绝已是组长的进程。
+  `SYS_KILL` 按有符号 PID 寻址：`pid>0` 单进程、0 当前组、`pid<0` 组 `-pid`；
+  组发送要求同会话，跳过 ZOMBIE，至少投递一个才成功。独立 `/pgrptest`
+  覆盖自建组、加入组、`setsid`、跨会话拒绝和整组 STOP/CONT/KILL。
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断、块缓存计数、tick、
   线程槽查询、`SYS_GETPID`、`SYS_THREAD_PID`、`SYS_PROC_STATE`、
   `SYS_PROC_BLOCKS`、`SYS_FORK`、`SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、
   `SYS_DUP2`、`SYS_PIPE_COUNT`、`SYS_KILL`、`SYS_SIG_PENDING`、
   `SYS_SIG_LAST`、`SYS_SLEEP`、`SYS_PROC_PPID`、`SYS_SIGACTION`、
   `SYS_SIGRETURN`、`SYS_SIGPROCMASK`、`SYS_SIGSUSPEND`、`SYS_SIGPENDING`、
-  `SYS_SIGWAIT`、`SYS_SIGACTION_FLAGS` 和 `SYS_SIGALTSTACK`。
-- `vfs.c` 提供 12 个静态节点；`ramfs.c` 注册十一个 `.rodata` 文件。
+  `SYS_SIGWAIT`、`SYS_SIGACTION_FLAGS`、`SYS_SIGALTSTACK`、
+  `SYS_GETPGID`、`SYS_SETPGID`、`SYS_GETSID` 和 `SYS_SETSID`。
+- `vfs.c` 提供 13 个静态节点；`ramfs.c` 注册十二个 `.rodata` 文件。
 - `fortunafs.c` 解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录注册到
   `/disk`；已有文件可在 size 内覆盖写，P4.4 增加创建空文件、追加/扩展、
   截断和 inode/目录回写，`mkffs.c` 生成 1 MiB 测试盘。
@@ -97,8 +105,9 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   8 项队列，单次 512 字节扇区读或写。
 
 F003.12 已补 `EINTR` 和 `SA_RESTART`，F003.13 已补备用信号栈，F003.14 已补
-`SIGSTOP/SIGCONT`；F003 剩余（输入重定向、多段管道、进程组/会话）还没有开始；
-P4.5 的删除/重命名/块位图也可以独立推进。
+`SIGSTOP/SIGCONT`，F003.15 已补进程组/会话和组信号；F003 剩余只剩
+输入重定向、多段管道和终端前台进程组/作业控制。P4.5 的删除/重命名/块位图
+也可以独立推进。
 
 ## 当前文件
 
@@ -143,6 +152,7 @@ src/kernel/fortuna/
    ├─ restarttest.c
    ├─ altstacktest.c
    ├─ stopconttest.c
+   ├─ pgrptest.c
    ├─ user.ld
    └─ README.md
 ```

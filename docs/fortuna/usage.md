@@ -1,6 +1,6 @@
 # Fortuna 使用
 
-P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
 支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
@@ -21,7 +21,8 @@ F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7
 验证阻塞 pipe read 的返回与自动重执行；F003.13 增加 `SYS_SIGALTSTACK(44)` 和
 `SA_ONSTACK`，独立 `/altstacktest` 验证备用栈和普通栈回退；F003.14 增加
 `SIGSTOP/SIGCONT` 和 STOPPED，独立 `/stopconttest` 验证冻结、`ps` 状态、
-恢复和冻结后 SIGKILL。
+恢复和冻结后 SIGKILL；F003.15 增加 `pgid/sid`、四个进程组/会话 syscall 和
+组信号，独立 `/pgrptest` 验证组身份、会话隔离和整组 STOP/CONT/KILL。
 
 ## 构建与启动
 
@@ -405,6 +406,26 @@ stopconttest: PASS
 用无盘启动验收，`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、
 `/restarttest`、`/altstacktest` 各自单轮回归不变。
 
+F003.15 的进程组/会话用独立 `/pgrptest` 验收，另起一轮 QEMU：
+
+```text
+fortuna> exec /pgrptest
+pgrptest: start
+pgrptest: group IDs PASS
+pgrptest: group stop PASS
+pgrptest: group cont PASS
+pgrptest: session isolation PASS
+pgrptest: group kill PASS
+pgrptest: PASS
+```
+
+A 先 `setpgid(0,0)` 自建组并写同步字节，C 再 `setsid()` 开新会话，B
+`setpgid(0,A_pid)` 加入 A 组。父进程校验 A/B 的组为 A、会话为 1，C 的
+`pgid/sid` 都为 C，C 作为会话组长调 `setpgid` 返回 -1。`kill(-A,19)` 后
+A/B 的 PSTATE 都为 6、C 仍运行；`kill(-A,18)` 恢复。`kill(-C,9)` 因跨会话
+返回 -1；`kill(-A,9)` 后 `wait` A/B 都是 `0x80000009`，最后单独杀 C。
+`/stopconttest` 和其余六个测试在本内核上回归通过。
+
 ## shell 命令
 
 | 命令 | 作用 |
@@ -421,7 +442,7 @@ stopconttest: PASS
 | `sig` | 打印当前 pending 位图和 last signal |
 | `ppid [pid]` | 打印指定 PID（默认自己）的父 PID；无父显示 0 |
 | `orphan [child-sig]` | fork 子进程和孙进程，验证父进程退出后的孤儿收养；可指定终止子进程的信号 |
-| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 与 pending 查询测试，`exec /pipetest` 运行 SIGPIPE 测试，`exec /suspendtest` 运行 SIGSUSPEND 测试，`exec /sigwaittest` 运行 SIGWAIT 测试，`exec /restarttest` 运行 EINTR/SA_RESTART 测试，`exec /altstacktest` 运行备用信号栈测试，`exec /stopconttest` 运行 SIGSTOP/SIGCONT 测试 |
+| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 与 pending 查询测试，`exec /pipetest` 运行 SIGPIPE 测试，`exec /suspendtest` 运行 SIGSUSPEND 测试，`exec /sigwaittest` 运行 SIGWAIT 测试，`exec /restarttest` 运行 EINTR/SA_RESTART 测试，`exec /altstacktest` 运行备用信号栈测试，`exec /stopconttest` 运行 SIGSTOP/SIGCONT 测试，`exec /pgrptest` 运行进程组/会话测试 |
 | `sink` | 把 fd0 读到 EOF，逐块写到 fd1 |
 | `a \| sink` | 创建匿名管道，左命令 stdout 接到右命令 stdin；右侧必须是 `sink` |
 | `cmd > path` | 把 stdout `dup2` 到已有可写文件，执行后恢复 |
@@ -485,7 +506,7 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
 - 常驻用户进程只有 shell 一个；`fork` 子进程会立即退出并被 `wait` 回收，
   没有多线程进程、COW、作业控制和前后台。父进程先退出时直接子进程 reparent
-  到 PID 1，但不做进程组/会话。
+  到 PID 1，F003.15 起组和会话存在但没有控制终端。
 - F003.3 有 pending 位图和默认动作；F003.5 增加最小用户 handler
   （`sigaction/sigreturn`），F003.6 增加 `SIG_IGN` 和每进程 `sig_blocked`
   位图（`SYS_SIGPROCMASK`），F003.8 增加 `SYS_SIGSUSPEND` 的原子等信号和
@@ -493,11 +514,13 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
   F003.10 增加 `SYS_SIGWAIT` 的等待和原子取走，F003.11 让 `SIG_IGN` 在发送
   时丢弃并清理同号 pending，F003.12 增加 `EINTR(-3)`、`SYS_SIGACTION_FLAGS`
   和 `SA_RESTART`，F003.13 增加 `SYS_SIGALTSTACK` 和 `SA_ONSTACK`，F003.14
-  增加 `SIGSTOP/SIGCONT` 和 STOPPED；仍没有作业控制、进程组和会话。
+  增加 `SIGSTOP/SIGCONT` 和 STOPPED，F003.15 增加 `pgid/sid`、
+  `getpgid/setpgid/getsid/setsid` 和组信号；仍没有终端前台组和完整作业控制。
   `SIGKILL/SIGSTOP` 不能注册 handler，也不能真正屏蔽；`SIGKILL` 永远默认终止。
-  `SIGCONT` 可注册 handler，默认忽略。`kill` 只允许自己或直接子进程，不能发给
-  祖先或无关进程；信号只在返回 U-mode 时投递。`SIGSUSPEND` 和 `SIGWAIT` 都用
-  1 tick 轮询，不是信号等待队列。
+  `SIGCONT` 可注册 handler，默认忽略。单进程 `kill` 只允许自己或直接子进程；
+  组信号放宽到同会话，`kill(0,sig)` 发当前组、`kill(-pgid,sig)` 发指定组，
+  但没有 `kill(-1,sig)` 全部进程语义；信号只在返回 U-mode 时投递。
+  `SIGSUSPEND` 和 `SIGWAIT` 都用 1 tick 轮询，不是信号等待队列。
 - `SYS_READ` 用 10 ms 轮询实现阻塞，不是等待队列；pipe 读写也用同样的轮询。
 - 管道只有 4 个、每个 64 B，fd 表 8 槽；`|` 只支持一段且右侧固定 `sink`，
   没有 `pipe2`、多段管道和并发命令组；向无读端 pipe 写会收到 `SIGPIPE`，
@@ -506,10 +529,11 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
   `0x81004000..0x81005000` 内，至少 256 B、16 B 对齐；handler 运行期间不能
   修改，未配置时带 `SA_ONSTACK` 的 handler 回退普通栈。
 - STOPPED 不保存冻结前的 READY/BLOCKED 原因，SIGCONT 后按 READY 重新竞争；
-  只冻结单个绑定线程，没有进程组级冻结和终端作业控制。
+  单进程冻结只作用于一个绑定线程；F003.15 的组 STOP 会遍历组内成员，
+  但仍没有控制终端、前台组和 `SIGTSTP/SIGTTIN/SIGTTOU`。
 - 重定向只支持 `cmd > path`，目标必须是已有可写文件，不 truncate；没有 `<`、
   `>>`、引号和转义。
-- VFS 是平铺名字表，12 个静态节点；没有目录对象、权限和动态挂载。
+- VFS 是平铺名字表，13 个静态节点；没有目录对象、权限和动态挂载。
 - FortunaFS 支持创建空文件、追加/扩展和收缩；16 个固定 inode、单块根目录
   （最多 16 项）、4 个直接块指针，单文件最大 2 KiB；没有间接块、块位图和
   fsck。不能删除、重命名或创建嵌套目录；块分配靠扫描所有 inode，创建/追加
