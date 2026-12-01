@@ -6,8 +6,8 @@ FortunaFS 挂载、覆盖写、创建、追加/截断和写穿块缓存，P5.0 �
 状态跟随和 `ps` 的 `PSTATE/BLK` 观测，F003.1 的每进程页表、
 `fork`/`wait` 和子进程回收，F003.2 的匿名 pipe、`dup2` 管道与输出重定向，
 以及 F003.3 的 pending 信号、`kill` 默认终止和 `spawn/kill/wait/sig`，
-F003.4 的孤儿 reparent 和 `ppid/orphan`，以及 F003.5 的最小用户信号
-handler `/sigtest`：
+F003.4 的孤儿 reparent 和 `ppid/orphan`，F003.5 的最小用户信号 handler，
+以及 F003.6 的信号屏蔽字和 `SIG_IGN`：
 
 ```bash
 cd src/kernel/fortuna
@@ -139,11 +139,15 @@ ppid: pid 1 ppid 0
 `orphan 15` 把子进程的 `exit(0)` 换成 SIGTERM 终止，孙进程仍被收养，
 说明正常退出和信号终止两条路径都调用了 `process_reparent_orphans()`。
 
-用户信号 handler：
+用户信号 handler、屏蔽字和 `SIG_IGN`：
 
 ```text
 fortuna> exec /sigtest
 sigtest: start
+sigtest: ignore
+sigtest: blocked
+sigtest: block handler
+sigtest: mask PASS
 sigtest: handler 1 queued
 sigtest: handler 2
 sigtest: PASS calls 2 pending 0
@@ -151,11 +155,12 @@ sigtest: chld
 sigtest: SIGCHLD PASS calls 1
 ```
 
-`sigtest` 先注册 SIGINT handler，再 `kill(self, SIGINT)`；handler 内第二次
-`kill(self, SIGINT)` 因 `in_handler` 被延迟，`sigreturn` 后回到 U-mode 才
-进入第二个 handler。随后注册 SIGCHLD handler，`fork` 子进程并 `sleep`，
-子进程退出后 handler 投递，`wait` 回收并确认 `pending 0`。`/sigtest` 是独立
-`FEXE` 镜像，链接在 `0x81000004`，不占 shell 的 16 KiB 用户代码预算。
+`sigtest` 先用 SIGTERM 验证 `SIG_IGN` 不终止；再注册 SIGINT handler 并用
+`SIG_BLOCK` 屏蔽，`kill(self, SIGINT)` 只置 pending，`SIG_UNBLOCK` 后回到
+U-mode 才进入 handler。最后才是 SIGINT handler 内再次 `kill` 的延迟投递，
+以及 SIGCHLD handler：`fork` 子进程并 `sleep`，子进程退出后投递，`wait`
+回收并确认 `pending 0`。`/sigtest` 是独立 `FEXE` 镜像，链接在
+`0x81000004`，不占 shell 的 16 KiB 用户代码预算。
 
 覆盖写：
 
@@ -231,8 +236,9 @@ fortuna fd tests: OK
 F003.1 已有每进程页表、`fork`/`wait`、子进程回收和内核 trap 栈；F003.2 已有
 4 个 64 B pipe、`dup2`、一段管道和 `>` 输出重定向；F003.3 已有 pending 位图、
 `kill` 默认终止和 SIGCHLD；F003.4 已有父进程退出后的直接子进程 reparent 到
-PID 1；F003.5 已有最小用户 handler、`SIGACTION/SIGRETURN` 和 `/sigtest`。
-但 `fork` 是深拷贝而不是 COW，常驻用户进程仍只有 shell，子进程立即退出；
-信号没有屏蔽字、`SIG_IGN`、`SA_RESTART`、备用信号栈、嵌套 handler 和
-`SIGPIPE`；管道右侧固定 `sink`，没有 `<`、`>>`、多段管道、作业控制、进程组
-和完整 POSIX 文件语义。
+PID 1；F003.5 已有最小用户 handler、`SIGACTION/SIGRETURN` 和 `/sigtest`；
+F003.6 已有 `sig_blocked`、`SIG_IGN` 和 `SIGPROCMASK`。但 `fork` 是深拷贝而不是
+COW，常驻用户进程仍只有 shell，子进程立即退出；信号没有 `SA_RESTART`、
+备用信号栈、嵌套 handler、`sigpending/sigsuspend/sigwait` 和 `SIGPIPE`；
+管道右侧固定 `sink`，没有 `<`、`>>`、多段管道、作业控制、进程组和完整
+POSIX 文件语义。

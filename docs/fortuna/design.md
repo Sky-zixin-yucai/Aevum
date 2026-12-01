@@ -14,7 +14,8 @@ F003.1 给每个进程一份独立 Sv32 页表和用户页帧，接通 `fork`/`w
 和每线程内核 trap 栈；F003.2 增加匿名 pipe、`dup/dup2`、一段管道和输出重定向；
 F003.3 增加每进程 pending 位图、`kill` 默认终止和 SIGCHLD，用户代码扩到四页；
 F003.4 增加父进程退出时的直接子进程 reparent、`SYS_PROC_PPID` 和 shell `ppid/orphan`；
-F003.5 增加最小用户信号 handler、`SYS_SIGACTION/SYS_SIGRETURN` 和 `/sigtest`。
+F003.5 增加最小用户信号 handler、`SYS_SIGACTION/SYS_SIGRETURN` 和 `/sigtest`；
+F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`。
 
 ## P2.2.2 边界
 
@@ -245,10 +246,44 @@ F003.5 补最小用户态信号处理路径：进程注册 handler，内核在�
   `sigreturn` 恢复、SIGCHLD handler 在 `fork` 子进程退出后投递。QEMU 输出
   `PASS calls 2 pending 0` 和 `SIGCHLD PASS calls 1`。
 
-F003.5 边界：没有屏蔽字、`SIG_IGN`、`SA_RESTART`、备用信号栈、嵌套异步
-抢占和 `SIGPIPE`；`SIGSTOP` 只拒绝注册，不实现 stop/continue；handler 内
-`fork/exec` 的 frame 关系没有专门建模。handler 必须显式 `sigreturn`，直接
-`ret` 会返回 0。
+F003.5 当时的边界是：没有屏蔽字、`SIG_IGN`、`SA_RESTART`、备用信号栈、
+嵌套异步抢占和 `SIGPIPE`；`SIGSTOP` 只拒绝注册，不实现 stop/continue；
+handler 内 `fork/exec` 的 frame 关系没有专门建模。handler 必须显式
+`sigreturn`，直接 `ret` 会返回 0。F003.6 已补上屏蔽字和 `SIG_IGN`。
+
+## 信号屏蔽字与 SIG_IGN（F003.6）
+
+F003.6 给每进程增加 `sig_blocked` 位图，并让 `SIG_IGN` 成为可注册动作。
+目标是“能屏蔽、能忽略、解除屏蔽后投递”，不是完整 POSIX 信号栈。
+
+- `struct process` 增加 `sig_blocked`，bit `sig-1` 对应 1..31 号信号。
+  `process_alloc`/`process_clear` 清零；`fork` 通过 `process_signal_inherit`
+  复制父进程的 handler 表和 `sig_blocked`；`exec` 只清 handler 表，保留
+  `sig_blocked`，与 POSIX 的 exec 保留屏蔽字一致。
+- `FORTUNA_SIG_IGN=1`。`sigaction` 接受 `SIG_DFL(0)`、`SIG_IGN(1)`，其他
+  非零 handler 仍必须在用户代码页且 2 B 对齐；`SIGKILL/SIGSTOP` 继续拒绝
+  注册。注册本身不改变 pending 位；投递时清掉该信号并继续处理下一条。
+- `SYS_SIGPROCMASK=39`：`a0=how`（`SIG_BLOCK=0`、`SIG_UNBLOCK=1`、
+  `SIG_SETMASK=2`）、`a1=mask`、`a2=oldp`。`oldp=0` 表示不取旧掩码；
+  非 0 时必须指向用户栈上的 4 B 可写地址。成功返回 0，`oldp` 写旧掩码；
+  非法 `how`、越界指针或无效进程返回 -1。掩码只保留 1..31 的位，
+  `SIGKILL/SIGSTOP` 位在 `BLOCK/SETMASK` 时被强制清掉，不能真正屏蔽。
+- 投递入口改用 `process_signal_peek_unblocked()`：SIGKILL 仍优先；其他
+  pending 信号中跳过 `sig_blocked` 置位的号，选最低可投递号。被屏蔽的
+  信号留在 pending 里，解除屏蔽后下一次返回 U-mode 再投递。
+- `SIGCHLD` 在 `SIG_DFL` 或 `SIG_IGN` 下都直接丢弃；有真实 handler 时仍
+  投递。`SYS_SLEEP` 进入阻塞前用 `pending & ~sig_blocked` 判断，且在没有
+  SIGCHLD handler 或 handler 为 `SIG_IGN` 时排除 SIGCHLD，避免被忽略的
+  SIGCHLD 提前打断睡眠。
+- `user/sigtest.c` 增加两段：先注册 `SIGTERM(SIG_IGN)` 并给自己发送，
+  确认不终止且 `pending 0`；再注册 SIGINT handler、`SIG_BLOCK` 屏蔽 SIGINT、
+  `kill(self, SIGINT)`，确认 handler 未运行且 pending 只有 SIGINT 位，
+  `SIG_UNBLOCK` 后 handler 运行并清空 pending。输出
+  `ignore`、`blocked`、`block handler`、`mask PASS`。
+
+F003.6 边界：`in_handler` 仍延迟所有非 SIGKILL 信号，不是自动屏蔽当前
+信号；没有 `SA_RESTART`、`sigpending`、`sigsuspend`、`sigwait`、备用信号栈、
+嵌套异步抢占和 `SIGPIPE`；`SIGSTOP` 仍没有真正的 stop/continue。
 
 ## virtio-blk（P4.1）
 
@@ -414,6 +449,7 @@ inode 时失败，追加可能在新块写入后、save_inode 前失败；这些
 | 36 | `SYS_PROC_PPID` | `a0=线程槽` | 绑定进程的父 PID；无父 0 |
 | 37 | `SYS_SIGACTION` | `a0=sig`，`a1=handler` | 0；非法信号/handler -1 |
 | 38 | `SYS_SIGRETURN` | `a0=signal_frame` | 恢复原上下文；非法帧 -1 |
+| 39 | `SYS_SIGPROCMASK` | `a0=how`，`a1=mask`，`a2=oldp` | 0；非法 how/oldp -1 |
 
 所有用户指针限定在 `0x81000000..0x81004fff`；路径扫描也在同一范围。
 `SYS_VFS_CREATE` 只接受 `/disk/<name>` 或 `disk/<name>`，名字不能含 `/`。
@@ -478,9 +514,9 @@ TTY 的空队列轮询每 10 ms 阻塞一次，因此 BLK 是 sleep 次数，不
 
 ## 后续
 
-F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5 已把 fd 表、进程状态、每进程
-页表、`fork/wait`、内核 trap 栈、匿名 pipe、基础重定向、信号 pending、默认终止、
-孤儿 reparent 和最小用户 handler 纳入进程管理。下一步补屏蔽字、`SIG_IGN`、
-`SA_RESTART`、备用信号栈、`SIGPIPE`、`<` 输入、多段管道，再补进程组/会话；
-FortunaFS 的删除、块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的 `/sigtest`
-或 `/exec` 装入，shell 退出后不会重启。
+F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6 已把 fd 表、进程状态、
+每进程页表、`fork/wait`、内核 trap 栈、匿名 pipe、基础重定向、信号 pending、
+默认终止、孤儿 reparent、最小用户 handler、屏蔽字和 `SIG_IGN` 纳入进程管理。
+下一步补 `SA_RESTART`、备用信号栈、`SIGPIPE`、`<` 输入、多段管道，再补
+进程组/会话；FortunaFS 的删除、块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的
+`/sigtest` 或 `/exec` 装入，shell 退出后不会重启。

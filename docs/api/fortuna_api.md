@@ -11,7 +11,8 @@ FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进�
 和 shell 的 `|`/`>`，F003.3 增加 `SYS_KILL/SYS_SIG_PENDING/SYS_SIG_LAST/
 SYS_SLEEP` 和默认信号终止，F003.4 增加 `SYS_PROC_PPID`、父进程退出后的
 直接子进程 reparent 和 shell `ppid/orphan`，F003.5 增加
-`SYS_SIGACTION/SYS_SIGRETURN` 和用户态信号 handler。
+`SYS_SIGACTION/SYS_SIGRETURN` 和用户态信号 handler，F003.6 增加
+`SYS_SIGPROCMASK`、每进程信号屏蔽字和 `SIG_IGN`。
 
 ## 调度接口
 
@@ -108,6 +109,7 @@ SYS_SLEEP` 和默认信号终止，F003.4 增加 `SYS_PROC_PPID`、父进程退�
 | 36 | `SYS_PROC_PPID` | `a0=线程槽` | 绑定进程的父 PID；无父/无效槽 0 |
 | 37 | `SYS_SIGACTION` | `a0=sig`，`a1=handler` | 0；非法信号/非法 handler -1 |
 | 38 | `SYS_SIGRETURN` | `a0=signal_frame` | 成功恢复后不返回用户调用点；失败 -1 |
+| 39 | `SYS_SIGPROCMASK` | `a0=how`，`a1=mask`，`a2=oldp` | 0；非法 how/oldp -1 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
 `0x81000000..0x81004fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
@@ -140,10 +142,12 @@ name 最多 18 个字符）。
 前处理 pending：SIGCHLD 丢弃，其余按默认动作终止，`exit_code=0x80000000|sig`。
 `SYS_SIG_PENDING` 返回当前进程 pending 位图，`SYS_SIG_LAST` 返回最近信号号。
 `SYS_SLEEP(a0=ticks)` 进入阻塞前检查 pending：当前进程没有 SIGCHLD handler
-时排除 SIGCHLD，有 handler 时不排除，已有其他 pending 信号立即返回 0，避免
-信号与 sleep 之间的 lost wake；ticks 上限 1,000,000。睡眠中途收到信号不会
-立即唤醒。F003.5 增加最小用户 handler、`SYS_SIGACTION/SYS_SIGRETURN`，但仍
-没有屏蔽字、`SIG_IGN`、`SA_RESTART`、备用信号栈、嵌套异步抢占和 `SIGPIPE`。
+或 handler 为 `SIG_IGN` 时排除 SIGCHLD，有真实 handler 时不排除；已有其他
+未屏蔽 pending 信号立即返回 0，避免信号与 sleep 之间的 lost wake；ticks
+上限 1,000,000。睡眠中途收到信号不会立即唤醒。F003.5 增加最小用户 handler、
+`SYS_SIGACTION/SYS_SIGRETURN`，F003.6 增加屏蔽字、`SIG_IGN` 和
+`SYS_SIGPROCMASK`；仍没有 `SA_RESTART`、备用信号栈、嵌套异步抢占和
+`SIGPIPE`。
 
 `SYS_GETPID` 返回当前进程 PID；`SYS_THREAD_PID` 返回线程槽绑定的 PID，
 idle 线程没有进程返回 0。`SYS_PROC_STATE` 返回绑定进程的状态，
@@ -169,14 +173,27 @@ BLOCKED”时子进程退出的丢唤醒窗口。回收会释放子线程槽、�
 释放 vm space 并清零 PCB；返回子 PID。没有 timeout、信号打断或非阻塞 `wait`。
 
 `SYS_SIGACTION(sig, handler)` 只允许 1..31 中除 `SIGKILL(9)`、`SIGSTOP(19)`
-之外的信号；`handler=0` 恢复 `SIG_DFL`，非 0 时必须是用户代码
-`0x81000000..0x81003fff` 内且 2 B 对齐的地址。`SYS_SIGRETURN(frame)` 只允许
-正在 handler 中的进程调用；`frame` 必须在用户栈 `0x81004000..0x81004fff`、
-4 B 对齐、magic 为 `0x53494746`，保存的 `sepc`/sp 必须落在用户代码/栈范围。
-成功时内核恢复帧里的 regs/sepc，并强制 `sstatus=SPIE|SUM`；失败返回 -1。
-用户 handler ABI 是 `handler(sig, frame)`，返回前必须调 `user_sigreturn(frame)`。
-`in_handler` 非 0 时除 `SIGKILL` 外的新信号延迟到 `sigreturn` 后；`SIGKILL`
-始终默认终止。没有屏蔽字、`SIG_IGN`、`SA_RESTART`、备用信号栈或嵌套 handler。
+之外的信号；`handler=0` 是 `SIG_DFL`，`handler=1` 是 `SIG_IGN`，其他非零
+值必须是用户代码 `0x81000000..0x81003fff` 内且 2 B 对齐的地址。
+`SYS_SIGRETURN(frame)` 只允许正在 handler 中的进程调用；`frame` 必须在用户
+栈 `0x81004000..0x81004fff`、4 B 对齐、magic 为 `0x53494746`，保存的
+`sepc`/sp 必须落在用户代码/栈范围。成功时内核恢复帧里的 regs/sepc，并强制
+`sstatus=SPIE|SUM`；失败返回 -1。用户 handler ABI 是 `handler(sig, frame)`，
+返回前必须调 `user_sigreturn(frame)`。`in_handler` 非 0 时除 `SIGKILL` 外的
+新信号延迟到 `sigreturn` 后；`SIGKILL` 始终默认终止。`SIG_IGN` 在投递时
+清掉 pending 并继续，不影响 SIGKILL。
+
+`SYS_SIGPROCMASK(how, mask, oldp)` 修改当前进程的信号屏蔽字。`how`：
+`SIG_BLOCK=0` 并集、`SIG_UNBLOCK=1` 差集、`SIG_SETMASK=2` 替换；`mask`
+的 bit `sig-1` 对应 1..31 号信号。`oldp=0` 表示不返回旧掩码，否则必须指向
+用户栈上的 4 B 可写地址，成功时写入旧掩码。成功返回 0，非法 `how`、非法
+`oldp` 或无效进程返回 -1。`SIGKILL/SIGSTOP` 位会被强制清掉，不能屏蔽；
+被屏蔽的信号留在 pending，解除屏蔽后下一次返回 U-mode 才投递。`fork` 复制
+屏蔽字，`exec` 保留屏蔽字，`process_signal_reset` 只清 handler 表。
+`SYS_SLEEP` 用 `pending & ~sig_blocked` 判断，`SIGCHLD` 在 `SIG_DFL` 或
+`SIG_IGN` 下不打断睡眠。
+没有 `SA_RESTART`、`sigpending`、`sigsuspend`、`sigwait`、备用信号栈或
+嵌套异步抢占。
 
 ## 用户库
 
@@ -195,7 +212,9 @@ BLOCKED”时子进程退出的丢唤醒窗口。回收会释放子线程槽、�
 - `user_proc_ppid(index)`：F003.4 按线程槽读取绑定进程的父 PID，无父返回 0。
 - `user_sigaction(sig, handler)` / `user_sigreturn(frame)`：F003.5 注册 handler
   和从 handler 返回；`struct user_sigframe` 与内核 `struct signal_frame` 同布局，
-  `SIG_DFL` 为 0。
+  `SIG_DFL` 为 0，`SIG_IGN` 为 1。
+- `user_sigprocmask(how, mask, oldp)`：F003.6 修改信号屏蔽字，`SIG_BLOCK/
+  SIG_UNBLOCK/SIG_SETMASK` 为 0/1/2；`oldp` 可为 0 或用户栈上的 `u32`。
 - `SYS_WRITE..SYS_PIPE_COUNT` 常量；`FD_RDONLY/FD_WRONLY/FD_RDWR` flags。
 
 shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件。

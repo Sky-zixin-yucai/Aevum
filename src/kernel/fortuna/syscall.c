@@ -622,8 +622,9 @@ static void sys_sleep(struct trap_frame *frame)
 
     if (ticks > 1000000u)
         ticks = 1000000u;
-    pending = process_signal_pending(p);
-    if (process_signal_handler(p, FORTUNA_SIGCHLD) == FORTUNA_SIG_DFL)
+    pending = process_signal_pending(p) & ~process_signal_mask(p);
+    if (process_signal_handler(p, FORTUNA_SIGCHLD) == FORTUNA_SIG_DFL ||
+        process_signal_handler(p, FORTUNA_SIGCHLD) == FORTUNA_SIG_IGN)
         pending &= ~(1u << (FORTUNA_SIGCHLD - 1u));
     if (pending != 0) {
         frame->regs[9] = 0;
@@ -662,6 +663,29 @@ static void sys_sigreturn(struct trap_frame *frame)
         frame->regs[i] = sf->regs[i];
     frame->sepc = sf->sepc;
     frame->sstatus = SSTATUS_SPIE | SSTATUS_SUM;
+}
+
+static void sys_sigprocmask(struct trap_frame *frame)
+{
+    struct process *p = process_current();
+    u32 how = frame->regs[9];
+    u32 mask = frame->regs[10];
+    u32 oldp = frame->regs[11];
+    u32 old;
+
+    if (p == 0 || how > FORTUNA_SIG_SETMASK ||
+        (oldp != 0 && !user_stack_range_ok(oldp, sizeof(u32)))) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    old = process_signal_mask(p);
+    if (process_signal_mask_set(p, how, mask) != 0) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    if (oldp != 0)
+        *(volatile u32 *)oldp = old;
+    frame->regs[9] = 0;
 }
 
 static void sys_exit(struct trap_frame *frame)
@@ -759,6 +783,9 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_SIGRETURN:
         sys_sigreturn(frame);
+        break;
+    case SYS_SIGPROCMASK:
+        sys_sigprocmask(frame);
         break;
     case SYS_VFS_COUNT:
         frame->regs[9] = vfs_capacity();

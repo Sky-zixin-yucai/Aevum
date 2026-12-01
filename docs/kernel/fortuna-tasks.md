@@ -1334,10 +1334,106 @@ PID 1 收养；F003.3 的 `wait 2 code 2147483663 sig 15`、
 `wait 3 code 2147483650 sig 2`、`sig: pending 0 last 17` 不变；F003.2 的
 pipe/重定向/`exec /exec` 不变。
 
+## F003.6 信号屏蔽字与 SIG_IGN
+
+目标：在 F003.5 最小 handler 上补每进程信号屏蔽字和 `SIG_IGN`，让进程能
+暂时挡住信号、忽略信号，并在解除屏蔽后回到 U-mode 时投递。不做 `SA_RESTART`、
+备用信号栈、`sigpending/sigsuspend/sigwait`、嵌套 handler、`SIGPIPE` 和进程组。
+
+ABI 与语义：
+
+- `struct process` 增加 `sig_blocked`，bit `sig-1` 对应 1..31 号信号。
+  `process_alloc`/`process_clear` 清零；`fork` 复制父进程 `sig_blocked`；
+  `exec` 保留屏蔽字，只清 handler 表。
+- `FORTUNA_SIG_IGN=1`。`sigaction` 接受 `SIG_DFL(0)`、`SIG_IGN(1)`，其他
+  非零 handler 仍必须在用户代码页且 2 B 对齐；`SIGKILL/SIGSTOP` 不允许注册。
+- `SYS_SIGPROCMASK=39`：`a0=how`（`SIG_BLOCK=0`、`SIG_UNBLOCK=1`、
+  `SIG_SETMASK=2`）、`a1=mask`、`a2=oldp`。`oldp=0` 不返回旧掩码；非 0
+  必须是用户栈上的 4 B 可写地址。成功返回 0，失败 -1。
+- 掩码只保留 1..31 位；`SIGKILL/SIGSTOP` 在 `BLOCK/SETMASK` 时被强制
+  清掉，不能真正屏蔽。`SIGKILL` 投递仍优先且永远默认终止。
+- 投递入口用 `process_signal_peek_unblocked()` 跳过 blocked 位；被屏蔽信号
+  留在 pending，解除后下一次返回 U-mode 再投递。`SIG_IGN` 在投递时清掉
+  pending 并继续处理下一条；`SIGCHLD` 在 `SIG_DFL` 或 `SIG_IGN` 下丢弃。
+- `SYS_SLEEP` 用 `pending & ~sig_blocked` 判断，`SIGCHLD` 在 `SIG_DFL` 或
+  `SIG_IGN` 下不打断睡眠。
+
+实现：
+
+- `process.h` 增加 `FORTUNA_SIG_IGN`、`FORTUNA_SIG_BLOCK/UNBLOCK/SETMASK`、
+  `sig_blocked`，以及 `process_signal_peek_unblocked/process_signal_mask/
+  process_signal_mask_set` 声明。
+- `process.c` 在分配、清槽、fork 继承处处理 `sig_blocked`；`sigaction`
+  接受 `SIG_IGN`；`mask_set` 校验 `how`，清不可屏蔽位，按 BLOCK/UNBLOCK/
+  SETMASK 计算；`process_signal_reset` 只清 handler，不动 mask。
+- `syscall.h/user/lib.h` 增加 `SYS_SIGPROCMASK=39`、`SIG_IGN`、`SIG_BLOCK/
+  SIG_UNBLOCK/SIG_SETMASK` 和 `user_sigprocmask(how, mask, oldp)`。
+- `syscall.c` 增加 `sys_sigprocmask`：校验 `how` 和用户栈 `oldp`，写旧掩码，
+  dispatch 接 39；`sys_sleep` 把 blocked 位排除，并按 SIGCHLD handler 决定
+  是否排除 SIGCHLD。
+- `trap.c` 改用 `process_signal_peek_unblocked`，`SIG_IGN` 直接消费并继续。
+- `user/sigtest.c` 增加 `SIG_IGN` 和 block/unblock 两段；`test_process.c`
+  增加 `test_signal_mask_state()`，覆盖 mask 设置、不可屏蔽位、raw/unblocked
+  peek、fork 继承、exec 保留 mask、非法 how/指针和 SIG_IGN 注册/复位。
+
+范围：
+
+- `in_handler` 仍延迟所有非 SIGKILL 信号，不自动屏蔽当前信号；没有
+  `SA_RESTART`、`sigpending/sigsuspend/sigwait`、备用信号栈、嵌套异步抢占、
+  `SIGPIPE` 和 `SIGSTOP/SIGCONT`。
+- `SIGKILL/SIGSTOP` 只保证不能注册 handler、不能真正屏蔽；`SIGSTOP` 没有
+  stop/continue。
+- `oldp` 只允许用户栈地址，因为当前只有栈页可写；代码页是 RX。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make -B
+make test
+```
+
+`make test`：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+链接后 shell `.user.text 13082`、`.user.rodata 3038 + 36`，合计 16,156 B
+（`0x3f1c`），16 KiB 预算余 228 B。`sigtest.elf` text 3,475 B，`sigtest.bin`
+3,479 B。`kernel.elf` 69,060 B，`llvm-size` text 43,452 / data 3,564 /
+bss 545,808 / dec 592,824 / hex 90bb8。
+
+无盘 QEMU 输入 `exec /sigtest`：
+
+```text
+sigtest: start
+sigtest: ignore
+sigtest: blocked
+sigtest: block handler
+sigtest: mask PASS
+sigtest: handler 1 queued
+sigtest: handler 2
+sigtest: PASS calls 2 pending 0
+sigtest: chld
+sigtest: SIGCHLD PASS calls 1
+```
+
+SIGTERM 阶段注册 `SIG_IGN` 后 `kill(self, SIGTERM)`，不终止且 `pending 0`。
+SIGINT 阶段 `SIG_BLOCK` 后 `kill(self, SIGINT)`，handler 不运行、pending 只有
+SIGINT 位；`SIG_UNBLOCK` 后 handler 在返回 U-mode 时运行并清空 pending。
+legacy/modern 带盘同样打印 `v1/v2`、`files 4` 和全部 PASS，无 panic。
+
+回归：F003.5 的 SIGINT 延迟投递和 SIGCHLD handler 不变；F003.4 的
+`orphan/orphan 15/ppid 1/cache/ps` 输出不变，孤儿仍被 PID 1 收养；F003.3 的
+`wait 2 code 2147483663 sig 15`、`wait 3 code 2147483650 sig 2`、
+`sig: pending 0 last 17` 不变；F003.2 的 pipe/重定向/`exec /exec` 不变。
+
 ## 后续
 
-- F003 剩余：信号屏蔽字、`SIG_IGN`、`SA_RESTART`、备用信号栈、`SIGPIPE`、
-  `SIGSTOP/SIGCONT`、进程组和会话。
+- F003 剩余：`SA_RESTART`、备用信号栈、`SIGPIPE`、`SIGSTOP/SIGCONT`、
+  `sigpending/sigsuspend/sigwait`、进程组和会话。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。

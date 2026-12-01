@@ -33,11 +33,23 @@ static void on_sigint(long sig, struct user_sigframe *frame)
         ;
 }
 
+static void on_block(long sig, struct user_sigframe *frame)
+{
+    if (sig != SIGINT)
+        fail("block handler sig");
+    user_puts("sigtest: block handler\n");
+    (void)user_sigreturn(frame);
+    for (;;)
+        ;
+}
+
 void user_entry(void) __attribute__((section(".user_entry"), noreturn));
 
 void user_entry(void)
 {
     volatile u32 calls = 0;
+    u32 mask = 1u << (SIGINT - 1u);
+    u32 old = 0;
 
     user_puts("sigtest: start\n");
 
@@ -47,6 +59,36 @@ void user_entry(void)
         fail("sig 0 accepted");
     if (user_sigreturn(0) != -1)
         fail("sigreturn outside handler");
+
+    if (user_sigaction(SIGTERM, (user_sighandler)SIG_IGN) != 0)
+        fail("ignore action");
+    if (user_kill(user_getpid(), SIGTERM) != 0)
+        fail("ignore kill");
+    if (user_sig_pending() != 0)
+        fail("ignore pending");
+    if (user_sig_last() != SIGTERM)
+        fail("ignore last");
+    user_puts("sigtest: ignore\n");
+    if (user_sigaction(SIGTERM, SIG_DFL) != 0)
+        fail("ignore reset");
+
+    if (user_sigaction(SIGINT, on_block) != 0)
+        fail("block action");
+    if (user_sigprocmask(SIG_BLOCK, mask, &old) != 0 || old != 0)
+        fail("block mask");
+    if (user_kill(user_getpid(), SIGINT) != 0)
+        fail("block kill");
+    if (user_sig_pending() != (long)mask)
+        fail("block pending");
+    user_puts("sigtest: blocked\n");
+    if (user_sigprocmask(SIG_UNBLOCK, mask, &old) != 0 || old != mask)
+        fail("unblock mask");
+    if (user_sig_pending() != 0)
+        fail("unblock pending");
+    user_puts("sigtest: mask PASS\n");
+    if (user_sigaction(SIGINT, SIG_DFL) != 0)
+        fail("block reset");
+
     if (user_sigaction(SIGINT, on_sigint) != 0)
         fail("sigaction");
 

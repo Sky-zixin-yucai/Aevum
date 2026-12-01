@@ -35,6 +35,7 @@ static void process_clear(struct process *p)
     p->exit_code = 0;
     p->pending = 0;
     p->last_sig = 0;
+    p->sig_blocked = 0;
     signal_handlers_clear(p);
     p->parent = 0;
     p->thread = 0;
@@ -95,6 +96,7 @@ struct process *process_alloc(void)
         p->exit_code = 0;
         p->pending = 0;
         p->last_sig = 0;
+        p->sig_blocked = 0;
         signal_handlers_clear(p);
         p->parent = 0;
         p->thread = 0;
@@ -235,6 +237,54 @@ u32 process_signal_peek(const struct process *p)
     return 0;
 }
 
+u32 process_signal_peek_unblocked(const struct process *p)
+{
+    u32 sig;
+
+    if (!process_valid(p) || p->state == PROCESS_UNUSED || p->pending == 0)
+        return 0;
+    for (sig = 1; sig <= FORTUNA_SIG_MAX; sig++) {
+        u32 bit = 1u << (sig - 1u);
+
+        if ((p->pending & bit) == 0)
+            continue;
+        if (sig != FORTUNA_SIGKILL && (p->sig_blocked & bit) != 0)
+            continue;
+        return sig;
+    }
+    return 0;
+}
+
+u32 process_signal_mask(const struct process *p)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+        return 0;
+    return p->sig_blocked;
+}
+
+int process_signal_mask_set(struct process *p, u32 how, u32 mask)
+{
+    u32 bits = mask & 0x7ffffffeu;
+    u32 blocked;
+
+    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+        p->state == PROCESS_ZOMBIE || how > FORTUNA_SIG_SETMASK)
+        return -1;
+    bits &= ~(1u << (FORTUNA_SIGKILL - 1u));
+    bits &= ~(1u << (FORTUNA_SIGSTOP - 1u));
+    blocked = p->sig_blocked;
+    if (how == FORTUNA_SIG_BLOCK)
+        blocked |= bits;
+    else if (how == FORTUNA_SIG_UNBLOCK)
+        blocked &= ~bits;
+    else
+        blocked = bits;
+    blocked &= ~(1u << (FORTUNA_SIGKILL - 1u));
+    blocked &= ~(1u << (FORTUNA_SIGSTOP - 1u));
+    p->sig_blocked = blocked;
+    return 0;
+}
+
 int process_sigaction(struct process *p, u32 sig, u32 handler)
 {
     if (!process_valid(p) || p->state == PROCESS_UNUSED ||
@@ -243,7 +293,7 @@ int process_sigaction(struct process *p, u32 sig, u32 handler)
     if (sig == 0 || sig > FORTUNA_SIG_MAX ||
         sig == FORTUNA_SIGKILL || sig == FORTUNA_SIGSTOP)
         return -1;
-    if (handler != FORTUNA_SIG_DFL) {
+    if (handler != FORTUNA_SIG_DFL && handler != FORTUNA_SIG_IGN) {
         if (handler < VM_USER_CODE_BASE ||
             handler >= VM_USER_CODE_BASE + VM_USER_CODE_SIZE ||
             (handler & 1u) != 0)
@@ -271,6 +321,7 @@ int process_signal_inherit(struct process *child,
         return -1;
     for (i = 0; i <= FORTUNA_SIG_MAX; i++)
         child->sig_handler[i] = parent->sig_handler[i];
+    child->sig_blocked = parent->sig_blocked;
     child->in_handler = 0;
     return 0;
 }

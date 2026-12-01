@@ -1,6 +1,6 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
@@ -15,7 +15,9 @@ F003.2 增加 4 个匿名 pipe、`SYS_PIPE/DUP/DUP2`、fd 端点引用计数，�
 `SYS_SLEEP` + shell `spawn/kill/wait` 验证。用户代码扩到四页，栈移到
 `0x81004000`；F003.4 增加父进程退出时的直接子进程 reparent、`SYS_PROC_PPID`
 和 shell `ppid/orphan`；F003.5 增加最小用户信号 handler，
-`SYS_SIGACTION/SYS_SIGRETURN` 和独立 `/sigtest`。
+`SYS_SIGACTION/SYS_SIGRETURN` 和独立 `/sigtest`；F003.6 增加每进程
+`sig_blocked` 位图、`SIG_IGN` 和 `SYS_SIGPROCMASK`，被屏蔽信号解除后
+在返回 U-mode 时投递。
 
 ## 已接通
 
@@ -64,7 +66,10 @@ F003.2 增加 4 个匿名 pipe、`SYS_PIPE/DUP/DUP2`、fd 端点引用计数，�
   退出码为 `0x80000000 | sig`。F003.5 增加 `SYS_SIGACTION(37)` /
   `SYS_SIGRETURN(38)`：`SIGKILL/SIGSTOP` 不允许注册，`SIGKILL` 永远默认终止，
   `in_handler` 内其他信号延迟到 `sigreturn` 后。`fork` 继承 handler 表，`exec`
-  清空。子进程退出会给父进程置 SIGCHLD，`SYS_WAIT` 回收后清掉。
+  清空。F003.6 增加 `sig_blocked` 和 `SIG_IGN`、`SYS_SIGPROCMASK(39)`：
+  `SIGKILL/SIGSTOP` 位被强制清掉，被屏蔽信号留在 pending，解除后下一次
+  返回 U-mode 投递；`fork` 复制掩码，`exec` 保留掩码。子进程退出会给父进程
+  置 SIGCHLD，`SYS_WAIT` 回收后清掉。
 - F003.4 的 `process_reparent_orphans()` 在 `SYS_EXIT` 和信号默认终止路径把
   直接子进程移到 PID 1；PID 1 自己退出/不可用时父指针清 0。`SYS_PROC_PPID(36)`
   按线程槽返回父 PID。`SYS_SLEEP` 进入阻塞前检查会终止的 pending，`SYS_WAIT` 用
@@ -85,7 +90,7 @@ F003.2 增加 4 个匿名 pipe、`SYS_PIPE/DUP/DUP2`、fd 端点引用计数，�
 
 ```bash
 make          # RV32 S-mode + U-mode 内核
-make test     # F001/F002.1/F002.2/F003.1/F003.3/F003.4/F003.5 进程/信号单测 + F003.2 fd/pipe 单测
+make test     # F001/F002.1/F002.2/F003.1/F003.3/F003.4/F003.5/F003.6 进程/信号单测 + F003.2 fd/pipe 单测
 make run      # OpenSBI + QEMU virt，无块设备
 make disk     # mkffs 生成 1 MiB FortunaFS build/rv32/disk.img
 make run-disk # QEMU + virtio-blk，挂上面的 disk.img
@@ -247,7 +252,8 @@ sig: pending 0 last 17
 直接子进程发信号，目标 BLOCKED 时被唤醒。子进程在返回 U-mode 前看到
 pending SIGTERM，按默认动作终止，`exit_code=0x8000000f`，父进程 `wait` 解码
 出 `sig 15`。子进程退出会给父进程置 SIGCHLD，`wait` 回收时清掉，所以
-`pending` 回到 0；`last 17` 是刚处理过的 SIGCHLD。没有用户信号 handler。
+`pending` 回到 0；`last 17` 是刚处理过的 SIGCHLD。这一段只验证 F003.3
+默认动作；F003.5/F003.6 的用户 handler、屏蔽字和 `SIG_IGN` 见下文 `/sigtest`。
 
 F003.4 的孤儿 reparent：
 
@@ -272,6 +278,27 @@ ppid: pid 1 ppid 0
 发 SIGINT 并 `wait`，退出码为 `0x80000002`。`ppid 1` 说明 shell 自己是
 根进程；最后 `ps` 只剩 idle 和 shell，管道对象也回到 0。
 
+F003.5/F003.6 的用户信号 handler、屏蔽字和 `SIG_IGN`：
+
+```text
+fortuna> exec /sigtest
+sigtest: start
+sigtest: ignore
+sigtest: blocked
+sigtest: block handler
+sigtest: mask PASS
+sigtest: handler 1 queued
+sigtest: handler 2
+sigtest: PASS calls 2 pending 0
+sigtest: chld
+sigtest: SIGCHLD PASS calls 1
+```
+
+`SIG_IGN` 阶段用 SIGTERM 验证忽略后不终止；block 阶段屏蔽 SIGINT 后
+`kill` 只置 pending，`SIG_UNBLOCK` 返回 U-mode 时 handler 才运行；
+最后两段是 F003.5 的 SIGINT 延迟投递和 SIGCHLD handler。handler 必须
+`user_sigreturn(frame)`，直接 `ret` 会跳到 0。
+
 ## 目录
 
 ```text
@@ -291,7 +318,7 @@ fortuna/
 ├─ block_cache.c / block_cache.h
 ├─ mkffs.c                    # host 端镜像生成器，不链接内核
 ├─ process.c / process.h      # 16 个进程槽、fd/vm/父子/退出码/pending 信号；已链接内核
-├─ test_process.c              # F001/F002.1/F002.2/F003.1/F003.3/F003.4/F003.5 进程/信号单测
+├─ test_process.c              # F001/F002.1/F002.2/F003.1/F003.3/F003.4/F003.5/F003.6 进程/信号单测
 ├─ test_fd.c                  # P5.0/F002.1/F003.2 fd/pipe host 单测
 ├─ Makefile
 ├─ arch/riscv/
@@ -308,7 +335,7 @@ fortuna/
    ├─ lib.h                    # syscall 包装，header-only
    ├─ shell.c                  # U-mode shell
    ├─ exec.c                   # 第二个 U-mode 程序
-   ├─ sigtest.c                # F003.5 信号 handler 测试程序
+   ├─ sigtest.c                # F003.5/F003.6 信号 handler、屏蔽字和 SIG_IGN 测试程序
    ├─ user.ld                  # exec/sigtest 镜像链接到 0x81000004
    └─ README.md
 ```
@@ -316,14 +343,16 @@ fortuna/
 汇编用 GNU as / clang 的 `.S`，不是 NASM；工具链是
 `clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`。
 用户 shell 先编译成对象，再由 `llvm-objcopy` 把 `.text/.rodata` 改名为
-`.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.5 的 shell `.user` 为
+`.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.6 的 shell `.user` 为
 `0x3f1c`（16156 B），占 `0x81000000..0x81003fff` 四个代码页，用户栈在
 `0x81004000..0x81004fff`；syscall 用户指针范围相应扩到
 `0x81000000..0x81004fff`。输入对象 `.user.text` 为 13,082 B、`.user.rodata`
 3,038 + 36 B；链接后 16 KiB 只余 228 B。每个进程槽有独立的代码四页和栈一页，
 `fork` 复制五页。`exec.c`/`sigtest.c` 单独链接成 `0x81000004` 的 ELF，
 `llvm-objcopy -O binary` 得到正文，前面加 4 字节 `FEXE` 头，再用 `xxd -i`
-嵌进内核 `.rodata`，分别注册为 `/exec`、`/sigtest`。
+嵌进内核 `.rodata`，分别注册为 `/exec`、`/sigtest`。F003.6 的
+`sigtest.bin` 为 3,479 B，`kernel.elf` 为 69,060 B；`llvm-size` text 43,452 /
+data 3,564 / bss 545,808。
 
 ## 当前边界
 
@@ -333,8 +362,9 @@ fortuna/
   `wait` 回收。没有多线程进程、COW、作业控制。父进程先于子进程退出时，
   直接子进程 reparent 到 PID 1；PID 1 自己退出时父指针清 0。
 - F003.3 只有 pending 位图和默认动作（SIGCHLD 除外）：没有用户 handler 时
-  所有信号都终止进程。F003.5 增加最小用户 handler、`sigaction/sigreturn`，
-  但还没有屏蔽字、`SIG_IGN`、`SA_RESTART`、备用信号栈、嵌套异步抢占、
+  所有信号都终止进程。F003.5 增加最小用户 handler、`sigaction/sigreturn`；
+  F003.6 增加每进程 `sig_blocked`、`SIG_IGN` 和 `SYS_SIGPROCMASK`，但仍没有
+  `SA_RESTART`、备用信号栈、嵌套异步抢占、`sigpending/sigsuspend/sigwait`、
   `SIGSTOP/SIGCONT` 和 `SIGPIPE`。`kill` 只允许自己或直接子进程；不能向
   祖先进程或无关进程发送。管道写端关闭时没有 `SIGPIPE`，写仍返回 -1。
 - 管道只有 4 个、每个 64 B，端点上限受 8 槽 fd 表限制；`|` 只支持一段，
@@ -368,6 +398,6 @@ fortuna/
 
 ## 下一步
 
-F003.5 已把最小用户信号 handler 接通。下一步可以补信号屏蔽字、
-`SIG_IGN`、`SA_RESTART`、备用信号栈与 `SIGPIPE`；再补进程组/会话和
+F003.6 已把屏蔽字和 `SIG_IGN` 接通。下一步可以补 `SA_RESTART`、备用信号栈、
+`sigpending/sigsuspend/sigwait` 与 `SIGPIPE`；再补进程组/会话和
 `<`/`>>` 重定向。FortunaFS 的删除、块位图和 fsck 可以独立推进。

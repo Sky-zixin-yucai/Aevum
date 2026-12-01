@@ -3,12 +3,12 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
 并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
 追加/扩展/截断，按进程 fd 表上的 `open/read/write/close`，每进程 Sv32
 页表、`fork`/`wait`、子进程回收和每线程内核 trap 栈，匿名 pipe、`dup2`、
 一段管道和输出重定向，每进程 pending 信号和默认终止，孤儿 reparent，
-以及最小用户信号 handler：
+最小用户信号 handler，以及每进程信号屏蔽字和 `SIG_IGN`：
 
 ```text
 src/kernel/fortuna/
@@ -17,7 +17,7 @@ src/kernel/fortuna/
 ├─ trap.c / trap.h    # trap 分派、SBI 定时器、PLIC、U-mode ecall
 ├─ sbi.h              # SBI time 调用、rdtime
 ├─ vm.c / vm.h        # 16 份 Sv32 进程页表、页帧 clone/free/activate
-├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS/fd/PID/FORK/WAIT/PIPE/DUP2/KILL/SLEEP
+├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS/fd/PID/FORK/WAIT/PIPE/DUP2/KILL/SLEEP/SIGPROCMASK
 ├─ fd.c / fd.h        # 8 槽 fd 表对象，每个进程一份，fork 克隆，pipe 端点
 ├─ pipe.c / pipe.h    # 4 个 64 B 匿名管道和读写端引用计数
 ├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列
@@ -28,7 +28,7 @@ src/kernel/fortuna/
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
 ├─ process.c / .h      # 16 个进程槽、每进程 fd/vm/父子/退出码/pending；已链接
 ├─ test_fd.c          # P5.0/F002.1/F003.2 fd/pipe host 单测
-├─ test_process.c     # F001/F002.1/F002.2/F003.1/F003.3/F003.4/F003.5 进程/信号 host 单测
+├─ test_process.c     # F001/F002.1/F002.2/F003.1/F003.3/F003.4/F003.5/F003.6 进程/信号 host 单测
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
 │  ├─ trap.S          # 保存 x1..x31/sepc/sstatus，支持换栈
@@ -43,7 +43,7 @@ src/kernel/fortuna/
    ├─ lib.h            # header-only syscall 包装
    ├─ shell.c          # U-mode shell，链接 0x81000000
    ├─ exec.c           # 第二个 U-mode 程序，链接 0x81000004
-   ├─ sigtest.c        # F003.5 信号 handler 测试，链接 0x81000004
+   ├─ sigtest.c        # F003.5/F003.6 信号 handler、屏蔽字和 SIG_IGN 测试，链接 0x81000004
    ├─ user.ld          # exec/sigtest 镜像链接脚本
    └─ README.md
 ```
@@ -105,7 +105,7 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   `SYS_THREAD_PID`、`SYS_PROC_STATE`、`SYS_PROC_BLOCKS`、`SYS_FORK`、
   `SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、`SYS_DUP2`、`SYS_PIPE_COUNT`、
   `SYS_KILL`、`SYS_SIG_PENDING`、`SYS_SIG_LAST`、`SYS_SLEEP`、`SYS_PROC_PPID`、
-  `SYS_SIGACTION`、`SYS_SIGRETURN` 和 `SYS_EXEC`。
+  `SYS_SIGACTION`、`SYS_SIGRETURN`、`SYS_SIGPROCMASK` 和 `SYS_EXEC`。
 - 每个进程有 8 槽 fd 表；`fd_table_init()` 预置 TTY stdin/stdout/stderr，
   `SYS_OPEN` 把 VFS 节点绑到最小空槽，`SYS_FD_READ/WRITE` 用每个 fd 自己的
   offset 推进，`SYS_FD_SEEK` 只允许文件大小内，`SYS_CLOSE` 释放槽。syscall
@@ -146,6 +146,13 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   校验帧 magic/范围/sepc/sp 后恢复原上下文。`in_handler` 内除 SIGKILL 外
   延迟投递；SIGKILL 优先默认终止。`fork` 继承 handler 表，`exec` 清空；
   `/sigtest` 覆盖 SIGINT 延迟投递和 SIGCHLD handler。
+- F003.6 的 `struct process` 增加 `sig_blocked`；`SYS_SIGPROCMASK(39)` 用
+  `a0=how`（BLOCK/UNBLOCK/SETMASK）、`a1=mask`、`a2=oldp` 修改屏蔽字，
+  `oldp` 可空或指向用户栈 4 B。`SIGKILL/SIGSTOP` 位被强制清掉；
+  `SIG_IGN` 在投递时清 pending 并继续。`trap_handler` 用
+  `process_signal_peek_unblocked()` 跳过 blocked 位；`fork` 复制屏蔽字，
+  `exec` 保留；`sys_sleep` 排除 blocked 位，并在 SIGCHLD 为 DFL/IGN 时不
+  让 SIGCHLD 打断睡眠。`/sigtest` 增加 SIGTERM 忽略和 SIGINT block/unblock。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到当前进程
   `0x81000004`，清零通用寄存器（保留 `x2=0x81005000`），设置 `sepc/sstatus`
   后 `sret`。成功后不返回；失败返回 -1。第二个程序退出后只剩 idle，没有
@@ -223,7 +230,7 @@ inode size；截断重写 size/blocks/direct，不清零被释放块。没有删
 ## 还没接
 
 - COW、页错误处理、按需分页、用户堆和 guard page。
-- 信号屏蔽字、`SIG_IGN`、`SA_RESTART`、备用信号栈、嵌套 handler、
+- `SA_RESTART`、备用信号栈、嵌套 handler、`sigpending/sigsuspend/sigwait`、
   `SIGPIPE`、`SIGSTOP/SIGCONT`、进程组和会话。
 - 作业控制、进程组和会话；父进程先退出时直接子进程已 reparent 到 PID 1，
   但没有进程组级信号和自动回收。

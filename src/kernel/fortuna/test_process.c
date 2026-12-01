@@ -344,6 +344,59 @@ static void test_signal_handler_state(void)
     CHECK(process_signal_peek(0) == 0);
 }
 
+static void test_signal_mask_state(void)
+{
+    struct process *parent;
+    struct process *child;
+
+    process_system_init();
+    parent = process_alloc();
+    child = process_alloc();
+    CHECK(parent != 0 && child != 0);
+    CHECK(process_signal_mask(parent) == 0);
+    CHECK(process_signal_mask(0) == 0);
+    CHECK(process_sigaction(parent, FORTUNA_SIGINT, FORTUNA_SIG_IGN) == 0);
+    CHECK(process_signal_handler(parent, FORTUNA_SIGINT) == FORTUNA_SIG_IGN);
+    CHECK(process_sigaction(parent, FORTUNA_SIGKILL, FORTUNA_SIG_IGN) == -1);
+    CHECK(process_sigaction(parent, 19u, FORTUNA_SIG_IGN) == -1);
+
+    CHECK(process_signal_mask_set(parent, FORTUNA_SIG_BLOCK,
+                                 (1u << (FORTUNA_SIGINT - 1u)) |
+                                 (1u << (FORTUNA_SIGKILL - 1u))) == 0);
+    CHECK(process_signal_mask(parent) == (1u << (FORTUNA_SIGINT - 1u)));
+    CHECK(process_signal_mask_set(child, FORTUNA_SIG_BLOCK,
+                                 (1u << (FORTUNA_SIGINT - 1u))) == 0);
+    CHECK(process_signal_send(child, FORTUNA_SIGINT) == 0);
+    CHECK(process_signal_send(child, FORTUNA_SIGTERM) == 0);
+    CHECK(process_signal_peek(child) == FORTUNA_SIGINT);
+    CHECK(process_signal_peek_unblocked(child) == FORTUNA_SIGTERM);
+    CHECK(process_signal_clear(child, FORTUNA_SIGINT) == 0);
+    CHECK(process_signal_clear(child, FORTUNA_SIGTERM) == 0);
+
+    CHECK(process_signal_send(child, FORTUNA_SIGTERM) == 0);
+    CHECK(process_signal_send(child, FORTUNA_SIGKILL) == 0);
+    CHECK(process_signal_peek_unblocked(child) == FORTUNA_SIGKILL);
+    CHECK(process_signal_clear(child, FORTUNA_SIGTERM) == 0);
+    CHECK(process_signal_clear(child, FORTUNA_SIGKILL) == 0);
+
+    CHECK(process_signal_mask_set(parent, FORTUNA_SIG_SETMASK,
+                                 (1u << (FORTUNA_SIGSTOP - 1u))) == 0);
+    CHECK(process_signal_mask(parent) == 0);
+    CHECK(process_signal_mask_set(parent, FORTUNA_SIG_BLOCK,
+                                 (1u << (FORTUNA_SIGINT - 1u))) == 0);
+    CHECK(process_signal_inherit(child, parent) == 0);
+    CHECK(process_signal_mask(child) == (1u << (FORTUNA_SIGINT - 1u)));
+    CHECK(process_signal_handler(child, FORTUNA_SIGINT) == FORTUNA_SIG_IGN);
+    CHECK(process_signal_reset(child) == 0);
+    CHECK(process_signal_handler(child, FORTUNA_SIGINT) == FORTUNA_SIG_DFL);
+    CHECK(process_signal_mask(child) == (1u << (FORTUNA_SIGINT - 1u)));
+    CHECK(process_signal_mask_set(child, FORTUNA_SIG_UNBLOCK,
+                                 (1u << (FORTUNA_SIGINT - 1u))) == 0);
+    CHECK(process_signal_mask(child) == 0);
+    CHECK(process_signal_mask_set(child, 3u, 0) == -1);
+    CHECK(process_signal_mask_set(0, FORTUNA_SIG_BLOCK, 0) == -1);
+}
+
 static void test_reparent(void)
 {
     struct process *init;
@@ -396,6 +449,7 @@ int main(void)
     test_lineage_and_exit();
     test_signal_state();
     test_signal_handler_state();
+    test_signal_mask_state();
     test_reparent();
     test_state_names();
 

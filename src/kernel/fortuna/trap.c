@@ -125,7 +125,7 @@ static void deliver_signals(struct trap_frame *frame)
         u32 handler;
         u32 pending = process_signal_pending(p);
         u32 sig = ((pending & (1u << (FORTUNA_SIGKILL - 1u))) != 0) ?
-                  FORTUNA_SIGKILL : process_signal_peek(p);
+                  FORTUNA_SIGKILL : process_signal_peek_unblocked(p);
 
         if (sig == 0)
             return;
@@ -136,7 +136,10 @@ static void deliver_signals(struct trap_frame *frame)
             (void)process_signal_clear(p, sig);
         else
             (void)process_signal_next(p);
-        if (sig == FORTUNA_SIGCHLD && handler == FORTUNA_SIG_DFL)
+        if (sig == FORTUNA_SIGCHLD &&
+            (handler == FORTUNA_SIG_DFL || handler == FORTUNA_SIG_IGN))
+            continue;
+        if (handler == FORTUNA_SIG_IGN && sig != FORTUNA_SIGKILL)
             continue;
         if (handler != FORTUNA_SIG_DFL && sig != FORTUNA_SIGKILL &&
             deliver_handler(frame, p, sig, handler) == 0)

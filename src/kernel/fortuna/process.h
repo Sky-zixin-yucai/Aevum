@@ -16,6 +16,10 @@
 #define FORTUNA_SIGSTOP 19u
 #define FORTUNA_SIG_MAX 31u
 #define FORTUNA_SIG_DFL 0u
+#define FORTUNA_SIG_IGN 1u
+#define FORTUNA_SIG_BLOCK 0u
+#define FORTUNA_SIG_UNBLOCK 1u
+#define FORTUNA_SIG_SETMASK 2u
 #define FORTUNA_SIGFRAME_MAGIC 0x53494746u
 
 struct thread;
@@ -50,6 +54,7 @@ struct process {
     u32 exit_code;
     u32 pending;            /* F003.3：1..31 号信号的 pending 位图 */
     u32 last_sig;
+    u32 sig_blocked;        /* F003.6：1..31 号信号的阻塞位图 */
     u32 sig_handler[FORTUNA_SIG_MAX + 1u]; /* F003.5：按信号号存用户 handler */
     struct process *parent;
     struct fd_table fds;
@@ -76,6 +81,9 @@ u32 process_signal_pending(const struct process *p);
 u32 process_signal_last(const struct process *p);
 int process_signal_clear(struct process *p, u32 sig);
 u32 process_signal_peek(const struct process *p);
+u32 process_signal_peek_unblocked(const struct process *p);
+u32 process_signal_mask(const struct process *p);
+int process_signal_mask_set(struct process *p, u32 how, u32 mask);
 int process_sigaction(struct process *p, u32 sig, u32 handler);
 u32 process_signal_handler(const struct process *p, u32 sig);
 int process_signal_inherit(struct process *child,

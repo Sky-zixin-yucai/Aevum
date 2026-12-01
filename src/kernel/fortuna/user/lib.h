@@ -41,6 +41,7 @@
 #define SYS_PROC_PPID 36u
 #define SYS_SIGACTION 37u
 #define SYS_SIGRETURN 38u
+#define SYS_SIGPROCMASK 39u
 
 #define SIGINT 2u
 #define SIGKILL 9u
@@ -48,6 +49,10 @@
 #define SIGCHLD 17u
 #define SIGSTOP 19u
 #define SIG_DFL 0u
+#define SIG_IGN 1u
+#define SIG_BLOCK 0u
+#define SIG_UNBLOCK 1u
+#define SIG_SETMASK 2u
 
 struct user_sigframe {
     u32 magic;
@@ -254,6 +259,11 @@ static inline long user_sigaction(long sig, user_sighandler handler)
 static inline long user_sigreturn(struct user_sigframe *frame)
 {
     return syscall3(SYS_SIGRETURN, (long)frame, 0, 0);
+}
+
+static inline long user_sigprocmask(long how, u32 mask, u32 *oldp)
+{
+    return syscall3(SYS_SIGPROCMASK, how, (long)mask, (long)oldp);
 }
 
 #endif
