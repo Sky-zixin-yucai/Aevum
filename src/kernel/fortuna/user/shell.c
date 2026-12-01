@@ -130,6 +130,9 @@ static void cmd_help(void)
     write_str("kill    send a signal: kill <pid> [sig] (default 15)\n");
     write_str("wait    reap a zombie child: wait <pid>\n");
     write_str("sig     print current pending mask and last signal\n");
+    write_str("ppid    print parent pid: ppid [pid]\n");
+    write_str("orphan  fork a child that leaves a sleeping grandchild\n");
+    write_str("        orphan [child-sig] kills the child instead of exit\n");
     write_str("sink    copy fd0 to fd1\n");
     write_str("a | b   one pipe: left stdout -> right stdin (b=sink)\n");
     write_str("cmd > p redirect stdout to a writable file\n");
@@ -459,7 +462,7 @@ static void cmd_kill(char *arg)
 {
     u32 pid;
     u32 sig = SIGTERM;
-    char *p = skip_spaces(arg);
+    char *p = arg ? skip_spaces(arg) : "";
 
     if (!parse_u32(&p, &pid)) {
         write_str("kill: usage: kill <pid> [sig]\n");
@@ -481,12 +484,50 @@ static void cmd_kill(char *arg)
     write_char('\n');
 }
 
+static void write_wait_code(u32 code)
+{
+    write_str(" code ");
+    write_u32(code);
+    if ((code & 0x80000000u) != 0) {
+        write_str(" sig ");
+        write_u32(code & 0x7fffffffu);
+    }
+}
+
+static long find_thread_by_pid(u32 pid)
+{
+    long count = syscall3(SYS_THREAD_COUNT, 0, 0, 0);
+    long i;
+
+    for (i = 0; i < count; i++) {
+        if ((u32)user_thread_pid(i) == pid)
+            return i;
+    }
+    return -1;
+}
+
+static long find_thread_by_ppid(u32 ppid, u32 exclude)
+{
+    long count = syscall3(SYS_THREAD_COUNT, 0, 0, 0);
+    long i;
+
+    for (i = 0; i < count; i++) {
+        u32 pid = (u32)user_thread_pid(i);
+
+        if (pid == 0 || pid == exclude)
+            continue;
+        if ((u32)user_proc_ppid(i) == ppid)
+            return i;
+    }
+    return -1;
+}
+
 static void cmd_wait(char *arg)
 {
     u32 pid;
     u32 code = 0;
     long reaped;
-    char *p = skip_spaces(arg);
+    char *p = arg ? skip_spaces(arg) : "";
 
     if (!parse_u32(&p, &pid)) {
         write_str("wait: usage: wait <pid>\n");
@@ -499,12 +540,142 @@ static void cmd_wait(char *arg)
     }
     write_str("wait: pid ");
     write_u32((u32)reaped);
-    write_str(" code ");
-    write_u32(code);
-    if ((code & 0x80000000u) != 0) {
-        write_str(" sig ");
-        write_u32(code & 0x7fffffffu);
+    write_wait_code(code);
+    write_char('\n');
+}
+
+static void cmd_ppid(char *arg)
+{
+    u32 pid;
+    long slot;
+    char *p = arg ? skip_spaces(arg) : "";
+
+    if (*p == '\0') {
+        pid = (u32)user_getpid();
+    } else if (!parse_u32(&p, &pid)) {
+        write_str("ppid: usage: ppid [pid]\n");
+        return;
     }
+    slot = find_thread_by_pid(pid);
+    if (slot < 0) {
+        write_str("ppid: no such pid\n");
+        return;
+    }
+    write_str("ppid: pid ");
+    write_u32(pid);
+    write_str(" ppid ");
+    write_u32((u32)user_proc_ppid(slot));
+    write_char('\n');
+}
+
+static void cmd_orphan(char *arg)
+{
+    u32 kill_sig = 0;
+    long fds[2];
+    long child;
+    long adopted;
+    u32 adopted_pid;
+    long sync;
+    u32 code = 0;
+    char sync_byte = 0;
+    char *p = arg ? skip_spaces(arg) : "";
+
+    if (*p != '\0') {
+        if (!parse_u32(&p, &kill_sig) || kill_sig == 0 ||
+            kill_sig == 19u || kill_sig > 31u) {
+            write_str("orphan: usage: orphan [child-sig 1..31]\n");
+            return;
+        }
+    }
+    if (user_pipe(fds) < 0) {
+        write_str("orphan: pipe failed\n");
+        return;
+    }
+
+    child = user_fork();
+    if (child < 0) {
+        user_close(fds[0]);
+        user_close(fds[1]);
+        write_str("orphan: fork failed\n");
+        return;
+    }
+    if (child == 0) {
+        long g;
+
+        user_close(fds[0]);
+        g = user_fork();
+        if (g < 0) {
+            write_str("orphan: grandchild fork failed\n");
+            user_exit(1);
+            for (;;)
+                ;
+        }
+        if (g == 0) {
+            user_close(fds[1]);
+            user_sleep(1200);
+            user_exit(0);
+            for (;;)
+                ;
+        }
+        write_str("orphan: child ");
+        write_u32((u32)user_getpid());
+        write_str(" forked ");
+        write_u32((u32)g);
+        write_char('\n');
+        user_fd_write(fds[1], "x", 1);
+        if (kill_sig != 0) {
+            user_sleep(1200);
+            user_exit(1);
+        }
+        user_exit(0);
+        for (;;)
+            ;
+    }
+
+    user_close(fds[1]);
+    sync = user_fd_read(fds[0], &sync_byte, 1);
+    user_close(fds[0]);
+    if (sync != 1) {
+        write_str("orphan: sync failed\n");
+        return;
+    }
+    if (kill_sig != 0) {
+        if (user_kill((long)child, (long)kill_sig) < 0) {
+            write_str("orphan: kill child failed\n");
+            return;
+        }
+    }
+    if (user_wait(child, (long *)&code) < 0) {
+        write_str("orphan: wait child failed\n");
+        return;
+    }
+    write_str("orphan: child ");
+    write_u32((u32)child);
+    write_wait_code(code);
+    write_char('\n');
+
+    adopted = find_thread_by_ppid(1u, (u32)child);
+    if (adopted < 0) {
+        write_str("orphan: no adopted child\n");
+        return;
+    }
+    adopted_pid = (u32)user_thread_pid(adopted);
+    write_str("orphan: adopted ");
+    write_u32(adopted_pid);
+    write_str(" ppid ");
+    write_u32((u32)user_proc_ppid(adopted));
+    write_char('\n');
+    if (user_kill((long)adopted_pid, SIGINT) < 0) {
+        write_str("orphan: kill adopted failed\n");
+        return;
+    }
+    if (user_wait((long)adopted_pid, (long *)&code) < 0) {
+        write_str("orphan: wait adopted failed\n");
+        return;
+    }
+    write_str("orphan: adopted ");
+    write_u32(adopted_pid);
+    write_wait_code(code);
     write_char('\n');
 }
 
@@ -638,6 +809,10 @@ static void run_command(char *cmd, char *arg)
         cmd_wait(arg);
     } else if (streq(cmd, "sig")) {
         cmd_sig();
+    } else if (streq(cmd, "ppid")) {
+        cmd_ppid(arg);
+    } else if (streq(cmd, "orphan")) {
+        cmd_orphan(arg);
     } else if (streq(cmd, "sink")) {
         cmd_sink();
     } else if (streq(cmd, "clear")) {

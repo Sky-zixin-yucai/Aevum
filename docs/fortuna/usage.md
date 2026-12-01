@@ -1,6 +1,6 @@
 # Fortuna 使用
 
-P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
 支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
@@ -8,7 +8,8 @@ F002.1 之后 shell 绑定 PID 1，fd 表属于进程而不是内核全局单表
 进程状态跟随线程 READY/RUNNING/BLOCKED/ZOMBIE，并记录进入 BLOCKED 的次数；
 F003.1 给每个进程独立 Sv32 页表，接通 `fork`/`wait`、子进程回收和每线程内核栈；
 F003.2 增加匿名 pipe、`dup2`、`|` 管道和 `>` 输出重定向；F003.3 增加 pending
-位图、`kill` 默认终止、SIGCHLD 和 shell `spawn/kill/wait/sig`。
+位图、`kill` 默认终止、SIGCHLD 和 shell `spawn/kill/wait/sig`；F003.4 增加
+父进程退出时的直接子进程 reparent、`ppid` 和 `orphan`。
 
 ## 构建与启动
 
@@ -233,6 +234,35 @@ sig: pending 0 last 17
 父进程置 SIGCHLD，`wait` 回收时清掉 pending；`sig` 仍显示 `last 17`，
 因为刚刚处理过 SIGCHLD。
 
+F003.4 的孤儿收养：
+
+```text
+fortuna> orphan
+orphan: child 2 forked 3
+orphan: child 2 code 0
+orphan: adopted 3 ppid 1
+orphan: adopted 3 code 2147483650 sig 2
+fortuna> orphan 15
+orphan: child 4 forked 5
+orphan: child 4 code 2147483663 sig 15
+orphan: adopted 5 ppid 1
+orphan: adopted 5 code 2147483650 sig 2
+fortuna> ppid 1
+ppid: pid 1 ppid 0
+fortuna> ps
+PID TID PRI TSTATE PSTATE BLK
+0 0 0 READY UNUSED 0
+1 1 7 RUNNING RUNNING 247
+```
+
+`orphan` 用匿名 pipe 让父进程等到子进程 fork 出孙进程：无参数时子进程
+`exit(0)`，有参数时父进程用 `kill(child, sig)` 终止子进程；两条路径都会让
+孙进程被 PID 1 收养。父进程 `wait` 掉子进程后按 `ppid==1` 找到孙进程，
+打印 `ppid 1`，再发 SIGINT 并 `wait`，退出码为 `0x80000002`
+（2147483650）。`ppid 1` 显示 shell 自己没有父进程；最后 `ps` 只剩 idle
+和 shell，说明子进程槽和孤儿都被回收。`BLK` 是进入 BLOCKED 的次数，随
+tick 抖动，不是固定值。
+
 ## shell 命令
 
 | 命令 | 作用 |
@@ -247,6 +277,8 @@ sig: pending 0 last 17
 | `kill <pid> [sig]` | 给直接子进程或自己发信号，默认 15；`sig=0` 只探活 |
 | `wait <pid>` | 回收 ZOMBIE 子进程，打印退出码；高位置 1 时附 `sig N` |
 | `sig` | 打印当前 pending 位图和 last signal |
+| `ppid [pid]` | 打印指定 PID（默认自己）的父 PID；无父显示 0 |
+| `orphan [child-sig]` | fork 子进程和孙进程，验证父进程退出后的孤儿收养；可指定终止子进程的信号 |
 | `sink` | 把 fd0 读到 EOF，逐块写到 fd1 |
 | `a \| sink` | 创建匿名管道，左命令 stdout 接到右命令 stdin；右侧必须是 `sink` |
 | `cmd > path` | 把 stdout `dup2` 到已有可写文件，执行后恢复 |
@@ -309,7 +341,8 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - `SYS_EXEC` 只支持 `FEXE` + 平铺 RV32 镜像，不是 ELF 加载器；没有参数和环境。
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
 - 常驻用户进程只有 shell 一个；`fork` 子进程会立即退出并被 `wait` 回收，
-  没有多线程进程、COW、作业控制和前后台。父进程先退出时没有 reparent。
+  没有多线程进程、COW、作业控制和前后台。父进程先退出时直接子进程 reparent
+  到 PID 1，但不做进程组/会话。
 - F003.3 只有 pending 位图和默认动作：除 SIGCHLD 外所有信号都终止进程，
   没有用户 handler、`sigaction/sigreturn`、屏蔽字、嵌套投递、`SIGSTOP/
   SIGCONT`、进程组和会话。`kill` 只允许自己或直接子进程，不能发给祖先或

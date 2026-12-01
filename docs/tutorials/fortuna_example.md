@@ -5,7 +5,8 @@ FortunaFS 挂载、覆盖写、创建、追加/截断和写穿块缓存，P5.0 �
 `open/read/write/close`，F002.1 的每进程 fd 和 PID 1，F002.2 的进程
 状态跟随和 `ps` 的 `PSTATE/BLK` 观测，F003.1 的每进程页表、
 `fork`/`wait` 和子进程回收，F003.2 的匿名 pipe、`dup2` 管道与输出重定向，
-以及 F003.3 的 pending 信号、`kill` 默认终止和 `spawn/kill/wait/sig`：
+以及 F003.3 的 pending 信号、`kill` 默认终止和 `spawn/kill/wait/sig`，
+F003.4 的孤儿 reparent 和 `ppid/orphan`：
 
 ```bash
 cd src/kernel/fortuna
@@ -120,6 +121,23 @@ pending SIGTERM，按默认动作退出，退出码 `0x8000000f`。`wait` 打印
 `code 2147483663 sig 15`，`sig` 的 `pending 0` 说明 SIGCHLD 已被回收清除，
 `last 17` 是刚处理的 SIGCHLD。
 
+孤儿收养：
+
+```text
+fortuna> orphan
+orphan: child 2 forked 3
+orphan: child 2 code 0
+orphan: adopted 3 ppid 1
+orphan: adopted 3 code 2147483650 sig 2
+fortuna> ppid 1
+ppid: pid 1 ppid 0
+```
+
+`orphan` 的子进程 fork 出孙进程后正常退出，孙进程被 PID 1 收养；shell
+按 `ppid==1` 找到它，发 SIGINT 并 `wait`，得到 `0x80000002`。
+`orphan 15` 把子进程的 `exit(0)` 换成 SIGTERM 终止，孙进程仍被收养，
+说明正常退出和信号终止两条路径都调用了 `process_reparent_orphans()`。
+
 覆盖写：
 
 ```text
@@ -193,6 +211,7 @@ fortuna fd tests: OK
 进程隔离，shell 是 PID 1，进程状态跟随线程，`ps` 显示 `PSTATE` 和 `BLK`。
 F003.1 已有每进程页表、`fork`/`wait`、子进程回收和内核 trap 栈；F003.2 已有
 4 个 64 B pipe、`dup2`、一段管道和 `>` 输出重定向；F003.3 已有 pending 位图、
-`kill` 默认终止和 SIGCHLD。但 `fork` 是深拷贝而不是 COW，常驻用户进程仍只有
-shell，子进程立即退出；信号没有用户 handler、屏蔽字和 `SIGPIPE`；管道右侧固定
-`sink`，没有 `<`、`>>`、多段管道、作业控制、reparent 和完整 POSIX 文件语义。
+`kill` 默认终止和 SIGCHLD；F003.4 已有父进程退出后的直接子进程 reparent 到
+PID 1。但 `fork` 是深拷贝而不是 COW，常驻用户进程仍只有 shell，子进程立即
+退出；信号没有用户 handler、屏蔽字和 `SIGPIPE`；管道右侧固定 `sink`，没有
+`<`、`>>`、多段管道、作业控制、进程组和完整 POSIX 文件语义。

@@ -9,7 +9,8 @@ FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进�
 `SYS_PROC_STATE/SYS_PROC_BLOCKS`，F003.1 增加每进程 Sv32 页表、
 `SYS_FORK/SYS_WAIT` 和每线程内核栈，F003.2 增加匿名 pipe、`SYS_DUP/SYS_DUP2`
 和 shell 的 `|`/`>`，F003.3 增加 `SYS_KILL/SYS_SIG_PENDING/SYS_SIG_LAST/
-SYS_SLEEP` 和默认信号终止。
+SYS_SLEEP` 和默认信号终止，F003.4 增加 `SYS_PROC_PPID`、父进程退出后的
+直接子进程 reparent 和 shell `ppid/orphan`。
 
 ## 调度接口
 
@@ -103,6 +104,7 @@ SYS_SLEEP` 和默认信号终止。
 | 33 | `SYS_SIG_PENDING` | 无 | 当前 pending 位图 |
 | 34 | `SYS_SIG_LAST` | 无 | 最近一次收到的信号号 |
 | 35 | `SYS_SLEEP` | `a0=ticks` | 0；被唤醒提前返回 |
+| 36 | `SYS_PROC_PPID` | `a0=线程槽` | 绑定进程的父 PID；无父/无效槽 0 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
 `0x81000000..0x81004fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
@@ -134,8 +136,9 @@ name 最多 18 个字符）。
 （SIGSTOP）和越界号返回 -1。目标 BLOCKED 时内核唤醒它；目标在返回 U-mode
 前处理 pending：SIGCHLD 丢弃，其余按默认动作终止，`exit_code=0x80000000|sig`。
 `SYS_SIG_PENDING` 返回当前进程 pending 位图，`SYS_SIG_LAST` 返回最近信号号。
-`SYS_SLEEP(a0=ticks)` 阻塞到定时 tick，被信号唤醒会提前返回 0；ticks 上限
-1,000,000。没有用户 handler、屏蔽字、`sigaction/sigreturn` 和 `SIGPIPE`。
+`SYS_SLEEP(a0=ticks)` 进入阻塞前检查 pending，已有 SIGCHLD 之外的信号立即返回
+0，避免信号与 sleep 之间的 lost wake；ticks 上限 1,000,000。没有用户 handler、
+屏蔽字、`sigaction/sigreturn` 和 `SIGPIPE`。
 
 `SYS_GETPID` 返回当前进程 PID；`SYS_THREAD_PID` 返回线程槽绑定的 PID，
 idle 线程没有进程返回 0。`SYS_PROC_STATE` 返回绑定进程的状态，
@@ -154,9 +157,11 @@ TTY 轮询每 10 ms 阻塞一次，所以 `SYS_PROC_BLOCKS` 统计的是 sleep �
 
 `SYS_WAIT(pid, code_ptr)` 的 `pid=0` 表示任意子进程；`code_ptr` 必须是可写用户
 4 字节范围，退出码在回收子进程时写入。父进程没有可回收子进程时置
-`waiting_child` 并阻塞睡眠，子进程 `SYS_EXIT` 保存退出码并唤醒父进程。
-回收会释放子线程槽、解绑进程/线程、释放 vm space 并清零 PCB；返回子 PID。
-没有 timeout、信号打断、reparent 或非阻塞 `wait`。
+`waiting_child` 并阻塞睡眠，子进程 `SYS_EXIT` 保存退出码并唤醒父进程。父进程
+退出或信号终止时，直接子进程 reparent 到 PID 1；PID 1 自身退出或不可用时
+新父为 0。`SYS_WAIT` 的睡眠用 1 tick 重查，覆盖“已置 waiting_child 但尚未
+BLOCKED”时子进程退出的丢唤醒窗口。回收会释放子线程槽、解绑进程/线程、
+释放 vm space 并清零 PCB；返回子 PID。没有 timeout、信号打断或非阻塞 `wait`。
 
 ## 用户库
 
@@ -172,6 +177,7 @@ TTY 轮询每 10 ms 阻塞一次，所以 `SYS_PROC_BLOCKS` 统计的是 sleep �
 - `user_pipe/user_dup/user_dup2/user_pipe_count`：F003.2 pipe、fd 复制和存活计数。
 - `user_kill/user_sig_pending/user_sig_last/user_sleep`：F003.3 信号发送、状态
   查询和按 tick 睡眠；`user_kill(pid, 0)` 用来探活。
+- `user_proc_ppid(index)`：F003.4 按线程槽读取绑定进程的父 PID，无父返回 0。
 - `SYS_WRITE..SYS_PIPE_COUNT` 常量；`FD_RDONLY/FD_WRONLY/FD_RDWR` flags。
 
 shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件。

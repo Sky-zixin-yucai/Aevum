@@ -284,6 +284,48 @@ static void test_signal_state(void)
     CHECK(process_signal_send(child, FORTUNA_SIGTERM) == -1);
 }
 
+static void test_reparent(void)
+{
+    struct process *init;
+    struct process *parent;
+    struct process *child;
+    struct process *grand;
+
+    process_system_init();
+    init = process_alloc();
+    parent = process_alloc();
+    child = process_alloc();
+    grand = process_alloc();
+    CHECK(init != 0 && parent != 0 && child != 0 && grand != 0);
+    CHECK(init->pid == FORTUNA_INIT_PID);
+    CHECK(process_set_parent(child, parent) == 0);
+    CHECK(process_set_parent(grand, child) == 0);
+    CHECK(process_parent_pid(child) == parent->pid);
+    CHECK(process_parent_pid(grand) == child->pid);
+    CHECK(process_parent_pid(parent) == FORTUNA_PID_NONE);
+    CHECK(process_parent_pid(0) == FORTUNA_PID_NONE);
+
+    CHECK(process_reparent_children(parent, init) == 1);
+    CHECK(child->parent == init);
+    CHECK(process_parent_pid(child) == init->pid);
+    CHECK(grand->parent == child);
+    CHECK(process_reparent_children(parent, init) == 0);
+
+    CHECK(process_reparent_orphans(child) == 1);
+    CHECK(grand->parent == init);
+    CHECK(process_parent_pid(grand) == init->pid);
+
+    CHECK(process_reparent_children(parent, parent) == -1);
+    CHECK(process_reparent_children(0, init) == -1);
+    CHECK(process_reparent_children(parent, 0) == 0);
+
+    CHECK(process_reparent_orphans(init) == 2);
+    CHECK(child->parent == 0);
+    CHECK(grand->parent == 0);
+    CHECK(process_parent_pid(child) == FORTUNA_PID_NONE);
+    CHECK(process_parent_pid(grand) == FORTUNA_PID_NONE);
+}
+
 int main(void)
 {
     test_alloc_and_lookup();
@@ -293,6 +335,7 @@ int main(void)
     test_thread_binding();
     test_lineage_and_exit();
     test_signal_state();
+    test_reparent();
     test_state_names();
 
     if (failures != 0) {

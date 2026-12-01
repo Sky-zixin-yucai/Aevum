@@ -93,6 +93,7 @@ static void deliver_signals(void)
         if (sig == FORTUNA_SIGCHLD)
             continue;
         (void)process_set_exit_code(p, 0x80000000u | sig);
+        (void)process_reparent_orphans(p);
         fd_table_close_all(&p->fds);
         if (parent != 0 &&
             process_signal_send(parent, FORTUNA_SIGCHLD) == 0 &&

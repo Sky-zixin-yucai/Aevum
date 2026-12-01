@@ -38,6 +38,7 @@
 #define SYS_SIG_PENDING 33u
 #define SYS_SIG_LAST 34u
 #define SYS_SLEEP 35u
+#define SYS_PROC_PPID 36u
 
 #define SIGINT 2u
 #define SIGKILL 9u
@@ -225,6 +226,11 @@ static inline long user_sig_last(void)
 static inline long user_sleep(long ticks)
 {
     return syscall3(SYS_SLEEP, ticks, 0, 0);
+}
+
+static inline long user_proc_ppid(long index)
+{
+    return syscall3(SYS_PROC_PPID, index, 0, 0);
 }
 
 #endif

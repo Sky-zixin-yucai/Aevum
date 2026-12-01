@@ -571,7 +571,7 @@ static void sys_wait(struct trap_frame *frame)
             parent->waiting_child = 0;
             continue;
         }
-        thread_sleep(0x7fffffffu);
+        thread_sleep(1);
         parent->waiting_child = 0;
     }
 }
@@ -609,6 +609,12 @@ static void sys_sleep(struct trap_frame *frame)
 
     if (ticks > 1000000u)
         ticks = 1000000u;
+    /* SIGCHLD 默认忽略，不应打断 sleep。 */
+    if ((process_signal_pending(process_current()) &
+         ~(1u << (FORTUNA_SIGCHLD - 1u))) != 0) {
+        frame->regs[9] = 0;
+        return;
+    }
     thread_sleep(ticks);
     frame->regs[9] = 0;
 }
@@ -619,6 +625,7 @@ static void sys_exit(struct trap_frame *frame)
 
     if (p != 0) {
         (void)process_set_exit_code(p, frame->regs[9]);
+        (void)process_reparent_orphans(p);
         notify_parent(p);
         fd_table_close_all(&p->fds);
     }
@@ -697,6 +704,10 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_SLEEP:
         sys_sleep(frame);
+        break;
+    case SYS_PROC_PPID:
+        frame->regs[9] = process_parent_pid(
+            process_find(sched_thread_pid(frame->regs[9])));
         break;
     case SYS_VFS_COUNT:
         frame->regs[9] = vfs_capacity();

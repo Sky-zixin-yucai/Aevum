@@ -1,6 +1,6 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
@@ -13,7 +13,8 @@ F003.2 增加 4 个匿名 pipe、`SYS_PIPE/DUP/DUP2`、fd 端点引用计数，�
 的 `a | sink` 管道和 `cmd > path` 输出重定向；F003.3 增加 per-process pending
 位图、`SYS_KILL/SIG_PENDING/SIG_LAST`，在返回 U-mode 前按默认动作终止，并用
 `SYS_SLEEP` + shell `spawn/kill/wait` 验证。用户代码扩到四页，栈移到
-`0x81004000`。
+`0x81004000`；F003.4 增加父进程退出时的直接子进程 reparent、`SYS_PROC_PPID`
+和 shell `ppid/orphan`。
 
 ## 已接通
 
@@ -60,6 +61,10 @@ F003.2 增加 4 个匿名 pipe、`SYS_PIPE/DUP/DUP2`、fd 端点引用计数，�
   BLOCKED 时唤醒。`trap.c` 在返回 U-mode 前取 pending：SIGCHLD 忽略，其余按
   默认动作终止，退出码为 `0x80000000 | sig`。子进程退出会给父进程置
   SIGCHLD，`SYS_WAIT` 回收后清掉；没有用户 handler、屏蔽字和 SIGPIPE。
+- F003.4 的 `process_reparent_orphans()` 在 `SYS_EXIT` 和信号默认终止路径把
+  直接子进程移到 PID 1；PID 1 自己退出/不可用时父指针清 0。`SYS_PROC_PPID(36)`
+  按线程槽返回父 PID。`SYS_SLEEP` 进入阻塞前检查会终止的 pending，`SYS_WAIT` 用
+  1 tick 重查兜住丢唤醒窗口。
 - `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C。
 - `vfs.c` + `ramfs.c`：12 个静态节点；ramfs 注册四个 `.rodata` 文件。
 - `fortunafs.c`：解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录条目
@@ -76,7 +81,7 @@ F003.2 增加 4 个匿名 pipe、`SYS_PIPE/DUP/DUP2`、fd 端点引用计数，�
 
 ```bash
 make          # RV32 S-mode + U-mode 内核
-make test     # F001/F002.1/F002.2/F003.1/F003.3 进程/信号单测 + F003.2 fd/pipe 单测
+make test     # F001/F002.1/F002.2/F003.1/F003.3/F003.4 进程/信号单测 + F003.2 fd/pipe 单测
 make run      # OpenSBI + QEMU virt，无块设备
 make disk     # mkffs 生成 1 MiB FortunaFS build/rv32/disk.img
 make run-disk # QEMU + virtio-blk，挂上面的 disk.img
@@ -130,6 +135,9 @@ spawn   fork a sleeping child, print pid and return
 kill    send a signal: kill <pid> [sig], default 15
 wait    reap a zombie child: wait <pid>
 sig     print pending mask and last signal
+ppid    print parent pid: ppid [pid]
+orphan  fork a child that leaves a sleeping grandchild
+        orphan [child-sig] kills the child instead of exit
 sink    copy stdin fd0 to stdout fd1
 a | b   one anonymous pipe; b must be sink
 cmd > p redirect stdout to a writable file
@@ -237,6 +245,29 @@ pending SIGTERM，按默认动作终止，`exit_code=0x8000000f`，父进程 `wa
 出 `sig 15`。子进程退出会给父进程置 SIGCHLD，`wait` 回收时清掉，所以
 `pending` 回到 0；`last 17` 是刚处理过的 SIGCHLD。没有用户信号 handler。
 
+F003.4 的孤儿 reparent：
+
+```text
+fortuna> orphan
+orphan: child 2 forked 3
+orphan: child 2 code 0
+orphan: adopted 3 ppid 1
+orphan: adopted 3 code 2147483650 sig 2
+fortuna> orphan 15
+orphan: child 4 forked 5
+orphan: child 4 code 2147483663 sig 15
+orphan: adopted 5 ppid 1
+orphan: adopted 5 code 2147483650 sig 2
+fortuna> ppid 1
+ppid: pid 1 ppid 0
+```
+
+`orphan` 的 child 先 fork 出孙进程，再用匿名 pipe 通知父进程；父进程可以
+让 child 正常 `exit(0)`，也可以 `kill(child, 15)`。两条路径都会把孙进程的
+`parent` 移到 PID 1，父进程 `wait` 掉 child 后按 `ppid==1` 找到孙进程，
+发 SIGINT 并 `wait`，退出码为 `0x80000002`。`ppid 1` 说明 shell 自己是
+根进程；最后 `ps` 只剩 idle 和 shell，管道对象也回到 0。
+
 ## 目录
 
 ```text
@@ -256,7 +287,7 @@ fortuna/
 ├─ block_cache.c / block_cache.h
 ├─ mkffs.c                    # host 端镜像生成器，不链接内核
 ├─ process.c / process.h      # 16 个进程槽、fd/vm/父子/退出码/pending 信号；已链接内核
-├─ test_process.c              # F001/F002.1/F002.2/F003.1/F003.3 进程/信号单测
+├─ test_process.c              # F001/F002.1/F002.2/F003.1/F003.3/F003.4 进程/信号单测
 ├─ test_fd.c                  # P5.0/F002.1/F003.2 fd/pipe host 单测
 ├─ Makefile
 ├─ arch/riscv/
@@ -280,10 +311,12 @@ fortuna/
 汇编用 GNU as / clang 的 `.S`，不是 NASM；工具链是
 `clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`。
 用户 shell 先编译成对象，再由 `llvm-objcopy` 把 `.text/.rodata` 改名为
-`.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.3 的 shell `.user` 为
-`0x33b3`（13235 B），占 `0x81000000..0x81003fff` 四个代码页，用户栈在
+`.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.4 的 shell `.user` 为
+`0x3e90`（16016 B），占 `0x81000000..0x81003fff` 四个代码页，用户栈在
 `0x81004000..0x81004fff`；syscall 用户指针范围相应扩到
-`0x81000000..0x81004fff`。每个进程槽有独立的代码四页和栈一页，`fork` 复制五页。`exec.c` 单独链接成 `0x81000004` 的 ELF，
+`0x81000000..0x81004fff`。输入对象 `.user.text` 为 13,082 B、`.user.rodata`
+3,038 + 36 B；链接后 16 KiB 只余 368 B。每个进程槽有独立的代码四页和栈一页，
+`fork` 复制五页。`exec.c` 单独链接成 `0x81000004` 的 ELF，
 `llvm-objcopy -O binary` 得到正文，前面加 4 字节 `FEXE` 头，再用 `xxd -i`
 嵌进内核 `.rodata`，注册为 `/exec`。
 
@@ -292,15 +325,15 @@ fortuna/
 - `SYS_EXEC` 只认 `FEXE` + 平铺 RV32 镜像，不是 ELF 加载器；没有参数和环境。
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
 - 常驻用户进程仍只有 PID 1 的 shell；`fork` 子进程打印 PID 后立即退出并被
-  `wait` 回收。没有多线程进程、COW、作业控制。父进程先于子进程退出时
-  没有 reparent 或自动回收路径。
+  `wait` 回收。没有多线程进程、COW、作业控制。父进程先于子进程退出时，
+  直接子进程 reparent 到 PID 1；PID 1 自己退出时父指针清 0。
 - F003.3 只有 pending 位图和默认动作：所有信号（SIGCHLD 除外）都终止进程，
   没有用户 handler、信号屏蔽字、嵌套投递、`sigaction/sigreturn`、`SIGSTOP/
   SIGCONT`。`kill` 只允许自己或直接子进程；不能向祖先进程或无关进程发送。
   管道写端关闭时没有 `SIGPIPE`，写仍返回 -1。
 - 管道只有 4 个、每个 64 B，端点上限受 8 槽 fd 表限制；`|` 只支持一段，
   右侧固定为 `sink`，没有任务并发执行、没有 `pipe2`。`wait` 没有 timeout、
-  信号打断、非阻塞模式和 reparent。
+  信号打断、非阻塞模式；`SYS_WAIT` 的 1 tick 重查只用于兜底丢唤醒。
 - `SYS_READ` 通过 TTY 每 10 ms 轮询实现阻塞，不是真正的等待队列；pipe 读写
   也用同样的 10 ms 轮询，不是 pipe 专用等待队列。
 - 重定向只支持 `cmd > path` 输出，不支持 `<` 输入、追加重定向和引号/转义；
@@ -329,6 +362,6 @@ fortuna/
 
 ## 下一步
 
-F003.3 已把 pending 位图、`kill` 和默认终止接通。下一步可以补用户信号
-handler（`sigaction/sigreturn`）、信号屏蔽字与 `SIGPIPE`；再补进程家族树、
-reparent 和 `<`/`>>` 重定向。FortunaFS 的删除、块位图和 fsck 可以独立推进。
+F003.4 已把父进程退出后的 reparent 接通。下一步可以补用户信号
+handler（`sigaction/sigreturn`）、信号屏蔽字与 `SIGPIPE`；再补进程组/会话和
+`<`/`>>` 重定向。FortunaFS 的删除、块位图和 fsck 可以独立推进。

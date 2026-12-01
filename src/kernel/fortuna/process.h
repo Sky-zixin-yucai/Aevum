@@ -7,6 +7,7 @@
 
 #define FORTUNA_MAX_PROCESSES 16u
 #define FORTUNA_PID_NONE 0u
+#define FORTUNA_INIT_PID 1u
 
 #define FORTUNA_SIGINT 2u
 #define FORTUNA_SIGKILL 9u
@@ -59,6 +60,9 @@ u32 process_signal_next(struct process *p);
 u32 process_signal_pending(const struct process *p);
 u32 process_signal_last(const struct process *p);
 int process_signal_clear(struct process *p, u32 sig);
+int process_reparent_children(struct process *parent, struct process *new_parent);
+int process_reparent_orphans(struct process *parent);
+u32 process_parent_pid(const struct process *p);
 
 struct process *process_find(u32 pid);
 struct process *process_at(u32 index);

@@ -1086,8 +1086,8 @@ modern 带盘通过。
 - 没有 `SIGPIPE`、`SIGSTOP/SIGCONT`、进程组、会话和作业控制。
 - `kill` 不能发给祖先进程或无关进程；信号只在返回 U-mode 时投递，
   内核态长循环不会被打断。
-- 父进程先退出时子进程没有 reparent；SIGCHLD 只置 pending，不提供
-  `siginfo`、排队计数或自动回收。
+- 父进程先退出时子进程没有 reparent（F003.4 补上）；SIGCHLD 只置 pending，
+  不提供 `siginfo`、排队计数或自动回收。
 
 验收：
 
@@ -1104,7 +1104,7 @@ fortuna process tests: OK
 fortuna fd tests: OK
 ```
 
-`.user` 为 `0x33b3`（13235 B），四页 16 KiB 断言通过，余 3149 B；
+F003.3 当时 `.user` 为 `0x33b3`（13235 B），四页 16 KiB 断言通过，余 3149 B；
 `.user.text 10706`、`.user.rodata 2493 + 36`。`kernel.elf` 62,824 B，
 `llvm-size` text 38,182 / data 80 / bss 543,696 / dec 581,958 / hex 8e146。
 
@@ -1144,9 +1144,99 @@ fortuna> ps
 legacy/modern 带盘同样通过，分别打印 `v1/v2`、`files 4`，`ps` BLK 544/544，
 无 panic。F003.2 的 `cat /README | sink` 和 `exec /exec` 也做了回归。
 
+## F003.4 进程家族树与孤儿 reparent
+
+状态：已完成；Windows host 测试、WSL 构建、QEMU RV32 `virt` 无盘/legacy 带盘/
+modern 带盘通过，F003.3/F003.2 回归通过。
+
+实现：
+
+- `process.h` 增加 `FORTUNA_INIT_PID=1u`；`process.c` 增加
+  `process_reparent_children()`、`process_reparent_orphans()`、
+  `process_parent_pid()`。前者只移动直接子进程，孙进程保持原父；返回移动
+  数量，`new_parent==parent` 或无效参数返回 -1。`process_reparent_orphans()`
+  选 PID 1；PID 1 是退出者本身、UNUSED 或 ZOMBIE 时新父置 0。
+- `SYS_EXIT` 在保存退出码后、`notify_parent()`/关闭 fd 前调用
+  `process_reparent_orphans(p)`；`trap.c` 的信号默认终止路径同样先 reparent
+  再关 fd、通知父进程。正常退出和 `kill` 退出都覆盖。
+- `syscall.h`/`user/lib.h` 增加 `SYS_PROC_PPID=36`。dispatch 用
+  `sched_thread_pid(a0)` 找线程槽绑定的 PID，再 `process_find()` +
+  `process_parent_pid()` 返回父 PID；无父/无效槽返回 0。
+- `syscall.c` 的 `SYS_SLEEP` 在进入 `thread_sleep()` 前检查 pending，已有
+  SIGCHLD 之外的信号直接返回，避免“kill 已置位、目标随后才 sleep”造成丢唤醒。
+  `SYS_WAIT` 的无限睡眠改为 1 tick 重查，兜住 `waiting_child` 已置位但线程
+  尚未 BLOCKED 时子进程退出的窗口。
+- `user/shell.c` 增加 `ppid [pid]` 和 `orphan [child-sig]`。`orphan` 用匿名
+  pipe 同步父/子：子进程 fork 孙进程、写同步字节，然后按参数决定 `exit(0)`
+  或 `sleep(1200)` 等待父进程 `kill`；父进程 `wait` 子进程后按 `ppid==1`
+  找孙进程，打印 PID/ppid，发 SIGINT 并 `wait`。`child-sig` 只接受 1..31，
+  拒绝 0、19 和 32+。`skip_spaces(arg)` 的调用点加空参数保护，`orphan`/
+  `ppid` 不带参数不再解引用 0。
+- `test_process.c` 增加 `test_reparent()`：PID 1 常量、直接子进程移动、
+  孙进程不随父移动、PID 1 收养、`new_parent==parent`/无效参数返回 -1、
+  `new_parent=0` 清父，以及 PID 1 自己退出时直接子进程 parent 归 0。
+
+范围：
+
+- 只移动直接子进程，不做进程组/会话；没有作业控制、前后台和 `SIGHUP`。
+- `kill` 仍只允许自己或直接子进程，所以 shell 能操作被收养的孙进程，但
+  祖先进程不能反向发信号。
+- 没有父 PID 缓存或 `getppid()` 独立 syscall；`SYS_PROC_PPID` 按线程槽现算。
+- `SYS_WAIT` 的 1 tick 重查是窄窗口兜底，不是超时；正常唤醒仍由
+  `notify_parent()` 立即完成。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make -B
+make test
+```
+
+`make test`：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+链接后 `.user` 为 `0x3e90`（16016 B），四页 16 KiB 断言通过，余 368 B；
+输入对象 `.user.text 13082`、`.user.rodata 3038 + 36`。`kernel.elf` 63,768 B，
+`llvm-size` text 41,474 / data 80 / bss 543,696 / dec 585,250 / hex 8ee22。
+
+无盘 QEMU 输入 `orphan/orphan 15/ppid 1/cache/ps`：
+
+```text
+fortuna> orphan
+orphan: child 2 forked 3
+orphan: child 2 code 0
+orphan: adopted 3 ppid 1
+orphan: adopted 3 code 2147483650 sig 2
+fortuna> orphan 15
+orphan: child 4 forked 5
+orphan: child 4 code 2147483663 sig 15
+orphan: adopted 5 ppid 1
+orphan: adopted 5 code 2147483650 sig 2
+fortuna> ppid 1
+ppid: pid 1 ppid 0
+fortuna> cache
+cache hits 0 misses 0 writes 0 pipes 0
+fortuna> ps
+PID TID PRI TSTATE PSTATE BLK
+0 0 0 READY UNUSED 0
+1 1 7 RUNNING RUNNING 243
+```
+
+第一条 `orphan` 的子进程正常 `exit(0)`，第二条用 SIGTERM(15) 终止子进程；
+两条路径都把孙进程 reparent 到 PID 1，父进程都能按 `ppid 1` 找到并
+`kill(SIGINT)` + `wait`，退出码 `0x80000002`（2147483650）。`cache pipes 0`
+说明匿名 pipe 两端释放；`ps` 最后只剩 idle 和 shell。`BLK` 是进入 BLOCKED
+的次数，随 tick 抖动。legacy/modern 带盘分别打印 `v1/v2`、
+`cache hits 4 misses 3 pipes 0`，`ps` BLK 247 左右（随 tick 抖动），无 panic。
+
 ## 后续
 
-- F003 剩余：用户信号 handler、屏蔽字、`SIGPIPE`、进程家族树和 reparent。
+- F003 剩余：用户信号 handler、屏蔽字、`SIGPIPE`、进程组和会话。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。

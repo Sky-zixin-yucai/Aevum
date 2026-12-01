@@ -22,7 +22,7 @@ Aevum 是一个开源 3D 角色与世界运行时。当前仓库的重点是两�
 | 渲染引擎 | `engine/` | 可运行；`validate.html` 是主要验证入口 |
 | 32 位裸机内核（旧 x86） | `src/kernel/host/console/robot/` | 原位保留，作为 Fortuna 的行为和测试对照，不再扩展功能 |
 | Forge 工作台 | `interface/web/forge/` | 3D 机械臂结构树、视口、Inspector、身体描述下发、手动目标、GRAB/SWEEP 演示；车辆作为 3R avatar，带四轮关节反馈和四态车相机 |
-| Fortuna 内核（目标 RISC-V） | `src/kernel/fortuna/` | 从零实现；P2.2.2 已在 QEMU RV32 `virt` 上跑通 S-mode、U-mode shell、阻塞 read、只读 ramfs 和最小 `exec`；P4.1 接通 virtio-blk legacy/modern MMIO 的 512B 扇区读；P4.3 增加单扇区写、8 槽写穿缓存和 FortunaFS 既有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`；F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1；F002.2 同步进程/线程状态并增加 `PSTATE/BLK` 观测；F003.1 增加每进程 Sv32 页表、`fork/wait`、子进程回收和每线程内核栈；F003.2 增加匿名 pipe、`dup2`、一段管道 `a | sink` 和输出重定向 `cmd > path`；F003.3 增加每进程 pending 信号、`kill` 默认终止和 SIGCHLD |
+| Fortuna 内核（目标 RISC-V） | `src/kernel/fortuna/` | 从零实现；P2.2.2 已在 QEMU RV32 `virt` 上跑通 S-mode、U-mode shell、阻塞 read、只读 ramfs 和最小 `exec`；P4.1 接通 virtio-blk legacy/modern MMIO 的 512B 扇区读；P4.3 增加单扇区写、8 槽写穿缓存和 FortunaFS 既有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`；F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1；F002.2 同步进程/线程状态并增加 `PSTATE/BLK` 观测；F003.1 增加每进程 Sv32 页表、`fork/wait`、子进程回收和每线程内核栈；F003.2 增加匿名 pipe、`dup2`、一段管道 `a | sink` 和输出重定向 `cmd > path`；F003.3 增加每进程 pending 信号、`kill` 默认终止和 SIGCHLD；F003.4 增加父进程退出后的孤儿 reparent、`SYS_PROC_PPID` 和 shell `ppid/orphan` |
 | 串口桥 | `src/kernel/host/bridge/` | 把内核 COM1 差量帧/状态帧转为 WebSocket，并下发 `B/J/R` 命令 |
 | Web / 桌面呈现层 | `interface/` | world、desktop、console；不属于引擎核心 |
 | 控制平面 | `control/` | 运行时登记、进程启停、状态汇总、纯内存中继 |
@@ -166,7 +166,7 @@ http://127.0.0.1:8766/interface/web/world.html
 仓库里的“内核”分两条线，不能混为一谈：
 
 1. **可运行的裸机内核**：`src/kernel/host/console/robot/`，NASM + C，32 位 x86，当前在 QEMU 中启动。
-2. **Fortuna 新内核**：`src/kernel/fortuna/`，从零实现，目标 RISC-V。P2.2.2 已在 QEMU RV32 `virt` 跑通 S-mode + U-mode shell、阻塞 read 和最小 `exec`；P4.3 在 virtio-blk 上挂 FortunaFS，支持单扇区写、写穿块缓存和已有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`，`cat/write` 已改为 fd 路径；F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1；F002.2 让进程状态跟随线程，`ps` 增加 `PSTATE/BLK`；F003.1 增加每进程 Sv32 页表、`fork/wait`、子进程回收和每线程内核栈；F003.2 增加匿名 pipe、`dup2`、一段管道和输出重定向；F003.3 增加 pending 信号、`kill` 默认终止和 SIGCHLD。不是当前 Web 主链路的运行依赖。
+2. **Fortuna 新内核**：`src/kernel/fortuna/`，从零实现，目标 RISC-V。P2.2.2 已在 QEMU RV32 `virt` 跑通 S-mode + U-mode shell、阻塞 read 和最小 `exec`；P4.3 在 virtio-blk 上挂 FortunaFS，支持单扇区写、写穿块缓存和已有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`，`cat/write` 已改为 fd 路径；F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1；F002.2 让进程状态跟随线程，`ps` 增加 `PSTATE/BLK`；F003.1 增加每进程 Sv32 页表、`fork/wait`、子进程回收和每线程内核栈；F003.2 增加匿名 pipe、`dup2`、一段管道和输出重定向；F003.3 增加 pending 信号、`kill` 默认终止和 SIGCHLD；F003.4 增加孤儿 reparent、`SYS_PROC_PPID` 和 `ppid/orphan`。不是当前 Web 主链路的运行依赖。
 
 > The repository contains two kernel tracks: a runnable 32-bit x86 bare-metal kernel under `host/console/robot`, and the from-scratch Fortuna kernel under `fortuna`. Fortuna is a target RISC-V development track, not a runtime dependency of the Web application.
 
@@ -425,10 +425,10 @@ make debug
 
 ### 2. Fortuna 新内核 / Fortuna kernel
 
-`src/kernel/fortuna/` 从零实现，目标 RV32。P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 当前状态：
+`src/kernel/fortuna/` 从零实现，目标 RV32。P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 当前状态：
 
 - OpenSBI 引导，内核 S-mode `0x80200000`；Sv32 页表，shell 在 U-mode `0x81000000`。
-- U-mode shell：`help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/sink/ls/cat/write/cache/touch/append/truncate/exec/clear`，提示符 `fortuna> `。
+- U-mode shell：`help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/touch/append/truncate/exec/clear`，提示符 `fortuna> `。
 - `SYS_READ` 阻塞读终端；`SYS_WRITE` 输出；`SYS_EXIT` 退出。
 - `SYS_EXEC` 从 VFS 装入 `FEXE` 平铺镜像，跳到 `0x81000004` 的第二个程序。
 - 只读 ramfs 注册 `/motd`、`/README`、`/hello.txt`、`/exec`。
@@ -461,6 +461,11 @@ make debug
   U-mode 前投递：SIGCHLD 丢弃，其余按默认动作终止，退出码 `0x80000000|sig`。
   shell 的 `spawn` 起一个睡 1200 tick 的子进程，`kill <pid> [sig]` 终止它，
   `wait <pid>` 回收并解码信号号，`sig` 打印 pending/last。没有用户 handler。
+- F003.4 在父进程正常退出或信号终止时，把直接子进程 reparent 到 PID 1；
+  PID 1 自己退出或不可用时父指针清 0。`SYS_PROC_PPID`（36）按线程槽读父
+  PID，shell 增加 `ppid [pid]` 和 `orphan [child-sig]`，验证父进程正常退出
+  和 `kill` 退出两条收养路径；`SYS_SLEEP` 进入阻塞前检查会终止的 pending，
+  `SYS_WAIT` 用 1 tick 重查兜住丢唤醒窗口。
 
 构建与验收：
 
@@ -483,7 +488,10 @@ QEMU 预期开头是 `Fortuna S-mode boot`、`shell ready`、
 显示 `pipes 0`；`cat /README > /disk/hello.txt` 输出
 `redirect: fd1 -> /disk/hello.txt`，之后 `echo` 仍回到终端；
 `spawn` 输出 `spawn: pid 2`，`ps` 显示该进程 BLOCKED，`kill 2 15` 后变
-ZOMBIE，`wait 2` 输出 `wait: pid 2 code 2147483663 sig 15`；
+ZOMBIE，`wait 2` 输出 `wait: pid 2 code 2147483663 sig 15`；`orphan` 输出
+`orphan: child 2 forked 3`、`orphan: adopted 3 ppid 1`，再发 SIGINT 后打印
+`code 2147483650 sig 2`；`orphan 15` 把子进程改为 SIGTERM 终止，孙进程
+仍被 PID 1 收养；`ppid 1` 输出 `ppid: pid 1 ppid 0`；
 `exec /exec` 输出 `exec: U-mode program from ramfs` 后只剩余 idle。
 `make run-disk` 额外输出 `virtio-blk: base ... sectors 2048` 和
 `fortunafs: mounted /disk, files 4`，初始 `ls` 能看到四个 `/disk` 文件。
@@ -491,8 +499,8 @@ ZOMBIE，`wait 2` 输出 `wait: pid 2 code 2147483663 sig 15`；
 重启 QEMU 不重做镜像，内容仍在。`touch /disk/demo.txt`
 后 `append` 写入、`truncate` 收缩，重启后 `files` 变成 5，`cat` 仍是截断后的
 内容。`make test` 输出 `fortuna process tests: OK` 和
-`fortuna fd tests: OK`；`.user` 为 `0x33b3`（13235 B），16 KiB 链接断言通过，
-余 3149 B；`kernel.elf` 62,824 B，`llvm-size` text 38,182 / data 80 /
+`fortuna fd tests: OK`；链接后 `.user` 为 `0x3e90`（16016 B），16 KiB 链接
+断言通过，余 368 B；`kernel.elf` 63,768 B，`llvm-size` text 41,474 / data 80 /
 bss 543,696。详细边界见 `docs/fortuna/usage.md`。
 
 > Fortuna is a from-scratch RV32 kernel. P2.2.2 runs an S-mode kernel with an
@@ -513,9 +521,12 @@ bss 543,696。详细边界见 `docs/fortuna/usage.md`。
 > `SYS_DUP2`/`SYS_PIPE_COUNT`, a one-stage `a | sink` pipeline and `cmd > path`
 > output redirection in the shell. F003.3 adds a per-process pending bitmap,
 > `SYS_KILL`/`SYS_SIG_PENDING`/`SYS_SIG_LAST`/`SYS_SLEEP`, default termination
-> before returning to U-mode and SIGCHLD. The image still cannot delete, rename or
-> create nested directories; there is no COW, input redirection, multi-stage
-> pipeline, user signal handler, `SIGPIPE` or job control yet.
+> before returning to U-mode and SIGCHLD. F003.4 reparents direct children to
+> PID 1 when their parent exits normally or by signal, exposes parent PIDs through
+> `SYS_PROC_PPID` and adds shell `ppid`/`orphan`. The image still cannot delete,
+> rename or create nested directories; there is no COW, input redirection,
+> multi-stage pipeline, user signal handler, `SIGPIPE`, process group or job
+> control yet.
 
 ### 3. 串口桥 / Serial bridge
 

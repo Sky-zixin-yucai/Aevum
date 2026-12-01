@@ -213,6 +213,53 @@ int process_signal_clear(struct process *p, u32 sig)
     return 0;
 }
 
+int process_reparent_children(struct process *parent, struct process *new_parent)
+{
+    u32 i;
+    int moved = 0;
+
+    if (!process_valid(parent) || parent->state == PROCESS_UNUSED)
+        return -1;
+    if (new_parent == parent)
+        return -1;
+    if (new_parent != 0 &&
+        (!process_valid(new_parent) || new_parent->state == PROCESS_UNUSED))
+        return -1;
+
+    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
+        struct process *p = &process_table[i];
+
+        if (p == parent || p->state == PROCESS_UNUSED || p->parent != parent)
+            continue;
+        p->parent = new_parent;
+        moved++;
+    }
+    return moved;
+}
+
+int process_reparent_orphans(struct process *parent)
+{
+    struct process *init;
+
+    if (!process_valid(parent) || parent->state == PROCESS_UNUSED)
+        return -1;
+
+    init = process_find(FORTUNA_INIT_PID);
+    if (init == 0 || init == parent || init->state == PROCESS_UNUSED ||
+        init->state == PROCESS_ZOMBIE)
+        init = 0;
+    return process_reparent_children(parent, init);
+}
+
+u32 process_parent_pid(const struct process *p)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+        return FORTUNA_PID_NONE;
+    if (p->parent == 0 || p->parent->state == PROCESS_UNUSED)
+        return FORTUNA_PID_NONE;
+    return p->parent->pid;
+}
+
 struct process *process_find(u32 pid)
 {
     u32 i;

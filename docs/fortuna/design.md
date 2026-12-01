@@ -1,7 +1,7 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3：shell 在 U-mode，补了
+当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4：shell 在 U-mode，补了
 `SYS_READ`、VFS syscall、最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
 P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘；
 P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
@@ -12,7 +12,8 @@ F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1，调度切换同步
 F002.2 在调度器的线程状态切换点同步进程状态，并记录进入 BLOCKED 的次数；
 F003.1 给每个进程一份独立 Sv32 页表和用户页帧，接通 `fork`/`wait`、子进程回收
 和每线程内核 trap 栈；F003.2 增加匿名 pipe、`dup/dup2`、一段管道和输出重定向；
-F003.3 增加每进程 pending 位图、`kill` 默认终止和 SIGCHLD，用户代码扩到四页。
+F003.3 增加每进程 pending 位图、`kill` 默认终止和 SIGCHLD，用户代码扩到四页；
+F003.4 增加父进程退出时的直接子进程 reparent、`SYS_PROC_PPID` 和 shell `ppid/orphan`。
 
 ## P2.2.2 边界
 
@@ -40,7 +41,7 @@ P2.2.2 不做：
   `0x81004000..0x81004fff`，4 KiB。
 - `user/lib.h` 提供 `syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec` 等最小包装。
 - shell 只使用栈上 `line[128]`、`name[24]`、`buf[128]`。
-- 命令：`help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/sink/ls/cat/write/cache/touch/append/truncate/exec/clear`，
+- 命令：`help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/touch/append/truncate/exec/clear`，
   另有 `a | sink` 和 `cmd > path` 两种行内语法。
 
 ## 阻塞 read
@@ -121,8 +122,9 @@ P2.2.2 不做：
 - 子进程线程槽、页表和 PCB 都在 `wait` 里回收；`ps` 不再显示已回收的子进程。
 
 边界：`fork` 是深拷贝，不是 COW；用户地址空间固定为四页代码加一页栈，没有
-堆、按需分页和页错误处理；线程槽 8 个、进程/地址空间 16 个；没有 reparent，
-父进程先退出时子进程 ZOMBIE 没有自动回收者。
+堆、按需分页和页错误处理；线程槽 8 个、进程/地址空间 16 个。F003.1 当时没有
+reparent，F003.4 已把父进程退出后的直接子进程收养到 PID 1；ZOMBIE 仍要父进程
+或收养者 `wait` 才回收。
 
 ## 匿名 pipe 与重定向（F003.2）
 
@@ -179,10 +181,37 @@ F003.3 只做“有信号、能打断阻塞、默认动作终止”，不做用�
 - `SYS_EXIT` 正常退出也会给父进程置 SIGCHLD，仅当父进程 `waiting_child`
   时唤醒；`SYS_WAIT` 回收后清除父进程的 SIGCHLD pending。
 - `SYS_SLEEP(ticks)` 直接用 `thread_sleep()`；上限 1,000,000 ticks，避免
-  加法溢出。它不检查 pending，信号终止发生在 syscall 返回 U-mode 时。
+  加法溢出。进入睡眠前检查 pending，已有 SIGCHLD 之外的信号则立即返回，
+  避免信号与 sleep 之间的 lost wake；信号终止仍发生在 syscall 返回 U-mode 时。
 - shell 的 `spawn/kill/wait/sig` 是验收夹具：child sleep，父进程发
   SIGTERM/SIGINT，`ps` 看到 BLOCKED→ZOMBIE，`wait` 解码退出码，
   `sig` 看 pending 和 last。
+
+## 进程家族树与孤儿收养（F003.4）
+
+F003.4 把父进程退出后的子进程收口到 PID 1：
+
+- `FORTUNA_INIT_PID=1u`，shell 是固定 init。`process_reparent_children(parent,
+  new_parent)` 只移动 `parent` 的直接子进程，孙进程保持原父；返回移动数量，
+  `new_parent==parent` 或无效参数返回 -1。`process_reparent_orphans(parent)`
+  选 PID 1 作为新父；若 PID 1 不存在、就是退出者本身或已 ZOMBIE，则新父置 0。
+- `SYS_EXIT` 和信号默认终止路径都在释放进程前调用
+  `process_reparent_orphans(p)`，因此父进程正常退出和被 `kill` 终止都会
+  留下可被 shell `wait` 的孤儿。
+- `process_parent_pid(p)` 返回父 PID；无父、父槽已 UNUSED 或 `p` 无效时返回
+  0。`SYS_PROC_PPID=36` 的 `a0` 是线程槽，返回该槽绑定进程的父 PID，供
+  shell 的 `ppid/orphan` 扫描。
+- `SYS_WAIT` 的睡眠改为 1 tick 重查：子进程可能在父进程置 `waiting_child`
+  之后、真正 BLOCKED 之前退出，原来的无限睡眠会丢唤醒；1 tick 让这个窄
+  窗口自动恢复，事件唤醒仍立即生效。
+- shell 新增 `ppid [pid]` 和 `orphan [child-sig]`。`orphan` 用匿名 pipe 同步：
+  子进程 fork 出孙进程并写 pipe；父进程等到同步字节后再决定正常 `exit(0)`
+  或 `kill(child, sig)`。父进程 `wait` 掉子进程后按 `ppid==1` 找到被收养的
+  孙进程，发 SIGINT 并 `wait`，打印 `code 2147483650 sig 2`。
+
+F003.4 边界：收养只移动直接子进程，不做进程组/会话；`kill` 仍只允许自己或直接
+子进程，所以 shell 能操作被收养的孙进程，但祖先进程不能反向发信号。
+`SYS_PROC_PPID` 没有父 PID 缓存，每次由 PCB 的 `parent` 指针现算。
 
 边界：没有 `sigaction/sigreturn`、用户 handler、屏蔽字、嵌套投递、
 `SIGSTOP/SIGCONT`、`SIGPIPE`、进程组和会话；`kill` 不能发给祖先进程或
@@ -349,6 +378,7 @@ inode 时失败，追加可能在新块写入后、save_inode 前失败；这些
 | 33 | `SYS_SIG_PENDING` | 无 | 当前 pending 位图 |
 | 34 | `SYS_SIG_LAST` | 无 | 最近一次收到的信号号 |
 | 35 | `SYS_SLEEP` | `a0=ticks` | 0；被唤醒提前返回 |
+| 36 | `SYS_PROC_PPID` | `a0=线程槽` | 绑定进程的父 PID；无父 0 |
 
 所有用户指针限定在 `0x81000000..0x81004fff`；路径扫描也在同一范围。
 `SYS_VFS_CREATE` 只接受 `/disk/<name>` 或 `disk/<name>`，名字不能含 `/`。
@@ -413,8 +443,8 @@ TTY 的空队列轮询每 10 ms 阻塞一次，因此 BLK 是 sleep 次数，不
 
 ## 后续
 
-F002.1/F002.2/F003.1/F003.2/F003.3 已把 fd 表、进程状态、每进程页表、
-`fork/wait`、内核 trap 栈、匿名 pipe、基础重定向、信号 pending 和默认终止
-挂进进程描述符。下一步补用户信号 handler（`sigaction/sigreturn`）、屏蔽字、
-`SIGPIPE`、`<` 输入、多段管道，再补进程家族树与 reparent；FortunaFS 的删除、
+F002.1/F002.2/F003.1/F003.2/F003.3/F003.4 已把 fd 表、进程状态、每进程页表、
+`fork/wait`、内核 trap 栈、匿名 pipe、基础重定向、信号 pending、默认终止和
+孤儿 reparent 纳入进程管理。下一步补用户信号 handler（`sigaction/sigreturn`）、
+屏蔽字、`SIGPIPE`、`<` 输入、多段管道，再补进程组/会话；FortunaFS 的删除、
 块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的 `/exec` 装入，shell 退出后不会重启。
