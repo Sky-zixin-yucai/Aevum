@@ -13,6 +13,31 @@ static struct fd_entry *file_at(struct fd_table *table, int fd)
     return &table->entries[fd];
 }
 
+static struct fd_entry *free_at(struct fd_table *table)
+{
+    u32 i;
+
+    for (i = 0; i < FD_MAX; i++) {
+        if (!table->entries[i].used)
+            return &table->entries[i];
+    }
+    return 0;
+}
+
+static void entry_copy(struct fd_entry *dst, const struct fd_entry *src)
+{
+    dst->node = src->node;
+    dst->pipe = src->pipe;
+    dst->offset = src->offset;
+    dst->used = src->used;
+    dst->type = src->type;
+    dst->readable = src->readable;
+    dst->writable = src->writable;
+    dst->side = src->side;
+    if (src->used && src->type == FD_TYPE_PIPE && src->pipe != 0)
+        pipe_acquire(src->pipe, src->side);
+}
+
 int fd_open(struct fd_table *table, const char *path, u32 flags)
 {
     const struct vfs_node *node;
@@ -48,7 +73,7 @@ int fd_close(struct fd_table *table, int fd)
 
     if (file == 0)
         return -1;
-    fd_entry_clear(file);
+    fd_entry_release(file);
     return 0;
 }
 
@@ -63,6 +88,8 @@ int fd_read(struct fd_table *table, int fd, void *buf, u32 len)
         return 0;
     if (file->type == FD_TYPE_TTY)
         return tty_read_line((char *)buf, len);
+    if (file->type == FD_TYPE_PIPE)
+        return pipe_read(file->pipe, buf, len);
     if (file->type != FD_TYPE_VFS || file->node == 0)
         return -1;
 
@@ -87,6 +114,8 @@ int fd_write(struct fd_table *table, int fd, const void *buf, u32 len)
             uart_putc(((const char *)buf)[i]);
         return (int)len;
     }
+    if (file->type == FD_TYPE_PIPE)
+        return pipe_write(file->pipe, buf, len);
     if (file->type != FD_TYPE_VFS || file->node == 0)
         return -1;
 
@@ -106,4 +135,85 @@ int fd_seek(struct fd_table *table, int fd, u32 offset)
         return -1;
     file->offset = offset;
     return 0;
+}
+
+int fd_pipe(struct fd_table *table, int fds[2])
+{
+    struct fd_entry *read_end;
+    struct fd_entry *write_end;
+    struct pipe *p;
+    u32 i;
+
+    if (table == 0 || fds == 0)
+        return -1;
+
+    read_end = 0;
+    write_end = 0;
+    for (i = 0; i < FD_MAX; i++) {
+        if (table->entries[i].used)
+            continue;
+        if (read_end == 0)
+            read_end = &table->entries[i];
+        else {
+            write_end = &table->entries[i];
+            break;
+        }
+    }
+    if (read_end == 0 || write_end == 0)
+        return -1;
+
+    p = pipe_alloc();
+    if (p == 0)
+        return -1;
+
+    fd_entry_clear(read_end);
+    read_end->pipe = p;
+    read_end->used = 1;
+    read_end->type = FD_TYPE_PIPE;
+    read_end->readable = 1;
+    read_end->side = PIPE_READ;
+    pipe_acquire(p, PIPE_READ);
+
+    fd_entry_clear(write_end);
+    write_end->pipe = p;
+    write_end->used = 1;
+    write_end->type = FD_TYPE_PIPE;
+    write_end->writable = 1;
+    write_end->side = PIPE_WRITE;
+    pipe_acquire(p, PIPE_WRITE);
+
+    fds[0] = (int)(read_end - table->entries);
+    fds[1] = (int)(write_end - table->entries);
+    return 0;
+}
+
+int fd_dup(struct fd_table *table, int fd)
+{
+    struct fd_entry *file = file_at(table, fd);
+    struct fd_entry *slot;
+
+    if (file == 0)
+        return -1;
+    slot = free_at(table);
+    if (slot == 0)
+        return -1;
+    entry_copy(slot, file);
+    return (int)(slot - table->entries);
+}
+
+int fd_dup2(struct fd_table *table, int fd, int newfd)
+{
+    struct fd_entry *file = file_at(table, fd);
+    struct fd_entry *target;
+
+    if (file == 0 || newfd < 0 || (u32)newfd >= FD_MAX)
+        return -1;
+    if (fd == newfd)
+        return newfd;
+
+    target = &table->entries[newfd];
+    if (target->used)
+        fd_entry_release(target);
+    entry_copy(target, file);
+    return newfd;
 }

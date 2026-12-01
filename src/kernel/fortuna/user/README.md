@@ -3,16 +3,22 @@
 当前有两个 U-mode 程序和一个 header-only 用户库：
 
 - `lib.h`：`syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec/
-  user_vfs_write/user_block_stat`，不链接 libc。
-- `shell.c`：交互 shell，链接 `0x81000000`，代码两页，栈
-  `0x81002000..0x81002fff`。
+  user_vfs_write/user_block_stat`，以及 fd/pipe/PID/fork/wait 包装，不链接 libc。
+- `shell.c`：交互 shell，链接 `0x81000000`，代码三页，栈
+  `0x81003000..0x81003fff`。
 - `exec.c`：第二个程序，链接 `0x81000004`，由 `SYS_EXEC` 从 ramfs 装入。
 
 `shell.c` 提示符 `fortuna> `，命令：
-`help/echo/uptime/ps/ls/cat/write/cache/exec/clear`。
-`SYS_READ` 阻塞等待终端行；`SYS_WRITE` 输出；`SYS_EXIT` 退出。
-`write` 用 `SYS_VFS_WRITE` 覆盖已有磁盘文件，`cache` 用 `SYS_BLOCK_STAT`
-读块缓存计数；两者都通过 syscall 查询，不直接读内核结构。
+`help/echo/uptime/ps/pid/fork/sink/ls/cat/write/cache/touch/append/truncate/
+exec/clear`，并支持 `cat /README | sink` 和 `cat /README > /disk/hello.txt`。
+`SYS_READ` 阻塞等待终端行；shell 输出走 fd1，因此可以被 `dup2` 重定向。
+`write` 用 fd `open/seek/write/close` 覆盖已有磁盘文件，`cache` 打印块缓存
+计数和 `SYS_PIPE_COUNT` 的存活 pipe 数。
+
+`|` 由 shell 自己 `fork`：子进程把 pipe 写端 `dup2` 到 fd1 后执行左侧命令；
+父进程把读端 `dup2` 到 fd0 后执行 `sink`，读到 EOF 再 `wait`。当前只支持一段，
+右侧固定 `sink`。`>` 先 `dup(1)` 保存 stdout，打开已有可写文件并 `dup2` 到
+fd1，命令结束后恢复；不 truncate、不支持 `<`。
 
 构建时 `shell.c` 先编译成普通对象，再用 `llvm-objcopy` 把 `.text/.rodata`
 改名为 `.user.text/.user.rodata`，由内核链接器放到 `0x81000000`。
@@ -20,4 +26,4 @@
 `FEXE` 头，用 `xxd -i` 嵌进内核 `.rodata`，注册为 `/exec`。
 
 `SYS_EXEC` 成功后 shell 已被替换；`exec.c` 打印一行后调用 `SYS_EXIT`，
-没有 shell 重启。还没有 ELF、argv/envp、`fork`、文件描述符和信号。
+没有 shell 重启。还没有 ELF、argv/envp 和信号。

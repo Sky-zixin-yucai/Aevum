@@ -1,6 +1,6 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
@@ -8,7 +8,10 @@ shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-
 搬进进程描述符，16 个静态进程槽各自持有 fd 表，U-mode shell 绑定 PID 1，
 调度切换时同步当前进程；F002.2 让进程状态跟随线程 READY/RUNNING/BLOCKED/
 ZOMBIE，并记录进入 BLOCKED 的累计次数；F003.1 给每个进程独立 Sv32 页表，
-接通 `fork`/`wait` 和子进程退出回收，trap frame 与内核 C 栈搬进每线程内核栈。
+接通 `fork`/`wait` 和子进程退出回收，trap frame 与内核 C 栈搬进每线程内核栈；
+F003.2 增加 4 个匿名 pipe、`SYS_PIPE/DUP/DUP2`、fd 端点引用计数，以及 shell
+的 `a | sink` 管道和 `cmd > path` 输出重定向。用户代码扩到三页，栈移到
+`0x81003000`。
 
 ## 已接通
 
@@ -18,7 +21,7 @@ ZOMBIE，并记录进入 BLOCKED 的累计次数；F003.1 给每个进程独立 
   PLIC 外部中断可用。
 - `sched.c` 提供 8 个线程槽、32 级优先级、10 ms 定时抢占、定时阻塞和 idle。
 - `user/shell.c` 链接在 `0x81000000`，运行 U-mode shell；提示符 `fortuna> `。
-  用户代码两页、栈一页，每个进程映射到独立物理页。
+  用户代码三页、栈一页，每个进程映射到独立物理页。
 - `SYS_READ` 阻塞等待终端行；`SYS_WRITE` 输出；`SYS_EXIT` 记录退出码并退出线程。
 - `SYS_EXEC` 接受 `FEXE` 头的平铺镜像，把正文拷到当前进程的用户代码页
   `0x81000004`，重新设置 trap frame 后返回 U-mode。
@@ -26,8 +29,13 @@ ZOMBIE，并记录进入 BLOCKED 的累计次数；F003.1 给每个进程独立 
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断、块缓存计数、tick 和
   线程槽查询。
 - `fd.c` 提供 8 槽文件描述符表：`0/1/2` 预置为 stdin/stdout/stderr，
-  其余槽用 `SYS_OPEN` 绑定 VFS 节点；每个 fd 保存节点、offset、读写权限。
-  `SYS_FD_READ/WRITE` 推进 offset，`SYS_FD_SEEK` 只允许在文件大小内定位。
+  其余槽用 `SYS_OPEN` 绑定 VFS 节点，或用 `SYS_PIPE` 绑定匿名管道端点；
+  每个 fd 保存节点、offset、读写权限。`SYS_FD_READ/WRITE` 推进文件 offset，
+  `SYS_FD_SEEK` 只允许在文件大小内定位；`SYS_DUP/DUP2` 复制端点并递增
+  pipe 引用计数。
+- `pipe.c` 提供 4 个 64 B 环形缓冲匿名管道；读空且仍有写端时返回
+  `PIPE_WOULD_BLOCK`，syscall 层每 10 ms 睡眠重试；写满或读端全关时同理。
+  写端全关后读返回 0，读端全关后写返回 -1。
 - `process.c` 提供 16 个静态进程描述符；每个进程持有 `struct fd_table`、
   绑定线程和一份 `struct vm_space`。U-mode shell 启动时分配 PID 1、置 READY
   并绑定线程；`sched_switch()` 切到带进程的线程时更新 current process，
@@ -35,11 +43,16 @@ ZOMBIE，并记录进入 BLOCKED 的累计次数；F003.1 给每个进程独立 
   记录进入 BLOCKED 的累计次数；`SYS_GETPID` 返回当前 PID，
   `SYS_THREAD_PID` 返回线程槽绑定的 PID，`SYS_PROC_STATE/SYS_PROC_BLOCKS`
   读进程状态和阻塞计数。
-- F003.1 的 `vm.c` 为 16 个进程槽静态分配根页表、二级页表、两页用户代码和
-  一页用户栈。`SYS_FORK` 深拷贝父进程三页用户页和 fd 表，建立子进程与子线程；
+- F003.1 的 `vm.c` 为 16 个进程槽静态分配根页表、二级页表、三页用户代码和
+  一页用户栈。`SYS_FORK` 深拷贝父进程四页用户页和 fd 表，建立子进程与子线程；
   父进程返回子 PID，子进程返回 0。`SYS_WAIT(pid, code_ptr)` 阻塞等待子进程，
   回收线程槽、页表和 PCB，并把退出码写回用户指针；`SYS_EXIT` 保存退出码，
   有父进程等待时唤醒父进程。
+- F003.2 的 `fd.c` 把 pipe 端点和普通 fd 放在同一张 8 槽表：
+  `fd_pipe()` 分配读/写端点，`fd_dup/fd_dup2()` 复制端点，`fd_table_clone()`
+  为 fork 出的子进程递增 pipe 引用计数。`SYS_EXIT` 在进入 ZOMBIE 前关闭
+  当前 fd 表，保证管道写端及时关闭、父进程能读到 EOF；`process_clear()`
+  也会释放残留端点。
 - `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C。
 - `vfs.c` + `ramfs.c`：12 个静态节点；ramfs 注册四个 `.rodata` 文件。
 - `fortunafs.c`：解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录条目
@@ -56,7 +69,7 @@ ZOMBIE，并记录进入 BLOCKED 的累计次数；F003.1 给每个进程独立 
 
 ```bash
 make          # RV32 S-mode + U-mode 内核
-make test     # F001/F002.1/F002.2/F003.1 进程单测 + P5.0 fd 单测
+make test     # F001/F002.1/F002.2/F003.1 进程单测 + P5.0/F003.2 fd/pipe 单测
 make run      # OpenSBI + QEMU virt，无块设备
 make disk     # mkffs 生成 1 MiB FortunaFS build/rv32/disk.img
 make run-disk # QEMU + virtio-blk，挂上面的 disk.img
@@ -106,10 +119,13 @@ uptime  print scheduler ticks
 ps      list slots, process state and block count
 pid     print current process id
 fork    fork a child, wait for it, print exit code and stack isolation
+sink    copy stdin fd0 to stdout fd1
+a | b   one anonymous pipe; b must be sink
+cmd > p redirect stdout to a writable file
 ls      list ramfs and disk files
 cat     print a file
 write   overwrite bytes: write <path> [@offset] <text>
-cache   print block cache counters
+cache   print block cache counters and live pipe count
 touch   create an empty disk file: touch <path>
 append  append text: append <path> <text>
 truncate shrink a disk file: truncate <path> <size>
@@ -162,9 +178,32 @@ PID TID PRI TSTATE PSTATE BLK
 ```
 
 父进程打印子 PID 后阻塞 `SYS_WAIT`；子进程打印自己的 PID，退出码为 7。
-`stack isolated` 来自父子各写一个栈上 guard 后父进程复查，说明两页用户栈
+`stack isolated` 来自父子各写一个栈上 guard 后父进程复查，说明栈页
 已复制而不是共享。回收后 `ps` 只剩 idle 和 shell，子线程槽、页表和 PCB 都已
 释放。BLK 仍包含 TTY 10 ms 轮询和 wait 睡眠的次数，不是逻辑等待次数。
+
+F003.2 的管道和重定向：
+
+```text
+fortuna> cat /README | sink
+This image has no block device yet.
+Files live in kernel .rodata via ramfs.
+pipe: pid 2 code 0
+fortuna> cache
+cache hits 4 misses 3 writes 0 pipes 0
+fortuna> cat /README > /disk/hello.txt
+redirect: fd1 -> /disk/hello.txt
+fortuna> echo AFTER-REDIRECT
+AFTER-REDIRECT
+```
+
+`|` 只支持一个管道，右侧必须是 `sink`：父进程先 `fork`，子进程关闭读端、
+把写端 `dup2` 到 fd1 后执行左侧命令；父进程关闭写端、把读端 `dup2` 到 fd0，
+执行 `sink` 读到 EOF，再 `wait` 子进程。`cat /README` 有 76 B，超过 64 B
+管道容量，因此同时验证了写满阻塞和父进程读取后的唤醒。`> path` 先把 stdout
+`dup` 到临时 fd，再把可写文件 `dup2` 到 fd1，命令结束后恢复 stdout；只对
+已有可写文件有效，不清空文件尾部。`cache` 的 `pipes` 来自
+`SYS_PIPE_COUNT`，两次管道后回到 0，说明端点引用已释放。
 
 ## 目录
 
@@ -176,7 +215,8 @@ fortuna/
 ├─ sbi.h
 ├─ vm.c / vm.h                # 每进程 Sv32 页表、页帧、空间 clone/free/activate
 ├─ syscall.c / syscall.h
-├─ fd.c / fd.h
+├─ fd.c / fd.h                # 8 槽 fd 表、VFS/TTY/pipe 端点、dup/dup2
+├─ pipe.c / pipe.h            # 4 个 64 B 匿名管道和引用计数
 ├─ tty.c / tty.h
 ├─ vfs.c / vfs.h
 ├─ ramfs.c / ramfs.h
@@ -185,7 +225,7 @@ fortuna/
 ├─ mkffs.c                    # host 端镜像生成器，不链接内核
 ├─ process.c / process.h      # 16 个进程槽、每进程 fd/vm/父子/退出码；已链接内核
 ├─ test_process.c              # F001/F002.1/F002.2/F003.1 进程单测
-├─ test_fd.c                  # P5.0/F002.1 fd host 单测
+├─ test_fd.c                  # P5.0/F002.1/F003.2 fd/pipe host 单测
 ├─ Makefile
 ├─ arch/riscv/
 │  ├─ start.S
@@ -208,10 +248,10 @@ fortuna/
 汇编用 GNU as / clang 的 `.S`，不是 NASM；工具链是
 `clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`。
 用户 shell 先编译成对象，再由 `llvm-objcopy` 把 `.text/.rodata` 改名为
-`.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.1 的 shell `.user` 为
-`0x1f78`（8056 B），仍占 `0x81000000..0x81001fff` 两个代码页，用户栈在
-`0x81002000..0x81002fff`；syscall 用户指针范围相应扩到
-`0x81000000..0x81002fff`。每个进程槽有独立的代码两页和栈一页，`fork` 复制三页。`exec.c` 单独链接成 `0x81000004` 的 ELF，
+`.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.2 的 shell `.user` 为
+`0x2a3a`（10810 B），占 `0x81000000..0x81002fff` 三个代码页，用户栈在
+`0x81003000..0x81003fff`；syscall 用户指针范围相应扩到
+`0x81000000..0x81003fff`。每个进程槽有独立的代码三页和栈一页，`fork` 复制四页。`exec.c` 单独链接成 `0x81000004` 的 ELF，
 `llvm-objcopy -O binary` 得到正文，前面加 4 字节 `FEXE` 头，再用 `xxd -i`
 嵌进内核 `.rodata`，注册为 `/exec`。
 
@@ -220,9 +260,15 @@ fortuna/
 - `SYS_EXEC` 只认 `FEXE` + 平铺 RV32 镜像，不是 ELF 加载器；没有参数和环境。
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
 - 常驻用户进程仍只有 PID 1 的 shell；`fork` 子进程打印 PID 后立即退出并被
-  `wait` 回收。没有多线程进程、COW、信号、作业控制、pipe/重定向和 `dup2`。
-  父进程先于子进程退出时没有 reparent 或自动回收路径。
-- `SYS_READ` 通过 TTY 每 10 ms 轮询实现阻塞，不是真正的等待队列。
+  `wait` 回收。没有多线程进程、COW、信号、作业控制。父进程先于子进程退出时
+  没有 reparent 或自动回收路径。
+- 管道只有 4 个、每个 64 B，端点上限受 8 槽 fd 表限制；`|` 只支持一段，
+  右侧固定为 `sink`，没有任务并发执行、没有 `pipe2`、没有 SIGPIPE。
+  `wait` 没有 timeout、信号打断、非阻塞模式和 reparent。
+- `SYS_READ` 通过 TTY 每 10 ms 轮询实现阻塞，不是真正的等待队列；pipe 读写
+  也用同样的 10 ms 轮询，不是 pipe 专用等待队列。
+- 重定向只支持 `cmd > path` 输出，不支持 `<` 输入、追加重定向和引号/转义；
+  目标必须是已有可写文件，不会自动 truncate，尾部旧内容保留。
 - VFS 是平铺路径表，不是树；`/disk` 是前缀挂载，也没有目录对象和嵌套目录。
 - FortunaFS 支持创建空文件、追加/扩展和截断：16 个固定 inode、单块根目录
   （最多 16 项）、4 个直接块指针，单文件最大 2 KiB；没有间接块、块位图、
@@ -233,12 +279,12 @@ fortuna/
 - 块缓存 8 槽、写穿、无预读、无回写、无淘汰脏块处理；缓存只按扇区号索引，
   单核且没有并发写者，未实现一致性协议。
 - `cat` 通过 fd 每次读 128 字节，由内核 fd offset 推进；没有页缓存，也没有
-  `O_CREAT/O_TRUNC`、重定向和管道。
+  `O_CREAT/O_TRUNC`。
 - 文件内容在 `.rodata`（ramfs）或 virtio-blk 扇区（FortunaFS）；ramfs 仍然
   只读，覆盖写只对 `/disk` 生效。
 - 块设备用轮询等待 used ring，没有中断、DMA 描述符链扩展和批量请求；
   virtio-blk 每次只发一个 512 B 读或写。
-- 每线程内核栈固定 4 KiB，线程槽 8 个；用户地址空间只有两页代码和一页栈，
+- 每线程内核栈固定 4 KiB，线程槽 8 个；用户地址空间只有三页代码和一页栈，
   没有按需分页、页错误处理、堆增长和 guard page。
 - `exec` 仍只接受不超过 4 KiB 的 `FEXE` 平铺正文，在本进程页表里临时把第一页
   代码改成 RW，再改回 RX；没有 argv/envp 和 ELF 解析。
@@ -246,6 +292,6 @@ fortuna/
 
 ## 下一步
 
-F003.1 已经把每进程页表、`fork`/`wait`、子进程回收和内核 trap 栈接通。下一步
-在现有 fd 读写上做 pipe、重定向和 `dup2`，再补信号与进程家族树；FortunaFS 的
-删除、块位图和 fsck 可以独立推进。
+F003.2 已把匿名 pipe、`dup2`、一段管道和输出重定向接通。下一步可以补 `<`
+输入重定向、多段管道、`SIGPIPE` 与信号，再补进程家族树和 reparent；
+FortunaFS 的删除、块位图和 fsck 可以独立推进。

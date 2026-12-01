@@ -21,6 +21,7 @@ PROCESS_OBJ := $(BUILD)/process.o
 SYSCALL_OBJ := $(BUILD)/syscall.o
 TTY_OBJ := $(BUILD)/tty.o
 FD_OBJ := $(BUILD)/fd.o
+PIPE_OBJ := $(BUILD)/pipe.o
 VFS_OBJ := $(BUILD)/vfs.o
 RAMFS_OBJ := $(BUILD)/ramfs.o
 FORTUNAFS_OBJ := $(BUILD)/fortunafs.o
@@ -94,8 +95,11 @@ $(SYSCALL_OBJ): syscall.c syscall.h trap.h sched.h tty.h vfs.h fd.h process.h bl
 $(TTY_OBJ): tty.c tty.h sched.h drivers/uart.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c tty.c -o $(TTY_OBJ)
 
-$(FD_OBJ): fd.c fd.h tty.h vfs.h drivers/uart.h types.h | $(BUILD)
+$(FD_OBJ): fd.c fd.h pipe.h tty.h vfs.h drivers/uart.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c fd.c -o $(FD_OBJ)
+
+$(PIPE_OBJ): pipe.c pipe.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c pipe.c -o $(PIPE_OBJ)
 
 $(VFS_OBJ): vfs.c vfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c vfs.c -o $(VFS_OBJ)
@@ -141,12 +145,12 @@ $(MAIN_OBJ): main.c block_cache.h drivers/plic.h drivers/uart.h drivers/virtio_b
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
            $(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-           $(FD_OBJ) $(EXEC_BLOB_OBJ) arch/riscv/linker.ld
+           $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-		$(FD_OBJ) $(EXEC_BLOB_OBJ) -o $(KERNEL)
+		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) -o $(KERNEL)
 
 DISK ?= $(BUILD)/disk.img
 
@@ -166,11 +170,11 @@ run-disk: $(KERNEL) disk
 		-drive file=$(DISK),if=none,format=raw,id=hd0 \
 		-device virtio-blk-device,drive=hd0
 
-$(HOST_TEST): process.c process.h fd.h types.h test_process.c | $(HOST_BUILD)
-	$(HOSTCC) $(HOSTCFLAGS) process.c test_process.c -o $(HOST_TEST)
+$(HOST_TEST): process.c process.h fd.h pipe.c pipe.h types.h test_process.c | $(HOST_BUILD)
+	$(HOSTCC) $(HOSTCFLAGS) process.c pipe.c test_process.c -o $(HOST_TEST)
 
-$(FD_TEST): fd.c fd.h test_fd.c tty.h vfs.h drivers/uart.h types.h | $(HOST_BUILD)
-	$(HOSTCC) $(HOSTCFLAGS) fd.c test_fd.c -o $(FD_TEST)
+$(FD_TEST): fd.c fd.h pipe.c pipe.h test_fd.c tty.h vfs.h drivers/uart.h types.h | $(HOST_BUILD)
+	$(HOSTCC) $(HOSTCFLAGS) fd.c pipe.c test_fd.c -o $(FD_TEST)
 
 test: $(HOST_TEST) $(FD_TEST)
 	./$(HOST_TEST)

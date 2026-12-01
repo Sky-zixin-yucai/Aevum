@@ -30,6 +30,10 @@
 #define SYS_PROC_BLOCKS 25u
 #define SYS_FORK 26u
 #define SYS_WAIT 27u
+#define SYS_PIPE 28u
+#define SYS_DUP 29u
+#define SYS_DUP2 30u
+#define SYS_PIPE_COUNT 31u
 
 void syscall_dispatch(struct trap_frame *frame);
 

@@ -22,7 +22,7 @@ Aevum 是一个开源 3D 角色与世界运行时。当前仓库的重点是两�
 | 渲染引擎 | `engine/` | 可运行；`validate.html` 是主要验证入口 |
 | 32 位裸机内核（旧 x86） | `src/kernel/host/console/robot/` | 原位保留，作为 Fortuna 的行为和测试对照，不再扩展功能 |
 | Forge 工作台 | `interface/web/forge/` | 3D 机械臂结构树、视口、Inspector、身体描述下发、手动目标、GRAB/SWEEP 演示；车辆作为 3R avatar，带四轮关节反馈和四态车相机 |
-| Fortuna 内核（目标 RISC-V） | `src/kernel/fortuna/` | 从零实现；P2.2.2 已在 QEMU RV32 `virt` 上跑通 S-mode、U-mode shell、阻塞 read、只读 ramfs 和最小 `exec`；P4.1 接通 virtio-blk legacy/modern MMIO 的 512B 扇区读；P4.3 增加单扇区写、8 槽写穿缓存和 FortunaFS 既有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`；F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1；F002.2 同步进程/线程状态并增加 `PSTATE/BLK` 观测；F003.1 增加每进程 Sv32 页表、`fork/wait`、子进程回收和每线程内核栈 |
+| Fortuna 内核（目标 RISC-V） | `src/kernel/fortuna/` | 从零实现；P2.2.2 已在 QEMU RV32 `virt` 上跑通 S-mode、U-mode shell、阻塞 read、只读 ramfs 和最小 `exec`；P4.1 接通 virtio-blk legacy/modern MMIO 的 512B 扇区读；P4.3 增加单扇区写、8 槽写穿缓存和 FortunaFS 既有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`；F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1；F002.2 同步进程/线程状态并增加 `PSTATE/BLK` 观测；F003.1 增加每进程 Sv32 页表、`fork/wait`、子进程回收和每线程内核栈；F003.2 增加匿名 pipe、`dup2`、一段管道 `a | sink` 和输出重定向 `cmd > path` |
 | 串口桥 | `src/kernel/host/bridge/` | 把内核 COM1 差量帧/状态帧转为 WebSocket，并下发 `B/J/R` 命令 |
 | Web / 桌面呈现层 | `interface/` | world、desktop、console；不属于引擎核心 |
 | 控制平面 | `control/` | 运行时登记、进程启停、状态汇总、纯内存中继 |
@@ -166,7 +166,7 @@ http://127.0.0.1:8766/interface/web/world.html
 仓库里的“内核”分两条线，不能混为一谈：
 
 1. **可运行的裸机内核**：`src/kernel/host/console/robot/`，NASM + C，32 位 x86，当前在 QEMU 中启动。
-2. **Fortuna 新内核**：`src/kernel/fortuna/`，从零实现，目标 RISC-V。P2.2.2 已在 QEMU RV32 `virt` 跑通 S-mode + U-mode shell、阻塞 read 和最小 `exec`；P4.3 在 virtio-blk 上挂 FortunaFS，支持单扇区写、写穿块缓存和已有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`，`cat/write` 已改为 fd 路径；F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1；F002.2 让进程状态跟随线程，`ps` 增加 `PSTATE/BLK`；F003.1 增加每进程 Sv32 页表、`fork/wait`、子进程回收和每线程内核栈。不是当前 Web 主链路的运行依赖。
+2. **Fortuna 新内核**：`src/kernel/fortuna/`，从零实现，目标 RISC-V。P2.2.2 已在 QEMU RV32 `virt` 跑通 S-mode + U-mode shell、阻塞 read 和最小 `exec`；P4.3 在 virtio-blk 上挂 FortunaFS，支持单扇区写、写穿块缓存和已有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`，`cat/write` 已改为 fd 路径；F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1；F002.2 让进程状态跟随线程，`ps` 增加 `PSTATE/BLK`；F003.1 增加每进程 Sv32 页表、`fork/wait`、子进程回收和每线程内核栈；F003.2 增加匿名 pipe、`dup2`、一段管道和输出重定向。不是当前 Web 主链路的运行依赖。
 
 > The repository contains two kernel tracks: a runnable 32-bit x86 bare-metal kernel under `host/console/robot`, and the from-scratch Fortuna kernel under `fortuna`. Fortuna is a target RISC-V development track, not a runtime dependency of the Web application.
 
@@ -425,10 +425,10 @@ make debug
 
 ### 2. Fortuna 新内核 / Fortuna kernel
 
-`src/kernel/fortuna/` 从零实现，目标 RV32。P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 当前状态：
+`src/kernel/fortuna/` 从零实现，目标 RV32。P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 当前状态：
 
 - OpenSBI 引导，内核 S-mode `0x80200000`；Sv32 页表，shell 在 U-mode `0x81000000`。
-- U-mode shell：`help/echo/uptime/ps/pid/ls/cat/write/cache/touch/append/truncate/exec/clear`，提示符 `fortuna> `。
+- U-mode shell：`help/echo/uptime/ps/pid/fork/sink/ls/cat/write/cache/touch/append/truncate/exec/clear`，提示符 `fortuna> `。
 - `SYS_READ` 阻塞读终端；`SYS_WRITE` 输出；`SYS_EXIT` 退出。
 - `SYS_EXEC` 从 VFS 装入 `FEXE` 平铺镜像，跳到 `0x81000004` 的第二个程序。
 - 只读 ramfs 注册 `/motd`、`/README`、`/hello.txt`、`/exec`。
@@ -446,11 +446,15 @@ make debug
 - F002.2 在线程 READY/RUNNING/BLOCKED/ZOMBIE 切换点同步进程状态，进程进入
   BLOCKED 时递增 `blocks`；syscall 24/25 提供 `SYS_PROC_STATE`/
   `SYS_PROC_BLOCKS`，`ps` 的 PSTATE/BLK 直接读这两个值。
-- F003.1 给每个进程独立 Sv32 根页表和用户页帧，两页代码、一页栈按进程槽静态
-  分配；`SYS_FORK`（26）深拷贝三页和 fd 表，父进程返回子 PID，子进程返回 0；
+- F003.1 给每个进程独立 Sv32 根页表和用户页帧，三页代码、一页栈按进程槽静态
+  分配；`SYS_FORK`（26）深拷贝四页和 fd 表，父进程返回子 PID，子进程返回 0；
   `SYS_WAIT`（27）阻塞等待、回收子线程/vm/PCB 并写回退出码。每线程另有 4 KiB
   内核栈，U-mode trap 经 `sscratch` 换栈，trap frame 不再放用户栈。`fork`
   内建命令输出 `parent: wait pid <n> code 7 stack isolated`。
+- F003.2 增加 4 个 64 B 匿名 pipe 和读写端引用计数；`SYS_PIPE`（28）、
+  `SYS_DUP`（29）、`SYS_DUP2`（30）、`SYS_PIPE_COUNT`（31）。shell 的
+  `cat /README | sink` 用 `fork` + `dup2` 跑一段管道，`cat /README >
+  /disk/hello.txt` 保存 stdout、重定向 fd1 后恢复；`cache` 增加 `pipes` 计数。
 
 构建与验收：
 
@@ -469,6 +473,9 @@ QEMU 预期开头是 `Fortuna S-mode boot`、`shell ready`、
 `1 1 7 RUNNING RUNNING <n>`，执行一条命令后 `<n>` 会增长，`pid` 输出 `pid 1`；
 `fork` 先输出 `parent: forked 2`、`child: pid 2`，回收后输出
 `parent: wait pid 2 code 7 stack isolated`，再次 `fork` 子 PID 为 3；
+`cat /README | sink` 输出 README 两行和 `pipe: pid 2 code 0`，随后 `cache`
+显示 `pipes 0`；`cat /README > /disk/hello.txt` 输出
+`redirect: fd1 -> /disk/hello.txt`，之后 `echo` 仍回到终端；
 `exec /exec` 输出 `exec: U-mode program from ramfs` 后只剩余 idle。
 `make run-disk` 额外输出 `virtio-blk: base ... sectors 2048` 和
 `fortunafs: mounted /disk, files 4`，初始 `ls` 能看到四个 `/disk` 文件。
@@ -476,8 +483,9 @@ QEMU 预期开头是 `Fortuna S-mode boot`、`shell ready`、
 重启 QEMU 不重做镜像，内容仍在。`touch /disk/demo.txt`
 后 `append` 写入、`truncate` 收缩，重启后 `files` 变成 5，`cat` 仍是截断后的
 内容。`make test` 输出 `fortuna process tests: OK` 和
-`fortuna fd tests: OK`；`.user` 为 `0x1f78`（8056 B），8 KiB 链接断言通过。
-详细边界见 `docs/fortuna/usage.md`。
+`fortuna fd tests: OK`；`.user` 为 `0x2a3a`（10810 B），12 KiB 链接断言通过，
+余 1478 B；`kernel.elf` 53,404 B，`llvm-size` text 34,920 / data 80 /
+bss 478,032。详细边界见 `docs/fortuna/usage.md`。
 
 > Fortuna is a from-scratch RV32 kernel. P2.2.2 runs an S-mode kernel with an
 > Sv32 U-mode shell, blocking `SYS_READ`, a read-only ramfs and a minimal
@@ -492,9 +500,12 @@ QEMU 预期开头是 `Fortuna S-mode boot`、`shell ready`、
 > BLOCKED/ZOMBIE into the process state and exposes `PSTATE/BLK` through
 > `SYS_PROC_STATE`/`SYS_PROC_BLOCKS`. F003.1 gives each process its own Sv32 page
 > table and user frames, adds `fork`/`wait` with deep-copied code and stack pages,
-> and moves traps onto per-thread kernel stacks via `sscratch`. The image still
-> cannot delete, rename or create nested directories; there is no COW, pipes,
-> signals or job control yet.
+> and moves traps onto per-thread kernel stacks via `sscratch`. F003.2 adds four
+> 64-byte anonymous pipes with read/write-end refcounts, `SYS_PIPE`/`SYS_DUP`/
+> `SYS_DUP2`/`SYS_PIPE_COUNT`, a one-stage `a | sink` pipeline and `cmd > path`
+> output redirection in the shell. The image still cannot delete, rename or create
+> nested directories; there is no COW, input redirection, multi-stage pipeline,
+> `SIGPIPE`, signals or job control yet.
 
 ### 3. 串口桥 / Serial bridge
 

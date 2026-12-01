@@ -3,8 +3,8 @@
 当前最小端到端示例是 P2.2.2 的 U-mode shell、`exec`，P4.3/P4.4 的
 FortunaFS 挂载、覆盖写、创建、追加/截断和写穿块缓存，P5.0 的 fd
 `open/read/write/close`，F002.1 的每进程 fd 和 PID 1，F002.2 的进程
-状态跟随和 `ps` 的 `PSTATE/BLK` 观测，以及 F003.1 的每进程页表、
-`fork`/`wait` 和子进程回收：
+状态跟随和 `ps` 的 `PSTATE/BLK` 观测，F003.1 的每进程页表、
+`fork`/`wait` 和子进程回收，以及 F003.2 的匿名 pipe、`dup2` 管道与输出重定向：
 
 ```bash
 cd src/kernel/fortuna
@@ -67,6 +67,16 @@ fortuna> fork
 parent: forked 2
 child: pid 2
 parent: wait pid 2 code 7 stack isolated
+fortuna> cat /README | sink
+This image has no block device yet.
+Files live in kernel .rodata via ramfs.
+pipe: pid 3 code 0
+fortuna> cache
+cache hits 4 misses 3 writes 0 pipes 0
+fortuna> cat /README > /disk/hello.txt
+redirect: fd1 -> /disk/hello.txt
+fortuna> echo BACK
+BACK
 fortuna> nosuch
 sh: nosuch: not found
 fortuna> exec /exec
@@ -77,11 +87,18 @@ exec: U-mode program from ramfs
 字节，由 fd 的 offset 推进，所以 991 B（2 块）能完整输出；`cat
 /disk/long.txt` 的 1520 B（3 块）同理。`cat /motd` 仍来自 ramfs。
 
-`fork` 复制当前 shell 的两页代码、一页栈和 fd 表，子进程从同一个 `ecall` 后
+`fork` 复制当前 shell 的三页代码、一页栈和 fd 表，子进程从同一个 `ecall` 后
 返回 0，父进程拿到子 PID。父进程随后阻塞在 `SYS_WAIT`；子进程打印 PID 并以
 7 退出，父进程回收后打印 `code 7`。`stack isolated` 说明父子栈页是深拷贝：
 父进程的 guard 仍是 `0x1234`，子进程改写的是自己的副本。`ps` 在回收后只剩
 idle 和 shell，说明线程槽、页表和 PCB 都已释放。
+
+`cat /README | sink` 创建匿名 pipe 并 `fork`：子进程把 pipe 写端 `dup2` 到
+fd1 后执行 `cat`，父进程把读端 `dup2` 到 fd0 后执行 `sink`，读到 EOF 后
+`wait` 子进程。`/README` 有 76 B，超过 64 B pipe 容量，所以也验证了写满
+阻塞。`cat /README > /disk/hello.txt` 保存 stdout、打开已有可写文件、
+`dup2` 到 fd1，命令结束后恢复 stdout；`echo BACK` 仍输出到终端，说明恢复
+成功。`cache` 的 `pipes 0` 说明管道对象已回收。
 
 覆盖写：
 
@@ -91,11 +108,11 @@ write: 21 bytes
 fortuna> cat /disk/scratch.txt
 P4.3 persistent write
 fortuna> cache
-cache hits 9 misses 4 writes 1
+cache hits 9 misses 4 writes 1 pipes 0
 fortuna> write /disk/long.txt @500 P4.3 cross-block write boundary test
 write: 36 bytes
 fortuna> cache
-cache hits ... misses ... writes 3
+cache hits ... misses ... writes 3 pipes 0
 ```
 
 `write` 先 `SYS_OPEN` 打开写 fd，再按 `@offset` 调 `SYS_FD_SEEK`，最后
@@ -154,6 +171,7 @@ fortuna fd tests: OK
 `SYS_EXEC` 只支持 `FEXE` 平铺镜像；FortunaFS 已支持覆盖写、创建、追加/扩展
 和收缩，但仍没有删除、重命名、嵌套目录、块位图、fsck 和事务回滚；fd 已按
 进程隔离，shell 是 PID 1，进程状态跟随线程，`ps` 显示 `PSTATE` 和 `BLK`。
-F003.1 已有每进程页表、`fork`/`wait`、子进程回收和内核 trap 栈，但 `fork` 是
-深拷贝而不是 COW，常驻用户进程仍只有 shell，子进程立即退出；还没有 reparent、
-信号、重定向、管道、作业控制和完整 POSIX 文件语义。
+F003.1 已有每进程页表、`fork`/`wait`、子进程回收和内核 trap 栈；F003.2 已有
+4 个 64 B pipe、`dup2`、一段管道和 `>` 输出重定向。但 `fork` 是深拷贝而不是
+COW，常驻用户进程仍只有 shell，子进程立即退出；管道右侧固定 `sink`，没有
+`<`、`>>`、多段管道、`SIGPIPE`、信号、作业控制、reparent 和完整 POSIX 文件语义。

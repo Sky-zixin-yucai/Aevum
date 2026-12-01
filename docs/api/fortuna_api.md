@@ -7,7 +7,8 @@ Fortuna 目前没有 HTTP API。syscall ABI 是 P2.2.2 的试验契约；shell �
 FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进进程并
 增加 `SYS_GETPID/SYS_THREAD_PID`，F002.2 同步进程状态并增加
 `SYS_PROC_STATE/SYS_PROC_BLOCKS`，F003.1 增加每进程 Sv32 页表、
-`SYS_FORK/SYS_WAIT` 和每线程内核栈。
+`SYS_FORK/SYS_WAIT` 和每线程内核栈，F003.2 增加匿名 pipe、`SYS_DUP/SYS_DUP2`
+和 shell 的 `|`/`>`。
 
 ## 调度接口
 
@@ -48,10 +49,10 @@ FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进�
 - `vm_init()`：建立内核根页表 `kernel_pt`，映射 PLIC/UART、`0x80000000` 4 MiB
   内核大页和 `0x81000000` 引导镜像大页。
 - `vm_enable()`：写 `satp`、`sfence.vma`，并设置 `sstatus.SUM`。
-- `vm_space_create_image(space, slot, src, size)`：按进程槽清代码两页和栈页，
-  复制用户镜像，建 3 项二级页表；代码两页 `0x81000000..0x81001fff` 为 U|RX，
-  栈页 `0x81002000..0x81002fff` 为 U|RW。
-- `vm_space_clone(dst, src, slot)`：深拷贝父进程代码两页和栈页到目标槽，
+- `vm_space_create_image(space, slot, src, size)`：按进程槽清代码三页和栈页，
+  复制用户镜像，建 4 项二级页表；代码三页 `0x81000000..0x81002fff` 为 U|RX，
+  栈页 `0x81003000..0x81003fff` 为 U|RW。
+- `vm_space_clone(dst, src, slot)`：深拷贝父进程代码三页和栈页到目标槽，
   建独立根表和二级表；`fork` 使用。
 - `vm_space_free(space)`：清 `used`，页帧留给同槽下一次创建；不释放堆。
 - `vm_space_activate(space)`：切到该进程根表；`space=0` 回内核根表。
@@ -93,9 +94,13 @@ FortunaFS 的 inode/目录回写，P5.0 增加 fd ABI，F002.1 把 fd 表挂进�
 | 25 | `SYS_PROC_BLOCKS` | `a0=线程槽` | 进入 BLOCKED 的累计次数 |
 | 26 | `SYS_FORK` | 无 | 父进程返回子 PID；子进程返回 0；失败 -1 |
 | 27 | `SYS_WAIT` | `a0=子 PID（0=任意）`，`a1=退出码指针` | 被回收子 PID；无子/失败 -1 |
+| 28 | `SYS_PIPE` | `a0=两个 u32 的用户指针` | 0；失败 -1 |
+| 29 | `SYS_DUP` | `a0=fd` | 新 fd；失败 -1 |
+| 30 | `SYS_DUP2` | `a0=fd`，`a1=newfd` | newfd；失败 -1 |
+| 31 | `SYS_PIPE_COUNT` | 无 | 当前存活 pipe 对象数 |
 
 `a7` 是调用号；`ecall` 后 `sepc += 4`。用户指针只允许
-`0x81000000..0x81002fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
+`0x81000000..0x81003fff`。`SYS_READ` 目前用 10 ms 轮询，不是等待队列。
 `SYS_VFS_READ` 的 `a1` 是文件偏移，shell 用 `syscall4` 循环读到 EOF。
 `SYS_VFS_WRITE` 只覆盖已有文件大小内的字节，`a1 + a3` 不能超过文件大小；
 它不改变 inode 的 size/blocks。`SYS_BLOCK_STAT` 用于 `cache` 命令。
@@ -112,6 +117,13 @@ name 最多 18 个字符）。
 重复关闭和继续读写都返回 -1。fd 表取自 `process_current()->fds`，没有当前进程
 时这些调用返回 -1。
 
+`SYS_PIPE(a0=fds_ptr)` 在当前进程 fd 表分配读/写端点，把两个 fd 写回用户
+`u32[2]`，返回 0；槽不足或 pipe 池满返回 -1。`SYS_DUP(a0=fd)` 复制到最小空槽，
+`SYS_DUP2(a0=fd, a1=newfd)` 覆盖目标槽，pipe 端点引用计数随之递增/递减。
+`SYS_FD_READ/WRITE` 对 pipe：空且有写端、满且有读端时内核每 10 ms 睡眠重试，
+不向用户返回 `PIPE_WOULD_BLOCK`；写端全关后读到 0，读端全关后写返回 -1。
+`SYS_PIPE_COUNT` 返回 4 个静态 pipe 对象中的存活数，供 `cache` 验证回收。
+
 `SYS_GETPID` 返回当前进程 PID；`SYS_THREAD_PID` 返回线程槽绑定的 PID，
 idle 线程没有进程返回 0。`SYS_PROC_STATE` 返回绑定进程的状态，
 `SYS_PROC_BLOCKS` 返回进入 BLOCKED 的累计次数；两者对 idle/无效槽返回 0。
@@ -119,10 +131,10 @@ TTY 轮询每 10 ms 阻塞一次，所以 `SYS_PROC_BLOCKS` 统计的是 sleep �
 
 `SYS_EXEC` 只接受 `FEXE` 头 + 平铺 RV32 正文，正文最多 4092 字节；
 入口是 `0x81000004`。它清空代码页、写入正文、切换 PTE 权限、清零 trap frame，
-保留 `x2=0x81003000`，然后返回用户态。成功 exec 不返回；路径不存在、文件太大
+保留 `x2=0x81004000`，然后返回用户态。成功 exec 不返回；路径不存在、文件太大
 或缺 `FEXE` 头返回 -1。没有 argv/envp，也没有 ELF 解析。
 
-`SYS_FORK` 深拷贝父进程两页用户代码、一页用户栈和 8 槽 fd 表，给子进程分配
+`SYS_FORK` 深拷贝父进程三页用户代码、一页用户栈和 8 槽 fd 表，给子进程分配
 新 PCB、新页表和新线程；父进程 trap frame 的 `a0` 是子 PID，子进程从 `ecall`
 后继续且 `a0=0`。子线程优先级继承父线程，内核栈是新的 4 KiB 槽。失败返回 -1，
 已分配的页表和 PCB 回滚。
@@ -144,7 +156,8 @@ TTY 轮询每 10 ms 阻塞一次，所以 `SYS_PROC_BLOCKS` 统计的是 sleep �
 - `user_getpid/user_thread_pid/user_proc_state/user_proc_blocks`：F002.1/F002.2 PID
   与进程状态包装。
 - `user_fork/user_wait`：F003.1 的 fork/wait 包装；`user_wait(pid, &code)`。
-- `SYS_WRITE..SYS_WAIT` 常量；`FD_RDONLY/FD_WRONLY/FD_RDWR` flags。
+- `user_pipe/user_dup/user_dup2/user_pipe_count`：F003.2 pipe、fd 复制和存活计数。
+- `SYS_WRITE..SYS_PIPE_COUNT` 常量；`FD_RDONLY/FD_WRONLY/FD_RDWR` flags。
 
 shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件。
 
@@ -191,17 +204,23 @@ TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成
 定义在 `src/kernel/fortuna/fd.h`：
 
 - `fd_table_init(table)`：清空 8 槽，预置 `0=stdin`、`1=stdout`、`2=stderr` 三个 TTY fd。
-- `fd_table_clone(dst, src)`：按字段复制 8 槽，`fork` 用；父子 offset 和槽位独立。
+- `fd_table_clone(dst, src)`：按字段复制 8 槽，`fork` 用；pipe 端点递增引用，
+  VFS/TTY 的槽位和 offset 独立复制。
+- `fd_table_close_all(table)`：释放所有槽；`SYS_EXIT` 和 `process_clear()` 用。
 - `fd_open(table, path, flags)`：查 VFS 节点，分配最小空槽；RDONLY/WRONLY/RDWR
   分别设置 readable/writable，带写权限时节点必须有写回调。
 - `fd_read(table, fd, buf, len)` / `fd_write(table, fd, buf, len)`：检查权限后读写，
-  并推进 fd 的 offset；TTY fd 走 `tty_read_line` / `uart_putc`。
+  并推进 fd 的 offset；TTY fd 走 `tty_read_line` / `uart_putc`，pipe fd 走
+  `pipe_read/pipe_write`，空/满返回 `PIPE_WOULD_BLOCK`。
 - `fd_seek(table, fd, offset)`：只允许 VFS fd 且 `offset <= node->size`。
-- `fd_close(table, fd)`：释放槽；重复关闭或关闭后读写返回 -1。
+- `fd_pipe(table, fds)`：分配两个最小空槽作为读/写端，返回 0/-1。
+- `fd_dup(table, fd)` / `fd_dup2(table, fd, newfd)`：复制端点，pipe 引用递增。
+- `fd_close(table, fd)`：释放槽并递减 pipe 引用；重复关闭或关闭后读写返回 -1。
 
-`struct fd_entry` 保存 `node/offset/used/type/readable/writable`，进程持有
-`struct fd_table { struct fd_entry entries[FD_MAX]; }`。没有引用计数和
-`O_APPEND/O_CREAT/O_TRUNC`；每进程独立，当前只有 PID 1 一个用户进程。
+`struct fd_entry` 保存 `node/pipe/offset/used/type/readable/writable/side`，
+类型是 `FREE/VFS/TTY/PIPE`；进程持有
+`struct fd_table { struct fd_entry entries[FD_MAX]; }`。pipe 有读端/写端引用计数，
+两端都关闭后对象回到空闲池。没有 `O_APPEND/O_CREAT/O_TRUNC`，也没有 `SIGPIPE`。
 
 ## FortunaFS 接口
 

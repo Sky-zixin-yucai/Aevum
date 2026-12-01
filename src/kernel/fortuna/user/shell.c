@@ -2,12 +2,16 @@
 
 static void write_str(const char *s)
 {
-    user_puts(s);
+    u32 n = 0;
+
+    while (s[n] != '\0')
+        n++;
+    user_fd_write(1, s, n);
 }
 
 static void write_char(char c)
 {
-    syscall3(SYS_WRITE, (long)&c, 1, 0);
+    user_fd_write(1, &c, 1);
 }
 
 static void write_u32(u32 value)
@@ -85,6 +89,27 @@ static void trim_tail(char *s)
     s[n] = '\0';
 }
 
+static void split_cmd(char *text, char **cmd, char **arg)
+{
+    char *p;
+
+    *cmd = skip_spaces(text);
+    trim_tail(*cmd);
+    *arg = 0;
+    for (p = *cmd; *p != '\0'; p++) {
+        if (*p == ' ' || *p == '\t') {
+            *p = '\0';
+            *arg = skip_spaces(p + 1);
+            trim_tail(*arg);
+            break;
+        }
+    }
+}
+
+static void run_command(char *cmd, char *arg);
+static void run_pipeline(char *left, char *right);
+static void run_redirect(char *text, char *path);
+
 static void cmd_help(void)
 {
     write_str("help    show this list\n");
@@ -101,6 +126,9 @@ static void cmd_help(void)
     write_str("truncate shrink a disk file: truncate <path> <size>\n");
     write_str("exec    replace this image with a raw user program\n");
     write_str("fork    fork and wait: child exits with code 7\n");
+    write_str("sink    copy fd0 to fd1\n");
+    write_str("a | b   one pipe: left stdout -> right stdin (b=sink)\n");
+    write_str("cmd > p redirect stdout to a writable file\n");
     write_str("clear   clear the terminal\n");
 }
 
@@ -158,6 +186,15 @@ static void cmd_cat(const char *path)
 
     if (last != '\n')
         write_char('\n');
+}
+
+static void cmd_sink(void)
+{
+    char buf[64];
+    long n;
+
+    while ((n = user_fd_read(0, buf, sizeof(buf))) > 0)
+        user_fd_write(1, buf, (u32)n);
 }
 
 static void cmd_write(char *arg)
@@ -231,6 +268,8 @@ static void cmd_cache(void)
     write_u32((u32)user_block_stat(1));
     write_str(" writes ");
     write_u32((u32)user_block_stat(2));
+    write_str(" pipes ");
+    write_u32((u32)user_pipe_count());
     write_char('\n');
 }
 
@@ -472,6 +511,163 @@ static void cmd_uptime(void)
     write_str(" s)\n");
 }
 
+static void run_command(char *cmd, char *arg)
+{
+    if (streq(cmd, "help")) {
+        cmd_help();
+    } else if (streq(cmd, "echo")) {
+        write_str(arg != 0 ? arg : "");
+        write_char('\n');
+    } else if (streq(cmd, "uptime")) {
+        cmd_uptime();
+    } else if (streq(cmd, "ps")) {
+        cmd_ps();
+    } else if (streq(cmd, "pid")) {
+        cmd_pid();
+    } else if (streq(cmd, "ls")) {
+        cmd_ls();
+    } else if (streq(cmd, "cat")) {
+        cmd_cat(arg);
+    } else if (streq(cmd, "write")) {
+        cmd_write(arg);
+    } else if (streq(cmd, "cache")) {
+        cmd_cache();
+    } else if (streq(cmd, "touch")) {
+        cmd_touch(arg);
+    } else if (streq(cmd, "append")) {
+        cmd_append(arg);
+    } else if (streq(cmd, "truncate")) {
+        cmd_truncate(arg);
+    } else if (streq(cmd, "exec")) {
+        cmd_exec(arg);
+    } else if (streq(cmd, "fork")) {
+        cmd_fork();
+    } else if (streq(cmd, "sink")) {
+        cmd_sink();
+    } else if (streq(cmd, "clear")) {
+        write_str("\033[2J\033[H");
+    } else {
+        write_str("sh: ");
+        write_str(cmd);
+        write_str(": not found\n");
+    }
+}
+
+static void run_pipeline(char *left, char *right)
+{
+    char *lcmd;
+    char *larg;
+    char *rcmd;
+    char *rarg;
+    long fds[2];
+    long pid;
+    long saved;
+    long reaped;
+    long code = 0;
+
+    split_cmd(left, &lcmd, &larg);
+    split_cmd(right, &rcmd, &rarg);
+    if (*lcmd == '\0' || *rcmd == '\0') {
+        write_str("pipe: missing command\n");
+        return;
+    }
+    if (!streq(rcmd, "sink")) {
+        write_str("pipe: right side must be sink\n");
+        return;
+    }
+    if (user_pipe(fds) < 0) {
+        write_str("pipe: create failed\n");
+        return;
+    }
+
+    pid = user_fork();
+    if (pid < 0) {
+        user_close(fds[0]);
+        user_close(fds[1]);
+        write_str("pipe: fork failed\n");
+        return;
+    }
+    if (pid == 0) {
+        user_close(fds[0]);
+        if (user_dup2(fds[1], 1) < 0)
+            user_exit(9);
+        user_close(fds[1]);
+        run_command(lcmd, larg);
+        user_exit(0);
+    }
+
+    saved = user_dup(0);
+    user_close(fds[1]);
+    if (saved < 0 || user_dup2(fds[0], 0) < 0) {
+        user_close(fds[0]);
+        user_wait(pid, &code);
+        write_str("pipe: fd setup failed\n");
+        return;
+    }
+    user_close(fds[0]);
+    run_command(rcmd, rarg);
+    user_dup2(saved, 0);
+    user_close(saved);
+
+    reaped = user_wait(pid, &code);
+    if (reaped < 0) {
+        write_str("pipe: wait failed\n");
+        return;
+    }
+    write_str("pipe: pid ");
+    write_u32((u32)reaped);
+    write_str(" code ");
+    write_u32((u32)code);
+    write_char('\n');
+}
+
+static void run_redirect(char *text, char *path)
+{
+    char *cmd;
+    char *arg;
+    long saved;
+    long fd;
+
+    trim_tail(path);
+    if (*path == '\0') {
+        write_str("redirect: missing path\n");
+        return;
+    }
+    split_cmd(text, &cmd, &arg);
+    if (*cmd == '\0') {
+        write_str("redirect: missing command\n");
+        return;
+    }
+
+    saved = user_dup(1);
+    if (saved < 0) {
+        write_str("redirect: no fd\n");
+        return;
+    }
+    fd = user_open(path, FD_WRONLY);
+    if (fd < 0) {
+        user_close(saved);
+        write_str("redirect: not writable: ");
+        write_str(path);
+        write_char('\n');
+        return;
+    }
+    if (user_dup2(fd, 1) < 0) {
+        user_close(fd);
+        user_close(saved);
+        write_str("redirect: dup2 failed\n");
+        return;
+    }
+    user_close(fd);
+    run_command(cmd, arg);
+    user_dup2(saved, 1);
+    user_close(saved);
+
+    write_str("redirect: fd1 -> ");
+    write_str(path);
+    write_char('\n');
+}
+
 static void user_main(void)
 {
     char line[128];
@@ -481,8 +677,10 @@ static void user_main(void)
     for (;;) {
         long len;
         char *cmd;
-        char *arg = 0;
+        char *left;
+        char *right;
         char *p;
+        char op = 0;
 
         write_str("fortuna> ");
         len = user_read(line, sizeof(line));
@@ -495,50 +693,31 @@ static void user_main(void)
             continue;
 
         for (p = cmd; *p != '\0'; p++) {
-            if (*p == ' ' || *p == '\t') {
+            if (*p == '|' || *p == '>') {
+                op = *p;
                 *p = '\0';
-                arg = skip_spaces(p + 1);
-                trim_tail(arg);
+                left = skip_spaces(cmd);
+                right = skip_spaces(p + 1);
+                trim_tail(left);
+                trim_tail(right);
                 break;
             }
         }
 
-        if (streq(cmd, "help")) {
-            cmd_help();
-        } else if (streq(cmd, "echo")) {
-            write_str(arg != 0 ? arg : "");
-            write_char('\n');
-        } else if (streq(cmd, "uptime")) {
-            cmd_uptime();
-        } else if (streq(cmd, "ps")) {
-            cmd_ps();
-        } else if (streq(cmd, "pid")) {
-            cmd_pid();
-        } else if (streq(cmd, "ls")) {
-            cmd_ls();
-        } else if (streq(cmd, "cat")) {
-            cmd_cat(arg);
-        } else if (streq(cmd, "write")) {
-            cmd_write(arg);
-        } else if (streq(cmd, "cache")) {
-            cmd_cache();
-        } else if (streq(cmd, "touch")) {
-            cmd_touch(arg);
-        } else if (streq(cmd, "append")) {
-            cmd_append(arg);
-        } else if (streq(cmd, "truncate")) {
-            cmd_truncate(arg);
-        } else if (streq(cmd, "exec")) {
-            cmd_exec(arg);
-        } else if (streq(cmd, "fork")) {
-            cmd_fork();
-        } else if (streq(cmd, "clear")) {
-            write_str("\033[2J\033[H");
-        } else {
-            write_str("sh: ");
-            write_str(cmd);
-            write_str(": not found\n");
+        if (op != 0) {
+            if (*left == '\0' || *right == '\0') {
+                write_str("sh: incomplete redirection\n");
+                continue;
+            }
+            if (op == '|')
+                run_pipeline(left, right);
+            else
+                run_redirect(left, right);
+            continue;
         }
+
+        split_cmd(cmd, &cmd, &left);
+        run_command(cmd, left);
     }
 }
 

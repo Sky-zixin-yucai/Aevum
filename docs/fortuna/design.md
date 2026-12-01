@@ -1,7 +1,7 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1：shell 在 U-mode，补了
+当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2：shell 在 U-mode，补了
 `SYS_READ`、VFS syscall、最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
 P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘；
 P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
@@ -11,7 +11,7 @@ P5.0 增加 8 槽 fd 表和 `open/read/write/close`，`cat`/`write` 改为 fd �
 F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1，调度切换同步 current process；
 F002.2 在调度器的线程状态切换点同步进程状态，并记录进入 BLOCKED 的次数；
 F003.1 给每个进程一份独立 Sv32 页表和用户页帧，接通 `fork`/`wait`、子进程回收
-和每线程内核 trap 栈。
+和每线程内核 trap 栈；F003.2 增加匿名 pipe、`dup/dup2`、一段管道和输出重定向。
 
 ## P2.2.2 边界
 
@@ -35,11 +35,12 @@ P2.2.2 不做：
 
 - 编译 `user/shell.c`，用 `llvm-objcopy` 把 `.text/.rodata` 改名为
   `.user.text/.user.rodata`，链接到 `.user` 段 `0x81000000`。
-- 用户代码占 `0x81000000..0x81001fff` 两个 4 KiB 页；用户栈
-  `0x81002000..0x81002fff`，4 KiB。
-- `user/lib.h` 提供 `syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec`。
+- 用户代码占 `0x81000000..0x81002fff` 三个 4 KiB 页；用户栈
+  `0x81003000..0x81003fff`，4 KiB。
+- `user/lib.h` 提供 `syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec` 等最小包装。
 - shell 只使用栈上 `line[128]`、`name[24]`、`buf[128]`。
-- 命令：`help/echo/uptime/ps/ls/cat/write/cache/touch/append/truncate/exec/clear`。
+- 命令：`help/echo/uptime/ps/pid/fork/sink/ls/cat/write/cache/touch/append/truncate/exec/clear`，
+  另有 `a | sink` 和 `cmd > path` 两种行内语法。
 
 ## 阻塞 read
 
@@ -71,12 +72,12 @@ P2.2.2 不做：
 - `vm_space_code_writable()` 把当前进程第一页代码临时设为 U|RW，清页并把正文
   拷到 `0x81000004`。
 - `vm_space_code_executable()` 恢复 U|RX，执行 `sfence.vma` 和 `fence.i`。
-- 清零 trap frame 的通用寄存器，保留 `x2=0x81003000` 作为新用户栈顶，
+- 清零 trap frame 的通用寄存器，保留 `x2=0x81004000` 作为新用户栈顶，
   `sepc=0x81000004`，`sstatus=SPIE|SUM`。
 - `sret` 到新程序；成功不返回。第二个程序调用 `SYS_EXIT`，之后只剩 idle。
 
 这是最小加载器，不是 POSIX ELF `execve`：没有 argv/envp，没有新地址空间，
-没有 `fork`，也没有 shell 重新拉起。
+没有 shell 重新拉起。
 
 ## 每进程地址空间与 fork/wait（F003.1）
 
@@ -85,11 +86,11 @@ P2.2.2 不做：
 - 公共内核根表 `kernel_pt` 只映射 PLIC `0x0c000000`、UART `0x10000000`、
   内核 `0x80000000` 起 4 MiB 大页，以及 `0x81000000` 的引导镜像大页。
 - 每份进程根表另有 `space_roots[slot][1024]`、二级表 `space_l1[slot][1024]`，
-  以及两页代码 `space_code[slot][0x2000]` 和一页栈 `space_stack[slot][4096]`。
-- 二级表 3 项：`0x81000000`/`0x81001000` 代码 U|RX，`0x81002000` 栈 U|RW；
-  不同进程的相同 VA 指向不同物理页。
+  以及三页代码 `space_code[slot][0x3000]` 和一页栈 `space_stack[slot][4096]`。
+- 二级表 4 项：`0x81000000..0x81002fff` 三页代码 U|RX，
+  `0x81003000` 栈 U|RW；不同进程的相同 VA 指向不同物理页。
 - `vm_space_create_image()` 按槽清页、复制 shell 镜像并建表；
-  `vm_space_clone()` 深拷贝父进程三页，给子进程建新根表和二级表；
+  `vm_space_clone()` 深拷贝父进程四页，给子进程建新根表和二级表；
   `vm_space_activate()` 切换 `satp`，无进程时回内核根表。
 - `vm_space_code_writable/executable()` 只改当前进程第一页代码的 PTE，
   `SYS_EXEC` 不再需要全局单页表。
@@ -103,7 +104,7 @@ P2.2.2 不做：
 `SYS_FORK`（26）：
 
 1. `process_alloc()` 分配子 PCB，`process_set_parent()` 记录父指针。
-2. `vm_space_clone()` 深拷贝父进程代码两页和栈一页。
+2. `vm_space_clone()` 深拷贝父进程代码三页和栈一页。
 3. `fd_table_clone()` 按字段复制 8 槽 fd 表；子进程的 offset 和槽位独立。
 4. `thread_fork_user()` 在子线程内核栈上复制父 trap frame，`a0=0`，
    `sepc` 指向父进程 `ecall` 之后，子进程从 `fork` 返回 0。
@@ -118,9 +119,48 @@ P2.2.2 不做：
   子进程 `SYS_EXIT` 保存退出码，发现父进程在等待就 `sched_wake_process()`。
 - 子进程线程槽、页表和 PCB 都在 `wait` 里回收；`ps` 不再显示已回收的子进程。
 
-边界：`fork` 是深拷贝，不是 COW；用户地址空间固定为两页代码加一页栈，没有
+边界：`fork` 是深拷贝，不是 COW；用户地址空间固定为三页代码加一页栈，没有
 堆、按需分页和页错误处理；线程槽 8 个、进程/地址空间 16 个；没有 reparent，
 父进程先退出时子进程 ZOMBIE 没有自动回收者。
+
+## 匿名 pipe 与重定向（F003.2）
+
+`pipe.c` 是 4 个静态 pipe 对象，每个 64 B 环形缓冲：
+
+- `pipe_alloc()` 找空槽并清 `head/tail/count/readers/writers`；
+- `pipe_acquire(p, side)`/`pipe_release(p, side)` 按读端或写端引用计数，
+  两端都归零时清对象；
+- `pipe_read()` 无数据且仍有写端返回 `PIPE_WOULD_BLOCK`，写端全关返回 0；
+- `pipe_write()` 读端全关返回 -1，缓冲区满返回 `PIPE_WOULD_BLOCK`，
+  否则写部分数据并返回实际字节数。
+
+`fd.h` 的 fd 端点增加 `struct pipe *pipe` 和 `side`。`fd_pipe()` 在同一张
+8 槽表里分配两个最小空槽，分别作为读端和写端；`fd_dup()/fd_dup2()` 复制
+端点时递增引用；`fd_table_clone()` 给 fork 子进程复制端点时也递增引用。
+`SYS_CLOSE` 释放端点，`SYS_EXIT` 在进入 ZOMBIE 前调用
+`fd_table_close_all()`，避免子进程的 pipe 写端拖到父进程 `wait` 才关闭。
+`process_clear()` 也会释放残留端点。`SYS_PIPE_COUNT` 暴露存活 pipe 数，
+`cache` 的 `pipes` 用来确认对象归零。
+
+syscall 层把 `PIPE_WOULD_BLOCK` 包装成 10 ms 睡眠重试：
+`SYS_FD_READ/WRITE` 在 pipe 空或满时 `thread_sleep(1)`，不把 -2 返回给用户。
+这和 TTY 轮询一致，没有 pipe 专用等待队列、没有 SIGPIPE。
+
+shell 的 `|` 只支持一段：
+
+1. `SYS_PIPE` 得到读/写 fd，`SYS_FORK` 建子进程。
+2. 子进程关闭读端，`SYS_DUP2(write, 1)`，关闭原写 fd，执行左侧内建命令，
+   输出走 fd1，`SYS_EXIT` 关闭整个 fd 表。
+3. 父进程 `SYS_DUP(0)` 保存 stdin，关闭写端，`SYS_DUP2(read, 0)`，
+   执行右侧 `sink` 读到 EOF，恢复 stdin，再 `SYS_WAIT` 子进程。
+4. 右侧固定为 `sink`；其他命令不保证读 fd0，会死锁，因此在 shell 层拒绝。
+
+输出重定向 `cmd > path`：
+
+1. `SYS_DUP(1)` 保存 stdout；`SYS_OPEN(path, WRONLY)` 打开已有可写文件。
+2. `SYS_DUP2(file, 1)`，关闭原 file fd，执行命令。
+3. `SYS_DUP2(saved, 1)` 恢复 stdout，关闭 saved。
+4. 不 truncate 目标文件，旧尾部保留；不支持 `<`、`>>`、引号和转义。
 
 ## virtio-blk（P4.1）
 
@@ -273,8 +313,14 @@ inode 时失败，追加可能在新块写入后、save_inode 前失败；这些
 | 23 | `SYS_THREAD_PID` | `a0=线程槽` | 绑定 PID；idle/无效槽 0 |
 | 24 | `SYS_PROC_STATE` | `a0=线程槽` | 进程状态；无进程 0 |
 | 25 | `SYS_PROC_BLOCKS` | `a0=线程槽` | 进入 BLOCKED 的累计次数 |
+| 26 | `SYS_FORK` | 无 | 父进程返回子 PID；子进程返回 0；失败 -1 |
+| 27 | `SYS_WAIT` | `a0=子 PID（0=任意）`，`a1=退出码指针` | 被回收子 PID；无子/失败 -1 |
+| 28 | `SYS_PIPE` | `a0=两个 u32 的用户指针` | 0；失败 -1 |
+| 29 | `SYS_DUP` | `a0=fd` | 新 fd；失败 -1 |
+| 30 | `SYS_DUP2` | `a0=fd`，`a1=newfd` | newfd；失败 -1 |
+| 31 | `SYS_PIPE_COUNT` | 无 | 当前存活 pipe 对象数 |
 
-所有用户指针限定在 `0x81000000..0x81002fff`；路径扫描也在同一范围。
+所有用户指针限定在 `0x81000000..0x81003fff`；路径扫描也在同一范围。
 `SYS_VFS_CREATE` 只接受 `/disk/<name>` 或 `disk/<name>`，名字不能含 `/`。
 `SYS_VFS_APPEND` 由 VFS 以当前 node size 作为 offset 调写回调；
 `SYS_VFS_TRUNCATE` 只把文件缩短到新大小，不能扩大。
@@ -293,6 +339,12 @@ P5.0 + F002.1 的 fd 语义：
 - `SYS_CLOSE` 释放槽；重复关闭和关闭后读写返回 -1。两个进程的 fd 表互不
   共享槽位和 offset；当前只有 shell 一个用户进程，`exec` 不换进程，所以
   exec 后 PID 和 fd 表都保留。
+- `SYS_PIPE` 在同一张表分配读/写端点；`SYS_DUP` 复制到最小空槽，
+  `SYS_DUP2` 覆盖目标槽。复制 pipe 端点会递增读写端引用，`SYS_CLOSE` 递减。
+  fd 类型现在是 `FREE/VFS/TTY/PIPE`，pipe fd 忽略 offset 和 seek。
+- `SYS_FD_READ/WRITE` 对 pipe 走环形缓冲；空且有写端、或满且有读端时，
+  syscall 层睡眠重试，用户看不到 `PIPE_WOULD_BLOCK`。写端全关后读返回 0，
+  读端全关后写返回 -1。
 - `SYS_GETPID` 返回当前进程 PID；`SYS_THREAD_PID` 按线程槽返回绑定的 PID，
   idle 是 0。`ps` 打印 `PID TID PRI TSTATE PSTATE BLK`，`pid` 打印当前 PID。
 - `cat` 改为 `open → read 循环 → close`，`write` 改为 `open → seek → write →
@@ -325,13 +377,13 @@ TTY 的空队列轮询每 10 ms 阻塞一次，因此 BLK 是 sleep 次数，不
 
 ## 目录原则
 
-`sched`、`trap`、`vm`、`syscall`、`fd`、`tty`、`vfs`、`ramfs`、`fortunafs`、
+`sched`、`trap`、`vm`、`syscall`、`fd`、`pipe`、`tty`、`vfs`、`ramfs`、`fortunafs`、
 `block_cache` 文件平铺；`arch/riscv/`、`drivers/`、`user/` 承载明确边界，
 各带 README。`mkffs.c` 是 host 生成器，也不新建目录。VFS 目录文件超过三个再拆。
 
 ## 后续
 
-F002.1/F002.2/F003.1 已把 fd 表、进程状态、每进程页表、`fork/wait` 和内核 trap
-栈挂进进程描述符。下一步在 fd 读写上做 pipe 和重定向，再补信号、`dup2` 和
-进程家族树；FortunaFS 的删除、块位图和 fsck 可以独立推进。`exec` 仍从 VFS
-的 `/exec` 装入，shell 退出后不会重启。
+F002.1/F002.2/F003.1/F003.2 已把 fd 表、进程状态、每进程页表、`fork/wait`、
+内核 trap 栈、匿名 pipe 和基础重定向挂进进程描述符。下一步补 `<` 输入、
+多段管道、`SIGPIPE` 和信号，再补进程家族树与 reparent；FortunaFS 的删除、
+块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的 `/exec` 装入，shell 退出后不会重启。

@@ -20,6 +20,7 @@ static int process_valid(const struct process *p)
 
 static void process_clear(struct process *p)
 {
+    fd_table_close_all(&p->fds);
     p->pid = FORTUNA_PID_NONE;
     p->blocks = 0;
     p->exit_code = 0;

@@ -19,6 +19,7 @@
 #define SSTATUS_SUM (1u << 18)
 
 #define USER_ROOT_INDEX (VM_USER_CODE_BASE >> 22)
+#define USER_CODE_PAGES (VM_USER_CODE_SIZE / 4096u)
 
 /*
  * 内核页表只映射 S-mode 需要的东西：
@@ -82,9 +83,9 @@ static void build_root(u32 *root, u32 *l1, u32 code_pa, u32 stack_pa)
     root[0x80000000u >> 22] = pte_megapage(0x80000000u, PTE_S_RWX);
     root[USER_ROOT_INDEX] = pte_page((u32)l1, PTE_V);
 
-    l1[0] = pte_page(code_pa, PTE_U_RX);
-    l1[1] = pte_page(code_pa + 0x1000u, PTE_U_RX);
-    l1[2] = pte_page(stack_pa, PTE_U_RW);
+    for (i = 0; i < USER_CODE_PAGES; i++)
+        l1[i] = pte_page(code_pa + i * 4096u, PTE_U_RX);
+    l1[USER_CODE_PAGES] = pte_page(stack_pa, PTE_U_RW);
 }
 
 void vm_init(void)

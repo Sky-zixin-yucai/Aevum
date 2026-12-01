@@ -1,12 +1,13 @@
 # Fortuna 使用
 
-P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
 支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
 F002.1 之后 shell 绑定 PID 1，fd 表属于进程而不是内核全局单表；F002.2 让
 进程状态跟随线程 READY/RUNNING/BLOCKED/ZOMBIE，并记录进入 BLOCKED 的次数；
-F003.1 给每个进程独立 Sv32 页表，接通 `fork`/`wait`、子进程回收和每线程内核栈。
+F003.1 给每个进程独立 Sv32 页表，接通 `fork`/`wait`、子进程回收和每线程内核栈；
+F003.2 增加匿名 pipe、`dup2`、`|` 管道和 `>` 输出重定向。
 
 ## 构建与启动
 
@@ -74,7 +75,7 @@ write: 21 bytes
 fortuna> cat /disk/scratch.txt
 P4.3 persistent write
 fortuna> cache
-cache hits 9 misses 4 writes 1
+cache hits 9 misses 4 writes 1 pipes 0
 ```
 
 `write /disk/long.txt @500 ...` 从 offset 500 开始，跨 512 B 块边界；写穿完成
@@ -93,13 +94,13 @@ append: 5 bytes
 fortuna> cat /disk/demo.txt
 hello
 fortuna> cache
-cache hits 64 misses 3 writes 5
+cache hits 64 misses 3 writes 5 pipes 0
 fortuna> truncate /disk/demo.txt 3
 truncate: 3 bytes
 fortuna> cat /disk/demo.txt
 hel
 fortuna> cache
-cache hits 68 misses 3 writes 6
+cache hits 68 misses 3 writes 6 pipes 0
 ```
 
 创建会写空 inode、根目录项和 root inode size；追加写数据块后再写 inode。
@@ -127,7 +128,9 @@ EOF；`write` 走 `SYS_OPEN`、`SYS_FD_SEEK`、`SYS_FD_WRITE`、`SYS_CLOSE`。
 `make test` 除 F001/F002.1/F002.2 进程单测外，还会跑 `fortuna fd tests: OK`，
 覆盖 fd 分配、越界、重复关闭、关闭后读、两个 fd 表互不共享 offset 和槽位，
 以及进程进入 BLOCKED 时递增 `blocks`。F003.1 新增父子关系、退出码、ZOMBIE
-解绑和释放后父指针失效断言。
+解绑和释放后父指针失效断言。F003.2 增加 pipe 基本读写、64 B 满/空、
+`PIPE_WOULD_BLOCK`、写端关闭 EOF、读端关闭写失败、fork 式 `fd_table_clone`
+引用计数、`dup/dup2` 和 `fd_table_close_all` 后 pipe 计数归零断言。
 
 F002.1/F002.2 的进程绑定和状态可以直接看：
 
@@ -169,6 +172,37 @@ PID TID PRI TSTATE PSTATE BLK
 `stack isolated`。回收后 `ps` 只剩 idle 和 shell，子线程槽、页表和 PCB 都已释放。
 再执行一次 `fork` 会得到 PID 3，证明进程槽和 PID 在复用。
 
+F003.2 的管道和输出重定向：
+
+```text
+fortuna> cat /README | sink
+This image has no block device yet.
+Files live in kernel .rodata via ramfs.
+pipe: pid 2 code 0
+fortuna> cache
+cache hits 4 misses 3 writes 0 pipes 0
+fortuna> cat /README > /disk/hello.txt
+redirect: fd1 -> /disk/hello.txt
+fortuna> cat /disk/hello.txt
+This image has no block device yet.
+Files live in kernel .rodata via ramfs.
+ed in kernel .rodata.
+...
+```
+
+`|` 只支持一段，右侧必须写 `sink`：内核创建 pipe 后 `fork`，子进程关闭读端，
+把写端 `dup2` 到 fd1，关闭原来的写 fd，然后执行左侧内建命令；父进程关闭写端，
+把读端 `dup2` 到 fd0，执行 `sink` 一直读到 EOF，再 `wait` 子进程。`/README`
+有 76 B，超过 64 B 管道容量，子进程会写满阻塞，父进程读取后继续，所以这条
+命令同时验证了 pipe 阻塞、唤醒和 EOF。`cache` 的 `pipes` 来自
+`SYS_PIPE_COUNT`，管道对象在两端关闭后回到 0。
+
+`cmd > path` 是输出重定向：shell 先 `dup(1)` 保存 stdout，打开目标文件，
+`dup2` 到 fd1，执行命令后恢复 stdout。目标必须是已有可写文件，写入从 offset 0
+开始，但不 truncate，所以旧文件尾部会保留；`cat /README > /README` 会打印
+`redirect: not writable: /README`，因为 ramfs 只读。`>` 不解析引号，也不支持
+`>>` 和 `<`。
+
 ## shell 命令
 
 | 命令 | 作用 |
@@ -179,13 +213,16 @@ PID TID PRI TSTATE PSTATE BLK
 | `ps` | 列出 `PID TID PRI TSTATE PSTATE BLK`、进程/线程状态和阻塞计数 |
 | `pid` | 打印当前进程 PID |
 | `fork` | 复制当前进程，父进程阻塞 `wait`，打印子 PID、退出码和栈隔离结果 |
+| `sink` | 把 fd0 读到 EOF，逐块写到 fd1 |
+| `a \| sink` | 创建匿名管道，左命令 stdout 接到右命令 stdin；右侧必须是 `sink` |
+| `cmd > path` | 把 stdout `dup2` 到已有可写文件，执行后恢复 |
 | `ls` | 列出 ramfs 和已挂载磁盘文件 |
 | `cat <path>` | `open → read → close`，分块打印文件 |
 | `write <path> [@offset] <text>` | `open → seek → write → close`，覆盖已有磁盘文件的字节 |
 | `touch <path>` | 创建空磁盘文件，只支持 `/disk/<name>` |
 | `append <path> <text>` | 从文件末尾追加文本，必要时分配块 |
 | `truncate <path> <size>` | 把磁盘文件缩短到指定大小 |
-| `cache` | 打印块缓存命中、缺失、写穿计数 |
+| `cache` | 打印块缓存命中、缺失、写穿计数和存活 pipe 数 |
 | `exec <path>` | 用 `FEXE` 镜像替换当前 shell，例如 `exec /exec` |
 | `clear` | 发送 ANSI 清屏 |
 
@@ -237,7 +274,11 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
 - 常驻用户进程只有 shell 一个；`fork` 子进程会立即退出并被 `wait` 回收，
   没有多线程进程、COW、信号、作业控制和前后台。父进程先退出时没有 reparent。
-- `SYS_READ` 用 10 ms 轮询实现阻塞，不是等待队列。
+- `SYS_READ` 用 10 ms 轮询实现阻塞，不是等待队列；pipe 读写也用同样的轮询。
+- 管道只有 4 个、每个 64 B，fd 表 8 槽；`|` 只支持一段且右侧固定 `sink`，
+  没有 `pipe2`、`SIGPIPE`、多段管道和并发命令组。
+- 重定向只支持 `cmd > path`，目标必须是已有可写文件，不 truncate；没有 `<`、
+  `>>`、引号和转义。
 - VFS 是平铺名字表，12 个静态节点；没有目录对象、权限和动态挂载。
 - FortunaFS 支持创建空文件、追加/扩展和收缩；16 个固定 inode、单块根目录
   （最多 16 项）、4 个直接块指针，单文件最大 2 KiB；没有间接块、块位图和
@@ -248,7 +289,6 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
   带前导斜杠时 name 最多 18 个字符。
 - 块缓存 8 槽、写穿、轮询块设备；没有 dirty 回写、预读和并发一致性。
 - virtio-blk 只做单扇区读/写和轮询完成，没有批量请求和分区扫描。
-- 没有重定向、管道、作业控制、信号和前后台。
-- 每线程内核栈固定 4 KiB；用户地址空间固定两页代码加一页栈，没有按需分页、
+- 每线程内核栈固定 4 KiB；用户地址空间固定三页代码加一页栈，没有按需分页、
   页错误处理、堆增长和 guard page。
 - 没有优先级继承和硬实时最坏延迟统计。

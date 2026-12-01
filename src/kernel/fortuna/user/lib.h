@@ -30,6 +30,10 @@
 #define SYS_PROC_BLOCKS 25u
 #define SYS_FORK 26u
 #define SYS_WAIT 27u
+#define SYS_PIPE 28u
+#define SYS_DUP 29u
+#define SYS_DUP2 30u
+#define SYS_PIPE_COUNT 31u
 
 #define FD_RDONLY 0u
 #define FD_WRONLY 1u
@@ -172,6 +176,26 @@ static inline long user_fork(void)
 static inline long user_wait(long pid, long *code)
 {
     return syscall3(SYS_WAIT, pid, (long)code, 0);
+}
+
+static inline long user_pipe(long *fds)
+{
+    return syscall3(SYS_PIPE, (long)fds, 0, 0);
+}
+
+static inline long user_dup(long fd)
+{
+    return syscall3(SYS_DUP, fd, 0, 0);
+}
+
+static inline long user_dup2(long fd, long newfd)
+{
+    return syscall3(SYS_DUP2, fd, newfd, 0);
+}
+
+static inline long user_pipe_count(void)
+{
+    return syscall3(SYS_PIPE_COUNT, 0, 0, 0);
 }
 
 #endif

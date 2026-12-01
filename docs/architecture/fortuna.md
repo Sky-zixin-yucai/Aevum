@@ -3,10 +3,11 @@
 Fortuna 是目标 RISC-V 的新内核，代码在 `src/kernel/fortuna/`。它从零实现，
 旧 x86 内核在 `src/kernel/host/console/robot/`，只作为行为和测试对照。
 
-当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
+当前 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 是 S-mode 内核 + U-mode shell + ramfs + FortunaFS，
 并已接通 virtio-blk 单扇区读写、8 槽写穿缓存、既有文件覆盖写，空文件创建/
-追加/扩展/截断，按进程 fd 表上的 `open/read/write/close`，以及每进程 Sv32
-页表、`fork`/`wait`、子进程回收和每线程内核 trap 栈：
+追加/扩展/截断，按进程 fd 表上的 `open/read/write/close`，每进程 Sv32
+页表、`fork`/`wait`、子进程回收和每线程内核 trap 栈，以及匿名 pipe、
+`dup2`、一段管道和输出重定向：
 
 ```text
 src/kernel/fortuna/
@@ -15,8 +16,9 @@ src/kernel/fortuna/
 ├─ trap.c / trap.h    # trap 分派、SBI 定时器、PLIC、U-mode ecall
 ├─ sbi.h              # SBI time 调用、rdtime
 ├─ vm.c / vm.h        # 16 份 Sv32 进程页表、页帧 clone/free/activate
-├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS/fd/PID/FORK/WAIT
-├─ fd.c / fd.h        # 8 槽 fd 表对象，每个进程一份，fork 克隆
+├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS/fd/PID/FORK/WAIT/PIPE/DUP2
+├─ fd.c / fd.h        # 8 槽 fd 表对象，每个进程一份，fork 克隆，pipe 端点
+├─ pipe.c / pipe.h    # 4 个 64 B 匿名管道和读写端引用计数
 ├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列
 ├─ vfs.c / vfs.h      # 12 个静态节点，ramfs/磁盘文件统一读写
 ├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec
@@ -24,12 +26,12 @@ src/kernel/fortuna/
 ├─ block_cache.c / .h  # 8 槽、512B、写穿块缓存
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
 ├─ process.c / .h      # 16 个进程槽、每进程 fd/vm/父子/退出码；已链接
-├─ test_fd.c          # P5.0/F002.1 fd host 单测
+├─ test_fd.c          # P5.0/F002.1/F003.2 fd/pipe host 单测
 ├─ test_process.c     # F001/F002.1/F002.2/F003.1 进程 host 单测
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
 │  ├─ trap.S          # 保存 x1..x31/sepc/sstatus，支持换栈
-│  ├─ linker.ld       # 内核 0x80200000，用户代码 0x81000000，用户栈 0x81002000
+│  ├─ linker.ld       # 内核 0x80200000，用户代码 0x81000000，用户栈 0x81003000
 │  └─ README.md
 ├─ drivers/
 │  ├─ uart.c / .h      # 16550 输出；RX 交给 tty
@@ -60,13 +62,13 @@ src/kernel/fortuna/
 
 - 内核根表 `kernel_pt[1024]` 映射 PLIC `0x0c000000`、UART `0x10000000`、
   `0x80000000` 4 MiB 内核大页和 `0x81000000` 引导镜像大页。
-- 每个进程槽有独立 `space_roots[16][1024]`、`space_l1[16][1024]`、两页代码
-  `space_code[16][8192]` 和一页栈 `space_stack[16][4096]`，全部 4 KiB 对齐。
-- 进程二级表 3 项：两页代码 `0x81000000..0x81001fff` 为 U|RX，栈页
-  `0x81002000..0x81002fff` 为 U|RW；不同进程同一 VA 指向不同物理页。
+- 每个进程槽有独立 `space_roots[16][1024]`、`space_l1[16][1024]`、三页代码
+  `space_code[16][0x3000]` 和一页栈 `space_stack[16][4096]`，全部 4 KiB 对齐。
+- 进程二级表 4 项：三页代码 `0x81000000..0x81002fff` 为 U|RX，栈页
+  `0x81003000..0x81003fff` 为 U|RW；不同进程同一 VA 指向不同物理页。
 - `satp` 使用 Sv32，ASID 0；`vm_space_activate()` 切换进程根表，无当前进程时
   回内核根表并 `sfence.vma`。
-- `SYS_FORK` 用 `vm_space_clone()` 深拷贝三页；`SYS_WAIT` 回收后
+- `SYS_FORK` 用 `vm_space_clone()` 深拷贝四页；`SYS_WAIT` 回收后
   `vm_space_free()` 只清 `used`，页帧留给同槽下次分配。
 - `SYS_EXEC` 通过 `vm_space_code_writable()` 把当前进程第一页代码临时改成
   U|RW，复制完再用 `vm_space_code_executable()` 改回 U|RX，并执行
@@ -99,11 +101,19 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
 - `SYS_READ/SYS_WRITE/SYS_EXIT`、VFS 枚举/读取/覆盖写/创建/追加/截断、fd
   打开/读写/定位/关闭、块缓存计数、tick、线程槽查询、`SYS_GETPID`、
   `SYS_THREAD_PID`、`SYS_PROC_STATE`、`SYS_PROC_BLOCKS`、`SYS_FORK`、
-  `SYS_WAIT` 和 `SYS_EXEC`。
+  `SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、`SYS_DUP2`、`SYS_PIPE_COUNT`
+  和 `SYS_EXEC`。
 - 每个进程有 8 槽 fd 表；`fd_table_init()` 预置 TTY stdin/stdout/stderr，
   `SYS_OPEN` 把 VFS 节点绑到最小空槽，`SYS_FD_READ/WRITE` 用每个 fd 自己的
   offset 推进，`SYS_FD_SEEK` 只允许文件大小内，`SYS_CLOSE` 释放槽。syscall
   从 `process_current()->fds` 取表；没有当前进程时返回 -1。
+- `pipe.c` 维护 4 个 64 B 环形 pipe。`SYS_PIPE` 分配读/写端点，
+  `SYS_DUP2` 把端点接到 fd0/fd1；pipe 端点按读者/写者计数，fork 克隆 fd 表时
+  递增、close/exit 时递减。空且有写端、满且有读端时 syscall 层每 10 ms
+  睡眠重试；写端全关读到 0，读端全关写返回 -1。
+- shell 的 `|` 只支持一段，右侧固定 `sink`；子进程执行左侧命令并写 pipe，
+  父进程读 pipe 到 EOF 后 wait。`>` 保存 stdout、打开已有可写文件并 `dup2`
+  到 fd1，命令后恢复；不 truncate、不支持 `<`。
 - `process.c` 有 16 个静态进程槽，每个进程持有 fd 表、绑定线程、父子指针和
   一份 vm space。shell 启动时分配 PID 1、置 READY、绑定 U-mode 线程；
   `sched_switch()` 切换时同步 current process 和 `satp`，切到 idle 清空。
@@ -111,11 +121,11 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
 - F002.2 在 `set_thread_state()` 里统一写线程状态，并把 READY/RUNNING/
   BLOCKED/ZOMBIE 映射到进程状态；进入 BLOCKED 时递增 `process->blocks`。
   `ps` 的 BLK 列来自 `SYS_PROC_BLOCKS`，统计 TTY 每 10 ms 轮询产生的 sleep。
-- F003.1 的 `SYS_FORK` 克隆 vm 三页和 fd 表，建立子进程和子线程；父返回子 PID，
+- F003.1 的 `SYS_FORK` 克隆 vm 四页和 fd 表，建立子进程和子线程；父返回子 PID，
   子返回 0。`SYS_WAIT` 阻塞等待 ZOMBIE 子进程，释放线程槽、vm 和 PCB 后返回
   子 PID 和退出码。`SYS_EXIT` 保存退出码并在父进程等待时唤醒它。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到当前进程
-  `0x81000004`，清零通用寄存器（保留 `x2=0x81003000`），设置 `sepc/sstatus`
+  `0x81000004`，清零通用寄存器（保留 `x2=0x81004000`），设置 `sepc/sstatus`
   后 `sret`。成功后不返回；失败返回 -1。第二个程序退出后只剩 idle，没有
   shell 重启。
 
@@ -190,8 +200,8 @@ inode size；截断重写 size/blocks/direct，不清零被释放块。没有删
 ## 还没接
 
 - COW、页错误处理、按需分页、用户堆和 guard page。
-- 信号、进程家族树、reparent、作业控制。
-- 重定向、管道、`dup2`；现有 fork 只深拷贝 fd 表。
+- 信号、进程家族树、reparent、作业控制、`SIGPIPE`。
+- `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
 - FortunaFS 的删除/重命名、嵌套目录、块位图、fsck 和事务回滚。
 - 优先级继承、硬实时最坏延迟测量。
 

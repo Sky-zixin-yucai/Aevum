@@ -4,9 +4,9 @@
 #include "types.h"
 
 #define VM_USER_CODE_BASE 0x81000000u
-#define VM_USER_CODE_SIZE 0x2000u
-#define VM_USER_STACK_BASE 0x81002000u
-#define VM_USER_TOP 0x81003000u
+#define VM_USER_CODE_SIZE 0x3000u
+#define VM_USER_STACK_BASE 0x81003000u
+#define VM_USER_TOP 0x81004000u
 #define VM_SPACE_MAX 16u
 
 /*

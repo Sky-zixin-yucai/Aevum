@@ -961,9 +961,103 @@ vm space 和 PCB 已释放；`stack isolated` 说明父子栈页分离；`exec` 
 `cat /disk/hello.txt`、`cat /README`、`cat /missing` 和 `exec /exec` 通过。
 BLK 仍包含 TTY 10 ms 轮询和 wait 睡眠，不是逻辑等待次数。
 
+## F003.2 匿名 pipe、dup2 与 shell 管道/重定向
+
+状态：已完成；Windows host 测试、WSL 构建、QEMU RV32 `virt` 无盘/legacy 带盘/
+modern 带盘回归通过。
+
+实现：
+
+- `vm.h/.c` 用户代码从两页扩到三页：`VM_USER_CODE_SIZE=0x3000`、三页 U|RX，
+  栈移到 `VM_USER_STACK_BASE=0x81003000..0x81004000`；二级表 4 项，进程槽
+  `space_code[16][0x3000]`。`linker.ld` 断言 `.user_end <= 0x81003000`。
+- 新增 `pipe.h/.c`：4 个静态 pipe，每个 64 B 环形缓冲；读/写端引用计数，
+  两端归零清对象。`pipe_read` 空且有写端返回 `PIPE_WOULD_BLOCK (-2)`，写端
+  全关返回 0；`pipe_write` 读端全关返回 -1、满返回 -2。
+- `fd.h/.c` 的 `struct fd_entry` 增加 `pipe/side`，类型增加 `FD_TYPE_PIPE`；
+  新增 `fd_pipe/fd_dup/fd_dup2/fd_table_close_all`；`fd_table_clone` 为子进程
+  复制 pipe 端点并递增引用；`fd_seek` 拒绝 pipe。
+- `process.c` 的 `process_clear()` 先 `fd_table_close_all`，避免 fork 失败等
+  路径泄漏 pipe。
+- `syscall.h/.c` 增加 `SYS_PIPE=28`、`SYS_DUP=29`、`SYS_DUP2=30`、
+  `SYS_PIPE_COUNT=31`；`sys_exit` 在进程转 ZOMBIE 前关闭整个 fd 表，保证
+  子进程退出后写端立即归零、父进程 `sink` 能读到 EOF；fd 读写遇到
+  `PIPE_WOULD_BLOCK` 每 10 ms `thread_sleep(1)` 重试。
+- `user/lib.h` 增加 `user_pipe/user_dup/user_dup2/user_pipe_count`；
+  `user/shell.c` 输出改走 fd1，新增 `sink`、`split_cmd/run_command/
+  run_pipeline/run_redirect`，命令循环识别 `|` 和 `>`，`cache` 增加 `pipes`。
+- `test_fd.c` 增加 pipe 基本读写、64 B 满/空、`PIPE_WOULD_BLOCK`、写端关闭
+  EOF、读端关闭写失败、clone 引用计数、dup/dup2、close_all 归零断言；
+  `Makefile` 增加 `PIPE_OBJ`，host `test_fd` 链接 `fd.c + pipe.c`。
+
+范围：
+
+- pipe 是 4 个静态对象、每个 64 B；fd 表 8 槽。没有命名 pipe、`O_NONBLOCK`
+  和 `poll/select`。
+- `|` 只支持一段，右侧固定 `sink`，否则 shell 直接拒绝；没有并发命令组、
+  引号、转义和多段管道。
+- `>` 目标必须是已有可写文件，不 truncate，旧尾部保留；没有 `<`、`>>`。
+- `dup2` 只接 pipe 场景需要的 fd0/fd1；fork 复制端点引用，但不共享打开文件
+  描述；没有 `SIGPIPE`、信号和进程家族树。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make
+make test
+```
+
+`make test` 输出：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+`.user` 为 `0x2a3a`（10810 B），12 KiB 链接断言通过，余 1478 B。
+`kernel.elf` 53,404 B，`llvm-size` text 34,920 / data 80 / bss 478,032 /
+dec 513,032。
+
+无盘 QEMU 输入 `ps/cache/cat /README | sink/cache/echo PIPELINE-DONE/
+cat /README | sink/cache/ps/exec /exec`：
+
+```text
+fortuna> cache
+cache hits 0 misses 0 writes 0 pipes 0
+fortuna> cat /README | sink
+This image has no block device yet.
+Files live in kernel .rodata via ramfs.
+pipe: pid 2 code 0
+fortuna> cache
+cache hits 0 misses 0 writes 0 pipes 0
+...
+fortuna> cat /README | sink
+...
+pipe: pid 3 code 0
+fortuna> cache
+cache hits 0 misses 0 writes 0 pipes 0
+fortuna> ps
+0 0 0 READY UNUSED 0
+1 1 7 RUNNING RUNNING 393
+fortuna> exec /exec
+exec: U-mode program from ramfs
+```
+
+`/README` 76 B 超过 64 B pipe 容量，验证了写满阻塞/唤醒和 EOF；两次管道后
+`pipes 0`，`ps` 只剩 idle 和 shell，说明 pipe、线程槽、vm 和 PCB 均已回收。
+
+legacy 带盘 QEMU 输入 `cat /README > /disk/hello.txt/cache/cat /README | sink/
+cat /README > /README/cache/cat /README | sink/ps/exec /exec`：重定向打印
+`redirect: fd1 -> /disk/hello.txt`，`cache hits 155 misses 4 writes 76 pipes 0`；
+只读目标 `/README` 报 `redirect: not writable: /README`；管道 `pid 2/3 code 0`；
+`ps` BLK 485；`exec` 正常。modern 带盘同样 `v2`、`files 4`、写入 76 字节、
+`pipes 0` 和 `exec` 正常，`ps` BLK 492。三模式均无 panic。
+
 ## 后续
 
-- F003 剩余：信号、pipe/重定向、`dup2`、进程家族树和 reparent。
+- F003 剩余：信号、进程家族树和 reparent、`SIGPIPE`。
+- `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。
 - FortunaFS 的删除/重命名、块位图和 fsck 可以独立推进。

@@ -195,6 +195,105 @@ void test_tables_isolated(void)
     CHECK(fd_close(&b, fd_b) == 0);
 }
 
+void test_pipe_basic(void)
+{
+    struct fd_table table;
+    int fds[2];
+    char buf[8];
+
+    fd_table_init(&table);
+    CHECK(fd_pipe(&table, fds) == 0);
+    CHECK(fds[0] == 3 && fds[1] == 4);
+    CHECK(fd_read(&table, fds[0], buf, 1) == PIPE_WOULD_BLOCK);
+    CHECK(fd_write(&table, fds[1], "hello", 5) == 5);
+    CHECK(fd_read(&table, fds[0], buf, 5) == 5);
+    CHECK(buf[0] == 'h' && buf[4] == 'o');
+    CHECK(fd_read(&table, fds[0], buf, 1) == PIPE_WOULD_BLOCK);
+    CHECK(fd_close(&table, fds[1]) == 0);
+    CHECK(fd_read(&table, fds[0], buf, 1) == 0);
+    CHECK(fd_close(&table, fds[0]) == 0);
+}
+
+void test_pipe_full(void)
+{
+    struct fd_table table;
+    int fds[2];
+    char fill[PIPE_CAPACITY];
+    char buf[PIPE_CAPACITY];
+    u32 i;
+
+    for (i = 0; i < PIPE_CAPACITY; i++)
+        fill[i] = (char)('A' + (i % 26u));
+
+    fd_table_init(&table);
+    CHECK(fd_pipe(&table, fds) == 0);
+    CHECK(fd_write(&table, fds[1], fill, PIPE_CAPACITY) == (int)PIPE_CAPACITY);
+    CHECK(fd_write(&table, fds[1], "x", 1) == PIPE_WOULD_BLOCK);
+    CHECK(fd_read(&table, fds[0], buf, PIPE_CAPACITY) == (int)PIPE_CAPACITY);
+    CHECK(buf[0] == 'A' && buf[PIPE_CAPACITY - 1u] == 'L');
+    CHECK(fd_close(&table, fds[0]) == 0);
+    CHECK(fd_write(&table, fds[1], "x", 1) == -1);
+    CHECK(fd_close(&table, fds[1]) == 0);
+}
+
+void test_pipe_clone(void)
+{
+    struct fd_table table;
+    struct fd_table copy;
+    int fds[2];
+    char buf[4];
+
+    fd_table_init(&table);
+    CHECK(fd_pipe(&table, fds) == 0);
+    CHECK(fd_write(&table, fds[1], "AB", 2) == 2);
+
+    fd_table_clone(&copy, &table);
+    CHECK(fd_close(&table, fds[0]) == 0);
+    CHECK(fd_close(&table, fds[1]) == 0);
+    CHECK(fd_read(&copy, fds[0], buf, 2) == 2);
+    CHECK(buf[0] == 'A' && buf[1] == 'B');
+    CHECK(fd_read(&copy, fds[0], buf, 1) == PIPE_WOULD_BLOCK);
+    CHECK(fd_close(&copy, fds[1]) == 0);
+    CHECK(fd_read(&copy, fds[0], buf, 1) == 0);
+    CHECK(fd_close(&copy, fds[0]) == 0);
+}
+
+void test_dup_and_dup2(void)
+{
+    struct fd_table table;
+    int fds[2];
+    char buf[4];
+
+    fd_table_init(&table);
+    CHECK(fd_pipe(&table, fds) == 0);
+    CHECK(fd_dup(&table, fds[0]) == 5);
+    CHECK(fd_write(&table, fds[1], "XY", 2) == 2);
+    CHECK(fd_read(&table, 5, buf, 2) == 2);
+    CHECK(buf[0] == 'X' && buf[1] == 'Y');
+
+    CHECK(fd_dup2(&table, fds[0], 6) == 6);
+    CHECK(fd_close(&table, fds[0]) == 0);
+    CHECK(fd_write(&table, fds[1], "CD", 2) == 2);
+    CHECK(fd_read(&table, 6, buf, 2) == 2);
+    CHECK(buf[0] == 'C' && buf[1] == 'D');
+
+    CHECK(fd_close(&table, fds[1]) == 0);
+    CHECK(fd_close(&table, 6) == 0);
+    CHECK(fd_close(&table, 5) == 0);
+    CHECK(pipe_live_count() == 0);
+}
+
+void test_table_close(void)
+{
+    struct fd_table table;
+    int fds[2];
+
+    fd_table_init(&table);
+    CHECK(fd_pipe(&table, fds) == 0);
+    fd_table_close_all(&table);
+    CHECK(pipe_live_count() == 0);
+}
+
 int main(void)
 {
     test_default_fds();
@@ -202,6 +301,11 @@ int main(void)
     test_open_write();
     test_table_limit();
     test_tables_isolated();
+    test_pipe_basic();
+    test_pipe_full();
+    test_pipe_clone();
+    test_dup_and_dup2();
+    test_table_close();
 
     if (failures == 0)
         puts("fortuna fd tests: OK");

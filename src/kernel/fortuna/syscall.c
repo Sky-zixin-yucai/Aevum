@@ -12,7 +12,7 @@
 #include "vm.h"
 
 #define USER_BASE 0x81000000u
-#define USER_END 0x81003000u
+#define USER_END 0x81004000u
 #define USER_CODE 0x81000000u
 #define USER_CODE_PAGE 4096u
 #define USER_EXEC_HEADER 4u
@@ -122,18 +122,58 @@ static void sys_close(struct trap_frame *frame)
                                 (u32)-1;
 }
 
+static void sys_pipe(struct trap_frame *frame)
+{
+    u32 ptr = frame->regs[9];
+    struct fd_table *fds = current_fd_table();
+    int fds_out[2];
+
+    if (fds == 0 || !user_range_ok(ptr, 2u * sizeof(u32)) ||
+        fd_pipe(fds, fds_out) != 0) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    ((volatile u32 *)ptr)[0] = (u32)fds_out[0];
+    ((volatile u32 *)ptr)[1] = (u32)fds_out[1];
+    frame->regs[9] = 0;
+}
+
+static void sys_dup(struct trap_frame *frame)
+{
+    struct fd_table *fds = current_fd_table();
+
+    frame->regs[9] = fds != 0 ? (u32)fd_dup(fds, (int)frame->regs[9]) :
+                                (u32)-1;
+}
+
+static void sys_dup2(struct trap_frame *frame)
+{
+    struct fd_table *fds = current_fd_table();
+
+    frame->regs[9] = fds != 0 ?
+                     (u32)fd_dup2(fds, (int)frame->regs[9],
+                                  (int)frame->regs[10]) : (u32)-1;
+}
+
 static void sys_fd_read(struct trap_frame *frame)
 {
     u32 fd = frame->regs[9];
     u32 ptr = frame->regs[10];
     u32 len = frame->regs[11];
     struct fd_table *fds = current_fd_table();
+    int n;
 
     if (fds == 0 || !user_range_ok(ptr, len)) {
         frame->regs[9] = (u32)-1;
         return;
     }
-    frame->regs[9] = (u32)fd_read(fds, (int)fd, (void *)ptr, len);
+    for (;;) {
+        n = fd_read(fds, (int)fd, (void *)ptr, len);
+        if (n != PIPE_WOULD_BLOCK)
+            break;
+        thread_sleep(1);
+    }
+    frame->regs[9] = (u32)n;
 }
 
 static void sys_fd_write(struct trap_frame *frame)
@@ -142,12 +182,19 @@ static void sys_fd_write(struct trap_frame *frame)
     u32 ptr = frame->regs[10];
     u32 len = frame->regs[11];
     struct fd_table *fds = current_fd_table();
+    int n;
 
     if (fds == 0 || !user_range_ok(ptr, len)) {
         frame->regs[9] = (u32)-1;
         return;
     }
-    frame->regs[9] = (u32)fd_write(fds, (int)fd, (const void *)ptr, len);
+    for (;;) {
+        n = fd_write(fds, (int)fd, (const void *)ptr, len);
+        if (n != PIPE_WOULD_BLOCK)
+            break;
+        thread_sleep(1);
+    }
+    frame->regs[9] = (u32)n;
 }
 
 static void sys_fd_seek(struct trap_frame *frame)
@@ -522,6 +569,7 @@ static void sys_exit(struct trap_frame *frame)
 
     if (p != 0) {
         (void)process_set_exit_code(p, frame->regs[9]);
+        fd_table_close_all(&p->fds);
         if (p->parent != 0 && p->parent->waiting_child)
             (void)sched_wake_process(p->parent);
     }
@@ -574,6 +622,18 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_WAIT:
         sys_wait(frame);
+        break;
+    case SYS_PIPE:
+        sys_pipe(frame);
+        break;
+    case SYS_DUP:
+        sys_dup(frame);
+        break;
+    case SYS_DUP2:
+        sys_dup2(frame);
+        break;
+    case SYS_PIPE_COUNT:
+        frame->regs[9] = pipe_live_count();
         break;
     case SYS_VFS_COUNT:
         frame->regs[9] = vfs_capacity();
