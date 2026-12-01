@@ -336,22 +336,62 @@ static void test_signal_handler_state(void)
     CHECK(process_signal_handler(parent, 32u) == FORTUNA_SIG_DFL);
 
     CHECK(process_sigaction(parent, FORTUNA_SIGTERM, 0x81000200u) == 0);
+    CHECK(process_sigaction_flags(parent, FORTUNA_SIGTERM, 0x81000200u,
+                                  FORTUNA_SA_RESTART) == 0);
+    CHECK(process_signal_flags(parent, FORTUNA_SIGTERM) ==
+          FORTUNA_SA_RESTART);
+    CHECK(process_sigaction_flags(parent, FORTUNA_SIGINT, 0x81000100u,
+                                  0x2u) == -1);
+    CHECK(process_sigaction_flags(parent, FORTUNA_SIGINT, FORTUNA_SIG_DFL,
+                                  FORTUNA_SA_RESTART) == 0);
+    CHECK(process_signal_flags(parent, FORTUNA_SIGINT) == 0);
+    CHECK(process_signal_flags(0, FORTUNA_SIGINT) == 0);
     CHECK(process_signal_inherit(child, parent) == 0);
-    CHECK(process_signal_handler(child, FORTUNA_SIGINT) == 0x81000100u);
+    CHECK(process_signal_handler(child, FORTUNA_SIGINT) == FORTUNA_SIG_DFL);
     CHECK(process_signal_handler(child, FORTUNA_SIGTERM) == 0x81000200u);
+    CHECK(process_signal_flags(child, FORTUNA_SIGTERM) == FORTUNA_SA_RESTART);
     CHECK(process_signal_in_handler(child) == 0);
     CHECK(process_signal_inherit(0, parent) == -1);
 
-    CHECK(process_signal_enter(child) == 0);
+    CHECK(process_sigaction(child, FORTUNA_SIGCHLD, FORTUNA_SIG_DFL) == 0);
+    CHECK(process_signal_send(child, FORTUNA_SIGCHLD) == 0);
+    CHECK(process_signal_interrupt_pending(child) == 0);
+    CHECK(process_sigaction(child, FORTUNA_SIGCHLD, 0x81000400u) == 0);
+    CHECK(process_signal_interrupt_pending(child) == FORTUNA_SIGCHLD);
+    CHECK(process_signal_mask_set(child, FORTUNA_SIG_BLOCK,
+                                  1u << (FORTUNA_SIGCHLD - 1u)) == 0);
+    CHECK(process_signal_interrupt_pending(child) == 0);
+    CHECK(process_signal_mask_set(child, FORTUNA_SIG_SETMASK, 0) == 0);
+    CHECK(process_signal_interrupt_pending(child) == FORTUNA_SIGCHLD);
+    CHECK(process_signal_send(child, FORTUNA_SIGINT) == 0);
+    CHECK(process_signal_interrupt_pending(child) == FORTUNA_SIGINT);
+
+    CHECK(process_signal_enter(child, FORTUNA_SIGINT) == 0);
+    CHECK(process_signal_interrupt_pending(child) == 0);
+    CHECK(process_signal_send(child, FORTUNA_SIGKILL) == 0);
+    CHECK(process_signal_interrupt_pending(child) == FORTUNA_SIGKILL);
+    CHECK(process_signal_clear(child, FORTUNA_SIGKILL) == 0);
+    CHECK(process_signal_interrupt_pending(child) == 0);
     CHECK(process_signal_in_handler(child) == 1);
-    CHECK(process_signal_enter(child) == -1);
+    CHECK(process_signal_enter(child, FORTUNA_SIGTERM) == -1);
     CHECK(process_signal_leave(child) == 0);
     CHECK(process_signal_in_handler(child) == 0);
     CHECK(process_signal_leave(child) == -1);
+    CHECK(process_signal_clear(child, FORTUNA_SIGCHLD) == 0);
+    CHECK(process_signal_clear(child, FORTUNA_SIGINT) == 0);
 
-    CHECK(process_signal_enter(child) == 0);
-    CHECK(process_signal_reset(child) == 0);
-    CHECK(process_signal_in_handler(child) == 0);
+    process_syscall_restart_record(child, 0x81000100u, 7u);
+    CHECK(process_syscall_restart_take(child, 0, 0) == 1);
+    CHECK(process_syscall_restart_take(child, 0, 0) == 0);
+
+    u32 restart_pc = 0;
+    u32 restart_a0 = 0;
+    process_syscall_restart_record(child, 0x81000120u, 9u);
+    CHECK(process_syscall_restart_take(child, &restart_pc, &restart_a0) == 1);
+    CHECK(restart_pc == 0x81000120u);
+    CHECK(restart_a0 == 9u);
+    process_syscall_restart_clear(child);
+    CHECK(process_syscall_restart_take(child, &restart_pc, &restart_a0) == 0);
 
     CHECK(process_sigaction(parent, FORTUNA_SIGINT, FORTUNA_SIG_DFL) == 0);
     CHECK(process_signal_handler(parent, FORTUNA_SIGINT) == FORTUNA_SIG_DFL);

@@ -1,6 +1,7 @@
 #include "tty.h"
 
 #include "drivers/uart.h"
+#include "process.h"
 #include "sched.h"
 
 #define TTY_LINE_MAX 128u
@@ -96,6 +97,9 @@ int tty_read_line(char *buf, u32 cap)
             head = (head + 1u) % TTY_QUEUE_LINES;
             return (int)count;
         }
+
+        if (process_signal_interrupt_pending(process_current()) != 0)
+            return -3;
 
         /*
          * 当前还没有等待队列，shell 每 10 ms 轮询一次。

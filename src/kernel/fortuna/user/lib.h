@@ -45,6 +45,7 @@
 #define SYS_SIGSUSPEND 40u
 #define SYS_SIGPENDING 41u
 #define SYS_SIGWAIT 42u
+#define SYS_SIGACTION_FLAGS 43u
 
 #define SIGINT 2u
 #define SIGKILL 9u
@@ -57,12 +58,16 @@
 #define SIG_BLOCK 0u
 #define SIG_UNBLOCK 1u
 #define SIG_SETMASK 2u
+#define SA_RESTART 1u
 
 struct user_sigframe {
     u32 magic;
     u32 regs[31];
     u32 sepc;
     u32 sstatus;
+    u32 restart_pc;
+    u32 restart_a0;
+    u32 flags;
 };
 
 #define FD_RDONLY 0u
@@ -258,6 +263,12 @@ typedef void (*user_sighandler)(long sig, struct user_sigframe *frame);
 static inline long user_sigaction(long sig, user_sighandler handler)
 {
     return syscall3(SYS_SIGACTION, sig, (long)handler, 0);
+}
+
+static inline long user_sigaction_flags(long sig, user_sighandler handler,
+                                        u32 flags)
+{
+    return syscall3(SYS_SIGACTION_FLAGS, sig, (long)handler, (long)flags);
 }
 
 static inline long user_sigreturn(struct user_sigframe *frame)

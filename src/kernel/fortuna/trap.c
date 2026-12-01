@@ -88,6 +88,8 @@ static int deliver_handler(struct trap_frame *frame, struct process *p,
     struct signal_frame *sf;
     u32 sp = frame->regs[1];
     u32 ssp;
+    u32 restart_pc = 0;
+    u32 restart_a0 = 0;
     u32 i;
 
     if (sp < VM_USER_STACK_BASE + sizeof(*sf) || sp > VM_USER_TOP)
@@ -95,7 +97,7 @@ static int deliver_handler(struct trap_frame *frame, struct process *p,
     ssp = (sp - (u32)sizeof(*sf)) & ~15u;
     if (ssp < VM_USER_STACK_BASE)
         return -1;
-    if (process_signal_enter(p) != 0)
+    if (process_signal_enter(p, sig) != 0)
         return -1;
 
     sf = (struct signal_frame *)ssp;
@@ -104,6 +106,10 @@ static int deliver_handler(struct trap_frame *frame, struct process *p,
         sf->regs[i] = frame->regs[i];
     sf->sepc = frame->sepc;
     sf->sstatus = frame->sstatus;
+    sf->flags = process_signal_flags(p, sig);
+    (void)process_syscall_restart_take(p, &restart_pc, &restart_a0);
+    sf->restart_pc = restart_pc;
+    sf->restart_a0 = restart_a0;
 
     frame->regs[0] = 0;
     frame->regs[1] = ssp;
@@ -183,7 +189,12 @@ struct trap_frame *trap_handler(struct trap_frame *frame)
 
         if (code == 8u) { /* ecall from U-mode */
             frame->sepc += 4u;
+            frame->pad[0] = frame->regs[9];
             syscall_dispatch(frame);
+            if ((s32)frame->regs[9] == -3)
+                process_syscall_restart_record(process_current(),
+                                               frame->sepc - 4u,
+                                               frame->pad[0]);
         } else {
             panic_code("unexpected exception", scause, frame->sepc, frame);
         }

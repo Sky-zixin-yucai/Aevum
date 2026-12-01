@@ -1,7 +1,7 @@
 # Fortuna 设计
 
 Fortuna 的目标是一个能在 RISC-V 上从零启动、再演进到 U-mode 用户进程和文件系统的内核。
-当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11：shell 在 U-mode，补了
+当前完成 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12：shell 在 U-mode，补了
 `SYS_READ`、VFS syscall、最小用户库和 `SYS_EXEC`；`exec` 从 VFS 装入第二个 U-mode 程序。
 P4.1 在 `drivers/virtio_blk.c` 接通 QEMU virtio-blk MMIO，能按扇区读盘；
 P4.2 在 `fortunafs.c` 上实现 FortunaFS v1，挂到 `/disk`；
@@ -20,7 +20,9 @@ F003.7 增加无读端 pipe 的 `SIGPIPE` 投递和 `/pipetest`；
 F003.8 增加 `SYS_SIGSUSPEND`、旧掩码恢复和 `/suspendtest`。
 F003.9 增加 `SYS_SIGPENDING`、blocked pending 查询和 `/sigtest` 的 `pending PASS`。
 F003.10 增加 `SYS_SIGWAIT`、原子取走 blocked pending 和 `/sigwaittest`；
-F003.11 让 `SIG_IGN` 在信号生成时丢弃并清理已 pending 的同号信号。
+F003.11 让 `SIG_IGN` 在信号生成时丢弃并清理已 pending 的同号信号；F003.12
+增加 `EINTR(-3)` 与逐信号 `SA_RESTART`，阻塞调用可被打断，`sigreturn` 决定
+返回还是重执行原 `ecall`。
 
 ## P2.2.2 边界
 
@@ -233,7 +235,8 @@ F003.5 补最小用户态信号处理路径：进程注册 handler，内核在�
   `0x81000000..0x81003fff` 内且 2 B 对齐。
 - `SYS_SIGACTION=37`：`a0=sig`、`a1=handler`。`SYS_SIGRETURN=38`：
   `a0=signal_frame`。dispatch 在返回 U-mode 前处理 `kill` 置位的 pending。
-- `struct signal_frame` 为 `magic + regs[31] + sepc + sstatus`，共 136 B；
+- `struct signal_frame` 为 `magic + regs[31] + sepc + sstatus + restart_pc +
+  restart_a0 + flags`，F003.12 起共 148 B；
   `regs[0..30]` 对应 x1..x31，`regs[1]` 是原 sp。帧放用户栈，地址按 16 B
   向下对齐。进入 handler 时 `a0=sig`、`a1=帧指针`、`sp=帧`、`sepc=handler`，
   并强制 `sstatus=SPIE|SUM`；handler 通过 `user_sigreturn(frame)` 返回。
@@ -290,7 +293,8 @@ F003.6 给每进程增加 `sig_blocked` 位图，并让 `SIG_IGN` 成为可注�
 
 F003.6 边界：`in_handler` 仍延迟所有非 SIGKILL 信号，不是自动屏蔽当前
 信号；没有 `SA_RESTART`、备用信号栈、嵌套异步抢占和 `SIGSTOP/SIGCONT`；
-`sigpending`、`sigsuspend`、`sigwait` 后来分别由 F003.9、F003.8、F003.10 补上。
+`sigpending`、`sigsuspend`、`sigwait` 后来分别由 F003.9、F003.8、F003.10 补上，
+`SA_RESTART` 由 F003.12 补上。
 
 ## SIGPIPE 与无读端管道（F003.7）
 
@@ -425,6 +429,36 @@ blocked pending 查询和 F003.10 的 `sigwait` 不再看到或取走“已被�
 
 F003.11 边界：忽略只按每进程 handler 判断，没有新的进程状态；没有信号队列、
 实时信号、`SIGSTOP/SIGCONT`，也没有改变默认终止路径。
+
+## EINTR 与 SA_RESTART（F003.12）
+
+F003.12 之前阻塞调用主要靠 `thread_sleep(1)` 轮询，信号只在返回 U-mode 前投递，
+所以没有可打断点，也没有 `SA_RESTART` 的挂载位置。本任务先建立 EINTR，再让
+`sigreturn` 决定是否重启原系统调用。
+
+- 每个信号有 `sig_flags[32]`，只支持 `FORTUNA_SA_RESTART=1`。旧
+  `SYS_SIGACTION(37)` 等价 flags=0；新增 `SYS_SIGACTION_FLAGS(43)`。设成
+  `SIG_DFL/SIG_IGN` 时 flags 清 0。
+- `process_signal_interrupt_pending()` 只返回“现在会打断阻塞调用”的信号：
+  `SIGKILL` 优先且不受 `in_handler` 影响；其他信号在 handler 内延迟，屏蔽、
+  `SIG_IGN` 和默认忽略的 `SIGCHLD` 不算。
+- `SYS_FD_READ/WRITE` 先做一次非阻塞访问，只有得到 `PIPE_WOULD_BLOCK` 才进入
+  “已阻塞”状态；之后每轮先检查信号再试 pipe，命中返回 `-3`。这样已有数据、
+  普通文件和未阻塞的写不会被 pending 信号误伤，而已经阻塞的 pipe 仍可被打断。
+  `SYS_WAIT` 先回收 ZOMBIE，再在 sleep 前检查；`SYS_SLEEP` 进入前和醒来后都
+  检查；`tty_read_line` 先看已有输入队列，队列为空才检查信号。
+- `trap_handler` 在 `ecall` 前把原始 `a0` 写入 `frame->pad[0]`（`pad[1]` 仍存
+  内核栈顶），`sepc += 4` 后若系统调用返回 `-3`，记录 `restart_pc = sepc-4`
+  和 `restart_a0`。
+- `deliver_handler` 把 `restart_pc/restart_a0` 与该信号 flags 写进用户信号帧，
+  帧从 136 B 增到 148 B。`sys_sigreturn` 恢复寄存器后，若当前 handler 的信号
+  带 `SA_RESTART`，把 `sepc` 指回 `ecall` 并恢复原始 `a0` 重新执行；否则保留
+  `-3`。handler 无论哪条路径都只运行一次。
+
+F003.12 边界：只覆盖上述五个阻塞点；`SIGSUSPEND`/`SIGWAIT` 仍是轮询式等待，
+被信号打断时沿用原有返回约定。`SA_RESTART` 重执行原始 `ecall`，不恢复用户
+局部变量，也不模拟 `ERESTARTSYS` 内部返回；没有备用信号栈、信号队列或
+`SIGSTOP/SIGCONT`。
 
 ## virtio-blk（P4.1）
 
@@ -658,10 +692,10 @@ TTY 的空队列轮询每 10 ms 阻塞一次，因此 BLK 是 sleep 次数，不
 
 ## 后续
 
-F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F003.10/F003.11 已把 fd 表、进程状态、
+F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F003.10/F003.11/F003.12 已把 fd 表、进程状态、
 每进程页表、`fork/wait`、内核 trap 栈、匿名 pipe、基础重定向、信号 pending、
 默认终止、孤儿 reparent、最小用户 handler、屏蔽字、`SIG_IGN` 生成期丢弃、
-`sigsuspend`、blocked pending 查询和 `sigwait` 纳入进程管理。
-下一步补 `SA_RESTART`、备用信号栈、`<` 输入、多段管道，
+`sigsuspend`、blocked pending 查询、`sigwait` 和 `EINTR/SA_RESTART` 纳入进程管理。
+下一步补备用信号栈、`<` 输入、多段管道，
 再补进程组/会话；FortunaFS 的删除、块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的
-`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest` 或 `/exec` 装入，shell 退出后不会重启。
+`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest` 或 `/exec` 装入，shell 退出后不会重启。

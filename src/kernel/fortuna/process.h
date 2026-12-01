@@ -22,18 +22,24 @@
 #define FORTUNA_SIG_UNBLOCK 1u
 #define FORTUNA_SIG_SETMASK 2u
 #define FORTUNA_SIGFRAME_MAGIC 0x53494746u
+#define FORTUNA_SA_RESTART 0x00000001u
 
 struct thread;
 
 /*
  * F003.5：用户信号帧落在用户栈上，magic 用来拒绝任意指针。
  * regs[0..30] 对应 x1..x31，sepc/sstatus 是恢复点。
+ * F003.12：restart_pc/restart_a0 是由 handler 打断的阻塞系统调用的
+ * 重入点和原始 a0；flags 是该信号注册时的 sigaction flags。
  */
 struct signal_frame {
     u32 magic;
     u32 regs[31];
     u32 sepc;
     u32 sstatus;
+    u32 restart_pc;
+    u32 restart_a0;
+    u32 flags;
 };
 
 enum process_state {
@@ -57,6 +63,9 @@ struct process {
     u32 last_sig;
     u32 sig_blocked;        /* F003.6：1..31 号信号的阻塞位图 */
     u32 sig_handler[FORTUNA_SIG_MAX + 1u]; /* F003.5：按信号号存用户 handler */
+    u32 sig_flags[FORTUNA_SIG_MAX + 1u];   /* F003.12：按信号号存 SA_RESTART */
+    u32 restart_pc;         /* F003.12：被打断的 ecall 地址 */
+    u32 restart_a0;         /* F003.12：ecall 前的原始 a0 */
     struct process *parent;
     struct fd_table fds;
     struct thread *thread;
@@ -65,6 +74,9 @@ struct process {
     u8 slot;
     u8 waiting_child;
     u8 in_handler;          /* F003.5：正在用户 handler 里，延迟其他信号 */
+    u8 active_sig;          /* F003.12：当前 handler 对应的信号号 */
+    u8 restart_valid;       /* F003.12：restart_pc/restart_a0 是否有效 */
+    u8 reserved[2];
 };
 
 void process_system_init(void);
@@ -87,11 +99,17 @@ u32 process_signal_peek_unblocked(const struct process *p);
 u32 process_signal_mask(const struct process *p);
 int process_signal_mask_set(struct process *p, u32 how, u32 mask);
 int process_sigaction(struct process *p, u32 sig, u32 handler);
+int process_sigaction_flags(struct process *p, u32 sig, u32 handler, u32 flags);
 u32 process_signal_handler(const struct process *p, u32 sig);
+u32 process_signal_flags(const struct process *p, u32 sig);
+u32 process_signal_interrupt_pending(const struct process *p);
+void process_syscall_restart_record(struct process *p, u32 pc, u32 a0);
+int process_syscall_restart_take(struct process *p, u32 *pc, u32 *a0);
+void process_syscall_restart_clear(struct process *p);
 int process_signal_inherit(struct process *child,
                            const struct process *parent);
 int process_signal_reset(struct process *p);
-int process_signal_enter(struct process *p);
+int process_signal_enter(struct process *p, u32 sig);
 int process_signal_leave(struct process *p);
 int process_signal_in_handler(const struct process *p);
 int process_reparent_children(struct process *parent, struct process *new_parent);

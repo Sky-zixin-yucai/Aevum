@@ -22,9 +22,15 @@ static void signal_handlers_clear(struct process *p)
 {
     u32 i;
 
-    for (i = 0; i <= FORTUNA_SIG_MAX; i++)
+    for (i = 0; i <= FORTUNA_SIG_MAX; i++) {
         p->sig_handler[i] = FORTUNA_SIG_DFL;
+        p->sig_flags[i] = 0;
+    }
     p->in_handler = 0;
+    p->active_sig = 0;
+    p->restart_valid = 0;
+    p->restart_pc = 0;
+    p->restart_a0 = 0;
 }
 
 static void process_clear(struct process *p)
@@ -318,19 +324,29 @@ int process_signal_mask_set(struct process *p, u32 how, u32 mask)
 
 int process_sigaction(struct process *p, u32 sig, u32 handler)
 {
+    return process_sigaction_flags(p, sig, handler, 0);
+}
+
+int process_sigaction_flags(struct process *p, u32 sig, u32 handler, u32 flags)
+{
     if (!process_valid(p) || p->state == PROCESS_UNUSED ||
         p->state == PROCESS_ZOMBIE)
         return -1;
     if (sig == 0 || sig > FORTUNA_SIG_MAX ||
         sig == FORTUNA_SIGKILL || sig == FORTUNA_SIGSTOP)
         return -1;
+    if ((flags & ~FORTUNA_SA_RESTART) != 0)
+        return -1;
     if (handler != FORTUNA_SIG_DFL && handler != FORTUNA_SIG_IGN) {
         if (handler < VM_USER_CODE_BASE ||
             handler >= VM_USER_CODE_BASE + VM_USER_CODE_SIZE ||
             (handler & 1u) != 0)
             return -1;
+    } else {
+        flags = 0;
     }
     p->sig_handler[sig] = handler;
+    p->sig_flags[sig] = flags;
     if (handler == FORTUNA_SIG_IGN)
         p->pending &= ~(1u << (sig - 1u));
     return 0;
@@ -344,6 +360,81 @@ u32 process_signal_handler(const struct process *p, u32 sig)
     return p->sig_handler[sig];
 }
 
+u32 process_signal_flags(const struct process *p, u32 sig)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+        sig == 0 || sig > FORTUNA_SIG_MAX)
+        return 0;
+    return p->sig_flags[sig];
+}
+
+/*
+ * F003.12：只返回“现在会打断阻塞系统调用”的信号。
+ * SIGKILL 不进入延迟集合；handler 正在运行时，其他信号按 F003.5
+ * 延迟，不能让 handler 自己的阻塞调用被第二次打断；SIG_IGN 和默认
+ * 忽略的 SIGCHLD 也不算。
+ */
+u32 process_signal_interrupt_pending(const struct process *p)
+{
+    u32 pending;
+    u32 sig;
+
+    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+        p->state == PROCESS_ZOMBIE)
+        return 0;
+    pending = p->pending;
+    if ((pending & (1u << (FORTUNA_SIGKILL - 1u))) != 0)
+        return FORTUNA_SIGKILL;
+    if (p->in_handler != 0)
+        return 0;
+    for (sig = 1; sig <= FORTUNA_SIG_MAX; sig++) {
+        u32 bit = 1u << (sig - 1u);
+        u32 handler;
+
+        if ((pending & bit) == 0 || (p->sig_blocked & bit) != 0)
+            continue;
+        handler = p->sig_handler[sig];
+        if (sig == FORTUNA_SIGCHLD &&
+            (handler == FORTUNA_SIG_DFL || handler == FORTUNA_SIG_IGN))
+            continue;
+        if (handler == FORTUNA_SIG_IGN)
+            continue;
+        return sig;
+    }
+    return 0;
+}
+
+void process_syscall_restart_record(struct process *p, u32 pc, u32 a0)
+{
+    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+        p->state == PROCESS_ZOMBIE)
+        return;
+    p->restart_pc = pc;
+    p->restart_a0 = a0;
+    p->restart_valid = 1;
+}
+
+int process_syscall_restart_take(struct process *p, u32 *pc, u32 *a0)
+{
+    if (!process_valid(p) || p->restart_valid == 0)
+        return 0;
+    if (pc != 0)
+        *pc = p->restart_pc;
+    if (a0 != 0)
+        *a0 = p->restart_a0;
+    p->restart_valid = 0;
+    return 1;
+}
+
+void process_syscall_restart_clear(struct process *p)
+{
+    if (!process_valid(p))
+        return;
+    p->restart_valid = 0;
+    p->restart_pc = 0;
+    p->restart_a0 = 0;
+}
+
 int process_signal_inherit(struct process *child,
                            const struct process *parent)
 {
@@ -352,10 +443,14 @@ int process_signal_inherit(struct process *child,
     if (!process_valid(child) || child->state == PROCESS_UNUSED ||
         !process_valid(parent) || parent->state == PROCESS_UNUSED)
         return -1;
-    for (i = 0; i <= FORTUNA_SIG_MAX; i++)
+    for (i = 0; i <= FORTUNA_SIG_MAX; i++) {
         child->sig_handler[i] = parent->sig_handler[i];
+        child->sig_flags[i] = parent->sig_flags[i];
+    }
     child->sig_blocked = parent->sig_blocked;
     child->in_handler = 0;
+    child->active_sig = 0;
+    child->restart_valid = 0;
     return 0;
 }
 
@@ -368,12 +463,13 @@ int process_signal_reset(struct process *p)
     return 0;
 }
 
-int process_signal_enter(struct process *p)
+int process_signal_enter(struct process *p, u32 sig)
 {
     if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        p->in_handler != 0)
+        p->in_handler != 0 || sig == 0 || sig > FORTUNA_SIG_MAX)
         return -1;
     p->in_handler = 1;
+    p->active_sig = (u8)sig;
     return 0;
 }
 
@@ -383,6 +479,7 @@ int process_signal_leave(struct process *p)
         p->in_handler == 0)
         return -1;
     p->in_handler = 0;
+    p->active_sig = 0;
     return 0;
 }
 

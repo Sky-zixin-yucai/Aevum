@@ -1798,9 +1798,87 @@ shell 回归 `orphan`/`orphan 15` 均 `adopted ... ppid 1`，`wait 2` 得
 `sig: pending 0 last 17`；pipe `pid 2/3 code 0`、`PIPELINE-DONE`、legacy
 重定向 `redirect: fd1 -> /disk/hello.txt` 和 `exec /exec` 正常，无 panic。
 
+## F003.12 EINTR 与 SA_RESTART
+
+状态：已完成（QEMU `virt`，无盘 / legacy v1 / modern v2）。
+
+目标：此前阻塞路径基本是 `thread_sleep(1)` 轮询，信号只在返回 U-mode 前投递，
+没有可打断点；单独做 `SA_RESTART` 没有挂载位置。本任务先让阻塞系统调用在
+可投递信号到达时返回 `-3`，再由 `sigreturn` 按信号注册时的 flags 决定是否
+重执行原 `ecall`。
+
+实现：
+
+- `process.h` 的 `signal_frame` 增加 `restart_pc/restart_a0/flags`，从 136 B
+  增到 148 B；`struct process` 增加 `sig_flags[32]`、`active_sig`、
+  `restart_pc/restart_a0` 和 `restart_valid`。
+- `process_sigaction_flags()` 只接受 `FORTUNA_SA_RESTART=1`；`SIG_DFL/SIG_IGN`
+  时 flags 清 0。旧 `process_sigaction()` 转调 flags=0。新增
+  `SYS_SIGACTION_FLAGS=43`。
+- `process_signal_interrupt_pending()` 只返回“现在会打断”的信号：`SIGKILL`
+  优先且不受 `in_handler` 影响；`in_handler` 内其他信号延迟；屏蔽、
+  `SIG_IGN`、默认/忽略的 `SIGCHLD` 不算。
+- `sys_fd_read/sys_fd_write` 先做一次非阻塞访问，只有 `PIPE_WOULD_BLOCK` 才
+  进入阻塞循环；之后每轮先查信号，命中返回 `-3`。`sys_wait` 先回收 ZOMBIE，
+  再在 sleep 前查；`sys_sleep` 进入前和醒来后都查；`tty_read_line` 先看输入
+  队列，为空才查。这样已有数据、普通文件和未阻塞写不会被 pending 信号误伤。
+- `trap_handler` 在 `ecall` 前把原始 `a0` 存进 `frame->pad[0]`（`pad[1]` 仍存
+  内核栈顶）；`sepc += 4` 后若返回 `-3`，记录 `restart_pc/restart_a0`。
+  `deliver_handler` 把它们和该信号 flags 写进用户信号帧。
+- `sys_sigreturn` 校验 `restart_pc` 在用户代码范围且偶数；若当前 handler 的
+  信号带 `SA_RESTART`，把 `sepc` 指回 `ecall`、恢复原始 `a0` 重执行；否则
+  保留 `-3`。最后清 restart 记录。
+- 新增 `/restarttest`：用 `SIGCHLD` 打断父进程 pipe read。子进程睡 5 tick 后
+  关闭写端并退出；flags=0 时第一次 read 得 `-3`、handler 一次，第二次读到
+  EOF；`SA_RESTART` 时同一个 read 自动重启后读到 EOF。测试程序不放可变全局，
+  避免 `.bss` 落在 RX 用户代码页触发 store page fault。
+
+范围：
+
+- 只覆盖 `SYS_FD_READ/WRITE`（已进入 `PIPE_WOULD_BLOCK`）、`SYS_WAIT`、
+  `SYS_SLEEP` 和 TTY 行读；`SIGSUSPEND`/`SIGWAIT` 仍是轮询等待。
+- `SA_RESTART` 只重启原始 `ecall`，不恢复用户局部变量，也没有 `ERESTARTSYS`
+  内部返回；没有备用信号栈、信号队列、`SIGSTOP/SIGCONT` 或进程组。
+
+验收：
+
+```bash
+cd src/kernel/fortuna
+make -B
+make test
+```
+
+`make test`：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+```
+
+无盘、legacy v1、modern v2 三种 QEMU 输入 `exec /restarttest` 均输出：
+
+```text
+restarttest: start
+restarttest: handler
+restarttest: EINTR PASS
+restarttest: handler
+restarttest: SA_RESTART PASS
+restarttest: PASS
+```
+
+回归：`/sigtest` 11 行含 `pending PASS`、`SIGCHLD PASS calls 1`；`/pipetest`
+两行；`/suspendtest` 输出 `suspendtest: PASS`；`/sigwaittest` 四行 PASS；
+`ls` 含 `/restarttest 1128 bytes`；`ps` 显示 idle 和 PID 1，无 panic。
+
+尺寸：shell `.user` 仍 16,016 B（`0x3e90`），16 KiB 余 368 B；
+`restarttest.bin` 1,128 B（含 4 B `FEXE` 头）；`sigtest.bin` 3,809 B，
+`pipetest.bin` 1,608 B，`suspendtest.bin` 1,684 B，`sigwaittest.bin` 2,324 B；
+`kernel.elf` 79,064 B，`llvm-size` text 45,046 / data 10,656 / bss 548,048 /
+dec 603,750 / hex 93666。
+
 ## 后续
 
-- F003 剩余：`SA_RESTART`、备用信号栈、`SIGSTOP/SIGCONT`、进程组和会话。
+- F003 剩余：备用信号栈、`SIGSTOP/SIGCONT`、进程组和会话。
 - `<` 输入重定向、`>>`、多段管道、引号/转义和并发命令组。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。

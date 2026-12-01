@@ -1,6 +1,6 @@
 # Fortuna 使用
 
-P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
+P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 在 QEMU 的 RV32 `virt` 机器上通过 OpenSBI 启动。内核 S-mode，
 shell 运行在 U-mode，通过 syscall 读终端、访问 ramfs 和 `/disk`，并能用 `exec`
 装入第二个 U-mode 程序；带盘启动时 virtio-blk 上的 FortunaFS 挂到 `/disk`，
 支持已有文件覆盖写、创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。
@@ -16,7 +16,9 @@ F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7
 `SYS_SIGSUSPEND(40)` 的原子等信号和独立 `/suspendtest`；F003.9 增加
 `SYS_SIGPENDING(41)` 的 blocked pending 查询；F003.10 增加
 `SYS_SIGWAIT(42)` 的阻塞等待和原子取走，以及独立 `/sigwaittest`；F003.11 让
-`SIG_IGN` 在信号生成时丢弃并清理已 pending 的同号信号。
+`SIG_IGN` 在信号生成时丢弃并清理已 pending 的同号信号；F003.12 增加
+`EINTR(-3)`、`SYS_SIGACTION_FLAGS(43)` 和 `SA_RESTART`，独立 `/restarttest`
+验证阻塞 pipe read 的返回与自动重执行。
 
 ## 构建与启动
 
@@ -343,6 +345,24 @@ sigwaittest: PASS
 清零、`last SIGINT`、handler 未运行；最后读回屏蔽字，确认仍是原来的 SIGINT
 位。无盘、legacy 和 modern 三种启动都通过。
 
+F003.12 的 EINTR 与 `SA_RESTART` 用独立 `/restarttest` 验收，另起一轮 QEMU：
+
+```text
+fortuna> exec /restarttest
+restarttest: start
+restarttest: handler
+restarttest: EINTR PASS
+restarttest: handler
+restarttest: SA_RESTART PASS
+restarttest: PASS
+```
+
+父进程先在 pipe read 上阻塞；子进程睡 5 tick 后关闭写端并退出，内核向父进程
+投递 SIGCHLD。flags=0 时第一次 read 返回 -3、handler 运行一次，第二次 read
+读到 EOF 0；`SA_RESTART` 时同一个 read 在 handler 返回后自动重执行并读到 0。
+两段各打印一次 handler，说明没有重复投递。无盘、legacy 和 modern 三种启动
+都通过；`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest` 回归不变。
+
 ## shell 命令
 
 | 命令 | 作用 |
@@ -359,7 +379,7 @@ sigwaittest: PASS
 | `sig` | 打印当前 pending 位图和 last signal |
 | `ppid [pid]` | 打印指定 PID（默认自己）的父 PID；无父显示 0 |
 | `orphan [child-sig]` | fork 子进程和孙进程，验证父进程退出后的孤儿收养；可指定终止子进程的信号 |
-| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 与 pending 查询测试，`exec /pipetest` 运行 SIGPIPE 测试，`exec /suspendtest` 运行 SIGSUSPEND 测试 |
+| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 与 pending 查询测试，`exec /pipetest` 运行 SIGPIPE 测试，`exec /suspendtest` 运行 SIGSUSPEND 测试，`exec /sigwaittest` 运行 SIGWAIT 测试，`exec /restarttest` 运行 EINTR/SA_RESTART 测试 |
 | `sink` | 把 fd0 读到 EOF，逐块写到 fd1 |
 | `a \| sink` | 创建匿名管道，左命令 stdout 接到右命令 stdin；右侧必须是 `sink` |
 | `cmd > path` | 把 stdout `dup2` 到已有可写文件，执行后恢复 |
@@ -429,8 +449,9 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
   位图（`SYS_SIGPROCMASK`），F003.8 增加 `SYS_SIGSUSPEND` 的原子等信号和
   旧掩码恢复，F003.9 增加 `SYS_SIGPENDING` 的 blocked pending 查询，
   F003.10 增加 `SYS_SIGWAIT` 的等待和原子取走，F003.11 让 `SIG_IGN` 在发送
-  时丢弃并清理同号 pending；但仍没有 `SA_RESTART`、
-  备用信号栈、嵌套 handler、`SIGSTOP/SIGCONT`、进程组和会话。
+  时丢弃并清理同号 pending，F003.12 增加 `EINTR(-3)`、`SYS_SIGACTION_FLAGS`
+  和 `SA_RESTART`；仍没有备用信号栈、嵌套 handler、`SIGSTOP/SIGCONT`、
+  进程组和会话。
   `SIGKILL/SIGSTOP` 不能注册 handler，也不能真正屏蔽；`SIGKILL` 永远默认终止。
   `kill` 只允许自己或直接子进程，不能发给祖先或无关进程；信号只在返回
   U-mode 时投递。`SIGSUSPEND` 和 `SIGWAIT` 都用 1 tick 轮询，不是信号等待队列。

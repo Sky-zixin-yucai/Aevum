@@ -8,8 +8,8 @@ FortunaFS 挂载、覆盖写、创建、追加/截断和写穿块缓存，P5.0 �
 以及 F003.3 的 pending 信号、`kill` 默认终止和 `spawn/kill/wait/sig`，
 F003.4 的孤儿 reparent 和 `ppid/orphan`，F003.5 的最小用户信号 handler，
 F003.6 的信号屏蔽字和 `SIG_IGN`，F003.7 的无读端 pipe `SIGPIPE`，F003.8 的
-`SIGSUSPEND`，F003.9 的 `SIGPENDING`，F003.10 的 `SIGWAIT`，以及 F003.11 的
-`SIG_IGN` 生成期丢弃：
+`SIGSUSPEND`，F003.9 的 `SIGPENDING`，F003.10 的 `SIGWAIT`，F003.11 的
+`SIG_IGN` 生成期丢弃，以及 F003.12 的 `EINTR` 与 `SA_RESTART`：
 
 ```bash
 cd src/kernel/fortuna
@@ -211,6 +211,23 @@ sigwaittest: PASS
 `wait` 到 0 才打印 PASS。`SIGWAIT` 只取 `pending & set` 的最低信号位，不改变
 屏蔽字，也不跑 handler。
 
+EINTR 与 `SA_RESTART`（另起一轮启动）：
+
+```text
+fortuna> exec /restarttest
+restarttest: start
+restarttest: handler
+restarttest: EINTR PASS
+restarttest: handler
+restarttest: SA_RESTART PASS
+restarttest: PASS
+```
+
+父进程在 pipe read 上阻塞；子进程睡 5 tick 后关闭写端并退出，内核向父进程
+投递 `SIGCHLD`。flags=0 时第一次 read 返回 `-3`、handler 运行一次，第二次
+read 读到 EOF；`SA_RESTART` 时同一个 read 在 handler 返回后自动重执行并读到
+EOF。每段只打印一次 handler，说明信号帧没有重复投递。
+
 覆盖写：
 
 ```text
@@ -289,9 +306,10 @@ PID 1；F003.5 已有最小用户 handler、`SIGACTION/SIGRETURN` 和 `/sigtest`
 F003.6 已有 `sig_blocked`、`SIG_IGN` 和 `SIGPROCMASK`，F003.7 已有无读端
 pipe 的 `SIGPIPE`，F003.8 已有 `SIGSUSPEND` 的原子等信号和旧掩码恢复，
 F003.9 已有 `SIGPENDING` 的 blocked pending 查询，F003.10 已有 `SIGWAIT`
-的阻塞等待和原子取走。但
+的阻塞等待和原子取走，F003.11 让 `SIG_IGN` 在生成时丢弃，F003.12 已有
+`EINTR(-3)` 和逐信号 `SA_RESTART`。但
 `fork` 是深拷贝而不是
-COW，常驻用户进程仍只有 shell，子进程立即退出；信号没有 `SA_RESTART`、
-备用信号栈、嵌套 handler 和 `SIGSTOP/SIGCONT`；管道没有
+COW，常驻用户进程仍只有 shell，子进程立即退出；信号没有备用信号栈、
+嵌套 handler 和 `SIGSTOP/SIGCONT`；管道没有
 `EPIPE` errno，右侧固定 `sink`，没有 `<`、`>>`、多段管道、作业控制、
 进程组和完整 POSIX 文件语义。

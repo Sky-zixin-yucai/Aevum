@@ -170,6 +170,7 @@ static void sys_fd_read(struct trap_frame *frame)
     u32 ptr = frame->regs[10];
     u32 len = frame->regs[11];
     struct fd_table *fds = current_fd_table();
+    int blocked = 0;
     int n;
 
     if (fds == 0 || !user_range_ok(ptr, len)) {
@@ -177,9 +178,19 @@ static void sys_fd_read(struct trap_frame *frame)
         return;
     }
     for (;;) {
+        if (blocked &&
+            process_signal_interrupt_pending(process_current()) != 0) {
+            frame->regs[9] = (u32)-3;
+            return;
+        }
         n = fd_read(fds, (int)fd, (void *)ptr, len);
         if (n != PIPE_WOULD_BLOCK)
             break;
+        blocked = 1;
+        if (process_signal_interrupt_pending(process_current()) != 0) {
+            frame->regs[9] = (u32)-3;
+            return;
+        }
         thread_sleep(1);
     }
     frame->regs[9] = (u32)n;
@@ -191,6 +202,7 @@ static void sys_fd_write(struct trap_frame *frame)
     u32 ptr = frame->regs[10];
     u32 len = frame->regs[11];
     struct fd_table *fds = current_fd_table();
+    int blocked = 0;
     int n;
 
     if (fds == 0 || !user_range_ok(ptr, len)) {
@@ -198,9 +210,19 @@ static void sys_fd_write(struct trap_frame *frame)
         return;
     }
     for (;;) {
+        if (blocked &&
+            process_signal_interrupt_pending(process_current()) != 0) {
+            frame->regs[9] = (u32)-3;
+            return;
+        }
         n = fd_write(fds, (int)fd, (const void *)ptr, len);
         if (n != PIPE_WOULD_BLOCK)
             break;
+        blocked = 1;
+        if (process_signal_interrupt_pending(process_current()) != 0) {
+            frame->regs[9] = (u32)-3;
+            return;
+        }
         thread_sleep(1);
     }
     if (n == PIPE_NO_READER) {
@@ -587,6 +609,11 @@ static void sys_wait(struct trap_frame *frame)
             parent->waiting_child = 0;
             continue;
         }
+        if (process_signal_interrupt_pending(parent) != 0) {
+            parent->waiting_child = 0;
+            frame->regs[9] = (u32)-3;
+            return;
+        }
         thread_sleep(1);
         parent->waiting_child = 0;
     }
@@ -623,20 +650,16 @@ static void sys_sleep(struct trap_frame *frame)
 {
     struct process *p = process_current();
     u32 ticks = frame->regs[9];
-    u32 pending;
 
     if (ticks > 1000000u)
         ticks = 1000000u;
-    pending = process_signal_pending(p) & ~process_signal_mask(p);
-    if (process_signal_handler(p, FORTUNA_SIGCHLD) == FORTUNA_SIG_DFL ||
-        process_signal_handler(p, FORTUNA_SIGCHLD) == FORTUNA_SIG_IGN)
-        pending &= ~(1u << (FORTUNA_SIGCHLD - 1u));
-    if (pending != 0) {
-        frame->regs[9] = 0;
+    if (process_signal_interrupt_pending(p) != 0) {
+        frame->regs[9] = (u32)-3;
         return;
     }
     thread_sleep(ticks);
-    frame->regs[9] = 0;
+    frame->regs[9] = process_signal_interrupt_pending(p) != 0 ?
+                     (u32)-3 : 0u;
 }
 
 static void sys_sigaction(struct trap_frame *frame)
@@ -645,10 +668,19 @@ static void sys_sigaction(struct trap_frame *frame)
                                             frame->regs[9], frame->regs[10]);
 }
 
+static void sys_sigaction_flags(struct trap_frame *frame)
+{
+    frame->regs[9] = (u32)process_sigaction_flags(process_current(),
+                                                 frame->regs[9],
+                                                 frame->regs[10],
+                                                 frame->regs[11]);
+}
+
 static void sys_sigreturn(struct trap_frame *frame)
 {
     struct process *p = process_current();
     struct signal_frame *sf = (struct signal_frame *)frame->regs[9];
+    u32 active_sig;
     u32 i;
 
     if (p == 0 || !process_signal_in_handler(p) ||
@@ -659,7 +691,16 @@ static void sys_sigreturn(struct trap_frame *frame)
         sf->sepc >= VM_USER_CODE_BASE + VM_USER_CODE_SIZE ||
         (sf->sepc & 1u) != 0 ||
         sf->regs[1] < VM_USER_STACK_BASE || sf->regs[1] > VM_USER_TOP ||
-        process_signal_leave(p) != 0) {
+        (sf->restart_pc != 0 &&
+         (sf->restart_pc < VM_USER_CODE_BASE ||
+          sf->restart_pc >= VM_USER_CODE_BASE + VM_USER_CODE_SIZE ||
+          (sf->restart_pc & 1u) != 0))) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+
+    active_sig = p->active_sig;
+    if (process_signal_leave(p) != 0) {
         frame->regs[9] = (u32)-1;
         return;
     }
@@ -668,6 +709,17 @@ static void sys_sigreturn(struct trap_frame *frame)
         frame->regs[i] = sf->regs[i];
     frame->sepc = sf->sepc;
     frame->sstatus = SSTATUS_SPIE | SSTATUS_SUM;
+
+    /*
+     * F003.12：只有当前 handler 的信号注册了 SA_RESTART，才回到 ecall
+     * 重执行；原始 a0 在 trap_handler 进入系统调用前保存。
+     */
+    if (sf->restart_pc != 0 &&
+        (process_signal_flags(p, active_sig) & FORTUNA_SA_RESTART) != 0) {
+        frame->sepc = sf->restart_pc;
+        frame->regs[9] = sf->restart_a0;
+    }
+    process_syscall_restart_clear(p);
 }
 
 static void sys_sigprocmask(struct trap_frame *frame)
@@ -886,6 +938,9 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_SIGACTION:
         sys_sigaction(frame);
+        break;
+    case SYS_SIGACTION_FLAGS:
+        sys_sigaction_flags(frame);
         break;
     case SYS_SIGRETURN:
         sys_sigreturn(frame);
