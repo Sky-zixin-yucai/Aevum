@@ -332,7 +332,7 @@ node interface/web/models/arm/arm-model.test.js
 
 ### 当前硬件形态（2026-12-02）
 
-当前改为 **Fortuna Tiny 单车单板**：ESP32-C3 SuperMini 主控 + ESP-01S 无线协处理器；PWM/GPIO/编码器/急停由内核直接管理，不再使用 x86 宿主 + ESP32 执行器桥。100 元级 BOM、内核边界和验收见 `docs/kernel/fortuna-tiny.md`。3D 联调仍然是接真实硬件前的门槛，不因为换板而取消。
+当前改为 **Fortuna Tiny 单车单板**：ESP32-C3（当前 LuatOS Core 板，SuperMini 可替换）主控 + ESP-01S 无线协处理器；PWM/GPIO/编码器/急停由内核直接管理，不再使用 x86 宿主 + ESP32 执行器桥。100 元级 BOM、内核边界和验收见 `docs/kernel/fortuna-tiny.md`。3D 联调仍然是接真实硬件前的门槛，不因为换板而取消。
 
 ### 硬件验收
 

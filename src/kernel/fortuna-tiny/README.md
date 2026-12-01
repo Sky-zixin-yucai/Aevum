@@ -11,7 +11,8 @@ This is the first code cut, P0-1 only:
 - C3 M-mode reset path (`arch/rv32m/start.S`)
 - RAM-linked linker map for the C3 SRAM windows
 - minimal trap entry and exception print
-- UART0 115200 8N1 console on the SuperMini header
+- UART0 115200 8N1 console over the on-board USB-UART bridge
+- two on-board LEDs (GPIO12/13, active-high) and a boot indicator
 - host-testable static task table and fixed-priority picker
 - `make test` host test
 
@@ -25,9 +26,11 @@ Not done yet:
 - 100 Hz control loop and safety state machine
 - black-box log
 
-The USB-C port on the SuperMini is the C3 native USB (GPIO18/19).  UART0 is on
-the header (GPIO21 TX / GPIO20 RX), so a USB-TTL adapter is needed for this
-console until the USB Serial/JTAG console driver lands.
+The board is the LuatOS / AirM2M ESP32-C3 Core Board (21 x 51 mm, 4 MB
+flash), USB-UART version.  USB-C is wired to UART0 through the on-board
+CH343/CH340-family bridge, so the same cable used for flashing also shows the
+console.  The USB-direct version of this board has no bridge and would need an
+external USB-TTL adapter for UART0.
 
 ## Layout
 
@@ -36,7 +39,7 @@ fortuna-tiny/
   include/        shared types, config, error codes
   core/           scheduler and kernel services (no board registers)
   arch/rv32m/     startup, trap entry, linker script
-  board/c3_supermini/  pin map, clock, UART, later PWM/ADC/I2C
+  board/c3_luatos_core/  pin map, clock, UART, LEDs, later PWM/ADC/I2C
   drivers/        TB6612, N20 encoder, MPU6050, OLED, ESP-01S
   tasks/          control, telemetry, safety
   tests/host/     host-side unit tests

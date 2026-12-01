@@ -15,8 +15,8 @@ CFLAGS   := --target=riscv32-unknown-elf \
             -march=rv32imc -mabi=ilp32 -mcmodel=medany \
             -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
             -O2 -g -Wall -Wextra -Werror \
-            -Iinclude -Icore -Iarch/rv32m -Iboard/c3_supermini \
-            -DCONFIG_BOARD_C3_SUPERMINI=1
+            -Iinclude -Icore -Iarch/rv32m -Iboard/c3_luatos_core \
+            -DCONFIG_BOARD_C3_LUATOS_CORE=1
 LINKER   := arch/rv32m/linker.ld
 LDFLAGS  := -nostdlib -fuse-ld=lld \
             -Wl,-T,$(LINKER) \
@@ -28,8 +28,8 @@ SRCS     := main.c \
             arch/rv32m/start.S \
             arch/rv32m/trap.S \
             arch/rv32m/trap.c \
-            board/c3_supermini/board.c \
-            board/c3_supermini/uart.c
+            board/c3_luatos_core/board.c \
+            board/c3_luatos_core/uart.c
 OBJS     := $(addprefix build/,$(SRCS:=.o))
 
 HOST_CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror -Iinclude -Icore

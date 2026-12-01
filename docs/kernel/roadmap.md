@@ -4,7 +4,7 @@
 
 > 目标：把一辆巴掌大的车做成 100 元级、硬件可替换、内核直接驱动的真实作品。
 >
-> 结论：不再采用“x86 宿主 + ESP32 执行器桥”的双板方案。当前分成两条 profile：Fortuna App 继续在 QEMU 维护；Fortuna Tiny 用 ESP32-C3 SuperMini 单车单板落地。
+> 结论：不再采用“x86 宿主 + ESP32 执行器桥”的双板方案。当前分成两条 profile：Fortuna App 继续在 QEMU 维护；Fortuna Tiny 用 ESP32-C3（当前 LuatOS Core 板，SuperMini 可替换）单车单板落地。
 
 ## 0. 一句话结论
 
@@ -15,7 +15,7 @@
 ## 1. 当前事实
 
 - Fortuna App：`src/kernel/fortuna/`，RV32IMAC、S-mode、Sv32、U-mode、OpenSBI，当前只在 QEMU `virt` 验证。
-- Fortuna Tiny：尚未实现；目标板为 ESP32-C3 SuperMini，400 KB SRAM、4 MB Flash、Wi-Fi/BLE、USB-C。
+- Fortuna Tiny：P0-1 代码骨架已落地，目标板为 ESP32-C3（当前 LuatOS/AirM2M Core Board，USB-UART 版），400 KB SRAM、4 MB Flash、Wi-Fi/BLE、USB-C。
 - C3 的 Wi-Fi/BLE 是闭源二进制，裸机内核不直接驱动；用 ESP-01S 做 UART 无线协处理器。
 - 旧 v1 双板方案的 3S + AT8236 + MG995 + x86 宿主 BOM 已废弃，不能作为采购依据。
 - `docs/hardware/wiring-check.md` 和 `interface/hardware/aevum-actuator-node/README.md` 是旧执行器桥资料，只作历史参考。
@@ -87,7 +87,7 @@
 
 ## 5. 可升级、可替换
 
-- **换板**：`board/c3_supermini`，以后加 `board/ch32v307`；同一套 Tiny 内核，按 board 编译。
+- **换板**：当前 `board/c3_luatos_core`，以后加 `board/ch32v307`；同一套 Tiny 内核，按 board 编译。
 - **换模块**：I2C 设备带 ID，启动探测；识别不到进入安全模式。
 - **换车型**：控制通道、限位和几何来自配置，不写死在控制任务里。
 - **不做热插拔**：可替换指断电/重启后识别，不是运行中带电插拔。

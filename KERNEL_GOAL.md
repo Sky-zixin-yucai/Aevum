@@ -86,7 +86,7 @@ Aevum 的现有资产正好能接上这段：
 
 - 目标硬件分两条线，不再按“x86 宿主 + ESP32 执行器桥”推进：
   - **Fortuna App**：当前 S-mode/Sv32 内核，继续在 QEMU `virt` 验证；以后若要上真实板，选 RV64 S-mode 板并做移植，不在 100 元约束内。
-  - **Fortuna Tiny**：100 元级单车单板，ESP32-C3 SuperMini 主控 + ESP-01S 无线协处理器，PWM/GPIO/编码器/急停由内核直接管理；目标是把一辆巴掌大的车控制在 100 Hz，并演示任务隔离、安全停车和黑盒日志。
+  - **Fortuna Tiny**：100 元级单车单板，ESP32-C3（当前 LuatOS Core 板，SuperMini 可替换）主控 + ESP-01S 无线协处理器，PWM/GPIO/编码器/急停由内核直接管理；目标是把一辆巴掌大的车控制在 100 Hz，并演示任务隔离、安全停车和黑盒日志。
 - 控制组件镜像：bootloader + 内核 + 控制应用 + 板级配置 + 安全状态机；不是整个机器人 OS 镜像。
 - 启动后直接进入控制循环，不启动 Linux、不启动 ROS、不依赖外部运动控制卡。
 - 3D 工作台：导入/搭建机械臂模型，实时显示关节状态，电脑上先验证控制效果。
@@ -121,7 +121,7 @@ Aevum 的现有资产正好能接上这段：
 
 ## 待定，但不忘记
 
-- 目标硬件已分两条线：Fortuna App 的 RV64 S-mode 板待定；Fortuna Tiny 先按 ESP32-C3 SuperMini 落地。x86 控制板 + MCU 执行器桥不再是当前方案。
+- 目标硬件已分两条线：Fortuna App 的 RV64 S-mode 板待定；Fortuna Tiny 先按 ESP32-C3（当前 LuatOS Core 板）落地。x86 控制板 + MCU 执行器桥不再是当前方案。
 - 控制频率：Fortuna Tiny 先按 100 Hz（10 ms）闭环；1 kHz 只在真实硬件测过最坏抖动后再升级。
 - 真实执行器/总线：Fortuna Tiny 先选 PWM + GPIO + AB 编码器；CAN/EtherCAT 留给后续机器人。
 - 安全等级：普通限速/急停，还是要做功能安全认证？

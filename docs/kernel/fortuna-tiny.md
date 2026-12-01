@@ -33,7 +33,7 @@ Tiny 第一版不做 VFS、多进程 fork/exec、按需分页和完整信号系�
 
 ## 三、硬件基线
 
-主控选 **ESP32-C3 SuperMini**，不要买 ¥49 的 Beetle。C3 有 400 KB SRAM、4 MB Flash、USB-C、Wi-Fi/BLE，约 ¥13。
+主控选 **ESP32-C3**，当前实物是 LuatOS / AirM2M ESP32-C3 Core Board（21×51 mm、4 MB Flash、板载 USB-UART），约 ¥15；SuperMini 仍可作为更便宜的替代板，不要买 ¥49 的 Beetle。C3 有 400 KB SRAM、4 MB Flash、USB-C、Wi-Fi/BLE。
 
 C3 的 Wi-Fi/BLE 是闭源二进制，裸机内核直接驱动不现实。因此加 **ESP-01S**（约 ¥7）做无线协处理器：内核只把它当 UART 设备，手机连 ESP-01S，控制指令走串口。ESP-01S 不是第二块主控板，不改变“单车单板直驱”的架构。
 
@@ -45,7 +45,7 @@ ESP32-C3 的 U-mode/PMP 细节要以技术参考手册和最小验证为准；�
 
 | 项目 | 数量 | 参考价 |
 |---|---:|---:|
-| ESP32-C3 SuperMini | 1 | ¥13 |
+| ESP32-C3 核心板（SuperMini 按 ¥13 计） | 1 | ¥13 |
 | ESP-01S Wi-Fi 模块 | 1 | ¥7 |
 | TB6612FNG 双路电机驱动 | 1 | ¥5 |
 | N20 6V 减速电机 | 2 | ¥14 |
@@ -57,6 +57,8 @@ ESP32-C3 的 U-mode/PMP 细节要以技术参考手册和最小验证为准；�
 | 开关、保险丝、电容、线材、端子 | 1 批 | ¥6 |
 | 3.3V LDO + 滤波电容（ESP-01S 供电） | 1 套 | ¥2 |
 | **合计** | | **¥79** |
+
+当前手持 LuatOS Core 板按 ¥15 计，基础 BOM 约 ¥81，仍 ≤ ¥100。
 
 ### 进阶选装
 
@@ -106,7 +108,7 @@ Tiny 的第一版能力边界：
 
 ## 六、可升级、可替换
 
-- **换板**：`board/c3_supermini` 与后续 `board/ch32v307` 共用 Tiny 内核；pin map 和时钟只在 board 层。
+- **换板**：当前 `board/c3_luatos_core` 与后续 `board/ch32v307` 共用 Tiny 内核；pin map 和时钟只在 board 层。
 - **换模块**：I2C 设备带 ID，启动时探测；识别不到进入安全模式，不直接跑。
 - **换车型**：控制通道和限位来自配置，不写死在控制任务里。
 - **不做热插拔**：可替换指断电/重启后识别，不是运行中带电插拔。
@@ -115,7 +117,7 @@ Tiny 的第一版能力边界：
 升级路径：
 
 ```text
-ESP32-C3 SuperMini（Tiny，100 元）
+ESP32-C3（LuatOS Core / SuperMini，Tiny，100 元）
   -> CH32V307（Tiny，更多 PWM/ADC，仍需 ESP-01S 或其它无线）
   -> RV64 S-mode 板（App，需要 RV64/Sv39 移植，不在 100 元约束内）
 ```
@@ -151,13 +153,15 @@ ESP32-C3 SuperMini（Tiny，100 元）
 
 - `arch/rv32m/start.S`：C3 M-mode 启动、`.data` 搬运、`.bss` 清零。
 - `arch/rv32m/trap.S`、`trap.c`：最小 trap 帧和异常打印。
-- `board/c3_supermini/uart.c`：UART0 115200 8N1，SuperMini 排针 GPIO21 TX / GPIO20 RX。
+- `board/c3_luatos_core/uart.c`：UART0 115200 8N1，LuatOS C3 核心板板载 USB-UART。
+- `board/c3_luatos_core/board.c`：板载 LED GPIO12/13 高电平点亮，启动点亮状态灯。
 - `core/task.c`：静态任务表、固定优先级选择、同优先级轮转；host 单测通过。
 - `Makefile`：`-march=rv32imc -mabi=ilp32` 的 C3 ELF 构建。
 
 当前产物是 **RAM 链接 ELF**，不是可直接 `esptool` 烧录的 ESP 映像；C3 的
-image header、flash 映射和启动链还没做。SuperMini 的 USB-C 是原生 USB
-（GPIO18/19），不是 UART0；这一版串口控制台需要排针加 USB-TTL。
+image header、flash 映射和启动链还没做。当前 LuatOS 核心板是板载 USB-UART
+（CH343/CH340 一类），USB-C 同时用于烧录和控制台；如果是 USB-direct 版本，
+UART0 需要外接 USB-TTL。
 
 ## 十、文档关系
 
@@ -170,7 +174,7 @@ image header、flash 映射和启动链还没做。SuperMini 的 USB-C 是原生
 ## 十一、未验证/待定
 
 - ESP32-C3 的 PMP 区域数量和 U-mode 支持细节，需查手册并做最小验证。
-- SuperMini 实际可用 GPIO 数量、strapping 引脚和 ADC 通道。
+- 当前 LuatOS C3 核心板的可用 GPIO、strapping 引脚和 ADC 通道；GPIO2/8/9、GPIO11、GPIO18/19 先避开。
 - ESP-01S 的 AT 固件版本、AP/STA 模式、断线重连和功耗。
 - 1S 升压 5V 2A 在 C3 + ESP-01S + 电机驱动逻辑下的余量。
 - N20 堵转电流、TB6612 散热、轮径和车速。

@@ -30,9 +30,17 @@ int main(void)
     uart_puts("/");
     uart_put_u32(BOARD_UART0_RX_GPIO);
     uart_puts(" @115200\n");
+    uart_puts("  leds      : GPIO");
+    uart_put_u32(BOARD_LED_STATUS_GPIO);
+    uart_puts("/");
+    uart_put_u32(BOARD_LED_AUX_GPIO);
+    uart_puts(" active-high\n");
     uart_puts("  stage     : P0-1 boot + trap + static task table\n");
     uart_puts("  warning   : RAM-linked ELF, not yet a flashable ESP image\n");
     uart_puts("\n");
+
+    /* One LED on means the CPU reached main(); no timer yet. */
+    board_led_set(BOARD_LED_STATUS, true);
 
     for (;;) {
         __asm__ volatile("wfi");
