@@ -154,7 +154,7 @@ ESP32-C3（LuatOS Core / SuperMini，Tiny，100 元）
 - `arch/rv32m/start.S`：C3 M-mode 启动、`.data` 搬运、`.bss` 清零。
 - `arch/rv32m/trap.S`、`trap.c`：最小 trap 帧和异常打印。
 - `board/c3_luatos_core/uart.c`：UART0 115200 8N1，LuatOS C3 核心板板载 USB-UART。
-- `board/c3_luatos_core/board.c`：板载 LED GPIO12/13 高电平点亮，启动点亮状态灯。
+- `board/c3_luatos_core/board.c`：板载 LED GPIO12/13 高电平点亮；`main` 用忙等循环让状态灯心跳。
 - `core/task.c`：静态任务表、固定优先级选择、同优先级轮转；host 单测通过。
 - `Makefile`：`-march=rv32imc -mabi=ilp32` 的 C3 ELF 构建。
 

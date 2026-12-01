@@ -12,7 +12,7 @@ This is the first code cut, P0-1 only:
 - RAM-linked linker map for the C3 SRAM windows
 - minimal trap entry and exception print
 - UART0 115200 8N1 console over the on-board USB-UART bridge
-- two on-board LEDs (GPIO12/13, active-high) and a boot indicator
+- two on-board LEDs (GPIO12/13, active-high), status LED heartbeat in `main`
 - host-testable static task table and fixed-priority picker
 - `make test` host test
 
