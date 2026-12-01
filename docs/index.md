@@ -23,6 +23,8 @@
 | --- | --- |
 | [design/robot-control-philosophy.md](design/robot-control-philosophy.md) | 身体自描述、几何能力与参数化动作的设计哲学和工程经验 |
 | [design/toy-vehicle.md](design/toy-vehicle.md) | 车辆与 3R 机械臂的 glTF 模型、Forge 通用模型查看、内核在环 3D 联调与硬件顺序 |
+| [kernel/fortuna-tiny.md](kernel/fortuna-tiny.md) | 100 元级 Fortuna Tiny 单车单板：目标、BOM、内核边界、可替换硬件与验收 |
+| [kernel/roadmap.md](kernel/roadmap.md) | 当前硬件与内核路线 v2：单车单板、Tiny/App 两条 profile |
 
 ## 目录说明
 

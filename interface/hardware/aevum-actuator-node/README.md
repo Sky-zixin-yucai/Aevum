@@ -1,4 +1,6 @@
-# AEVUM 执行器节点 v1（ESP32-C3）
+# AEVUM 执行器节点 v1（ESP32-C3，历史参考）
+
+> **历史参考（2026-12-02）。** 本目录是“内核 + ESP32 执行器桥”的旧方案，不再作为当前采购、接线或架构依据。当前改为 **Fortuna Tiny 单车单板**：ESP32-C3 SuperMini 主控 + ESP-01S 无线协处理器，内核直接驱动 TB6612/N20。新方案见 `docs/kernel/fortuna-tiny.md` 和 `docs/kernel/roadmap.md`。
 
 这是内核之外的硬件适配器，不是内核驱动。它只做三件事：
 

@@ -1,6 +1,8 @@
 # 外部执行器节点 3D 接线检查
 
-日期：2026-11-30
+日期：2026-11-30（历史记录）
+
+> **历史文档。** 本页记录的是 3S + AT8236 + ESP32 执行器桥的旧台架，不是当前采购或接线依据。当前方案已改为 **Fortuna Tiny 单车单板**：ESP32-C3 SuperMini 主控 + ESP-01S 无线协处理器，1S 电池 + TB6612 + N20。以 `docs/kernel/fortuna-tiny.md` 和 `docs/kernel/roadmap.md` 为准。
 
 这是 `interface/web/circuit` 的验收记录，配套外部硬件节点 `interface/hardware/aevum-actuator-node`。目的是在台架阶段用可旋转的 3D 接线图检查“哪个网络连到哪些引脚”，而不是替代万用表或 PCB 设计。
 

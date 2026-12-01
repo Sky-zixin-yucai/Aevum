@@ -1,6 +1,7 @@
 # 内核路线图
 
-> 目标只有一个：把 `src/kernel/host/console/robot/` 的裸机内核继续往前推。
+> 本文件只记录 `src/kernel/host/console/robot/` 的 32 位 x86 旧内核（Fortuna 的行为对照）的 P 系列进度，不是 Fortuna 新内核或 100 元级小车的路线图。
+> Fortuna 的当前硬件与内核路线见 `docs/kernel/roadmap.md` 和 `docs/kernel/fortuna-tiny.md`。
 > 旧的服务端 API、平台化、长期规划不再作为路线图内容；这份文件只记录内核已经跑通什么、现在到哪、下一步是什么。
 > 施工细节见 `PROCESS.md` / `CONSTRUCTION.md`，性能和体积数字见 `PERFORMANCE.md`，验收状态同步到根 `PROGRESS.md`。
 
