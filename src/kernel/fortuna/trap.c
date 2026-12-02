@@ -193,6 +193,16 @@ static void deliver_signals(struct trap_frame *frame)
         }
         if (handler == FORTUNA_SIG_IGN && sig != FORTUNA_SIGKILL)
             continue;
+        /*
+         * F003.25：SIGTSTP/SIGTTIN/SIGTTOU 的默认动作是停止，
+         * 不是终止；SIG_IGN 已在上面跳过，handler 走正常用户栈。
+         */
+        if (handler == FORTUNA_SIG_DFL &&
+            (sig == FORTUNA_SIGTSTP || sig == FORTUNA_SIGTTIN ||
+             sig == FORTUNA_SIGTTOU)) {
+            (void)sched_stop_process(p);
+            return;
+        }
         if (handler != FORTUNA_SIG_DFL && sig != FORTUNA_SIGKILL &&
             deliver_handler(frame, p, sig, handler) == 0)
             return;
@@ -269,6 +279,16 @@ struct trap_frame *trap_handler(struct trap_frame *frame)
         u32 code = scause & SCAUSE_CODE_MASK;
 
         if (code == 8u) { /* ecall from U-mode */
+            /*
+             * F003.25：SIGKILL 不能在系统调用里排队。进程从 STOPPED
+             * 恢复后可能立刻调用 exit，如果先执行 exit 再投递，死亡
+             * 信号会输给退出码。进入 ecall 时先处理待决 SIGKILL。
+             */
+            if ((process_signal_pending(process_current()) &
+                 (1u << (FORTUNA_SIGKILL - 1u))) != 0) {
+                deliver_signals(frame);
+                return sched_on_trap(frame);
+            }
             frame->sepc += 4u;
             frame->pad[0] = frame->regs[9];
             syscall_dispatch(frame);

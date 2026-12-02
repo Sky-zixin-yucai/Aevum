@@ -3,6 +3,8 @@
 
 #include "types.h"
 
+struct process;
+
 void tty_init(void);
 void tty_input(char c);
 int tty_read_line(char *buf, u32 cap);
@@ -11,5 +13,13 @@ int tty_read_line(char *buf, u32 cap);
 int tty_claim_controlling(u32 sid, u32 pgid);
 u32 tty_foreground_pgrp(u32 sid);
 int tty_set_foreground(u32 sid, u32 pgid);
+
+/*
+ * F003.25：后台进程组读写控制终端时投递作业控制信号。
+ * 返回 0 表示可以继续；-1 表示已投递 SIGTTIN/SIGTTOU。
+ */
+int tty_process_is_foreground(const struct process *p);
+int tty_check_read(struct process *p);
+int tty_check_write(struct process *p);
 
 #endif

@@ -64,6 +64,9 @@
 #define SIGCHLD 17u
 #define SIGCONT 18u
 #define SIGSTOP 19u
+#define SIGTSTP 20u
+#define SIGTTIN 21u
+#define SIGTTOU 22u
 #define SIG_DFL 0u
 #define SIG_IGN 1u
 #define SIG_BLOCK 0u

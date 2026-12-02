@@ -52,6 +52,40 @@ int tty_set_foreground(u32 sid, u32 pgid)
     return 0;
 }
 
+/*
+ * F003.25：只有属于控制会话且不在前台进程组的进程才受作业控制。
+ * 没有控制终端，或进程属于别的会话时，不拦截读写。
+ */
+int tty_process_is_foreground(const struct process *p)
+{
+    if (p == 0 || console_session == 0)
+        return 1;
+    if (p->sid != console_session)
+        return 1;
+    return p->pgid == console_fg_pgrp;
+}
+
+static int tty_job_signal(struct process *p, u32 sig)
+{
+    if (tty_process_is_foreground(p))
+        return 0;
+    if (process_signal_handler(p, sig) == FORTUNA_SIG_IGN)
+        return 0;
+    if (process_signal_send(p, sig) != 0)
+        return 0;
+    return -1;
+}
+
+int tty_check_read(struct process *p)
+{
+    return tty_job_signal(p, FORTUNA_SIGTTIN);
+}
+
+int tty_check_write(struct process *p)
+{
+    return tty_job_signal(p, FORTUNA_SIGTTOU);
+}
+
 static void queue_line(void)
 {
     u32 next = (tail + 1u) % TTY_QUEUE_LINES;

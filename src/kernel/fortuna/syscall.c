@@ -110,6 +110,10 @@ static void sys_write(struct trap_frame *frame)
         frame->regs[9] = (u32)-1;
         return;
     }
+    if (tty_check_write(process_current()) != 0) {
+        frame->regs[9] = (u32)-3;
+        return;
+    }
 
     for (i = 0; i < len; i++)
         uart_putc((char)((volatile u8 *)ptr)[i]);
@@ -125,6 +129,10 @@ static void sys_read(struct trap_frame *frame)
 
     if (cap == 0 || !user_range_ok(ptr, cap)) {
         frame->regs[9] = (u32)-1;
+        return;
+    }
+    if (tty_check_read(process_current()) != 0) {
+        frame->regs[9] = (u32)-3;
         return;
     }
 
@@ -200,6 +208,11 @@ static void sys_fd_read(struct trap_frame *frame)
         frame->regs[9] = (u32)-1;
         return;
     }
+    if (current_fd_is_tty((int)fd) &&
+        tty_check_read(process_current()) != 0) {
+        frame->regs[9] = (u32)-3;
+        return;
+    }
     for (;;) {
         if (blocked &&
             process_signal_interrupt_pending(process_current()) != 0) {
@@ -230,6 +243,11 @@ static void sys_fd_write(struct trap_frame *frame)
 
     if (fds == 0 || !user_range_ok(ptr, len)) {
         frame->regs[9] = (u32)-1;
+        return;
+    }
+    if (current_fd_is_tty((int)fd) &&
+        tty_check_write(process_current()) != 0) {
+        frame->regs[9] = (u32)-3;
         return;
     }
     for (;;) {
