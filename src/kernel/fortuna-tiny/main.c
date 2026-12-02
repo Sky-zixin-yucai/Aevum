@@ -38,7 +38,7 @@ int main(void)
     uart_put_u32(BOARD_LED_AUX_GPIO);
     uart_puts(" active-high\n");
     uart_puts("  stage     : P0-1 boot + trap + static task table\n");
-    uart_puts("  warning   : RAM-linked ELF, not yet a flashable ESP image\n");
+    uart_puts("  image     : tools/make-image.ps1 -> build/fortuna-tiny-image.bin\n");
     uart_puts("\n");
 
     /*

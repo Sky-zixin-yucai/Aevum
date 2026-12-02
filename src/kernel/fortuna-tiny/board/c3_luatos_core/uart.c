@@ -8,7 +8,6 @@
 #define UART_FIFO_REG    0x00u
 #define UART_CLKDIV_REG  0x14u
 #define UART_STATUS_REG  0x1cu
-#define UART_CONF0_REG   0x20u
 
 /* UART_STATUS.TXFIFO_CNT is bits [25:16]. */
 #define UART_TXFIFO_CNT_SHIFT 16u
@@ -22,9 +21,6 @@
  */
 #define UART_CLKDIV_VALUE (694u | (7u << 20))
 
-/* CONF0: MEM_CLK_EN | CLK_EN | 8 data bits | 1 stop bit | no parity. */
-#define UART_CONF0_VALUE ((1u << 28) | (1u << 25) | (3u << 2) | (1u << 4))
-
 static void uart_wait_tx_space(void)
 {
     while (((UART_REG(UART_STATUS_REG) >> UART_TXFIFO_CNT_SHIFT) &
@@ -35,7 +31,12 @@ static void uart_wait_tx_space(void)
 
 void uart_init(void)
 {
-    UART_REG(UART_CONF0_REG) = UART_CONF0_VALUE;
+    /*
+     * The C3 ROM already leaves UART0 at 115200 8N1 for its console.  Do not
+     * rewrite CONF0 here: its bit positions are easy to get wrong, and a bad
+     * write can silence the console before the first banner.  Only refresh the
+     * divider so the 160/80 MHz clock tree and 115200 stay explicit.
+     */
     UART_REG(UART_CLKDIV_REG) = UART_CLKDIV_VALUE;
 }
 

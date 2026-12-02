@@ -4,8 +4,8 @@
 # host the current working setup is WSL:
 #   cd /mnt/d/Aevum/src/kernel/fortuna-tiny && make
 #
-# This first cut produces a RAM-linked ELF.  It is not yet a flashable ESP
-# image; see README.md.
+# This first cut produces a RAM-linked ELF plus a raw objcopy binary.  The
+# flashable ESP32-C3 image is produced by tools/make-image.ps1 (esptool).
 
 CROSS_CC ?= clang
 CC       := $(CROSS_CC)

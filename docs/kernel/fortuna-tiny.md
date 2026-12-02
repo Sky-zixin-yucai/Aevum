@@ -157,11 +157,9 @@ ESP32-C3（LuatOS Core / SuperMini，Tiny，100 元）
 - `board/c3_luatos_core/board.c`：板载 LED GPIO12/13 高电平点亮；`main` 用忙等循环让状态灯心跳。
 - `core/task.c`：静态任务表、固定优先级选择、同优先级轮转；host 单测通过。
 - `Makefile`：`-march=rv32imc -mabi=ilp32` 的 C3 ELF 构建。
+- `tools/make-image.ps1`：调用 esptool `elf2image` 生成 C3 烧录映像；`tools/flash.ps1 -Port COMx` 构建、转映像并烧到 `0x0`。
 
-当前产物是 **RAM 链接 ELF**，不是可直接 `esptool` 烧录的 ESP 映像；C3 的
-image header、flash 映射和启动链还没做。当前 LuatOS 核心板是板载 USB-UART
-（CH343/CH340 一类），USB-C 同时用于烧录和控制台；如果是 USB-direct 版本，
-UART0 需要外接 USB-TTL。
+当前 ELF 仍是 RAM 链接（IRAM `0x40380000` / DRAM `0x3FC80000`），直接 `esptool write-flash` 不能烧。现在已经用 esptool `elf2image` 生成 `build/fortuna-tiny-image.bin`：2,816 B、两个 RAM 段、入口 `0x40380000`、checksum 有效；烧录偏移 `0x0`，由 C3 ROM 直接加载，暂不使用分区表。这个映像还没有上板验证，第一次烧录结果就是验收。当前 LuatOS 核心板是板载 USB-UART（CH343/CH340 一类），USB-C 同时用于烧录和控制台；如果是 USB-direct 版本，UART0 需要外接 USB-TTL。
 
 ## 十、文档关系
 

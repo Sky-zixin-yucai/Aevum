@@ -14,4 +14,11 @@ if ($MakeArgs.Count -eq 0) {
     $MakeArgs = @('all')
 }
 
+if ($MakeArgs[0] -eq 'image') {
+    wsl -e bash -lc "cd '$wslRepo' && make all"
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & (Join-Path $PSScriptRoot 'make-image.ps1')
+    exit $LASTEXITCODE
+}
+
 wsl -e bash -lc "cd '$wslRepo' && make $($MakeArgs -join ' ')"

@@ -15,11 +15,12 @@ This is the first code cut, P0-1 only:
 - two on-board LEDs (GPIO12/13, active-high), status LED heartbeat in `main`
 - host-testable static task table and fixed-priority picker
 - `make test` host test
+- flashable C3 image via `tools/make-image.ps1` (esptool `elf2image`)
 
 Not done yet:
 
-- ESP image header / flash layout; the current ELF is RAM-linked and is **not**
-  directly flashable with `esptool`
+- on-board verification: the image is generated and checksum-valid, but has
+  **not** been flashed to the real board yet
 - timer tick and context switch
 - U-mode/PMP task isolation
 - TB6612, N20 encoder, MPU6050, OLED, ESP-01S drivers
@@ -49,24 +50,36 @@ fortuna-tiny/
 `board/` owns SoC pin mux and peripheral registers.  `drivers/` owns external
 parts.  `tasks/` must not touch registers directly.
 
-## Build
+## Build and flash
 
 Current Windows setup uses WSL because the host `clang` is not on PATH:
 
 ```powershell
-wsl -e bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna-tiny && make'
-wsl -e bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna-tiny && make test'
+# build ELF + raw objcopy binary + host test
+.\tools\build.ps1 all
+.\tools\build.ps1 test
+
+# install once, then produce the flashable C3 image
+python -m pip install esptool
+.\tools\build.ps1 image
+
+# flash the image at 0x0, then open the COM port at 115200 8N1
+.\tools\flash.ps1 -Port COMx
 ```
 
 Expected artifacts:
 
 - `build/fortuna-tiny.elf`
-- `build/fortuna-tiny.bin`
+- `build/fortuna-tiny.bin` — raw `objcopy` output, **not** for flashing
+- `build/fortuna-tiny-image.bin` — ESP32-C3 image for `esptool`
 - `build/fortuna-tiny.map`
+
+The image is 2,816 bytes with two RAM segments, entry `0x40380000`, and a
+valid checksum.  It is an application image written at flash offset `0x0`
+so the C3 ROM loads it directly; no partition table is used yet.
 
 ## Next
 
-1. Add a flashable C3 image header and boot chain, or use a debugger-loaded
-   RAM image for the first hardware bring-up.
+1. Flash the image to the real board and confirm UART0 banner + LED heartbeat.
 2. Add SYSTIMER tick at 100 Hz and a real context switch.
 3. Then TB6612 and the safety stop path.
