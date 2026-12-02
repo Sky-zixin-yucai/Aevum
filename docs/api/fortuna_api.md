@@ -27,7 +27,9 @@ syscall；F003.19 增加 `SYS_VFS_REMOVE(49)`，只删除已挂载的可写普�
 F003.20 增加 `SYS_VFS_RENAME(50)`，在同层目录内重命名普通文件；F003.21 增加
 `SYS_TCGETPGRP(51)`/`SYS_TCSETPGRP(52)`，查询和设置控制终端会话的前台进程组；
 F003.25 增加 `SIGTSTP(20)`/`SIGTTIN(21)`/`SIGTTOU(22)` 的默认停止和后台 TTY
-读写拦截，复用 `SYS_KILL` 与既有 read/write，没有新 syscall。
+读写拦截，复用 `SYS_KILL` 与既有 read/write，没有新 syscall；F003.27 给
+`SYS_WAIT` 增加 `a2=options` 的 `WUNTRACED/WCONTINUED` 事件，并让
+`SYS_TCSETPGRP` 对后台调用者投 `SIGTTOU` 后返回 -3，没有新 syscall 号。
 
 ## 调度接口
 
@@ -136,7 +138,7 @@ F003.25 增加 `SIGTSTP(20)`/`SIGTTIN(21)`/`SIGTTOU(22)` 的默认停止和后�
 | 24 | `SYS_PROC_STATE` | `a0=线程槽` | 进程状态；无进程 0 |
 | 25 | `SYS_PROC_BLOCKS` | `a0=线程槽` | 进入 BLOCKED 的累计次数 |
 | 26 | `SYS_FORK` | 无 | 父进程返回子 PID；子进程返回 0；失败 -1 |
-| 27 | `SYS_WAIT` | `a0=子 PID（0=任意）`，`a1=退出码指针` | 被回收子 PID；被信号打断 -3；无子/失败 -1 |
+| 27 | `SYS_WAIT` | `a0=子 PID（0=任意）`，`a1=退出码指针`，`a2=options`（0/1/2/3） | 被回收子 PID；报告事件时仍是该 PID，`code` 为 STOP `0x40000000\|sig` 或 CONT `0x20000000`；被信号打断 -3；无子/失败 -1 |
 | 28 | `SYS_PIPE` | `a0=两个 u32 的用户指针` | 0；失败 -1 |
 | 29 | `SYS_DUP` | `a0=fd` | 新 fd；失败 -1 |
 | 30 | `SYS_DUP2` | `a0=fd`，`a1=newfd` | newfd；失败 -1 |
@@ -197,8 +199,9 @@ VFS 名称回滚到旧名；成功路径上没有目录项移动或 inode 改写
 会话；成功只改 `tty.c` 的 `console_fg_pgrp`，不停止任何进程。`setsid` 后
 `sid` 不再等于 console 会话，两个调用都返回 -1。F003.25 起 TTY 读写会按
 前台组拦截：后台组读 fd0 投 `SIGTTIN`，写 fd1/fd2 投 `SIGTTOU`，系统调用
-返回 -3，默认动作是停止；`SIG_IGN` 时放行。`tcsetpgrp` 仍不检查调用者是否
-在后台，也不投 `SIGTTOU`。
+返回 -3，默认动作是停止；`SIG_IGN` 时放行。F003.27 起 `tcsetpgrp` 会检查
+调用者组是否在前台：不在前台且 SIGTTOU 既未 `SIG_IGN` 也未屏蔽时，向调用者
+投 `SIGTTOU` 并返回 -3；忽略或屏蔽 TTOU 时允许改前台组，shell 用它收回终端。
 
 `SYS_OPEN` 的 flags 是 `0=FD_RDONLY`、`1=FD_WRONLY`、`2=FD_RDWR`，
 `4=FD_APPEND`。`FD_APPEND` 只能与 `FD_WRONLY` 或 `FD_RDWR` 组合；打开时
@@ -244,8 +247,9 @@ F003.12 增加 `EINTR(-3)`、`SYS_SIGACTION_FLAGS` 和 `SA_RESTART`；F003.13
 增加 `SYS_SIGALTSTACK` 和 `SA_ONSTACK`；F003.14 增加 `SIGSTOP/SIGCONT` 和
 STOPPED；F003.15 增加进程组/会话 syscall 和组信号；F003.17 增加无读端
 `EPIPE(-32)`。F003.21 增加控制终端会话和前台组；F003.25 增加
-`SIGTSTP/SIGTTIN/SIGTTOU` 的默认停止和 TTY 前后台读写拦截。仍没有完整
-作业控制、信号排队和停止原因恢复。
+`SIGTSTP/SIGTTIN/SIGTTOU` 的默认停止和 TTY 前后台读写拦截；F003.27 增加
+wait 的 STOPPED/CONTINUED 事件、`tcsetpgrp` 后台 `SIGTTOU` 检查和 shell
+4 槽 `jobs/fg/bg` 作业表。仍没有完整 POSIX 作业控制、信号排队和停止原因恢复。
 
 `SYS_GETPID` 返回当前进程 PID；`SYS_THREAD_PID` 返回线程槽绑定的 PID，
 idle 线程没有进程返回 0。`SYS_PROC_STATE` 返回绑定进程的状态，
@@ -262,15 +266,23 @@ TTY 轮询每 10 ms 阻塞一次，所以 `SYS_PROC_BLOCKS` 统计的是 sleep �
 后继续且 `a0=0`。子线程优先级继承父线程，内核栈是新的 4 KiB 槽。失败返回 -1，
 已分配的页表和 PCB 回滚。
 
-`SYS_WAIT(pid, code_ptr)` 的 `pid=0` 表示任意子进程；`code_ptr` 必须是可写用户
-4 字节范围，退出码在回收子进程时写入。父进程没有可回收子进程时置
-`waiting_child` 并阻塞睡眠，子进程 `SYS_EXIT` 保存退出码并唤醒父进程。父进程
-退出或信号终止时，直接子进程 reparent 到 PID 1；PID 1 自身退出或不可用时
-新父为 0。`SYS_WAIT` 的睡眠用 1 tick 重查，覆盖“已置 waiting_child 但尚未
-BLOCKED”时子进程退出的丢唤醒窗口。回收会释放子线程槽、解绑进程/线程、
-释放 vm space 并清零 PCB；返回子 PID。等待中出现可投递信号时清
-`waiting_child` 并返回 `-3`，子进程仍可稍后再回收；没有 timeout 或非阻塞
-`wait`。
+`SYS_WAIT(pid, code_ptr, options)` 的 `pid=0` 表示任意子进程；`code_ptr` 必须
+是可写用户 4 字节范围，退出码在回收子进程时写入。`options` 只接受
+`WUNTRACED(1)`、`WCONTINUED(2)` 及其组合，其他位返回 -1；0 保持只等退出。
+父进程没有可回收子进程时置 `waiting_child` 并阻塞睡眠，子进程 `SYS_EXIT`
+保存退出码并唤醒父进程。父进程退出或信号终止时，直接子进程 reparent 到
+PID 1；PID 1 自身退出或不可用时新父为 0。`SYS_WAIT` 的睡眠用 1 tick 重查，
+覆盖“已置 waiting_child 但尚未 BLOCKED”时子进程退出的丢唤醒窗口。回收会
+释放子线程槽、解绑进程/线程、释放 vm space 并清零 PCB；返回子 PID。等待中
+出现可投递信号时清 `waiting_child` 并返回 `-3`，子进程仍可稍后再回收；
+没有 timeout 或非阻塞 `wait`。
+
+`WUNTRACED` 让 wait 报告已停止子进程而不回收它，`code` 写成
+`0x40000000|stop_sig`；`WCONTINUED` 让 wait 报告被 SIGCONT 恢复的子进程，
+`code=0x20000000`。候选选择先取未报告的 continued，再取 stopped；报告后
+清 `stop_sig` 或 `continued`，避免重复上报。两个事件都不是队列：未报告的
+停止会被后续 SIGCONT 清掉，多个事件也只保留一个标志。停止原因没有保存
+冻结前的 READY/BLOCKED 状态。
 
 `SYS_SIGACTION(sig, handler)` 只允许 1..31 中除 `SIGKILL(9)`、`SIGSTOP(19)`
 之外的信号；`handler=0` 是 `SIG_DFL`，`handler=1` 是 `SIG_IGN`，其他非零

@@ -392,11 +392,12 @@ inode size；截断重写 size/blocks/direct，不清零被释放块；删除压
   `SYS_SIGALTSTACK` 接通但只能落在现有用户栈页内。`SIGSUSPEND`/`SIGWAIT`
   仍是轮询等待，不属于可重启系统调用。
 - F003.21 已有控制终端会话、前台组查询/设置和 `setsid` 解绑，F003.25 已补
-  `SIGTTIN/SIGTTOU/SIGTSTP` 默认停止和 TTY 前后台读写拦截；仍缺 shell
-  `jobs/fg/bg` 作业表、后台 `tcsetpgrp` 检查和停止原因恢复。F003.15 的
-  `pgid/sid` 和同会话组信号仍在。父进程先退出时直接
-  子进程只 reparent 到 PID 1，没有孤儿组规则；单进程 `kill` 仍只允许自己或
-  直接子进程。
+  `SIGTTIN/SIGTTOU/SIGTSTP` 默认停止和 TTY 前后台读写拦截；F003.27 已补
+  shell 4 槽 `jobs/fg/bg` 作业表、后台 `tcsetpgrp` 的 `SIGTTOU` 检查，以及
+  `wait` 的 STOPPED/CONTINUED 事件。仍缺终端行规程 Ctrl-Z、孤儿组规则、
+  stopped 作业超时清理和完整 POSIX 作业控制。F003.15 的 `pgid/sid` 和同会话
+  组信号仍在。父进程先退出时直接子进程只 reparent 到 PID 1，没有孤儿组规则；
+  单进程 `kill` 仍只允许自己或直接子进程。
 - 多段管道、引号/转义、并发命令组和完整作业控制。
 - FortunaFS 的嵌套目录、块位图、fsck 和事务回滚。
 - 优先级继承、硬实时最坏延迟测量。

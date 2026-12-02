@@ -85,7 +85,7 @@ pipe: pid 3 code 0
 fortuna> cache
 cache hits 4 misses 3 writes 0 pipes 0
 fortuna> spawn
-spawn: pid 4
+spawn: pid 4 job 1
 fortuna> ps
 PID TID PRI TSTATE PSTATE BLK
 0 0 0 READY UNUSED 0
@@ -172,13 +172,17 @@ fortuna> exec /jobctltest
 jobctltest: start
 jobctltest: query PASS
 jobctltest: child foreground PASS
+jobctltest: bg SIGTTOU PASS
+jobctltest: bg blocked PASS
 jobctltest: session PASS
 jobctltest: finish PASS
 ```
 
 控制终端固定为 PID 1 的会话；`setsid` 后的新会话失去 console，查询和设置
-返回 -1。F003.25 已补后台读写拦截和 `SIGTTIN/SIGTTOU/SIGTSTP`，shell 仍没有
-`jobs/fg/bg` 作业表。
+返回 -1。F003.25 已补后台读写拦截和 `SIGTTIN/SIGTTOU/SIGTSTP`，F003.27 给
+`tcsetpgrp` 加了后台 `SIGTTOU` 检查，并给 shell 加了 4 槽 `jobs/fg/bg`
+作业表。SIGTTOU 默认时后台 `tcsetpgrp` 停住调用者；屏蔽 TTOU 后允许切换。
+但没有 Ctrl-Z 行规程，作业也不能保存命令行。
 
 `fork` 复制当前 shell 的五页代码、一页栈和 fd 表，子进程从同一个 `ecall` 后
 返回 0，父进程拿到子 PID。父进程随后阻塞在 `SYS_WAIT`；子进程打印 PID 并以
@@ -448,7 +452,8 @@ F003.14 已有 `SIGSTOP/SIGCONT` 和 STOPPED，F003.15 已有 `pgid/sid`、
 目标冲突拒绝和重启持久化，F003.21 已有控制终端会话和前台组查询/设置。但
 `fork` 是深拷贝而不是
 COW，常驻用户进程仍只有 shell，子进程立即退出；信号没有嵌套 handler，
-也没有 `SIGTTIN/SIGTTOU/SIGTSTP`、TTY 前后台读写拦截和完整作业控制；
-STOPPED 只冻结单个绑定线程，备用栈也只能落在现有用户栈页内；
+F003.25 已有 `SIGTTIN/SIGTTOU/SIGTSTP` 默认停止和 TTY 前后台读写拦截，
+F003.27 已有 4 槽 shell 作业表和 `jobs/fg/bg`，但没有 Ctrl-Z 行规程和完整
+POSIX 作业控制；STOPPED 只冻结单个绑定线程，备用栈也只能落在现有用户栈页内；
 管道已返回 `EPIPE`，但右侧固定 `sink`，没有多段管道和完整
 POSIX 文件语义。

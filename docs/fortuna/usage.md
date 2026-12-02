@@ -308,13 +308,15 @@ fortuna> exec /jobctltest
 jobctltest: start
 jobctltest: query PASS
 jobctltest: child foreground PASS
+jobctltest: bg SIGTTOU PASS
+jobctltest: bg blocked PASS
 jobctltest: session PASS
 jobctltest: finish PASS
 ```
 
 前台组只在 PID 1 的控制会话内有效；`setsid` 后 `sid` 不再等于 console 会话。
-F003.21 当时只改查询/设置值，不产生 `SIGTTIN/SIGTTOU`；F003.25 已接入
-后台 TTY 读写拦截。
+F003.27 增加两条后台 `tcsetpgrp` 用例：SIGTTOU 默认时后台子进程被停住，
+前台组不变；SIGTTOU 被屏蔽时允许切前台组，子进程正常退出。
 
 F003.25 用独立 `/ttictest` 验收三个作业控制信号，执行后 shell 被替换，
 每个测试都要单独起一轮 QEMU：
@@ -335,11 +337,41 @@ TTIN 子进程自建组后读 fd0，第一次读返回 -3 并停在 PSTATE 6；�
 `wait` 得到 `0x8000000f`。`/sigtest`、`/stopconttest`、`/jobctltest`、
 `/faulttest`、`/altstacktest` 在本内核上回归通过。
 
+F003.27 的 shell 作业表（4 槽）：
+
+```text
+fortuna> spawn
+spawn: pid 2 job 1
+fortuna> jobs
+1 pid 2 running
+fortuna> kill 2 19
+kill: pid 2 sig 19
+fortuna> jobs
+1 stopped
+fortuna> bg 1
+bg: resumed
+fortuna> jobs
+1 pid 2 running
+fortuna> fg 1
+fg: done
+fortuna> jobs
+jobs: none
+```
+
+`spawn` 的子进程自建进程组，约 12 秒后退出，所以 `jobs` 会轮询 PSTATE：
+退出作业被 `wait` 回收并释放槽，停止作业显示 `stopped`。`fg` 把作业组
+切到前台，若已停止则先 SIGCONT，等它退出或再次停止后把终端还给 shell；
+`bg` 只恢复停止作业，running 作业报 `bg: running`。作业表满时第 5 个
+`spawn` 报 `spawn: job table full`。这一轮实跑只观察到“stopped 作业 fg
+后继续运行到退出”的 `fg: done` 分支；`fg: stopped` 依赖另一次停止，
+本轮没有在 shell 里复现，STOPPED 返回码由 `/stopconttest` 和
+`/jobctltest` 验证。
+
 F003.3 的信号和等待：
 
 ```text
 fortuna> spawn
-spawn: pid 2
+spawn: pid 2 job 1
 fortuna> ps
 PID TID PRI TSTATE PSTATE BLK
 0 0 0 READY UNUSED 0
@@ -355,7 +387,8 @@ fortuna> sig
 sig: pending 0 last 17
 ```
 
-`spawn` 的子进程调用 `SYS_SLEEP(1200)`，在 `ps` 里是 BLOCKED。`kill 2 15`
+`spawn` 的子进程以 120 次 `SYS_SLEEP(10)` 分段睡约 1200 tick，在 `ps` 里是
+BLOCKED；F003.27 起还会打印作业号并用独立进程组登记。`kill 2 15`
 只允许父进程给自己的直接子进程发信号，目标会被唤醒；子进程在返回 U-mode
 前看到 pending SIGTERM，按默认动作终止，退出码是 `0x8000000f`
 （2147483663），`wait` 解码为 `sig 15`。再 `spawn` 一次得到 PID 3，
@@ -509,6 +542,8 @@ fortuna> exec /stopconttest
 stopconttest: start
 stopconttest: child running
 stopconttest: stopped PASS
+stopconttest: wait stopped PASS
+stopconttest: wait cont PASS
 stopconttest: child SIGCONT handler
 stopconttest: cont PASS
 stopconttest: kill stopped PASS
@@ -516,11 +551,13 @@ stopconttest: PASS
 ```
 
 父进程先等子进程装好 SIGCONT handler 并写同步字节，再 `kill(pid, 19)`；
-睡 3 tick 后按线程槽读 `PSTATE`，必须为 6（STOPPED）。`kill(pid, 18)` 后
-子进程重新运行并打印 handler，确认脱离 STOPPED。随后再次 `SIGSTOP`，
-确认仍为 STOPPED 后直接 `kill(pid, 9)`，`wait` 得到 `0x80000009`。本轮
-用无盘启动验收，`/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、
-`/restarttest`、`/altstacktest` 各自单轮回归不变。
+睡 3 tick 后按线程槽读 `PSTATE`，必须为 6（STOPPED）。F003.27 起子进程改为
+无限 `sleep(10)`，父进程用 `WAIT_WUNTRACED` 收到
+`WAIT_STOP_CODE(SIGSTOP)`；`kill(pid, 18)` 后 `WCONTINUED` 收到
+`WAIT_CONTINUED_CODE`，子进程再打印 handler，确认脱离 STOPPED。随后再次
+`SIGSTOP`，确认仍为 STOPPED 后直接 `kill(pid, 9)`，`wait` 得到
+`0x80000009`。本轮用无盘启动验收，`/sigtest`、`/pipetest`、`/suspendtest`、
+`/sigwaittest`、`/restarttest`、`/altstacktest` 各自单轮回归不变。
 
 F003.15 的进程组/会话用独立 `/pgrptest` 验收，另起一轮 QEMU：
 
@@ -567,13 +604,16 @@ redirect: not readable: /missing
 | `ps` | 列出 `PID TID PRI TSTATE PSTATE BLK`、进程/线程状态和阻塞计数 |
 | `pid` | 打印当前进程 PID |
 | `fork` | 复制当前进程，父进程阻塞 `wait`，打印子 PID、退出码和栈隔离结果 |
-| `spawn` | 复制一个调用 `SYS_SLEEP(1200)` 的子进程，打印 PID 后返回 |
+| `spawn` | 复制一个分段 `SYS_SLEEP(1200)` 的子进程，子进程自建进程组并登记到 4 槽作业表，打印 `spawn: pid N job M` 后返回 |
+| `jobs` | 轮询作业表，打印 `<job> pid <pid> running` 或 `<job> stopped`；回收已退出作业，无作业打印 `jobs: none` |
+| `fg <job>` | 把作业组切到前台，停止的作业先 SIGCONT，等退出或再次停止后收回终端，打印 `fg: done` 或 `fg: stopped` |
+| `bg <job>` | 恢复停止的作业，打印 `bg: resumed`；running 作业打印 `bg: running` |
 | `kill <pid> [sig]` | 给直接子进程或自己发信号，默认 15；18 恢复 STOPPED，19 冻结，`sig=0` 只探活 |
-| `wait <pid>` | 回收 ZOMBIE 子进程，打印退出码；高位置 1 时附 `sig N` |
+| `wait <pid>` | 回收 ZOMBIE 子进程，打印退出码；高位置 1 时附 `sig N`。shell 内建 `wait` 只等退出，不带 WUNTRACED/WCONTINUED |
 | `sig` | 打印当前 pending 位图和 last signal |
 | `ppid [pid]` | 打印指定 PID（默认自己）的父 PID；无父显示 0 |
 | `orphan [child-sig]` | fork 子进程和孙进程，验证父进程退出后的孤儿收养；可指定终止子进程的信号 |
-| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 与 pending 查询测试，`exec /pipetest` 运行 SIGPIPE 测试，`exec /suspendtest` 运行 SIGSUSPEND 测试，`exec /sigwaittest` 运行 SIGWAIT 测试，`exec /restarttest` 运行 EINTR/SA_RESTART 测试，`exec /altstacktest` 运行备用信号栈测试，`exec /stopconttest` 运行 SIGSTOP/SIGCONT 测试，`exec /pgrptest` 运行进程组/会话测试，`exec /unlinktest` 运行删除、目录项压缩和重建测试，`exec /renametest` 运行重命名、目标冲突和持久化测试，`exec /jobctltest` 运行控制终端和前台组测试，`exec /ttictest` 运行后台读写和 TSTP 停止测试 |
+| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 与 pending 查询测试，`exec /pipetest` 运行 SIGPIPE 测试，`exec /suspendtest` 运行 SIGSUSPEND 测试，`exec /sigwaittest` 运行 SIGWAIT 测试，`exec /restarttest` 运行 EINTR/SA_RESTART 测试，`exec /altstacktest` 运行备用信号栈测试，`exec /stopconttest` 运行 SIGSTOP/SIGCONT 与 wait 停止/继续事件测试，`exec /pgrptest` 运行进程组/会话测试，`exec /unlinktest` 运行删除、目录项压缩和重建测试，`exec /renametest` 运行重命名、目标冲突和持久化测试，`exec /jobctltest` 运行控制终端、前台组和后台 SIGTTOU 测试，`exec /ttictest` 运行后台读写和 TSTP 停止测试 |
 | `sink` | 把 fd0 读到 EOF，逐块写到 fd1 |
 | `a \| sink` | 创建匿名管道，左命令 stdout 接到右命令 stdin；右侧必须是 `sink` |
 | `cmd > path` | 把 stdout `dup2` 到已有可写文件，执行后恢复 |
@@ -641,10 +681,11 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - `SYS_EXEC` 只支持 `FEXE` + 平铺 RV32 镜像，不是 ELF 加载器；没有参数和环境。
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
 - 常驻用户进程只有 shell 一个；`fork` 子进程会立即退出并被 `wait` 回收，
-  没有多线程进程、COW、作业控制和前后台。父进程先退出时直接子进程 reparent
-  到 PID 1，F003.15 起组和会话存在；F003.21 增加 PID 1 控制会话和同会话
-  前台组查询/设置，F003.25 增加后台 TTY 读写拦截和 `SIGTSTP`/`SIGTTIN`/
-  `SIGTTOU` 默认停止。
+  没有多线程进程和 COW。父进程先退出时直接子进程 reparent 到 PID 1，
+  F003.15 起组和会话存在；F003.21 增加 PID 1 控制会话和同会话前台组查询/
+  设置，F003.25 增加后台 TTY 读写拦截和 `SIGTSTP`/`SIGTTIN`/`SIGTTOU`
+  默认停止；F003.27 增加 4 槽 shell 作业表和 `jobs/fg/bg`。`spawn` 之外的
+  `fork`/管道子进程不登记作业，前台作业仍靠 `kill` 停下，没有 Ctrl-Z 行规程。
 - F003.3 有 pending 位图和默认动作；F003.5 增加最小用户 handler
   （`sigaction/sigreturn`），F003.6 增加 `SIG_IGN` 和每进程 `sig_blocked`
   位图（`SYS_SIGPROCMASK`），F003.8 增加 `SYS_SIGSUSPEND` 的原子等信号和
@@ -655,7 +696,8 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
   增加 `SIGSTOP/SIGCONT` 和 STOPPED，F003.15 增加 `pgid/sid`、
   `getpgid/setpgid/getsid/setsid` 和组信号；F003.21 增加控制会话和前台组；
   F003.25 增加 `SIGTSTP`/`SIGTTIN`/`SIGTTOU` 默认停止和 TTY 前后台 I/O
-  拦截，但仍没有 shell 作业表和 `jobs/fg/bg`。
+  拦截；F003.27 补上 shell 作业表和 `jobs/fg/bg`，`SYS_WAIT` 可返回
+  stop/continue 事件。
   `SIGKILL/SIGSTOP` 不能注册 handler，也不能真正屏蔽；`SIGKILL` 永远默认终止。
   `SIGCONT` 可注册 handler，默认忽略。单进程 `kill` 只允许自己或直接子进程；
   组信号放宽到同会话，`kill(0,sig)` 发当前组、`kill(-pgid,sig)` 发指定组，
@@ -671,12 +713,13 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - STOPPED 不保存冻结前的 READY/BLOCKED 原因，SIGCONT 后按 READY 重新竞争；
   单进程冻结只作用于一个绑定线程；F003.15 的组 STOP 会遍历组内成员。
   F003.21 已有控制终端和前台组；F003.25 已补 `SIGTSTP/SIGTTIN/SIGTTOU` 和
-  TTY 前后台读写拦截，但仍没有 shell `jobs/fg/bg` 作业表和 `tcsetpgrp`
-  后台调用检查。
+  TTY 前后台读写拦截；F003.27 已补 shell 4 槽 `jobs/fg/bg` 作业表和
+  `tcsetpgrp` 后台检查。仍未做 Ctrl-Z 行规程、孤儿组规则和 stopped 作业
+  超时清理；wait 只有单 stop/continue 标志，不是事件队列。
 - 重定向支持 `cmd > path`、`cmd < path` 和 `cmd >> path`：输出目标必须是已有
   可写文件，`>` 不 truncate，`>>` 从 EOF 追加；输入目标必须是已有可读文件；
   没有引号、转义和重定向组合。
-  shell `.user` 已到 16,336 B，五页 20 KiB 余 4,144 B；仍不建议无核算地
+  shell `.user` 已到 19,040 B，五页 20 KiB 余 1,440 B；仍不建议无核算地
   堆命令文案。
 - VFS 是平铺名字表，22 个静态节点；没有目录对象、权限和动态挂载。
 - FortunaFS 支持创建空文件、追加/扩展、收缩、删除和同层重命名普通文件；

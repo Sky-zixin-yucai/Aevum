@@ -427,10 +427,10 @@ make debug
 
 ### 2. Fortuna 新内核 / Fortuna kernel
 
-`src/kernel/fortuna/` 从零实现，目标 RV32。P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24 + F003.25 当前状态：
+`src/kernel/fortuna/` 从零实现，目标 RV32。P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24 + F003.25 + F003.26 + F003.27 当前状态：
 
 - OpenSBI 引导，内核 S-mode `0x80200000`；Sv32 页表，shell 在 U-mode `0x81000000`。
-- U-mode shell：`help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/touch/append/truncate/exec/clear`，提示符 `fortuna> `。
+- U-mode shell：`help/echo/uptime/ps/pid/fork/spawn/jobs/fg/bg/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/touch/append/truncate/exec/clear`，提示符 `fortuna> `。
 - `SYS_READ` 阻塞读终端；`SYS_WRITE` 输出；`SYS_EXIT` 退出。
 - `SYS_EXEC` 从 VFS 装入 `FEXE` 平铺镜像，跳到 `0x81000004` 的第二个程序。
 - 只读 ramfs 注册 `/motd`、`/README`、`/hello.txt`、`/exec`、`/sigtest`、
@@ -463,7 +463,7 @@ make debug
   子进程，`sig=0` 探活，目标 BLOCKED 时唤醒；`SYS_SIG_PENDING`（33）/
   `SYS_SIG_LAST`（34）读取状态，`SYS_SLEEP`（35）按 tick 阻塞。信号在返回
   U-mode 前投递：SIGCHLD 丢弃，其余按默认动作终止，退出码 `0x80000000|sig`。
-  shell 的 `spawn` 起一个睡 1200 tick 的子进程，`kill <pid> [sig]` 终止它，
+  shell 的 `spawn` 起一个分段睡 1200 tick 的子进程，`kill <pid> [sig]` 终止它，
   `wait <pid>` 回收并解码信号号，`sig` 打印 pending/last。F003.5 之后有用户
   handler，见下条。
 - F003.4 在父进程正常退出或信号终止时，把直接子进程 reparent 到 PID 1；
@@ -579,13 +579,22 @@ make debug
   停止。后台进程组读控制终端投 `SIGTTIN`、写投 `SIGTTOU`，前台组不受影响；
   `SIG_IGN` 时放行。TTY 读写被拦截时返回 -3，返回 U-mode 前停住进程。
   `/ttictest` 验收后台读、后台写和 TSTP 停止；ramfs 加该程序后为 17 个文件，
-  加磁盘 4 个共 21 槽，`VFS_MAX_NODES` 仍是 23。仍没有 shell `jobs/fg/bg`
-  作业表和 `tcsetpgrp` 后台检查。
+  加磁盘 4 个共 21 槽，`VFS_MAX_NODES` 仍是 23。shell 作业表、
+  `jobs/fg/bg` 和 `tcsetpgrp` 后台检查由 F003.27 补上。
 - F003.26 把用户代码从四页扩到五页，`VM_USER_CODE_SIZE=0x5000`；guard
   移到 `0x81005000`，用户栈移到 `0x81006000`，栈顶为 `0x81007000`。
-  shell `.user` 仍是 16,336 B，五页上限下余量从 48 B 增到 4,144 B；16 个
-  进程槽的代码 BSS 再增 64 KiB。`/faulttest` 改用新栈顶和 guard 地址，
-  `/altstacktest` 改用 `0x81006000 + 0x800`。
+  F003.26 当时 shell `.user` 仍是 16,336 B，五页上限下余量从 48 B 增到
+  4,144 B；16 个进程槽的代码 BSS 再增 64 KiB。`/faulttest` 改用新栈顶和
+  guard 地址，`/altstacktest` 改用 `0x81006000 + 0x800`。
+- F003.27 增加 shell 作业表与 `jobs/fg/bg`：shell 启动时忽略 SIGTSTP/
+  SIGTTIN/SIGTTOU，`spawn` 子进程自建进程组并登记 4 槽作业表；`jobs`
+  轮询并回收退出的作业，`fg` 切前台、必要时 SIGCONT、等待停止或退出后
+  收回终端，`bg` 只恢复停止的作业。`SYS_WAIT` 的 `a2` 增加
+  `WUNTRACED/WCONTINUED`，返回 `0x40000000|sig` 和 `0x20000000` 事件；
+  `tcsetpgrp` 在后台调用且 SIGTTOU 未忽略/未屏蔽时投信号并返回 -3。
+  `/jobctltest` 增加后台未屏蔽和屏蔽 SIGTTOU 两条用例，`/stopconttest`
+  校验 wait 的停止/继续事件。shell `.user` 增至 19,040 B，五页 20,480 B
+  余 1,440 B；`jobctltest.bin` 3,653 B。
 
 构建与验收：
 
@@ -643,13 +652,13 @@ ZOMBIE，`wait 2` 输出 `wait: pid 2 code 2147483663 sig 15`；`orphan` 输出
 重启 QEMU 不重做镜像，内容仍在。`touch /disk/demo.txt`
 后 `append` 写入、`truncate` 收缩，重启后 `files` 变成 5，`cat` 仍是截断后的
 内容。`make test` 输出 `fortuna process tests: OK`、
-`fortuna fd tests: OK` 和 `fortuna vfs tests: OK`；链接后 shell `.user` 为 16,336 B，五页
-20 KiB 预算余 4,144 B；`sigtest.bin` 3,809 B，`pipetest.bin` 1,614 B，
+`fortuna fd tests: OK` 和 `fortuna vfs tests: OK`；链接后 shell `.user` 为 19,040 B，五页
+20 KiB 预算余 1,440 B；`sigtest.bin` 3,809 B，`pipetest.bin` 1,614 B，
 `suspendtest.bin` 1,684 B，`sigwaittest.bin` 2,324 B，`restarttest.bin` 1,128 B，
-`altstacktest.bin` 844 B，`stopconttest.bin` 1,617 B，`pgrptest.bin` 3,026 B，
-`unlinktest.bin` 1,730 B，`renametest.bin` 2,371 B，`jobctltest.bin` 2,362 B，
-`faulttest.bin` 1,567 B，`ttictest.bin` 2,460 B；`kernel.elf` 114,104 B，
-`llvm-size` text 60,116 / data 26,684 / bss 614,368 / dec 701,168 / hex ab2f0。
+`altstacktest.bin` 844 B，`stopconttest.bin` 1,793 B，`pgrptest.bin` 3,026 B，
+`unlinktest.bin` 1,730 B，`renametest.bin` 2,371 B，`jobctltest.bin` 3,653 B，
+`faulttest.bin` 1,567 B，`ttictest.bin` 2,570 B；`kernel.elf` 119,160 B，
+`llvm-size` text 63,132 / data 28,264 / bss 614,432 / dec 705,828 / hex ac524。
 详细边界见
 `docs/fortuna/usage.md`。
 
@@ -743,9 +752,12 @@ ZOMBIE，`wait 2` 输出 `wait: pid 2 code 2147483663 sig 15`；`orphan` 输出
 > F003.22 fixes U-mode trap stack drift; F003.23 delivers SIGSEGV for U-mode
 > page faults; F003.24 adds a user-stack guard page; F003.25 adds SIGTSTP/
 > SIGTTIN/SIGTTOU default-stop semantics and background TTY read/write blocking,
-> validated by `/faulttest` and `/ttictest`; ramfs has 17 files and
-> `VFS_MAX_NODES` is 23. The image still cannot create nested directories;
-> there is no COW, multi-stage pipeline, shell job table or full job control yet.
+> validated by `/faulttest` and `/ttictest`; F003.26 expands the user code
+> segment to five pages; F003.27 adds WUNTRACED/WCONTINUED wait events, a
+> background-caller SIGTTOU check in `tcsetpgrp`, and a four-slot shell job
+> table with `jobs/fg/bg`. Ramfs has 17 files and `VFS_MAX_NODES` is 23.
+> The image still cannot create nested directories; there is no Ctrl-Z terminal
+> line discipline, orphaned-process-group rule or full POSIX job control yet.
 
 ### 3. 串口桥 / Serial bridge
 

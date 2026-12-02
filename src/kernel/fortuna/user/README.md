@@ -46,7 +46,8 @@
   no-op 和二次改名，最后留下 `rename_final.txt` 供重启后检查。
 - `jobctltest.c`：F003.21 的独立控制终端测试程序，链接 `0x81000004`，注册为
   `/jobctltest`；验证 fd0/fd2 前台组、非法 fd/pgid、子组建组后切换、子会话
-  和跨会话拒绝。
+  和跨会话拒绝；F003.27 另加后台 `tcsetpgrp` 在 SIGTTOU 默认时停住、屏蔽时
+  放行两条用例。
 - `faulttest.c`：F003.23/F003.24 的独立页错误测试程序，链接 `0x81000004`，注册为
   `/faulttest`；三个子进程分别访问栈上方的 `0x81007000`、guard
   `0x81005000` 和再次访问 `0x81007000`：前两个走默认动作并验证 `wait`
@@ -56,7 +57,7 @@
   以及 `SIGTSTP` 默认停止和 `SIGCONT` 后恢复。
 
 `shell.c` 提示符 `fortuna> `，命令：
-`help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/
+`help/echo/uptime/ps/pid/fork/spawn/jobs/fg/bg/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/
 touch/append/truncate/exec/clear`，并支持 `cat /README | sink`、`cat /README > /disk/hello.txt` 和
 `sink < /README`。
 `SYS_READ` 阻塞等待终端行；shell 输出走 fd1，因此可以被 `dup2` 重定向。
@@ -64,12 +65,35 @@ touch/append/truncate/exec/clear`，并支持 `cat /README | sink`、`cat /READM
 `write` 用 fd `open/seek/write/close` 覆盖已有磁盘文件，`cache` 打印块缓存
 计数和 `SYS_PIPE_COUNT` 的存活 pipe 数。
 
-`spawn` 的 child 调 `SYS_SLEEP(1200)` 后阻塞，父进程打印 PID 并返回；
+`spawn` 的 child 以 120 次 `SYS_SLEEP(10)` 分段睡约 1200 tick 后阻塞；F003.27
+起 child 恢复 SIGTSTP/SIGTTIN/SIGTTOU 默认动作、`setpgid(0,0)` 自建组，父进程
+登记到栈上 4 槽作业表并打印 `spawn: pid N job M`。
 `kill <pid> [sig]` 默认 SIGTERM(15)，只允许给自己或直接子进程；
 18 恢复 STOPPED，19 立即冻结；
 `wait <pid>` 回收 ZOMBIE 并打印退出码，若高位置 1 再打印 `sig N`；
 `sig` 打印当前 pending 位图和 last signal。SIGCHLD 会被 `wait` 清掉，
 所以子进程回收后 `pending` 为 0，`last` 通常显示 17。
+
+`jobs` 逐槽更新状态：进程消失或 ZOMBIE 就回收并释放槽，PSTATE=6 标
+`stopped`，其余标 `running`；输出 `<job> pid <pid> running`、`<job> stopped`
+或 `jobs: none`。`fg <job>` 切前台、对 stopped 作业向组发 SIGCONT，再用
+`wait(WUNTRACED)` 等停止或退出，最后把终端切回 shell 组；`bg <job>` 只恢复
+stopped 作业。作业表固定 4 槽，第 5 个并发作业报满；不保存命令行。
+
+```text
+fortuna> spawn
+spawn: pid 2 job 1
+fortuna> jobs
+1 pid 2 running
+fortuna> kill 2 19
+1 stopped
+fortuna> bg 1
+bg: resumed
+fortuna> fg 1
+fg: done
+fortuna> jobs
+jobs: none
+```
 
 `ppid [pid]` 按线程槽扫描并打印父 PID；`orphan [child-sig]` 用匿名 pipe
 同步父/子：child fork 出孙进程后正常退出，或按 `child-sig` 等待父进程
@@ -266,12 +290,17 @@ F003.21 的 `/jobctltest` 验证控制终端和前台进程组。它先比较 fd
 和 9999 都失败；
 子进程 A 自建组后由父进程切前台组，A 收到 pipe 放行后看到自己的组，父进程
 再切回；子进程 B `setsid()` 后 `tcget`/`tcset` 和父进程跨会话设置都返回 -1。
+F003.27 的后台用例：C 用默认 SIGTTOU 在后台 `tcsetpgrp`，被停住且前台组不变，
+父进程 SIGKILL 后 wait 得 `0x80000009`；D 屏蔽 TTOU 后同一调用成功并切组，
+父进程读回确认，D 正常退出。
 
 ```text
 fortuna> exec /jobctltest
 jobctltest: start
 jobctltest: query PASS
 jobctltest: child foreground PASS
+jobctltest: bg SIGTTOU PASS
+jobctltest: bg blocked PASS
 jobctltest: session PASS
 jobctltest: finish PASS
 ```
@@ -314,9 +343,11 @@ handler ABI 是 `handler(sig, frame)`，必须用 `user_sigreturn(frame)` 返回
 `sigwaittest.c`、`restarttest.c`、`altstacktest.c`、`stopconttest.c`、
 `pgrptest.c`、`unlinktest.c`、`renametest.c`、`jobctltest.c`、`faulttest.c`、
 `ttictest.c` 同样退出，都没有 shell 重启。
-还没有 ELF、argv/envp、嵌套 handler 和完整作业控制；F003.21 已有 PID 1 控制
-会话和同会话前台组查询/设置，F003.25 已补后台 TTY 读写拦截和
-`SIGTTIN/SIGTTOU/SIGTSTP` 默认停止。F003.23/F003.24 已把 U-mode 页错误转成
+还没有 ELF、argv/envp、嵌套 handler 和完整 POSIX 作业控制；F003.21 已有 PID 1
+控制会话和同会话前台组查询/设置，F003.25 已补后台 TTY 读写拦截和
+`SIGTTIN/SIGTTOU/SIGTSTP` 默认停止；F003.27 已补 `tcsetpgrp` 后台检查、
+wait 停止/继续事件、shell 4 槽作业表和 `jobs/fg/bg`，但没有 Ctrl-Z 行规程。
+F003.23/F003.24 已把 U-mode 页错误转成
 `SIGSEGV` 并增加 guard page；仍没有 COW 和按需分页。
 无读端 pipe 已返回 `EPIPE(-32)`，`cmd >> path` 已支持追加重定向，FortunaFS
 普通文件已可删除和同层重命名。

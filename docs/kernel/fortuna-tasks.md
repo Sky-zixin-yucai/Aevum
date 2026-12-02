@@ -2794,13 +2794,130 @@ faulttest: PASS
 边界：代码页仍是按进程槽静态分配的固定五页，不是按需分页或 ELF 段映射；
 `exec` 仍只支持不超过 4 KiB 的 `FEXE` 正文，只写代码第一页。guard 只覆盖
 代码与栈之间一页，不是完整地址空间隔离。仍没有 shell `jobs/fg/bg` 作业表、
-`tcsetpgrp` 后台调用检查、`wait` 的 STOPPED/CONTINUED 状态和孤儿组规则。
+`tcsetpgrp` 后台调用检查、`wait` 的 STOPPED/CONTINUED 状态和孤儿组规则
+（F003.27 已补前两项和 wait 事件，仍无孤儿组规则）。
 
 提交：`762cc2e feat(fortuna): 用户代码段扩到五页`。本地提交，不 push。
 
+## F003.27 shell 作业表与 fg/bg 作业控制
+
+动机：F003.25 已能让后台进程组在读写 TTY 时停住，但 shell 看不到停止事件，
+也没有作业身份，无法把作业重新切回前台或恢复。F003.26 把用户代码扩到五页，
+为作业表腾出空间；F003.27 把 wait 事件、`tcsetpgrp` 后台检查和 shell 作业表
+一起接通。
+
+实现：
+
+- `process.h` 增加 `FORTUNA_WAIT_WUNTRACED=1u`、
+  `FORTUNA_WAIT_WCONTINUED=2u`、`FORTUNA_WAIT_STOP_CODE(sig)=0x40000000|sig`
+  和 `FORTUNA_WAIT_CONTINUED_CODE=0x20000000`；`struct process` 增加
+  `u8 stop_sig`、`u8 continued`，在 `process_clear()`/`process_alloc()` 清零。
+- `sched_stop_process()` 首次停住时记录 `stop_sig = last_sig`，清
+  `continued`；`sched_continue_process()` 清 `stop_sig`、置 `continued=1` 后
+  放回 READY。
+- `SYS_WAIT(a0=pid, a1=code, a2=options)` 只接受 0/`WUNTRACED`/
+  `WCONTINUED`/两者组合，其他位返回 -1。`child_find()` 先找未报告的
+  continued，再找 stopped；stopped 要求 `stop_sig!=0`。wait 取走事件后清
+  对应标志，避免重复上报。
+- `kill_deliver()` 对默认动作的 `SIGTSTP/SIGTTIN/SIGTTOU` 和 `SIGSTOP` 在
+  发送点直接 `sched_stop_process()`，并清该信号 pending；自定义 handler 和
+  `SIG_IGN` 不直接停。这样避免“sleep 被连续 -3 唤醒但停止信号没赶上投递”
+  导致作业直接跑完退出。
+- `sys_tcsetpgrp()` 先查 TTY、目标组同会话且非 0；调用者组不在前台、SIGTTOU
+  既未 `SIG_IGN` 也未屏蔽时，向调用者投 `SIGTTOU` 并返回 -3；否则改
+  `console_fg_pgrp`，成功 0，其他失败 -1。
+- `user/lib.h` 增加 `WAIT_WUNTRACED/WAIT_WCONTINUED`、
+  `WAIT_STOP_CODE/WAIT_CONTINUED_CODE`、`WAIT_IS_STOPPED/WAIT_IS_CONTINUED`
+  和 `user_wait_options(pid, code, options)`。
+- `shell.c` 在 `user_main` 栈上放 `struct shell_job jobs[4]`（用户代码页只读，
+  不能放可写全局），状态 free/running/stopped，只存 pid/pgid/state。
+  shell 启动时把 SIGTTOU/SIGTTIN/SIGTSTP 设为 `SIG_IGN` 并
+  `tcsetpgrp(0, 自己组)`；`spawn` 的 child 恢复三个信号默认动作、
+  `setpgid(0,0)`，父 `setpgid(pid,pid)` 后登记作业，输出
+  `spawn: pid N job M`。child 用 `for(i=0;i<120;i++) user_sleep(10);` 约
+  12 秒，避免单次长睡眠被 SIGCONT 提前唤醒后直接退出。
+- `jobs` 逐槽用 `SYS_PROC_STATE` 更新：线程消失释放槽，PSTATE=5
+  （ZOMBIE）`wait` 回收并释放，PSTATE=6 标 stopped，其余 running；打印
+  `<job> pid <pid> running` / `<job> stopped` / `jobs: none`。
+- `fg <job>` 切前台，stopped 作业向 `-pgid` 发 SIGCONT，再
+  `wait(WUNTRACED)`；恢复 shell 组，`WAIT_IS_STOPPED` 保留作业并打印
+  `fg: stopped`，否则释放并打印 `fg: done`。`bg <job>` 对 stopped 作业发
+  SIGCONT 并标 running，打印 `bg: resumed`；running 打印 `bg: running`。
+- `jobctltest.c` 合并两条后台 `tcsetpgrp` 用例：未屏蔽 SIGTTOU 时 child
+  被停住、前台组不变、SIGKILL 后 wait 得 `0x80000009`；屏蔽 TTOU 时切组
+  成功、父进程读回确认、child 正常退出。最初拆成两个函数时镜像 4,218 B，
+  超过 `SYS_EXEC` 的 4 KiB FEXE 正文上限，QEMU 报
+  `exec: failed: /jobctltest`；合并后 3,653 B 恢复。
+- `stopconttest.c` 的 child 改为无限 `sleep(10)`，避免 stop/continue 与退出
+  竞态；新增 `WUNTRACED` 校验 `WAIT_STOP_CODE(SIGSTOP)`，SIGCONT 后
+  `WCONTINUED` 校验 `WAIT_CONTINUED_CODE`。`ttictest.c` 的 TTIN/TTOU child
+  显式恢复 `SIG_DFL`，因为父测试进程可能继承 shell 的 `SIG_IGN`。
+
+验收：
+
+`make -B all` 通过；直接 `make all` 曾报 `Nothing to be done`，所以强制重建。
+`make test` 输出：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+fortuna vfs tests: OK
+```
+
+`/jobctltest`：
+
+```text
+jobctltest: start
+jobctltest: query PASS
+jobctltest: child foreground PASS
+jobctltest: bg SIGTTOU PASS
+jobctltest: bg blocked PASS
+jobctltest: session PASS
+jobctltest: finish PASS
+```
+
+`/stopconttest`：stopped PASS、wait stopped PASS、wait cont PASS、child SIGCONT
+handler、cont PASS、kill stopped PASS、PASS。
+`/ttictest`：TTIN PASS、TTOU PASS、TSTP PASS、PASS。
+`/sigtest`：ignore/blocked/pending/mask/handler 1 queued/handler 2/PASS calls 2
+pending 0/SIGCHLD PASS。
+`/faulttest`：default sig 11、guard sig 11、handler code 77、PASS。
+`/altstacktest`：config/alt/fallback/PASS。
+`/pgrptest`：group IDs/group stop/group cont/session isolation/group kill/PASS。
+
+shell 实跑：`spawn` 得 `spawn: pid 2 job 1`；`jobs` 得
+`1 pid 2 running`；`kill 2 19` 后 `jobs` 得 `1 stopped`；`bg 1` 得
+`bg: resumed`，`jobs` 回到 running，约 12 秒后 `jobs: none`。
+`spawn` + `kill 2 19` + `fg 1` 得 `fg: done`，再 `jobs` 得
+`jobs: none`。连续 4 次 `spawn` 后第 5 次报
+`spawn: job table full`。非法 `bg 1`/`fg 9` 报
+`bg: usage: <job>`/`fg: usage: <job>`。`echo pipeok | sink` 输出
+`pipeok`、`pipe: pid 2 code 0`，管道未回归。
+
+说明：`fg` 的 `WAIT_IS_STOPPED` 分支没有被 shell 实跑观察到；实际只验证
+“stopped 作业 fg 后 SIGCONT、继续运行到退出并收回终端”。wait 的 STOPPED
+返回码由 `/stopconttest` 和 `/jobctltest` 验证。
+
+尺寸：`kernel.elf` 119,160 B；`llvm-size` text 63,132 / data 28,264 /
+bss 614,432 / dec 705,828 / hex ac524。`.user` 从 F003.26 的 16,336 B 增至
+19,040 B，位于 `0x81000000..0x81004a5f`；五页 20,480 B，余 1,440 B。
+`jobctltest.bin` 3,653 B，`stopconttest.bin` 1,793 B。`.user_guard` 仍
+`0x81005000`，`.user_stack` 仍 `0x81006000`。
+
+边界：作业表固定 4 槽，只存 pid/pgid/状态，不保存命令行，没有 `%+`/`%-`；
+没有 stopped 作业超时清理。`wait` 只有 stop/continue 单标志而不是事件队列，
+未报告的 stop 会被后续 SIGCONT 清掉。没有终端行规程，Ctrl-Z 不会自动向前台
+组发 SIGTSTP。`tcsetpgrp` 不自动回收前台组，孤儿组规则和 `TIOCSCTTY` 未实现。
+多段管道、引号/转义、并发命令组仍未实现；`exec` 仍只装代码第一页，FEXE
+正文 ≤4 KiB。COW、按需分页、用户堆增长、ELF/argv/envp、嵌套目录、fsck、
+块位图、多核和网络均未实现。
+
+提交：`c32c73e feat(fortuna): 增加 shell 作业表与 fg/bg 控制`。9 个文件，
+525 insertions / 36 deletions；本地提交，不 push。
+
 ## 后续
 
-- shell 作业表、`jobs/fg/bg`，以及 `tcsetpgrp` 对后台调用者投 `SIGTTOU`。
+- 终端行规程 Ctrl-Z、完整 POSIX 作业控制、孤儿组规则和 `tcsetpgrp` 自动回收。
 - 多段管道、引号/转义和并发命令组；shell 先要减体积。
 - COW、按需分页和用户堆增长。
 - ELF 加载、argv/envp。

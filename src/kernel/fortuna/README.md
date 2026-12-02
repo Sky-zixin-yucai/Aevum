@@ -1,6 +1,6 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24 + F003.25：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24 + F003.25 + F003.26 + F003.27：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
@@ -57,6 +57,9 @@ fault、SIGSEGV 被屏蔽或设为 `SIG_IGN` 时强制终止，`/faulttest` 验�
 `exit` 系统调用里输给退出码的竞态。`/ttictest` 验收 TTIN 读拦截、TTOU 写
 拦截和 TSTP 默认停止。F003.26 把用户代码从四页扩到五页，guard 和栈各上移
 一页：当前 guard 为 `0x81005000`，栈为 `0x81006000..0x81007000`。
+F003.27 增加 `wait` 的 STOPPED/CONTINUED 事件、`tcsetpgrp` 后台 `SIGTTOU`
+检查，以及 shell 4 槽 `jobs/fg/bg` 作业表；`spawn` 的子进程自建组并登记
+作业，shell 启动时忽略三个作业控制信号。
 
 ## 已接通
 
@@ -176,6 +179,13 @@ fault、SIGSEGV 被屏蔽或设为 `SIG_IGN` 时强制终止，`/faulttest` 验�
   执行 `ecall` 前先处理待决 `SIGKILL`，避免从 STOPPED 恢复的进程先调用
   `exit` 而把死亡信号输给退出码。独立 `/ttictest` 验收 TTIN 读、TTOU 写和
   TSTP 默认停止。
+- F003.27 给 `SYS_WAIT` 的 `a2` 增加 `WUNTRACED(1)`/`WCONTINUED(2)`：停止
+  事件码是 `0x40000000|sig`，恢复事件码是 `0x20000000`；进程新增
+  `stop_sig`/`continued`，报告后清零，恢复时清掉未报告的停止。默认动作的
+  `SIGTSTP/SIGTTIN/SIGTTOU` 和 `SIGSTOP` 在发送点直接停住，避免从 STOPPED
+  恢复后 pending 已清、重复 TSTP 不再生效。`tcsetpgrp` 检查调用者是否在
+  前台：不在前台且 SIGTTOU 未忽略/未屏蔽时投 `SIGTTOU` 并返回 -3。shell
+  用栈上 4 槽作业表管理 `spawn` 出的独立进程组，提供 `jobs/fg/bg`。
 - F003.4 的 `process_reparent_orphans()` 在 `SYS_EXIT` 和信号默认终止路径把
   直接子进程移到 PID 1；PID 1 自己退出/不可用时父指针清 0。`SYS_PROC_PPID(36)`
   按线程槽返回父 PID。`SYS_SLEEP` 进入阻塞前检查会终止的 pending，`SYS_WAIT` 用
@@ -251,7 +261,10 @@ uptime  print scheduler ticks
 ps      list slots, process state and block count
 pid     print current process id
 fork    fork a child, wait for it, print exit code and stack isolation
-spawn   fork a sleeping child, print pid and return
+spawn   fork a sleeping child, assign a job, print pid and job
+jobs    update and list the four-slot job table
+fg      bring a job to the foreground: fg <job>
+bg      resume a stopped job: bg <job>
 kill    send a signal: kill <pid> [sig], default 15
 wait    reap a zombie child: wait <pid>
 sig     print pending mask and last signal
@@ -356,7 +369,7 @@ F003.3 的信号默认终止：
 
 ```text
 fortuna> spawn
-spawn: pid 2
+spawn: pid 2 job 1
 fortuna> ps
 2 2 7 BLOCKED BLOCKED 1
 fortuna> kill 2 15
@@ -367,12 +380,39 @@ fortuna> sig
 sig: pending 0 last 17
 ```
 
-`spawn` 的 child 调 `SYS_SLEEP(1200)` 后阻塞；`kill` 只允许父进程向自己的
+`spawn` 的 child 以 120 次 `SYS_SLEEP(10)` 分段睡约 1200 tick，然后阻塞；
+F003.27 起 child 还自建进程组并登记到 4 槽作业表。`kill` 只允许父进程向自己的
 直接子进程发信号，目标 BLOCKED 时被唤醒。子进程在返回 U-mode 前看到
 pending SIGTERM，按默认动作终止，`exit_code=0x8000000f`，父进程 `wait` 解码
 出 `sig 15`。子进程退出会给父进程置 SIGCHLD，`wait` 回收时清掉，所以
 `pending` 回到 0；`last 17` 是刚处理过的 SIGCHLD。这一段只验证 F003.3
 默认动作；F003.5/F003.6 的用户 handler、屏蔽字和 `SIG_IGN` 见下文 `/sigtest`。
+
+F003.27 的 shell 作业控制：
+
+```text
+fortuna> spawn
+spawn: pid 2 job 1
+fortuna> jobs
+1 pid 2 running
+fortuna> kill 2 19
+1 stopped
+fortuna> bg 1
+bg: resumed
+fortuna> jobs
+1 pid 2 running
+fortuna> fg 1
+fg: done
+fortuna> jobs
+jobs: none
+```
+
+shell 启动时把 SIGTTOU/SIGTTIN/SIGTSTP 设为 `SIG_IGN`，`spawn` 的子进程
+恢复默认动作并自建组。`jobs` 轮询 PSTATE，ZOMBIE 就地 `wait` 并释放槽；
+`fg` 切前台、必要时 SIGCONT、等停止或退出后收回终端；`bg` 只恢复停止作业。
+第 5 个并发作业报 `spawn: job table full`。本轮实跑看到 stopped 作业 `fg`
+后继续到退出的 `fg: done`；`fg: stopped` 分支没有在 shell 里复现，STOPPED
+返回码由 `/stopconttest` 和 `/jobctltest` 验证。
 
 F003.4 的孤儿 reparent：
 
@@ -570,6 +610,8 @@ fortuna> exec /jobctltest
 jobctltest: start
 jobctltest: query PASS
 jobctltest: child foreground PASS
+jobctltest: bg SIGTTOU PASS
+jobctltest: bg blocked PASS
 jobctltest: session PASS
 jobctltest: finish PASS
 ```
@@ -581,7 +623,10 @@ jobctltest: finish PASS
 组切到子组，子进程通过 pipe 收到放行信号后查询到自己的组，父进程再切回自己。
 第二个子进程 `setsid()` 后 `tcgetpgrp(0)` 和 `tcsetpgrp(0,自己的 sid)` 都返回
 -1，父进程也无法把前台组切到该子会话的组。前台组只在控制会话内有效。
-F003.25 用独立 `/ttictest` 验收后台读写拦截和 TSTP 默认停止：
+F003.27 的两条后台用例：后台子进程用默认 SIGTTOU 调 `tcsetpgrp` 时停住，
+前台组不变，父进程 SIGKILL 后 wait 得 `0x80000009`；子进程屏蔽 TTOU 后同一
+调用成功并切前台组，父进程读回确认后切回，子进程正常退出。F003.25 用独立
+`/ttictest` 验收后台读写拦截和 TSTP 默认停止：
 
 ```text
 fortuna> exec /ttictest
@@ -720,11 +765,12 @@ fortuna/
 `clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`。
 用户 shell 先编译成对象，再由 `llvm-objcopy` 把 `.text/.rodata` 改名为
 `.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.18 的 shell `.user`
-为 16,336 B，占 `0x81000000..0x81003fcf`，五页 20 KiB 余 4,144 B；用户栈在
+当时为 16,336 B，五页 20 KiB 余 4,144 B；F003.27 当前 `.user` 为 19,040 B，
+占 `0x81000000..0x81004a5f`，五页 20 KiB 余 1,440 B。用户栈在
 `0x81006000..0x81006fff`，代码和栈之间的 `0x81005000..0x81005fff` 是未映射
 guard；syscall 用户指针范围只接受 `0x81000000..0x81004fff` 和
-`0x81006000..0x81006fff`。shell 输入对象 `llvm-size` 合计 16,476 B；链接器
-合并去重后 `.user` 输出 16,336 B，五页 20 KiB 余 4,144 B。每个进程槽有独立的代码五页和栈一页，
+`0x81006000..0x81006fff`。当前 shell 输入对象 `llvm-size` 合计 19,189 B；链接器
+合并去重后 `.user` 输出 19,040 B。每个进程槽有独立的代码五页和栈一页，
 `fork` 复制六页。`exec.c`/`sigtest.c`/`pipetest.c`/`suspendtest.c`/`sigwaittest.c`/
 `restarttest.c`/`altstacktest.c`/`stopconttest.c`/`pgrptest.c`/`unlinktest.c`/
 `renametest.c`/`jobctltest.c`/`faulttest.c`/`ttictest.c`
@@ -738,17 +784,18 @@ F003.17 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,614 B，
 `restarttest.bin` 为 1,128 B，`altstacktest.bin` 为 844 B，
 `stopconttest.bin` 为 1,617 B，`pgrptest.bin` 为 3,026 B，
 `unlinktest.bin` 为 1,730 B，`renametest.bin` 为 2,371 B，`jobctltest.bin` 为
-2,362 B，`faulttest.bin` 为 1,567 B，`ttictest.bin` 为 2,460 B；`kernel.elf`
-为 114,104 B；`llvm-size` text 60,060 / data 26,684 / bss 548,832 /
-dec 635,576 / hex 9b2b8。
+3,653 B，`faulttest.bin` 为 1,567 B，`ttictest.bin` 为 2,570 B，
+`stopconttest.bin` 为 1,793 B；`kernel.elf` 为 119,160 B；`llvm-size` text
+63,132 / data 28,264 / bss 614,432 / dec 705,828 / hex ac524。
 
 ## 当前边界
 
 - `SYS_EXEC` 只认 `FEXE` + 平铺 RV32 镜像，不是 ELF 加载器；没有参数和环境。
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
 - 常驻用户进程仍只有 PID 1 的 shell；`fork` 子进程打印 PID 后立即退出并被
-  `wait` 回收。没有多线程进程、COW 和完整作业控制。父进程先于子进程退出时，
-  直接子进程 reparent 到 PID 1；PID 1 自己退出时父指针清 0。
+  `wait` 回收。没有多线程进程、COW 和完整 POSIX 作业控制；F003.27 已有
+  4 槽 shell 作业表和 `jobs/fg/bg`，但没有 Ctrl-Z 行规程。父进程先于子进程
+  退出时，直接子进程 reparent 到 PID 1；PID 1 自己退出时父指针清 0。
 - F003.3 只有 pending 位图和默认动作（SIGCHLD 除外）：没有用户 handler 时
   所有信号都终止进程。F003.5 增加最小用户 handler、`sigaction/sigreturn`；
   F003.6 增加每进程 `sig_blocked`、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7
@@ -762,9 +809,10 @@ dec 635,576 / hex 9b2b8。
   SIGKILL 会先解冻再终止。F003.15 增加 `pgid/sid`、`getpgid/setpgid/getsid/
   setsid` 和组信号；单进程 `kill` 仍只允许自己或直接子进程，组信号放宽到
   同会话。F003.21 增加控制终端会话和同会话前台组查询/设置；F003.25 增加
-  `SIGTTIN/SIGTTOU/SIGTSTP` 默认停止和后台 TTY 读写拦截，但 `tcsetpgrp`
-  仍不检查调用者是否处于后台、不向后台调用者投 `SIGTTOU`，也没有 shell
-  作业表和 `jobs/fg/bg` 命令。
+  `SIGTTIN/SIGTTOU/SIGTSTP` 默认停止和后台 TTY 读写拦截；F003.27 增加
+  `tcsetpgrp` 后台 `SIGTTOU` 检查、wait 停止/继续事件和 shell 4 槽
+  `jobs/fg/bg` 作业表。仍没有终端行规程 Ctrl-Z、孤儿组规则和 stopped 作业
+  超时清理。
   `kill` 的组形式不实现 POSIX “-1 所有进程”。管道写端关闭后写会收到
   `SIGPIPE`，默认终止；忽略或屏蔽 SIGPIPE 时返回 `EPIPE(-32)`。
   `SIGSUSPEND` 和 `SIGWAIT` 都用 1 tick 轮询，不是信号等待队列。
@@ -825,8 +873,9 @@ F003.16 已补齐 `<` 输入重定向，F003.17 已补齐无读端写的 `EPIPE(
 F003.18 已补齐 `>>` 追加重定向，F003.19 已补齐普通文件删除，F003.20 已补齐
 同层重命名，F003.21 已补齐控制终端会话和前台组查询/设置，F003.23 已补齐
 U-mode 页错误的 `SIGSEGV` 投递，F003.24 已补上代码和栈之间的 guard 页，
-F003.25 已补齐后台 TTY 读写拦截和 `SIGTTIN/SIGTTOU/SIGTSTP` 默认停止。
-下一步补 shell 作业表、`jobs/fg/bg` 和 `tcsetpgrp` 后台检查；再补
-多段管道（需先减 shell 体积）。页错误方向下一步是 COW 和按需分页；shell
-`.user` 距 guard 只剩 48 B，扩代码前要先压缩。FortunaFS 的块位图、fsck 和
-根目录 inode 回收可以独立推进。
+F003.25 已补齐后台 TTY 读写拦截和 `SIGTTIN/SIGTTOU/SIGTSTP` 默认停止；
+F003.26 已补五页代码布局；F003.27 已补 wait 停止/继续事件、`tcsetpgrp`
+后台检查和 shell `jobs/fg/bg`。下一步补终端行规程 Ctrl-Z、完整 POSIX 作业
+控制和多段管道（需先减 shell 体积）。页错误方向下一步是 COW 和按需分页；
+shell `.user` 为 19,040 B，五页 20 KiB 余 1,440 B，扩代码前要先压缩。
+FortunaFS 的块位图、fsck 和根目录 inode 回收可以独立推进。

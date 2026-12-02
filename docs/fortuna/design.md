@@ -60,7 +60,7 @@ P2.2.2 不做：
   `0x81005000..0x81005fff` 不映射；用户栈 `0x81006000..0x81006fff`，4 KiB。
 - `user/lib.h` 提供 `syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec` 等最小包装。
 - shell 只使用栈上 `line[128]`、`name[24]`、`buf[128]`。
-- 命令：`help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/touch/append/truncate/exec/clear`，
+- 命令：`help/echo/uptime/ps/pid/fork/spawn/jobs/fg/bg/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/touch/append/truncate/exec/clear`，
   另有 `a | sink`、`cmd > path` 和 `cmd < path` 三种行内语法。
 
 ## 阻塞 read
@@ -217,9 +217,10 @@ F003.3 只做“有信号、能打断阻塞、默认动作终止”，不做用�
 - `SYS_SLEEP(ticks)` 直接用 `thread_sleep()`；上限 1,000,000 ticks，避免
   加法溢出。进入睡眠前检查 pending，已有 SIGCHLD 之外的信号则立即返回，
   避免信号与 sleep 之间的 lost wake；信号终止仍发生在 syscall 返回 U-mode 时。
-- shell 的 `spawn/kill/wait/sig` 是验收夹具：child sleep，父进程发
-  SIGTERM/SIGINT，`ps` 看到 BLOCKED→ZOMBIE，`wait` 解码退出码，
-  `sig` 看 pending 和 last。
+- shell 的 `spawn/kill/wait/sig` 是验收夹具：child 分段睡 1200 tick，
+  父进程发 SIGTERM/SIGINT，`ps` 看到 BLOCKED→ZOMBIE，`wait` 解码退出码，
+  `sig` 看 pending 和 last。F003.27 起 `spawn` 还会给 child 自建进程组并
+  登记到 4 槽作业表。
 
 ## 进程家族树与孤儿收养（F003.4）
 
@@ -647,7 +648,7 @@ VFS，不新增 syscall。
 
 F003.18 边界：只支持已有普通文件，没有 `O_CREAT/O_TRUNC`；ramfs 只读节点
 在 `fd_open` 阶段失败。`>>` 只支持单文件单命令，不支持多段管道、引号、转义
-或重定向组合。shell `.user` 到 16,336 B，五页 20 KiB 余 4,144 B。
+或重定向组合。F003.18 当时 shell `.user` 为 16,336 B，五页 20 KiB 余 4,144 B。
 
 已知限制：同一镜像连续执行两次 `cat /disk/hello.txt` 会在第二次输出末尾触发
 `sched_on_trap` 缺页 panic；F003.18 修复前已能复现，和 append 写入路径没有
@@ -778,10 +779,48 @@ F003.21 只有前台组状态，后台进程仍可直接读写 console。F003.25
   TTOU 子进程后台写 fd1，父进程切前台组并 SIGCONT，子进程重试成功后用
   pipe 回报；TSTP 子进程由父进程 `kill(20)` 停住，SIGCONT 后 SIGTERM。
 
-F003.25 边界：没有 shell 作业表、`jobs/fg/bg`，`tcsetpgrp` 仍不检查调用者
-是否在后台、也不投 `SIGTTOU`；停止/继续靠显式 `kill`。TTY I/O 仍按 1 tick
-轮询，不是等待队列；`SIGTTIN/SIGTTOU` 被屏蔽时不会强制停止。没有 COW、
-按需分页和用户堆增长。
+F003.25 边界：`tcsetpgrp` 仍不检查调用者是否在后台、也不投 `SIGTTOU`；
+停止/继续靠显式 `kill`。TTY I/O 仍按 1 tick 轮询，不是等待队列；
+`SIGTTIN/SIGTTOU` 被屏蔽时不会强制停止。没有 COW、按需分页和用户堆增长。
+F003.27 补上作业表和后台 `tcsetpgrp` 检查，边界见下一节。
+
+## shell 作业表与 wait 事件（F003.27）
+
+F003.25 能让后台进程停下，但 shell 既看不到停止，也没有作业身份。
+
+- `SYS_WAIT` 的 `a2` 新增 `WUNTRACED=1`、`WCONTINUED=2`，其他位返回 -1。
+  默认 0 仍只等退出。STOPPED 事件写成 `0x40000000|sig`，恢复事件写成
+  `0x20000000`；退出码和 `0x80000000|sig` 的旧编码不变。
+- 进程增加 `stop_sig` 和 `continued`。`sched_stop_process()` 记录最近一次
+  停止信号；`sched_continue_process()` 清掉未报告的 `stop_sig` 并置
+  `continued`。wait 取走 STOPPED 后清 `stop_sig`，避免同一状态重复上报；
+  选择子进程时先取 continued，再取 stopped。
+- `kill_deliver()` 对 SIGSTOP 和默认动作的 SIGTSTP/SIGTTIN/SIGTTOU 在发送点
+  调 `sched_stop_process()`，并清掉刚置的 pending。这样从 STOPPED 恢复后
+  再次收到 TSTP 时，不会出现“sleep 连续返回 -3，但信号没赶上投递”导致
+  作业直接跑完退出；自定义 handler 和 `SIG_IGN` 仍走原路径。
+- `sys_tcsetpgrp()` 先查控制会话和前台组；调用组不在前台时，如果 SIGTTOU
+  既未 `SIG_IGN` 也未屏蔽，就投 `SIGTTOU` 并返回 -3，默认动作在返回
+  U-mode 前把调用者停住。忽略或屏蔽时允许切换，shell 收回终端靠这一条。
+- shell 在 `user_main` 栈上放 `struct shell_job jobs[4]`，启动时把 SIGTTOU/
+  SIGTTIN/SIGTSTP 设为 `SIG_IGN` 并 `tcsetpgrp` 到自己组。`spawn` 的 child
+  恢复三个信号默认动作、`setpgid(0,0)`，父进程再 `setpgid(pid,pid)` 并
+  登记 pid/pgid；第 5 个作业报 `job table full`。
+- `jobs` 逐槽用 `SYS_PROC_STATE` 查 PSTATE，ZOMBIE 就地 `wait` 回收并释放
+  槽；`fg <job>` 切前台、对 STOPPED 作业发 SIGCONT，再
+  `wait(WUNTRACED)`，停止或退出后切回 shell 组；`bg <job>` 只对 STOPPED
+  作业发 SIGCONT。
+- `/jobctltest` 增加后台 tcsetpgrp 两条：SIGTTOU 默认时子进程被停住；
+  SIGTTOU 被屏蔽时直接切前台组、子进程正常退出。`/stopconttest` 增加
+  WUNTRACED/WCONTINUED 两段；`/ttictest` 的子进程显式恢复默认动作。
+- shell 实跑 `spawn → jobs → kill 2 19 → jobs → bg 1 → jobs` 得到
+  running → stopped → resumed → none；`fg 1` 恢复停止作业并等待退出；
+  4 个作业后第 5 个 `spawn` 报满。
+
+F003.27 边界：作业表固定 4 槽，只存 pid/pgid/状态，不存命令行；`jobs` 靠
+轮询而不是 SIGCHLD 等待队列。wait 只有 stop/continue 单标志，不是事件队列，
+未报告的停止事件会被后续 SIGCONT 清掉。没有终端行规程，Ctrl-Z 不会自动向前台
+组发 SIGTSTP；没有孤儿组规则、stopped 作业超时清理或 `tcsetpgrp` 自动回收。
 
 ## virtio-blk（P4.1）
 
@@ -1042,8 +1081,10 @@ F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F00
 `SIGSTOP/SIGCONT`、进程组/会话、stdin 文件重定向、无读端 `EPIPE`、
 `>>` 追加重定向、普通文件删除、同层重命名、控制终端/前台组和后台 TTY
 读写拦截纳入进程管理，`SIGTSTP/SIGTTIN/SIGTTOU` 已按默认停止处理。
-下一步补 shell 作业表、`jobs/fg/bg` 和 `tcsetpgrp` 后台检查，再补多段管道；
+F003.22-F003.27 又补了 trap 栈顶修复、`SIGSEGV` 投递、用户栈 guard、五页
+代码、wait 的 STOPPED/CONTINUED 事件、后台 `tcsetpgrp` 检查和 shell
+`jobs/fg/bg`。下一步补终端行规程 Ctrl-Z、完整 POSIX 作业控制和多段管道；
 FortunaFS 的块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的
 `/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、
 `/altstacktest`、`/stopconttest`、`/pgrptest`、`/unlinktest`、`/renametest`、
-`/jobctltest`、`/ttictest` 或 `/exec` 装入，shell 退出后不会重启。
+`/jobctltest`、`/faulttest`、`/ttictest` 或 `/exec` 装入，shell 退出后不会重启。

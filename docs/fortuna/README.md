@@ -3,7 +3,7 @@
 Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 它从零实现，不复用旧 x86 内核的代码；旧 x86 内核只作为行为对照。
 
-当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24 + F003.25 + F003.26：
+当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24 + F003.25 + F003.26 + F003.27：
 
 - OpenSBI 以 M-mode 引导，内核在 S-mode、`0x80200000` 运行。
 - S-mode trap frame、10 ms 定时器、固定优先级内核线程调度已接通。
@@ -132,9 +132,17 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   17 个文件，加磁盘 4 个共 21 槽，`VFS_MAX_NODES` 仍是 23。
 - F003.26 把用户代码从四页扩到五页：`VM_USER_CODE_SIZE=0x5000`，
   `VM_USER_CODE_END`/guard 为 `0x81005000`，用户栈为
-  `0x81006000..0x81007000`。shell `.user` 仍为 16,336 B，余量从 48 B 增到
-  4,144 B；16 个进程槽的代码 BSS 再增 64 KiB。`/faulttest` 改用栈顶
-  `0x81007000` 和 guard `0x81005000`，`/altstacktest` 改用 `0x81006000`。
+  `0x81006000..0x81007000`。F003.26 当时 shell `.user` 仍为 16,336 B，
+  余量从 48 B 增到 4,144 B；16 个进程槽的代码 BSS 再增 64 KiB。`/faulttest`
+  改用栈顶 `0x81007000` 和 guard `0x81005000`，`/altstacktest` 改用
+  `0x81006000`。
+- F003.27 增加作业控制三层：`SYS_WAIT` 的 `a2` 接受
+  `WUNTRACED(1)/WCONTINUED(2)`，分别返回 `0x40000000|sig` 和
+  `0x20000000` 事件；`tcsetpgrp` 在后台调用且 SIGTTOU 未忽略、未屏蔽时
+  投 `SIGTTOU` 并返回 -3；shell 用栈上 4 槽作业表跟踪 `spawn` 出的独立
+  进程组，提供 `jobs/fg/bg`。`fg` 切前台、必要时 SIGCONT、等待停止或
+  退出后收回终端；`jobs` 轮询并回收已退出作业。shell `.user` 增至
+  19,040 B，五页 20,480 B 余 1,440 B；`jobctltest.bin` 3,653 B。
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断/删除/重命名、块缓存计数、
   tick、线程槽查询、`SYS_GETPID`、`SYS_THREAD_PID`、`SYS_PROC_STATE`、
   `SYS_PROC_BLOCKS`、`SYS_FORK`、`SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、
@@ -161,10 +169,11 @@ F003.12 已补 `EINTR` 和 `SA_RESTART`，F003.13 已补备用信号栈，F003.1
 F003.19 已补普通文件删除，F003.20 已补同层重命名，F003.21 已补控制终端会话
 和前台组查询/设置，F003.22 已修 U-mode trap 栈顶漂移，F003.23 已把 U-mode
 页错误转成 `SIGSEGV`，F003.24 已补用户栈 guard，F003.25 已补后台 TTY 读写
-拦截和 `SIGTTIN/SIGTTOU/SIGTSTP` 默认停止；F003 剩余是 shell 作业表、
-`jobs/fg/bg`、`tcsetpgrp` 后台检查和完整作业控制，以及多段管道。
-页错误下一步是 COW 和按需分页；shell `.user` 距 guard 只剩 48 B。P4.5 还剩
-块位图和根目录 inode 回收，可以独立推进。
+拦截和 `SIGTTIN/SIGTTOU/SIGTSTP` 默认停止；F003.26 已把用户代码扩到五页；
+F003.27 已补 `wait` 的 STOPPED/CONTINUED 事件、`tcsetpgrp` 后台检查和 shell
+`jobs/fg/bg`。F003 剩余是终端行规程 Ctrl-Z、完整 POSIX 作业控制，以及多段
+管道。页错误下一步是 COW 和按需分页；shell `.user` 为 19,040 B，五页 20 KiB
+余 1,440 B。P4.5 还剩块位图和根目录 inode 回收，可以独立推进。
 
 ## 当前文件
 
