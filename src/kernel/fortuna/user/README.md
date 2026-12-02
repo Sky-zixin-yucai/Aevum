@@ -1,6 +1,6 @@
 # user
 
-当前有十三个 U-mode 程序和一个 header-only 用户库：
+当前有十四个 U-mode 程序和一个 header-only 用户库：
 
 - `lib.h`：`syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec/
   user_vfs_write/user_block_stat`，以及 fd/pipe/PID/fork/wait/signal/sleep/ppid
@@ -47,6 +47,10 @@
 - `jobctltest.c`：F003.21 的独立控制终端测试程序，链接 `0x81000004`，注册为
   `/jobctltest`；验证 fd0/fd2 前台组、非法 fd/pgid、子组建组后切换、子会话
   和跨会话拒绝。
+- `faulttest.c`：F003.23 的独立页错误测试程序，链接 `0x81000004`，注册为
+  `/faulttest`；两个子进程都访问未映射的 `0x81006000`，第一个走默认动作
+  终止并验证 `wait` 得到 `0x8000000b`，第二个注册 `SIGSEGV` handler 后
+  `exit(77)`。
 
 `shell.c` 提示符 `fortuna> `，命令：
 `help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/
@@ -281,18 +285,19 @@ handler ABI 是 `handler(sig, frame)`，必须用 `user_sigreturn(frame)` 返回
 改名为 `.user.text/.user.rodata`，由内核链接器放到 `0x81000000`。
 `exec.c`、`sigtest.c`、`pipetest.c`、`suspendtest.c`、`sigwaittest.c`、
 `restarttest.c`、`altstacktest.c`、`stopconttest.c`、`pgrptest.c`、`unlinktest.c`、
-`renametest.c` 和 `jobctltest.c` 用 `user.ld`
+`renametest.c`、`jobctltest.c` 和 `faulttest.c` 用 `user.ld`
 分别链接到 `0x81000004`，转成二进制后加 4 字节 `FEXE` 头，用 `xxd -i` 嵌进内核
 `.rodata`，注册为 `/exec`、`/sigtest`、`/pipetest`、`/suspendtest`、
 `/sigwaittest`、`/restarttest`、`/altstacktest`、`/stopconttest`、`/pgrptest`
-、`/unlinktest`、`/renametest` 和 `/jobctltest`。
+、`/unlinktest`、`/renametest`、`/jobctltest` 和 `/faulttest`。
 
 `SYS_EXEC` 成功后原 shell 已被替换；`exec.c` 打印一行后调用 `SYS_EXIT`，
 `sigtest.c` 跑完测试后调用 `SYS_EXIT`，`pipetest.c`、`suspendtest.c`、
 `sigwaittest.c`、`restarttest.c`、`altstacktest.c`、`stopconttest.c`、
-`pgrptest.c`、`unlinktest.c`、`renametest.c`、`jobctltest.c` 同样退出，都没有
-shell 重启。
+`pgrptest.c`、`unlinktest.c`、`renametest.c`、`jobctltest.c`、`faulttest.c`
+同样退出，都没有 shell 重启。
 还没有 ELF、argv/envp、嵌套 handler、`SIGTTIN/SIGTTOU/SIGTSTP`、TTY 前后台
 读写拦截和完整作业控制；F003.21 已有 PID 1 控制会话和同会话前台组查询/设置。
+F003.23 已把 U-mode 页错误转成 `SIGSEGV`；仍没有 guard page、COW 和按需分页。
 无读端 pipe 已返回 `EPIPE(-32)`，`cmd >> path` 已支持追加重定向，FortunaFS
 普通文件已可删除和同层重命名。

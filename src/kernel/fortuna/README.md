@@ -1,6 +1,6 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
@@ -43,13 +43,19 @@ F003.18 增加 shell `cmd >> path` 追加重定向和 `FD_APPEND`，`fd_open` �
 F003.21 增加控制终端会话与前台进程组状态，PID 1 的会话认领 console，
 `SYS_TCGETPGRP(51)`/`SYS_TCSETPGRP(52)` 查询/设置同会话前台组，
 `/jobctltest` 验收子组前台切换、跨会话拒绝和 `setsid` 后失去控制终端。
+F003.22 修复 U-mode trap 的 `pad[1]` 多加 16 B 导致内核栈顶每次上漂、最终
+踩坏 `current_thread` 的问题；F003.23 把 U-mode 的 load/store/instruction
+page fault 转成 `SIGSEGV(11)`：默认终止，handler 可捕获，handler 内再次
+fault、SIGSEGV 被屏蔽或设为 `SIG_IGN` 时强制终止，`/faulttest` 验收默认
+终止和 handler 退出码 77。
 
 ## 已接通
 
 - OpenSBI 引导，内核在 S-mode、`0x80200000`；Sv32 + U-mode + 系统调用。
 - `trap.S` 保存 `x1..x31 / sepc / sstatus`；每个线程有独立 4 KiB 内核栈，
   U-mode 陷入经 `sscratch` 换栈，trap frame 不再放用户栈；定时器、软件中断、
-  PLIC 外部中断可用。
+  PLIC 外部中断可用。U-mode 的 load/store/instruction page fault 现在按
+  `SIGSEGV` 投递，S-mode 页错误仍然 panic。
 - `sched.c` 提供 8 个线程槽、32 级优先级、10 ms 定时抢占、定时阻塞和 idle。
 - `user/shell.c` 链接在 `0x81000000`，运行 U-mode shell；提示符 `fortuna> `。
   用户代码四页、栈一页，每个进程映射到独立物理页。
@@ -146,6 +152,12 @@ F003.21 增加控制终端会话与前台进程组状态，PID 1 的会话认领
   仍走既有的停/续/杀路径。没有 `-1 表示所有进程`的扩展语义。独立
   `/pgrptest` 验证 fork 继承、自建组、加入组、`setsid`、跨会话组发送被拒，
   以及整组 STOP/CONT/KILL。
+- F003.23 在 `trap.c` 识别 `scause=12/13/15`。S-mode 页错误继续
+  `panic_code`；U-mode 页错误打印 `scause/code/stval/sepc/pid/tid`，然后
+  投递 `SIGSEGV(11)`。默认动作终止并把退出码设为 `0x8000000b`，handler
+  可捕获；handler 运行中再次 fault、SIGSEGV 被屏蔽或设为 `SIG_IGN` 时，
+  直接按默认动作终止，避免故障指令无限重入。`process_sigaction_flags()`
+  拒绝把 SIGSEGV 设为 `SIG_IGN`。
 - F003.4 的 `process_reparent_orphans()` 在 `SYS_EXIT` 和信号默认终止路径把
   直接子进程移到 PID 1；PID 1 自己退出/不可用时父指针清 0。`SYS_PROC_PPID(36)`
   按线程槽返回父 PID。`SYS_SLEEP` 进入阻塞前检查会终止的 pending，`SYS_WAIT` 用
@@ -153,7 +165,7 @@ F003.21 增加控制终端会话与前台进程组状态，PID 1 的会话认领
 - `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C；F003.21 增加
   控制终端会话和前台进程组状态，PID 1 的会话在启动时认领 console，子会话
   只能查询/设置本会话的前台组。
-- `vfs.c` + `ramfs.c`：22 个静态节点；ramfs 注册十五个 `.rodata` 文件。
+- `vfs.c` + `ramfs.c`：23 个静态节点；ramfs 注册十六个 `.rodata` 文件。
 - `fortunafs.c`：解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录条目
   以 `disk/<name>` 形式注册到 VFS；文件按 512 字节块从磁盘按需读取，
   允许在既有文件大小内按 offset 覆盖写；P4.4 增加空文件创建、追加/扩展、
@@ -552,6 +564,26 @@ jobctltest: finish PASS
 -1，父进程也无法把前台组切到该子会话的组。前台组只在控制会话内有效，没有
 `SIGTTIN/SIGTTOU`、后台读写拦截和 `SIGTSTP` 作业控制；这些留给下一层。
 
+F003.23 的 U-mode 页错误用独立 `/faulttest` 验收；另起一轮启动：
+
+```text
+fortuna> exec /faulttest
+faulttest: start
+Fortuna user page fault: scause=13 code=13 stval=2164285440 sepc=2164261130 pid=2 tid=2
+faulttest: default sig 11 PASS
+Fortuna user page fault: scause=13 code=13 stval=2164285440 sepc=2164261468 pid=3 tid=2
+faulttest: handler
+faulttest: handler code 77 PASS
+faulttest: PASS
+```
+
+两个子进程都访问未映射的 `0x81006000`：第一个没有 handler，内核打印
+`scause=13 / stval=0x81006000 / pid=2` 后按默认动作终止，父进程 `wait` 得到
+`0x8000000b`（`sig 11`）；第二个先注册 `SIGSEGV` handler，再访问同一地址，
+handler 打印 `faulttest: handler` 后 `exit(77)`，父进程得到 77。`SIGSEGV`
+不能设为 `SIG_IGN`；handler 运行中再次 fault 或 SIGSEGV 被屏蔽时直接按默认
+动作终止，避免故障指令反复重入。S-mode 页错误仍走 `panic_code`。
+
 F003.7 的无读端 pipe 用独立 `/pipetest` 验收；另起一轮启动，因为 `exec`
 会替换 shell：
 
@@ -611,7 +643,7 @@ fortuna/
 ├─ block_cache.c / block_cache.h
 ├─ mkffs.c                    # host 端镜像生成器，不链接内核
 ├─ process.c / process.h      # 16 个进程槽、fd/vm/父子/退出码/pending 信号；已链接内核
-├─ test_process.c              # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15/F003.21 进程/信号单测
+├─ test_process.c              # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15/F003.21/F003.23 进程/信号单测
 ├─ test_fd.c                   # P5.0/F002.1/F003.2/F003.7/F003.16/F003.17/F003.18 fd/pipe/EPIPE/append 单测
 ├─ test_vfs.c                  # F003.19/F003.20 VFS 注册/注销/重命名/容量单测
 ├─ Makefile
@@ -640,6 +672,7 @@ fortuna/
    ├─ unlinktest.c             # F003.19 删除、目录项压缩、重建和非法路径测试程序
    ├─ renametest.c             # F003.20 同层重命名、内容保持、目标冲突和持久化测试程序
    ├─ jobctltest.c             # F003.21 控制终端、前台组切换和跨会话拒绝测试程序
+   ├─ faulttest.c              # F003.23 默认 SIGSEGV 终止与 handler 捕获测试程序
    ├─ user.ld                  # 测试镜像链接到 0x81000004
    └─ README.md
 ```
@@ -654,19 +687,19 @@ fortuna/
 合并去重后 `.user` 输出 16,336 B，16 KiB 只余 48 B。每个进程槽有独立的代码四页和栈一页，
 `fork` 复制五页。`exec.c`/`sigtest.c`/`pipetest.c`/`suspendtest.c`/`sigwaittest.c`/
 `restarttest.c`/`altstacktest.c`/`stopconttest.c`/`pgrptest.c`/`unlinktest.c`/
-`renametest.c`/`jobctltest.c`
+`renametest.c`/`jobctltest.c`/`faulttest.c`
 单独链接成 `0x81000004` 的 ELF，`llvm-objcopy -O binary` 得到正文，前面加
 4 字节 `FEXE` 头，再用 `xxd -i` 嵌进内核 `.rodata`，分别注册为 `/exec`、
 `/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、
 `/altstacktest`、`/stopconttest`、`/pgrptest`、`/unlinktest`、`/renametest`、
-`/jobctltest`。
+`/jobctltest`、`/faulttest`。
 F003.17 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,614 B，
 `suspendtest.bin` 为 1,684 B，`sigwaittest.bin` 为 2,324 B，
 `restarttest.bin` 为 1,128 B，`altstacktest.bin` 为 844 B，
 `stopconttest.bin` 为 1,617 B，`pgrptest.bin` 为 3,026 B，
 `unlinktest.bin` 为 1,730 B，`renametest.bin` 为 2,371 B，`jobctltest.bin` 为
-2,362 B；`kernel.elf` 为 104,956 B；`llvm-size` text 54,360 / data 22,648 /
-bss 548,832 / dec 625,840 / hex 98cb0。
+2,362 B，`faulttest.bin` 为 1,165 B；`kernel.elf` 为 109,404 B；`llvm-size`
+text 54,846 / data 23,820 / bss 548,832 / dec 627,498 / hex 9932a。
 
 ## 当前边界
 
@@ -725,7 +758,7 @@ bss 548,832 / dec 625,840 / hex 98cb0。
   未计入 size 的数据；`truncate` 不清零被释放块。删除只压缩目录项并清零
   inode，不回收根目录 inode，也不检查打开 fd；旧 fd 在删除后读写返回 -1。
   重命名只改目录项名称，inode/数据/root size 不变，旧 fd 仍指向同一节点。
-  VFS 有 22 个节点，创建会在写盘前检查空槽。
+  VFS 有 23 个节点，创建会在写盘前检查空槽。
 - 块缓存 8 槽、写穿、无预读、无回写、无淘汰脏块处理；缓存只按扇区号索引，
   单核且没有并发写者，未实现一致性协议。
 - `cat` 通过 fd 每次读 128 字节，由内核 fd offset 推进；没有页缓存，也没有
@@ -735,8 +768,9 @@ bss 548,832 / dec 625,840 / hex 98cb0。
 - 块设备用轮询等待 used ring，没有中断、DMA 描述符链扩展和批量请求；
   virtio-blk 每次只发一个 512 B 读或写。
 - 每线程内核栈固定 4 KiB，线程槽 8 个；用户地址空间只有四页代码和一页栈，
-  没有按需分页、页错误处理、堆增长和 guard page。第四页让 16 个进程槽的
-  代码页 BSS 增加 64 KiB。
+  没有按需分页、COW、堆增长和 guard page。U-mode 的页错误已经投递
+  `SIGSEGV`，但不会补页或做 COW；S-mode 页错误仍然 panic。第四页让 16 个
+  进程槽的代码页 BSS 增加 64 KiB。
 - `exec` 仍只接受不超过 4 KiB 的 `FEXE` 平铺正文，在本进程页表里临时把第一页
   代码改成 RW，再改回 RX；没有 argv/envp 和 ELF 解析。
 - 没有优先级继承和硬实时最坏延迟统计。
@@ -747,7 +781,8 @@ F003.12 已补齐 `EINTR` 与 `SA_RESTART`，F003.13 已补齐备用信号栈，
 F003.14 已补齐 `SIGSTOP/SIGCONT`，F003.15 已补齐进程组/会话和组信号，
 F003.16 已补齐 `<` 输入重定向，F003.17 已补齐无读端写的 `EPIPE(-32)`，
 F003.18 已补齐 `>>` 追加重定向，F003.19 已补齐普通文件删除，F003.20 已补齐
-同层重命名，F003.21 已补齐控制终端会话和前台组查询/设置。下一步实现
-`SIGTTIN/SIGTTOU`、TTY 前后台读写拦截和 `SIGTSTP` 作业控制；再补多段管道
-（需先减 shell 体积）。FortunaFS 的块位图、fsck 和根目录 inode 回收可以独立
-推进。
+同层重命名，F003.21 已补齐控制终端会话和前台组查询/设置，F003.23 已补齐
+U-mode 页错误的 `SIGSEGV` 投递。下一步实现 `SIGTTIN/SIGTTOU`、TTY 前后台
+读写拦截和 `SIGTSTP` 作业控制；再补多段管道（需先减 shell 体积）。页错误
+方向下一步是 guard page 和 COW，FortunaFS 的块位图、fsck 和根目录 inode
+回收可以独立推进。

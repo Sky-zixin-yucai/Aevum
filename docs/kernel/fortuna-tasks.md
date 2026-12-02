@@ -2606,10 +2606,42 @@ bss 548,832 / dec 625,840 / hex 98cb0；`jobctltest.bin` 2,362 B；shell
 
 边界：这是 trap 栈布局 bug，不是缺页处理缺失；用户态真实页错误仍未处理。
 
+## F003.23 用户页错误投递 SIGSEGV
+
+状态：已完成（QEMU `virt` 回归）。
+
+实现：
+
+- `trap.c` 识别 `scause=12/13/15`。S-mode 页错误继续 `panic_code`；
+  U-mode 页错误打印 `scause/code/stval/sepc/pid/tid`，然后投递
+  `SIGSEGV(11)`。
+- 默认动作终止，退出码为 `0x8000000b`；用户 handler 可捕获。
+- handler 运行中再次 fault、SIGSEGV 被屏蔽或设为 `SIG_IGN` 时，直接按默认
+  动作终止，避免故障指令反复重入。`process_sigaction_flags()` 拒绝把
+  SIGSEGV 设为 `SIG_IGN`。
+- 新增 `/faulttest`：两个子进程访问未映射的 `0x81006000`，分别验证默认
+  终止和 handler `exit(77)`。
+
+验收：
+
+- `exec /faulttest`：
+  - 默认子进程：`scause=13 stval=2164285440 sepc=2164261130 pid=2 tid=2`，
+    父进程 `wait` 得到 `sig 11`；
+  - handler 子进程：`scause=13 stval=2164285440 sepc=2164261468 pid=3 tid=2`，
+    handler 打印后退出 77；
+  - 最后 `faulttest: PASS`。
+- `exec /sigtest` 全 PASS；`exec /jobctltest` 全 PASS。
+- `make test` 三组 OK。
+
+提交：`8064c00 feat(fortuna): 用户页错误投递 SIGSEGV`。
+
+边界：这不是按需分页或 COW；页错误只投递信号，不补页。S-mode 页错误仍然
+panic，用户地址空间仍是四页代码加一页栈，没有 guard page 和用户堆。
+
 ## 后续
 
 - F003 剩余：`SIGTTIN/SIGTTOU/SIGTSTP`、TTY 前后台读写拦截和完整作业控制。
 - 多段管道、引号/转义和并发命令组；shell 先要减体积。
-- COW、页错误处理、按需分页、用户堆和 guard page。
+- COW、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。
 - FortunaFS 的块位图、fsck 和根目录 inode 回收可以独立推进。
