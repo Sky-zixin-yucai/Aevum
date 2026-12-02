@@ -15,7 +15,7 @@ This is the first code cut, P0-1 plus the P0-2 time base:
 - two on-board LEDs (GPIO12/13, active-high), 1 Hz status heartbeat driven by SYSTIMER
 - C3 SYSTIMER time base at 16 MHz, polled from `arch/rv32m/timebase.c`
 - 100 Hz software tick: `main` calls `sched_tick()` every 10 ms
-- host-testable static task table and fixed-priority picker
+- host-testable static task table, fixed-priority picker, and tick sleep/wake
 - `make test` host test
 - flashable C3 image via `tools/make-image.ps1` (esptool `elf2image`)
 
@@ -77,7 +77,7 @@ Expected artifacts:
 - `build/fortuna-tiny-image.bin` — ESP32-C3 image for `esptool`
 - `build/fortuna-tiny.map`
 
-The image is 3,152 bytes with two RAM segments, entry `0x40380000`, and a
+The image is 3,408 bytes with two RAM segments, entry `0x40380000`, and a
 valid checksum.  It is an application image written at flash offset `0x0`
 so the C3 ROM loads it directly; no partition table is used yet.
 

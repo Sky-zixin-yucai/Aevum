@@ -14,6 +14,7 @@ typedef enum {
     TASK_READY,
     TASK_RUNNING,
     TASK_BLOCKED,
+    TASK_SLEEPING,
     TASK_EXITED,
 } task_state_t;
 
@@ -28,6 +29,8 @@ typedef struct {
     void *stack;
     size_t stack_size;
     void *stack_top;
+
+    uint32_t wake_tick;
 } task_t;
 
 void task_init(void);
@@ -38,6 +41,7 @@ int task_create(const char *name, task_entry_t entry, void *arg,
 int task_start(task_id_t id);
 int task_block(task_id_t id);
 int task_unblock(task_id_t id);
+int task_sleep(task_id_t id, uint32_t ticks);
 int task_exit(task_id_t id);
 
 int sched_pick(void);

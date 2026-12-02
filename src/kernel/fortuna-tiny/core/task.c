@@ -28,6 +28,7 @@ void task_init(void)
         g_tasks[i].stack = NULL;
         g_tasks[i].stack_size = 0;
         g_tasks[i].stack_top = NULL;
+        g_tasks[i].wake_tick = 0;
     }
 
     g_count = 0;
@@ -65,6 +66,7 @@ int task_create(const char *name, task_entry_t entry, void *arg,
     task->stack = stack;
     task->stack_size = stack_size;
     task->stack_top = (uint8_t *)stack + stack_size;
+    task->wake_tick = 0;
 
     g_next_id++;
     g_count++;
@@ -96,6 +98,29 @@ int task_block(task_id_t id)
         return ERR_NOT_READY;
     }
     task->state = TASK_BLOCKED;
+    task->wake_tick = 0;
+    if (g_current == (int)id) {
+        g_current = -1;
+    }
+    return ERR_OK;
+}
+
+int task_sleep(task_id_t id, uint32_t ticks)
+{
+    task_t *task = (task_t *)task_get(id);
+
+    if (task == NULL) {
+        return ERR_INVAL;
+    }
+    if (task->state != TASK_READY && task->state != TASK_RUNNING) {
+        return ERR_NOT_READY;
+    }
+    if (ticks == 0u) {
+        return ERR_INVAL;
+    }
+
+    task->state = TASK_SLEEPING;
+    task->wake_tick = g_ticks + ticks;
     if (g_current == (int)id) {
         g_current = -1;
     }
@@ -109,10 +134,11 @@ int task_unblock(task_id_t id)
     if (task == NULL) {
         return ERR_INVAL;
     }
-    if (task->state != TASK_BLOCKED) {
+    if (task->state != TASK_BLOCKED && task->state != TASK_SLEEPING) {
         return ERR_NOT_READY;
     }
     task->state = TASK_READY;
+    task->wake_tick = 0;
     return ERR_OK;
 }
 
@@ -124,6 +150,7 @@ int task_exit(task_id_t id)
         return ERR_INVAL;
     }
     task->state = TASK_EXITED;
+    task->wake_tick = 0;
     if (g_current == (int)id) {
         g_current = -1;
     }
@@ -169,11 +196,27 @@ int sched_pick(void)
     return -1;
 }
 
+static void task_wake_sleepers(void)
+{
+    uint8_t i;
+
+    for (i = 0; i < g_next_id; i++) {
+        task_t *task = &g_tasks[i];
+
+        if (task->state == TASK_SLEEPING &&
+            (int32_t)(g_ticks - task->wake_tick) >= 0) {
+            task->state = TASK_READY;
+            task->wake_tick = 0;
+        }
+    }
+}
+
 int sched_tick(void)
 {
     int next;
 
     g_ticks++;
+    task_wake_sleepers();
 
     if (g_current >= 0 && g_tasks[g_current].state == TASK_RUNNING) {
         g_tasks[g_current].state = TASK_READY;
@@ -226,6 +269,8 @@ const char *task_state_name(task_state_t state)
         return "running";
     case TASK_BLOCKED:
         return "blocked";
+    case TASK_SLEEPING:
+        return "sleeping";
     case TASK_EXITED:
         return "exited";
     default:

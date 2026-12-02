@@ -39,6 +39,15 @@ int main(void)
     assert(sched_current() == c);
     assert(task_get((task_id_t)c)->state == TASK_RUNNING);
 
+    /* Sleeping task is not runnable until its wake tick. */
+    assert(task_sleep((task_id_t)c, 3) == ERR_OK);
+    assert(task_get((task_id_t)c)->state == TASK_SLEEPING);
+    assert(sched_tick() == a);
+    assert(sched_tick() == a);
+    assert(sched_tick() == c);
+    assert(task_get((task_id_t)c)->state == TASK_RUNNING);
+    assert(task_sleep((task_id_t)c, 0) == ERR_INVAL);
+
     /* Blocking the winner lets the next priority run. */
     assert(task_block((task_id_t)c) == ERR_OK);
     assert(sched_tick() == a);
