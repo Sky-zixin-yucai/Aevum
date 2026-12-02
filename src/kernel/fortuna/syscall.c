@@ -12,7 +12,8 @@
 #include "vm.h"
 
 #define USER_BASE 0x81000000u
-#define USER_END 0x81005000u
+#define USER_CODE_END VM_USER_CODE_END
+#define USER_END VM_USER_TOP
 #define USER_CODE 0x81000000u
 #define USER_CODE_PAGE 4096u
 #define USER_EXEC_HEADER 4u
@@ -20,13 +21,21 @@
 #define SSTATUS_SPIE (1u << 5)
 #define SSTATUS_SUM (1u << 18)
 
+/*
+ * 用户指针只接受代码页和栈页。F003.24 的 guard 页在两者之间，
+ * 故意不映射；内核访问它会得到 S-mode 页错误，所以必须先挡在 syscall 入口。
+ */
 static int user_range_ok(u32 ptr, u32 len)
 {
     u32 end = ptr + len;
 
     if (end < ptr)
         return 0;
-    return ptr >= USER_BASE && end <= USER_END;
+    if (ptr >= USER_BASE && end <= USER_CODE_END)
+        return 1;
+    if (ptr >= VM_USER_STACK_BASE && end <= USER_END)
+        return 1;
+    return 0;
 }
 
 static int user_stack_range_ok(u32 ptr, u32 len)
@@ -42,10 +51,14 @@ static int user_string_ok(u32 ptr)
 {
     u32 i;
 
-    if (ptr < USER_BASE || ptr >= USER_END)
+    if (!user_range_ok(ptr, 1))
         return 0;
-    for (i = 0; ptr + i < USER_END && i < 256u; i++) {
-        if (((volatile u8 *)ptr)[i] == 0)
+    for (i = 0; i < 256u; i++) {
+        u32 p = ptr + i;
+
+        if (!user_range_ok(p, 1))
+            return 0;
+        if (((volatile u8 *)p)[0] == 0)
             return 1;
     }
     return 0;

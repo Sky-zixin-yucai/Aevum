@@ -1,6 +1,6 @@
 #include "lib.h"
 
-#define ALT_BASE 0x81004000u
+#define ALT_BASE 0x81005000u
 #define ALT_SIZE 0x800u
 #define ALT_MARK 0x41545354u   /* "ATST" */
 #define NORMAL_MARK 0x4e4f524du /* "NORM" */

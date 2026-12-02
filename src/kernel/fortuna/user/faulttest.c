@@ -1,6 +1,7 @@
 #include "user/lib.h"
 
 #define FAULT_ADDR 0x81006000u
+#define GUARD_ADDR 0x81004000u
 
 static void fail(const char *why)
 {
@@ -23,9 +24,9 @@ static void on_segv(long sig, struct user_sigframe *frame)
         ;
 }
 
-static void touch_bad_page(void)
+static void touch(u32 addr)
 {
-    volatile u32 *p = (volatile u32 *)FAULT_ADDR;
+    volatile u32 *p = (volatile u32 *)addr;
 
     (void)*p;
 }
@@ -43,7 +44,7 @@ void user_entry(void)
     if (pid < 0)
         fail("default fork");
     if (pid == 0) {
-        touch_bad_page();
+        touch(FAULT_ADDR);
         user_puts("faulttest: default survived\n");
         user_exit(1);
         for (;;)
@@ -56,6 +57,24 @@ void user_entry(void)
         fail("default code");
     user_puts("faulttest: default sig 11 PASS\n");
 
+    code = 0;
+    pid = user_fork();
+    if (pid < 0)
+        fail("guard fork");
+    if (pid == 0) {
+        touch(GUARD_ADDR);
+        user_puts("faulttest: guard survived\n");
+        user_exit(1);
+        for (;;)
+            ;
+    }
+    if (user_wait(pid, (long *)&code) != pid)
+        fail("guard wait");
+    if ((code & 0x80000000u) == 0 ||
+        (code & 0x7fffffffu) != SIGSEGV)
+        fail("guard code");
+    user_puts("faulttest: guard sig 11 PASS\n");
+
     if (user_sigaction(SIGSEGV, on_segv) != 0)
         fail("sigaction");
 
@@ -64,7 +83,7 @@ void user_entry(void)
     if (pid < 0)
         fail("handler fork");
     if (pid == 0) {
-        touch_bad_page();
+        touch(FAULT_ADDR);
         user_puts("faulttest: handler survived\n");
         user_exit(1);
         for (;;)

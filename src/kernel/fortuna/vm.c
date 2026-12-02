@@ -85,7 +85,11 @@ static void build_root(u32 *root, u32 *l1, u32 code_pa, u32 stack_pa)
 
     for (i = 0; i < USER_CODE_PAGES; i++)
         l1[i] = pte_page(code_pa + i * 4096u, PTE_U_RX);
-    l1[USER_CODE_PAGES] = pte_page(stack_pa, PTE_U_RW);
+    /*
+     * F003.24：代码最后一页和栈之间留一页未映射 guard；栈向下越界
+     * 会先触发 U-mode page fault，而不是覆盖代码页。
+     */
+    l1[USER_CODE_PAGES + 1] = pte_page(stack_pa, PTE_U_RW);
 }
 
 void vm_init(void)
