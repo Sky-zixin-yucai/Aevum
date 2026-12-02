@@ -14,7 +14,8 @@ F003.6 的信号屏蔽字和 `SIG_IGN`，F003.7 的无读端 pipe `SIGPIPE`，F0
 F003.15 的进程组/会话与组信号，F003.16 的 stdin 文件重定向，F003.17 的
 无读端 `EPIPE(-32)`，F003.18 的 `>>` 追加重定向和 `FD_APPEND`，F003.19 的
 FortunaFS 普通文件删除和 `SYS_VFS_REMOVE`，F003.20 的同层重命名和
-`SYS_VFS_RENAME`，以及 F003.21 的控制终端会话和前台进程组：
+`SYS_VFS_RENAME`，F003.21 的控制终端会话和前台进程组，以及 F003.25 的
+后台 TTY 读写拦截和 `SIGTSTP/SIGTTIN/SIGTTOU` 默认停止：
 
 ```bash
 cd src/kernel/fortuna

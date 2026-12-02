@@ -25,7 +25,9 @@ F003.17 把无读端 pipe 写的公开错误码改为 `EPIPE(-32)`，同时保�
 F003.18 增加 shell `cmd >> path` 和 `FD_APPEND(4u)`，复用 fd ABI，没有新
 syscall；F003.19 增加 `SYS_VFS_REMOVE(49)`，只删除已挂载的可写普通文件；
 F003.20 增加 `SYS_VFS_RENAME(50)`，在同层目录内重命名普通文件；F003.21 增加
-`SYS_TCGETPGRP(51)`/`SYS_TCSETPGRP(52)`，查询和设置控制终端会话的前台进程组。
+`SYS_TCGETPGRP(51)`/`SYS_TCSETPGRP(52)`，查询和设置控制终端会话的前台进程组；
+F003.25 增加 `SIGTSTP(20)`/`SIGTTIN(21)`/`SIGTTOU(22)` 的默认停止和后台 TTY
+读写拦截，复用 `SYS_KILL` 与既有 read/write，没有新 syscall。
 
 ## 调度接口
 
@@ -192,8 +194,10 @@ VFS 名称回滚到旧名；成功路径上没有目录项移动或 inode 改写
 `sid` 对应的控制终端前台组；调用者不属于 console 控制会话时返回 -1。
 `SYS_TCSETPGRP` 额外要求目标 `pgid` 非 0、仍有非 ZOMBIE 成员且与调用者同
 会话；成功只改 `tty.c` 的 `console_fg_pgrp`，不停止任何进程。`setsid` 后
-`sid` 不再等于 console 会话，两个调用都返回 -1。当前不产生
-`SIGTTIN/SIGTTOU`，也不按前后台拦截 TTY 读写。
+`sid` 不再等于 console 会话，两个调用都返回 -1。F003.25 起 TTY 读写会按
+前台组拦截：后台组读 fd0 投 `SIGTTIN`，写 fd1/fd2 投 `SIGTTOU`，系统调用
+返回 -3，默认动作是停止；`SIG_IGN` 时放行。`tcsetpgrp` 仍不检查调用者是否
+在后台，也不投 `SIGTTOU`。
 
 `SYS_OPEN` 的 flags 是 `0=FD_RDONLY`、`1=FD_WRONLY`、`2=FD_RDWR`，
 `4=FD_APPEND`。`FD_APPEND` 只能与 `FD_WRONLY` 或 `FD_RDWR` 组合；打开时
@@ -226,8 +230,9 @@ ZOMBIE，至少投递一个才返回 0；跨会话、组不存在或全部成员
 READY 并投递 SIGCONT，handler 可捕获，DFL/IGN 时忽略；`sig=9(SIGKILL)` 对
 STOPPED 目标先解冻再投递。组 STOP/CONT/KILL 对组内每个匹配进程重复上述
 单进程动作。目标 BLOCKED 时其他信号仍先唤醒它；目标在返回
-U-mode 前处理 pending：SIGCHLD 和默认 SIGCONT 丢弃，其余（含 SIGPIPE）按
-默认动作终止，`exit_code=0x80000000|sig`。
+U-mode 前处理 pending：SIGCHLD 和默认 SIGCONT 丢弃；SIGTSTP(20)/SIGTTIN(21)/
+SIGTTOU(22) 的 `SIG_DFL` 把进程冻结为 STOPPED，`SIG_IGN` 丢弃；其余
+（含 SIGPIPE）按默认动作终止，`exit_code=0x80000000|sig`。
 `SYS_SIG_PENDING` 返回当前进程 pending 位图，`SYS_SIG_LAST` 返回最近信号号。
 `SYS_SLEEP(a0=ticks)` 进入前检查可投递信号，命中返回 `-3`；睡眠结束后再检查
 一次，命中同样返回 `-3`。当前进程没有 SIGCHLD handler 或 handler 为
@@ -237,8 +242,9 @@ F003.5 增加最小用户 handler、`SYS_SIGACTION/SYS_SIGRETURN`，F003.6 增�
 F003.12 增加 `EINTR(-3)`、`SYS_SIGACTION_FLAGS` 和 `SA_RESTART`；F003.13
 增加 `SYS_SIGALTSTACK` 和 `SA_ONSTACK`；F003.14 增加 `SIGSTOP/SIGCONT` 和
 STOPPED；F003.15 增加进程组/会话 syscall 和组信号；F003.17 增加无读端
-`EPIPE(-32)`。F003.21 增加控制终端会话和前台组，但仍没有
-`SIGTTIN/SIGTTOU/SIGTSTP`、后台读写拦截、作业控制和信号排队。
+`EPIPE(-32)`。F003.21 增加控制终端会话和前台组；F003.25 增加
+`SIGTSTP/SIGTTIN/SIGTTOU` 的默认停止和 TTY 前后台读写拦截。仍没有完整
+作业控制、信号排队和停止原因恢复。
 
 `SYS_GETPID` 返回当前进程 PID；`SYS_THREAD_PID` 返回线程槽绑定的 PID，
 idle 线程没有进程返回 0。`SYS_PROC_STATE` 返回绑定进程的状态，
@@ -368,9 +374,12 @@ handler 中运行后，`sigreturn` 回到 `SIGSUSPEND` 的下一条用户指令�
 - `user_tcgetpgrp(fd)` / `user_tcsetpgrp(fd, pgid)`：F003.21 走 51/52，
   `fd` 必须是当前仍为 TTY 的 fd；`tcsetpgrp` 只接受控制会话内已存在的组，
   成功 0，否则 -1。
-- `SIGINT/SIGKILL/SIGPIPE/SIGTERM/SIGCHLD/SIGCONT/SIGSTOP`：用户信号常量
-  与内核 `FORTUNA_SIG*` 对齐；`SIGPIPE` 由无读端 pipe 写入触发，`SIGCONT`
-  为 18、`SIGSTOP` 为 19，F003.14 由 `kill` 触发冻结/恢复。
+- `SIGINT/SIGKILL/SIGPIPE/SIGTERM/SIGCHLD/SIGCONT/SIGSTOP` 以及
+  `SIGTSTP/SIGTTIN/SIGTTOU`：用户信号常量与内核 `FORTUNA_SIG*` 对齐；
+  `SIGPIPE` 由无读端 pipe
+  写入触发，`SIGCONT` 为 18、`SIGSTOP` 为 19，F003.14 由 `kill` 触发冻结/
+  恢复。F003.25 的 `SIGTSTP` 为 20、`SIGTTIN` 为 21、`SIGTTOU` 为 22，
+  默认动作是停止；后台 TTY 读/写分别生成 TTIN/TTOU。
 - `EPIPE` 为 -32：F003.17 的无读端 pipe 写返回码；`SIG_IGN` 或屏蔽 SIGPIPE
   时不终止，用户据此区分 EPIPE 与普通 -1。
 - `SYS_WRITE..SYS_PIPE_COUNT`、`SYS_SIGACTION_FLAGS`、`SYS_SIGALTSTACK`、
@@ -392,9 +401,14 @@ shell 和 `user/exec.c` 都只用这一个头，不依赖内核内部头文件�
   console 控制会话和初始前台组；重复认领返回 -1。
 - `tty_foreground_pgrp(sid)`：`sid` 等于 console 会话时返回前台组，否则 0。
 - `tty_set_foreground(sid, pgid)`：只允许 console 会话改前台组；参数非法 -1。
+- `tty_process_is_foreground(p)` / `tty_check_read(p)` / `tty_check_write(p)`：
+  F003.25 判断控制会话内的前台组；后台读/写分别投 `SIGTTIN/SIGTTOU`，
+  已设为 `SIG_IGN` 时放行。
 
-TTY 只有 canonical 行输入，没有 raw 模式、终端属性和信号生成。F003.21 的
-控制终端状态不参与 I/O 路径，后台组仍可直接读写 TTY。
+TTY 只有 canonical 行输入，没有 raw 模式、终端属性和 Ctrl-Z 信号生成。
+F003.21 的控制终端会话在 F003.25 起参与 I/O 路径：后台组不能直接读写
+console，但通过 `SIG_IGN` 可以放行；没有等待队列，`SIGTTIN/SIGTTOU`
+被屏蔽时只返回 -3 并保留 pending。
 
 ## VFS/ramfs/FortunaFS 接口
 

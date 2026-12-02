@@ -1,6 +1,6 @@
 # user
 
-当前有十四个 U-mode 程序和一个 header-only 用户库：
+当前有十五个 U-mode 程序和一个 header-only 用户库：
 
 - `lib.h`：`syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec/
   user_vfs_write/user_block_stat`，以及 fd/pipe/PID/fork/wait/signal/sleep/ppid
@@ -51,6 +51,9 @@
   `/faulttest`；三个子进程分别访问栈上方的 `0x81006000`、guard
   `0x81004000` 和再次访问 `0x81006000`：前两个走默认动作并验证 `wait`
   得到 `0x8000000b`，第三个注册 `SIGSEGV` handler 后 `exit(77)`。
+- `ttictest.c`：F003.25 的独立作业控制测试程序，链接 `0x81000004`，注册为
+  `/ttictest`；验证后台组读 fd0 收到 `SIGTTIN`、写 fd1 收到 `SIGTTOU`，
+  以及 `SIGTSTP` 默认停止和 `SIGCONT` 后恢复。
 
 `shell.c` 提示符 `fortuna> `，命令：
 `help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/
@@ -274,7 +277,22 @@ jobctltest: finish PASS
 ```
 
 带盘和无盘输出相同。控制终端的 fd 必须仍是 `FD_TYPE_TTY`，控制会话固定为
-PID 1；当前没有 `SIGTTIN/SIGTTOU/SIGTSTP` 和后台读写拦截。
+PID 1。F003.25 的 `/ttictest` 接着验证后台读写拦截和 TSTP 默认停止：
+
+```text
+fortuna> exec /ttictest
+ttictest: start
+ttictest: TTIN PASS
+ttictest: TTOU PASS
+ttictest: TSTP PASS
+ttictest: PASS
+```
+
+TTIN 子进程自建组后读 fd0，第一次读返回 -3 并停在 PSTATE 6，父进程按线程槽
+确认后 `SIGKILL`，`wait` 得到 `0x80000009`。TTOU 子进程自建组后写 fd1，第一次
+写返回 -3 并停住；父进程切前台组并 `SIGCONT`，子进程重试写成功后用 pipe 回报，
+父进程再切回自己的前台组。TSTP 子进程由父进程 `kill(20)` 停住，`SIGCONT` 后
+`SIGTERM` 终止，`wait` 得到 `0x8000000f`。三个默认动作都是停止，不是终止。
 
 handler ABI 是 `handler(sig, frame)`，必须用 `user_sigreturn(frame)` 返回；
 `frame` 由内核放在普通用户栈或备用栈上，不能直接 `ret`。`user_sigprocmask(how, mask, oldp)`
@@ -285,19 +303,20 @@ handler ABI 是 `handler(sig, frame)`，必须用 `user_sigreturn(frame)` 返回
 改名为 `.user.text/.user.rodata`，由内核链接器放到 `0x81000000`。
 `exec.c`、`sigtest.c`、`pipetest.c`、`suspendtest.c`、`sigwaittest.c`、
 `restarttest.c`、`altstacktest.c`、`stopconttest.c`、`pgrptest.c`、`unlinktest.c`、
-`renametest.c`、`jobctltest.c` 和 `faulttest.c` 用 `user.ld`
+`renametest.c`、`jobctltest.c`、`faulttest.c` 和 `ttictest.c` 用 `user.ld`
 分别链接到 `0x81000004`，转成二进制后加 4 字节 `FEXE` 头，用 `xxd -i` 嵌进内核
 `.rodata`，注册为 `/exec`、`/sigtest`、`/pipetest`、`/suspendtest`、
 `/sigwaittest`、`/restarttest`、`/altstacktest`、`/stopconttest`、`/pgrptest`
-、`/unlinktest`、`/renametest`、`/jobctltest` 和 `/faulttest`。
+、`/unlinktest`、`/renametest`、`/jobctltest`、`/faulttest` 和 `/ttictest`。
 
 `SYS_EXEC` 成功后原 shell 已被替换；`exec.c` 打印一行后调用 `SYS_EXIT`，
 `sigtest.c` 跑完测试后调用 `SYS_EXIT`，`pipetest.c`、`suspendtest.c`、
 `sigwaittest.c`、`restarttest.c`、`altstacktest.c`、`stopconttest.c`、
-`pgrptest.c`、`unlinktest.c`、`renametest.c`、`jobctltest.c`、`faulttest.c`
-同样退出，都没有 shell 重启。
-还没有 ELF、argv/envp、嵌套 handler、`SIGTTIN/SIGTTOU/SIGTSTP`、TTY 前后台
-读写拦截和完整作业控制；F003.21 已有 PID 1 控制会话和同会话前台组查询/设置。
-F003.23 已把 U-mode 页错误转成 `SIGSEGV`；仍没有 guard page、COW 和按需分页。
+`pgrptest.c`、`unlinktest.c`、`renametest.c`、`jobctltest.c`、`faulttest.c`、
+`ttictest.c` 同样退出，都没有 shell 重启。
+还没有 ELF、argv/envp、嵌套 handler 和完整作业控制；F003.21 已有 PID 1 控制
+会话和同会话前台组查询/设置，F003.25 已补后台 TTY 读写拦截和
+`SIGTTIN/SIGTTOU/SIGTSTP` 默认停止。F003.23/F003.24 已把 U-mode 页错误转成
+`SIGSEGV` 并增加 guard page；仍没有 COW 和按需分页。
 无读端 pipe 已返回 `EPIPE(-32)`，`cmd >> path` 已支持追加重定向，FortunaFS
 普通文件已可删除和同层重命名。

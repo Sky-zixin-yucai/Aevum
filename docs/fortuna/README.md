@@ -3,7 +3,7 @@
 Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 它从零实现，不复用旧 x86 内核的代码；旧 x86 内核只作为行为对照。
 
-当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24：
+当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24 + F003.25：
 
 - OpenSBI 以 M-mode 引导，内核在 S-mode、`0x80200000` 运行。
 - S-mode trap frame、10 ms 定时器、固定优先级内核线程调度已接通。
@@ -125,6 +125,10 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   guard，syscall 用户指针校验拒绝 guard，`/faulttest` 增加踩 guard 的子进程。
   ramfs 加 `/faulttest` 后为 16 个文件，加磁盘 4 个共 20 槽，`VFS_MAX_NODES`
   从 22 扩到 23。
+- F003.25 增加 `SIGTSTP(20)`/`SIGTTIN(21)`/`SIGTTOU(22)`，默认动作改成停止；
+  后台进程组读控制终端投 `SIGTTIN`、写投 `SIGTTOU`，前台组不受影响。
+  `/ttictest` 验收后台读、后台写和 TSTP 停止；ramfs 加 `/ttictest` 后为
+  17 个文件，加磁盘 4 个共 21 槽，`VFS_MAX_NODES` 仍是 23。
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断/删除/重命名、块缓存计数、
   tick、线程槽查询、`SYS_GETPID`、`SYS_THREAD_PID`、`SYS_PROC_STATE`、
   `SYS_PROC_BLOCKS`、`SYS_FORK`、`SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、
@@ -135,7 +139,7 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   `SYS_GETPGID`、`SYS_SETPGID`、`SYS_GETSID`、`SYS_SETSID`、
   `SYS_TCGETPGRP` 和 `SYS_TCSETPGRP`；F003.19 另加
   `SYS_VFS_REMOVE`，F003.20 另加 `SYS_VFS_RENAME`。
-- `vfs.c` 提供 22 个静态节点；`ramfs.c` 注册十五个 `.rodata` 文件。
+- `vfs.c` 提供 23 个静态节点；`ramfs.c` 注册十七个 `.rodata` 文件。
 - `fortunafs.c` 解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录注册到
   `/disk`；已有文件可在 size 内覆盖写，P4.4 增加创建空文件、追加/扩展、
   截断和 inode/目录回写，F003.19 增加目录项压缩和 inode 清零的普通文件删除，
@@ -150,8 +154,9 @@ F003.12 已补 `EINTR` 和 `SA_RESTART`，F003.13 已补备用信号栈，F003.1
 输入重定向，F003.17 已补无读端 `EPIPE(-32)`，F003.18 已补 `>>` 追加重定向，
 F003.19 已补普通文件删除，F003.20 已补同层重命名，F003.21 已补控制终端会话
 和前台组查询/设置，F003.22 已修 U-mode trap 栈顶漂移，F003.23 已把 U-mode
-页错误转成 `SIGSEGV`，F003.24 已补用户栈 guard；F003 剩余是
-`SIGTTIN/SIGTTOU/SIGTSTP`、TTY 前后台读写拦截、完整作业控制和多段管道。
+页错误转成 `SIGSEGV`，F003.24 已补用户栈 guard，F003.25 已补后台 TTY 读写
+拦截和 `SIGTTIN/SIGTTOU/SIGTSTP` 默认停止；F003 剩余是 shell 作业表、
+`jobs/fg/bg`、`tcsetpgrp` 后台检查和完整作业控制，以及多段管道。
 页错误下一步是 COW 和按需分页；shell `.user` 距 guard 只剩 48 B。P4.5 还剩
 块位图和根目录 inode 回收，可以独立推进。
 
@@ -204,6 +209,7 @@ src/kernel/fortuna/
    ├─ renametest.c
    ├─ jobctltest.c
    ├─ faulttest.c
+   ├─ ttictest.c
    ├─ user.ld
    └─ README.md
 ```

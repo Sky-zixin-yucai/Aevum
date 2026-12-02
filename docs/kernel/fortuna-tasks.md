@@ -2095,7 +2095,7 @@ bss 548,176 / dec 607,434 / hex 944ca；`stopconttest.bin` 1,617 B
 
 - 没有控制终端、终端前台组、`SIGTTIN/SIGTTOU/SIGTSTP` 和孤儿组规则；
   `wait` 不返回 STOPPED/CONTINUED 状态。F003.21 后来补了控制终端会话和
-  前台组查询/设置，但上述信号、I/O 拦截和孤儿组规则仍未实现。
+  前台组查询/设置，F003.25 又补了上述信号和 I/O 拦截；孤儿组规则仍未实现。
 - `setpgid` 不检查子进程是否已 exec；`getpgid/getsid` 只允许自己或直接子进程，
   比 POSIX 更严格。
 - 组信号逐进程投递，不是原子组操作；没有 `kill(-1, sig)` 的“所有进程”语义。
@@ -2506,7 +2506,8 @@ bss 548,720 / dec 622,826 / hex 980ea；`renametest.bin` 2,371 B；`unlinktest.b
 ## F003.21 控制终端与前台进程组
 
 目标：让 PID 1 的终端会话成为控制终端，并提供最小前台进程组查询/设置；
-不做 `SIGTTIN/SIGTTOU/SIGTSTP` 和 TTY 前后台 I/O 拦截。
+本任务不做 `SIGTTIN/SIGTTOU/SIGTSTP` 和 TTY 前后台 I/O 拦截，这两项由
+F003.25 补齐。
 
 实现：
 
@@ -2676,9 +2677,62 @@ panic，用户地址空间仍是四页代码加一页栈；guard page 由 F003.2
 COW、按需分页和用户堆增长。shell `.user` 当前 16,336 B，距 guard 只剩
 48 B，扩 shell 代码前必须先压缩。
 
+## F003.25 TTY 前后台作业控制信号
+
+状态：已完成（QEMU `virt` 回归）。
+
+实现：
+
+- 新增 `SIGTSTP(20)`/`SIGTTIN(21)`/`SIGTTOU(22)`，内核和用户侧常量同步；
+  `FORTUNA_SIG_MAX` 仍是 31，pending/屏蔽位图不需要扩容。
+- 三个信号的默认动作从“终止”改成 `PROCESS_STOPPED`；`SIG_IGN` 仍跳过，
+  用户 handler 仍按原有用户栈投递。
+- `tty.c` 增加 `tty_process_is_foreground()`：没有控制终端、或进程不属于
+  控制会话时放行；属于控制会话但不在前台 `pgid` 时，读投 `SIGTTIN`、
+  写投 `SIGTTOU`。
+- `sys_read`/`sys_write`/`sys_fd_read`/`sys_fd_write` 在 TTY 读写被拦截时
+  返回 `-3`；返回 U-mode 前 `deliver_signals()` 把进程停住。写拦截只在 fd
+  类型是 TTY 时生效，pipe/普通文件不受影响。
+- trap 入口在执行 `ecall` 前检查待决 `SIGKILL`，先投递并切走再执行系统调用。
+  这修掉“STOPPED 进程恢复后立刻 `exit`，SIGKILL 输给退出码”的竞态。
+- 新增 `/ttictest`：TTIN 子进程后台读 fd0、TTOU 子进程后台写 fd1、TSTP
+  子进程由父进程发送；Makefile 新增 `TTICTEST_*` 规则，ramfs 注册
+  `/ttictest`，VFS 仍是 23 槽、ramfs 十七个文件。
+
+验收：
+
+- `make all` 通过；`make test` 三组 OK。
+- `exec /ttictest`：
+
+```text
+ttictest: start
+ttictest: TTIN PASS
+ttictest: TTOU PASS
+ttictest: TSTP PASS
+ttictest: PASS
+```
+
+- TTIN：子进程自建组后读 fd0，PSTATE=6；父进程 `SIGKILL` 后 `wait` 得到
+  `0x80000009`。
+- TTOU：子进程自建组后写 fd1，第一次返回 -3 并停住；父进程切前台组、
+  `SIGCONT`，子进程重试写成功后通过 pipe 回报，父进程再切回自己的组。
+- TSTP：父进程 `kill(20)` 停住子进程，`SIGCONT` 后 `SIGTERM` 终止，
+  `wait` 得到 `0x8000000f`。
+- 回归：`exec /sigtest`、`exec /stopconttest`、`exec /jobctltest`、
+  `exec /faulttest`、`exec /altstacktest` 全部 PASS；`cat /README` 和 `ps`
+  正常。
+- 构建尺寸：`kernel.elf` 114,104 B；`llvm-size` text 60,060 / data 26,684 /
+  bss 548,832 / dec 635,576 / hex 9b2b8；`ttictest.bin` 2,460 B。
+
+提交：`f117132 feat(fortuna): 增加 TTY 前后台作业控制信号`。
+
+边界：没有 shell `jobs/fg/bg`、作业表、`tcsetpgrp` 对后台调用者投
+`SIGTTOU`；停止/继续仍靠显式 `kill`。TTY 读写仍用 1 tick 轮询，不是等待
+队列。没有 COW、按需分页和用户堆增长。
+
 ## 后续
 
-- F003 剩余：`SIGTTIN/SIGTTOU/SIGTSTP`、TTY 前后台读写拦截和完整作业控制。
+- shell 作业表、`jobs/fg/bg`，以及 `tcsetpgrp` 对后台调用者投 `SIGTTOU`。
 - 多段管道、引号/转义和并发命令组；shell 先要减体积。
 - COW、按需分页和用户堆增长。
 - ELF 加载、argv/envp。

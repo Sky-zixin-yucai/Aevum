@@ -16,7 +16,8 @@ pending 的 `SIGWAIT`，`SIG_IGN` 的生成期丢弃，`EINTR`/`SA_RESTART` 的
 以及 F003.17 的无读端 `EPIPE(-32)`，F003.18 的 `>>` 追加重定向和
 `FD_APPEND`，F003.19 的 FortunaFS 普通文件删除和 `SYS_VFS_REMOVE`，
 F003.20 的同层普通文件重命名和 `SYS_VFS_RENAME`，F003.21 的控制终端会话与
-`SYS_TCGETPGRP/SYS_TCSETPGRP`：
+`SYS_TCGETPGRP/SYS_TCSETPGRP`，F003.25 的后台 TTY 读写拦截和
+`SIGTSTP/SIGTTIN/SIGTTOU` 默认停止：
 
 ```text
 src/kernel/fortuna/
@@ -28,9 +29,9 @@ src/kernel/fortuna/
 ├─ syscall.c / .h      # 内核 syscall 表，含 SYS_EXEC/VFS(含 REMOVE/RENAME)/fd/PID/FORK/WAIT/PIPE/DUP2/KILL/SLEEP/SIGPROCMASK/SIGSUSPEND/SIGPENDING/SIGWAIT/GETPGID..SETSID/TCGETPGRP/TCSETPGRP
 ├─ fd.c / fd.h        # 8 槽 fd 表对象，每个进程一份，fork 克隆，pipe 端点
 ├─ pipe.c / pipe.h    # 4 个 64 B 匿名管道和读写端引用计数
-├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列、控制终端会话/前台组
-├─ vfs.c / vfs.h      # 22 个静态节点，ramfs/磁盘文件统一读写
-├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec、/sigtest、/pipetest、/suspendtest、/sigwaittest、/restarttest、/altstacktest、/stopconttest、/pgrptest、/unlinktest、/renametest、/jobctltest
+├─ tty.c / tty.h      # 编辑行、回显、退格、Ctrl-C、4 行输入队列、控制终端会话/前台组、前后台读写检查
+├─ vfs.c / vfs.h      # 23 个静态节点，ramfs/磁盘文件统一读写
+├─ ramfs.c / ramfs.h  # .rodata 文件注册，含 /exec、/sigtest、/pipetest、/suspendtest、/sigwaittest、/restarttest、/altstacktest、/stopconttest、/pgrptest、/unlinktest、/renametest、/jobctltest、/faulttest、/ttictest
 ├─ fortunafs.c / .h    # FFS1：superblock/inode/根目录/直接块，覆盖/创建/追加/截断/删除/重命名
 ├─ block_cache.c / .h  # 8 槽、512B、写穿块缓存
 ├─ mkffs.c            # host 端 1 MiB 镜像生成器，不链接内核
@@ -60,7 +61,10 @@ src/kernel/fortuna/
    ├─ altstacktest.c   # F003.13 SA_ONSTACK 备用栈与普通栈回退测试，链接 0x81000004
    ├─ stopconttest.c   # F003.14 SIGSTOP/SIGCONT、PSTATE 与冻结后 SIGKILL 测试，链接 0x81000004
    ├─ pgrptest.c       # F003.15 进程组/会话和组信号测试，链接 0x81000004
-   ├─ user.ld          # 八个用户测试镜像链接脚本
+   ├─ jobctltest.c     # F003.21 控制终端与前台组测试，链接 0x81000004
+   ├─ faulttest.c      # F003.23/F003.24 页错误、SIGSEGV 与 guard page 测试，链接 0x81000004
+   ├─ ttictest.c       # F003.25 后台读写拦截和 TSTP 停止测试，链接 0x81000004
+   ├─ user.ld          # 用户测试镜像链接脚本
    └─ README.md
 ```
 
@@ -92,7 +96,8 @@ src/kernel/fortuna/
 - `SYS_EXEC` 通过 `vm_space_code_writable()` 把当前进程第一页代码临时改成
   U|RW，复制完再用 `vm_space_code_executable()` 改回 U|RX，并执行
   `sfence.vma` + `fence.i`。
-- 当前没有页错误处理、按需分页、COW 和用户堆。
+- 当前没有按需分页、COW 和用户堆；U-mode 页错误已由 F003.23 转成
+  `SIGSEGV`，F003.24 增加栈 guard，S-mode 页错误仍直接 panic。
 
 ## trap 与调度
 
@@ -281,6 +286,17 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   初始前台组、非法 fd/pgid、子组建组后切换、子会话失败和跨会话拒绝。
   ramfs 增加 `/jobctltest` 后为 15 个文件，加磁盘 4 个共 19 槽；
   `VFS_MAX_NODES` 从 20 扩到 22。
+- F003.25 增加 `SIGTSTP(20)/SIGTTIN(21)/SIGTTOU(22)` 和后台 TTY 读写检查。
+  `tty_process_is_foreground()` 对无控制终端/非控制会话放行，同会话要求
+  `pgid == console_fg_pgrp`；`tty_check_read/write()` 在后台组时投
+  `SIGTTIN/SIGTTOU`，`SIG_IGN` 时放行。`sys_read`、`sys_write`、
+  `sys_fd_read`、`sys_fd_write` 拦截后返回 `-3`，返回 U-mode 前由
+  `deliver_signals()` 停住；
+  三个信号的 `SIG_DFL` 调 `sched_stop_process()`，不再按“其余信号终止”。
+  `trap_handler` 的 U-mode ecall 分支先处理待决 `SIGKILL`，避免 STOPPED
+  进程恢复后先 `exit`、退出码压过致命信号。`/ttictest` 覆盖 TTIN/TTOU/TSTP；
+  ramfs 增加 `/ttictest` 后为 17 个文件，加磁盘 4 个共 21 槽，
+  `VFS_MAX_NODES` 仍是 23。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到当前进程
   `0x81000004`，清零通用寄存器（保留 `x2=0x81006000`），设置 `sepc/sstatus`
   后 `sret`。成功后不返回；失败返回 -1。第二个程序退出后只剩 idle，没有
@@ -288,7 +304,7 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
 
 ## VFS 与两层文件
 
-- `vfs.c` 维护 22 个静态 `vfs_node`，节点名不超过 24 字节，不分配堆。
+- `vfs.c` 维护 23 个静态 `vfs_node`，节点名不超过 24 字节，不分配堆。
 - 节点有两种后端：ramfs 的 `.rodata` 指针，或 FortunaFS 的 inode + 读写/
   截断回调。
 - `vfs_register()` 注册 ramfs 内存节点；`vfs_register_file(name, size, inode,
@@ -369,14 +385,16 @@ inode size；截断重写 size/blocks/direct，不清零被释放块；删除压
 
 ## 还没接
 
-- COW、页错误处理、按需分页、用户堆和 guard page。
-- 嵌套 handler 和作业控制；`SIGSTOP/SIGCONT` 已在 F003.14 接通，
+- COW、按需分页和用户堆增长；U-mode 页错误已转 `SIGSEGV`，guard 已加，
+  S-mode 页错误仍 panic。
+- 嵌套 handler 和完整作业控制；`SIGSTOP/SIGCONT` 已在 F003.14 接通，
   但只冻结一个绑定线程且不保存原阻塞原因。备用信号栈已用
   `SYS_SIGALTSTACK` 接通但只能落在现有用户栈页内。`SIGSUSPEND`/`SIGWAIT`
   仍是轮询等待，不属于可重启系统调用。
-- F003.21 已有控制终端会话、前台组查询/设置和 `setsid` 解绑，但
-  `SIGTTIN/SIGTTOU/SIGTSTP`、TTY 前后台读写拦截、后台 `tcsetpgrp` 检查
-  仍未实现；F003.15 的 `pgid/sid` 和同会话组信号仍在。父进程先退出时直接
+- F003.21 已有控制终端会话、前台组查询/设置和 `setsid` 解绑，F003.25 已补
+  `SIGTTIN/SIGTTOU/SIGTSTP` 默认停止和 TTY 前后台读写拦截；仍缺 shell
+  `jobs/fg/bg` 作业表、后台 `tcsetpgrp` 检查和停止原因恢复。F003.15 的
+  `pgid/sid` 和同会话组信号仍在。父进程先退出时直接
   子进程只 reparent 到 PID 1，没有孤儿组规则；单进程 `kill` 仍只允许自己或
   直接子进程。
 - 多段管道、引号/转义、并发命令组和完整作业控制。

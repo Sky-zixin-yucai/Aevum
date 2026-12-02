@@ -30,7 +30,8 @@ SIGPIPE 时可区分 EPIPE 与普通失败；F003.18 增加 `cmd >> path` 追加
 `/unlinktest` 验收普通文件删除、目录项压缩和同名重建；F003.20 增加
 `SYS_VFS_RENAME(50)`，`/renametest` 验收同层重命名、内容保持和重启持久化；
 F003.21 增加控制终端会话和前台进程组，`/jobctltest` 验收前台组切换、跨会话
-拒绝和 `setsid` 后失去控制终端。
+拒绝和 `setsid` 后失去控制终端；F003.25 增加 `SIGTSTP/SIGTTIN/SIGTTOU`
+默认停止和后台 TTY 读写拦截，`/ttictest` 验收后台读、后台写和 TSTP。
 
 ## 构建与启动
 
@@ -312,7 +313,27 @@ jobctltest: finish PASS
 ```
 
 前台组只在 PID 1 的控制会话内有效；`setsid` 后 `sid` 不再等于 console 会话。
-当前只改查询/设置值，不产生 `SIGTTIN/SIGTTOU`，也不拦截后台 TTY 读写。
+F003.21 当时只改查询/设置值，不产生 `SIGTTIN/SIGTTOU`；F003.25 已接入
+后台 TTY 读写拦截。
+
+F003.25 用独立 `/ttictest` 验收三个作业控制信号，执行后 shell 被替换，
+每个测试都要单独起一轮 QEMU：
+
+```text
+fortuna> exec /ttictest
+ttictest: start
+ttictest: TTIN PASS
+ttictest: TTOU PASS
+ttictest: TSTP PASS
+ttictest: PASS
+```
+
+TTIN 子进程自建组后读 fd0，第一次读返回 -3 并停在 PSTATE 6；父进程
+`SIGKILL` 后 `wait` 得到 `0x80000009`。TTOU 子进程自建组后写 fd1，第一次写
+返回 -3 并停住；父进程切前台组并 `SIGCONT`，子进程重试写成功后通过 pipe
+回报。TSTP 子进程被父进程 `kill(20)` 停住，`SIGCONT` 后 `SIGTERM` 终止，
+`wait` 得到 `0x8000000f`。`/sigtest`、`/stopconttest`、`/jobctltest`、
+`/faulttest`、`/altstacktest` 在本内核上回归通过。
 
 F003.3 的信号和等待：
 
@@ -552,7 +573,7 @@ redirect: not readable: /missing
 | `sig` | 打印当前 pending 位图和 last signal |
 | `ppid [pid]` | 打印指定 PID（默认自己）的父 PID；无父显示 0 |
 | `orphan [child-sig]` | fork 子进程和孙进程，验证父进程退出后的孤儿收养；可指定终止子进程的信号 |
-| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 与 pending 查询测试，`exec /pipetest` 运行 SIGPIPE 测试，`exec /suspendtest` 运行 SIGSUSPEND 测试，`exec /sigwaittest` 运行 SIGWAIT 测试，`exec /restarttest` 运行 EINTR/SA_RESTART 测试，`exec /altstacktest` 运行备用信号栈测试，`exec /stopconttest` 运行 SIGSTOP/SIGCONT 测试，`exec /pgrptest` 运行进程组/会话测试，`exec /unlinktest` 运行删除、目录项压缩和重建测试，`exec /renametest` 运行重命名、目标冲突和持久化测试，`exec /jobctltest` 运行控制终端和前台组测试 |
+| `exec <path>` | 用 `FEXE` 镜像替换当前进程；`exec /sigtest` 运行信号 handler 与 pending 查询测试，`exec /pipetest` 运行 SIGPIPE 测试，`exec /suspendtest` 运行 SIGSUSPEND 测试，`exec /sigwaittest` 运行 SIGWAIT 测试，`exec /restarttest` 运行 EINTR/SA_RESTART 测试，`exec /altstacktest` 运行备用信号栈测试，`exec /stopconttest` 运行 SIGSTOP/SIGCONT 测试，`exec /pgrptest` 运行进程组/会话测试，`exec /unlinktest` 运行删除、目录项压缩和重建测试，`exec /renametest` 运行重命名、目标冲突和持久化测试，`exec /jobctltest` 运行控制终端和前台组测试，`exec /ttictest` 运行后台读写和 TSTP 停止测试 |
 | `sink` | 把 fd0 读到 EOF，逐块写到 fd1 |
 | `a \| sink` | 创建匿名管道，左命令 stdout 接到右命令 stdin；右侧必须是 `sink` |
 | `cmd > path` | 把 stdout `dup2` 到已有可写文件，执行后恢复 |
@@ -571,7 +592,8 @@ redirect: not readable: /missing
 输入行进入 4 行队列；`SYS_READ` 阻塞等待，队列空时每 10 ms 轮询一次。
 `ls` 的 ramfs 文件是 `/motd`、`/README`、`/hello.txt`、`/exec`、`/sigtest`、
 `/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、`/altstacktest`、
-`/stopconttest`、`/pgrptest`、`/unlinktest`、`/renametest`、`/jobctltest`；带盘时还列出
+`/stopconttest`、`/pgrptest`、`/unlinktest`、`/renametest`、`/jobctltest`、
+`/faulttest`、`/ttictest`；带盘时还列出
 `/disk/hello.txt`、`/disk/long.txt`、`/disk/README`、`/disk/scratch.txt`；
 `touch` 成功后会多出对应 `/disk/<name>`。`cat` 每次 `SYS_FD_READ` 读 128 字节，
 由 fd 的 offset 推进，所以多块文件也能完整输出。`write` 先 `SYS_FD_SEEK` 再
@@ -621,7 +643,8 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
 - 常驻用户进程只有 shell 一个；`fork` 子进程会立即退出并被 `wait` 回收，
   没有多线程进程、COW、作业控制和前后台。父进程先退出时直接子进程 reparent
   到 PID 1，F003.15 起组和会话存在；F003.21 增加 PID 1 控制会话和同会话
-  前台组查询/设置，但没有 `SIGTTIN/SIGTTOU/SIGTSTP` 和 I/O 拦截。
+  前台组查询/设置，F003.25 增加后台 TTY 读写拦截和 `SIGTSTP`/`SIGTTIN`/
+  `SIGTTOU` 默认停止。
 - F003.3 有 pending 位图和默认动作；F003.5 增加最小用户 handler
   （`sigaction/sigreturn`），F003.6 增加 `SIG_IGN` 和每进程 `sig_blocked`
   位图（`SYS_SIGPROCMASK`），F003.8 增加 `SYS_SIGSUSPEND` 的原子等信号和
@@ -630,8 +653,9 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
   时丢弃并清理同号 pending，F003.12 增加 `EINTR(-3)`、`SYS_SIGACTION_FLAGS`
   和 `SA_RESTART`，F003.13 增加 `SYS_SIGALTSTACK` 和 `SA_ONSTACK`，F003.14
   增加 `SIGSTOP/SIGCONT` 和 STOPPED，F003.15 增加 `pgid/sid`、
-  `getpgid/setpgid/getsid/setsid` 和组信号；F003.21 增加控制会话和前台组，
-  但没有 `SIGTTIN/SIGTTOU/SIGTSTP` 和完整作业控制。
+  `getpgid/setpgid/getsid/setsid` 和组信号；F003.21 增加控制会话和前台组；
+  F003.25 增加 `SIGTSTP`/`SIGTTIN`/`SIGTTOU` 默认停止和 TTY 前后台 I/O
+  拦截，但仍没有 shell 作业表和 `jobs/fg/bg`。
   `SIGKILL/SIGSTOP` 不能注册 handler，也不能真正屏蔽；`SIGKILL` 永远默认终止。
   `SIGCONT` 可注册 handler，默认忽略。单进程 `kill` 只允许自己或直接子进程；
   组信号放宽到同会话，`kill(0,sig)` 发当前组、`kill(-pgid,sig)` 发指定组，

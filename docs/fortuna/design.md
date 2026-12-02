@@ -576,7 +576,7 @@ F003.15 只做第一层，目标是让组信号和会话隔离可用，仍不做
 
 F003.15 边界：当时没有控制终端、终端前台进程组、`SIGTTIN/SIGTTOU/SIGTSTP`、
 孤儿组规则和 `wait` 的 STOPPED/CONTINUED 状态；F003.21 后来补了控制终端
-会话和前台组查询/设置，但这三个信号和 I/O 拦截仍无。`setpgid` 不检查 exec，
+会话和前台组查询/设置，这三个信号和 I/O 拦截由 F003.25 补上。`setpgid` 不检查 exec，
 `getsid/getpgid` 不能查询任意同会话进程；组信号是逐个 `process_signal_send`，
 不是原子组操作。
 
@@ -748,6 +748,37 @@ F003.21 边界：`tcsetpgrp` 不检查调用组是否在后台，不产生 `SIGT
 `read/write` 不按前后台拦截，也不产生 `SIGTTIN`；没有 `SIGTSTP`、作业表、
 `wait` 的 STOPPED/CONTINUED 状态和孤儿组规则。console 会话固定为 PID 1，
 shell 退出/重启后不会重新认领。前台组只影响查询值，不改变调度或信号投递。
+
+## TTY 前后台读写与停止信号（F003.25）
+
+F003.21 只有前台组状态，后台进程仍可直接读写 console。F003.25 把前台组
+状态接进 TTY I/O 路径，并补齐三个作业控制信号的默认停止动作。
+
+- 新增 `FORTUNA_SIGTSTP(20)`、`FORTUNA_SIGTTIN(21)`、`FORTUNA_SIGTTOU(22)`；
+  `FORTUNA_SIG_MAX` 仍是 31，pending/屏蔽位图不扩容。
+- `tty_process_is_foreground(p)`：`p==0` 或没有 console 控制会话时放行；
+  `p->sid != console_session` 时放行，表示进程没有该控制终端；同会话时
+  只有 `p->pgid == console_fg_pgrp` 才算前台。
+- `tty_check_read()` 对后台组投 `SIGTTIN`，`tty_check_write()` 投
+  `SIGTTOU`；如果目标已把该信号设为 `SIG_IGN`，检查直接放行，不制造
+  无效 pending。`sys_read/sys_write/sys_fd_read/sys_fd_write` 在拦截时返回
+  `-3`，返回 U-mode 前的 `deliver_signals()` 把进程停住。
+- 只拦截 TTY：`SYS_READ` 和 `SYS_WRITE` 是 console 语义；`SYS_FD_READ/WRITE`
+  先用 `FD_TYPE_TTY` 判断，pipe 和普通文件不受影响。
+- `deliver_signals` 在 `SIG_IGN` 分支之后增加默认停止分支：SIGTSTP/SIGTTIN/
+  SIGTTOU 的 `SIG_DFL` 调 `sched_stop_process()` 后返回，不进入
+  `terminate_process()`；用户 handler 仍按普通用户栈投递。
+- trap 入口在 `ecall` 前检查待决 `SIGKILL`。从 STOPPED 恢复的进程如果先
+  进入 `SYS_EXIT`，原来的“系统调用后再投递”顺序会让退出码赢过 SIGKILL；
+  现在先投递并 `sched_on_trap()`，再执行系统调用。
+- `/ttictest`：TTIN 子进程后台读 fd0，父进程确认 PSTATE=6 后 SIGKILL；
+  TTOU 子进程后台写 fd1，父进程切前台组并 SIGCONT，子进程重试成功后用
+  pipe 回报；TSTP 子进程由父进程 `kill(20)` 停住，SIGCONT 后 SIGTERM。
+
+F003.25 边界：没有 shell 作业表、`jobs/fg/bg`，`tcsetpgrp` 仍不检查调用者
+是否在后台、也不投 `SIGTTOU`；停止/继续靠显式 `kill`。TTY I/O 仍按 1 tick
+轮询，不是等待队列；`SIGTTIN/SIGTTOU` 被屏蔽时不会强制停止。没有 COW、
+按需分页和用户堆增长。
 
 ## virtio-blk（P4.1）
 
@@ -1005,9 +1036,10 @@ F002.1/F002.2/F003.1/F003.2/F003.3/F003.4/F003.5/F003.6/F003.7/F003.8/F003.9/F00
 默认终止、孤儿 reparent、最小用户 handler、屏蔽字、`SIG_IGN` 生成期丢弃、
 `sigsuspend`、blocked pending 查询、`sigwait`、`EINTR/SA_RESTART`、备用信号栈、
 `SIGSTOP/SIGCONT`、进程组/会话、stdin 文件重定向、无读端 `EPIPE`、
-`>>` 追加重定向、普通文件删除、同层重命名和控制终端/前台组纳入进程管理。
-下一步补 `SIGTTIN/SIGTTOU/SIGTSTP` 和 TTY 前后台读写拦截，再补多段管道；
+`>>` 追加重定向、普通文件删除、同层重命名、控制终端/前台组和后台 TTY
+读写拦截纳入进程管理，`SIGTSTP/SIGTTIN/SIGTTOU` 已按默认停止处理。
+下一步补 shell 作业表、`jobs/fg/bg` 和 `tcsetpgrp` 后台检查，再补多段管道；
 FortunaFS 的块位图和 fsck 可以独立推进。`exec` 仍从 VFS 的
 `/sigtest`、`/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、
 `/altstacktest`、`/stopconttest`、`/pgrptest`、`/unlinktest`、`/renametest`、
-`/jobctltest` 或 `/exec` 装入，shell 退出后不会重启。
+`/jobctltest`、`/ttictest` 或 `/exec` 装入，shell 退出后不会重启。
