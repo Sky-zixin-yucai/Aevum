@@ -42,7 +42,7 @@ trap_entry:
     lw x6, 4(x5)
     sw x6, 20(sp)                   /* 原始 t1 */
 
-    addi x6, sp, TF_SIZE + STASH_SIZE
+    addi x6, sp, TF_SIZE
     sw x6, 136(sp)                  /* pad[1]：内核栈顶 */
     j .Lsave_rest
 

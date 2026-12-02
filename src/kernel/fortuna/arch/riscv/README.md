@@ -3,7 +3,10 @@
 RV32 S-mode 启动、trap、Sv32 页表和链接边界。
 
 - `start.S`：`_start`，设置 `sp=stack_top`，清 `__bss_start..__bss_end`，`call main`。
-- `trap.S`：保存 `x1..x31 / sepc / sstatus`，交给 `trap_handler()` 调度。
+- `trap.S`：U-mode 陷入先保存 `x1..x31 / sepc / sstatus`，再用 `sscratch`
+  换到每线程内核栈；`pad[1]` 必须等于该线程内核栈顶，返回前原样写回
+  `sscratch`。不要在 `pad[1]` 上加 16 B 的 stash，否则每次 U-mode trap 都会
+  把内核栈顶向上漂 16 B，最终踩坏相邻全局变量。
 - `linker.ld`：
   - 内核从 `0x80200000` 开始，BSS 末尾 16 KiB 启动栈。
   - `.user` 固定在 `0x81000000`，放 U-mode 代码和只读数据；F003.3 起占四页，
