@@ -3,12 +3,12 @@
 Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 它从零实现，不复用旧 x86 内核的代码；旧 x86 内核只作为行为对照。
 
-当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21：
+当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24：
 
 - OpenSBI 以 M-mode 引导，内核在 S-mode、`0x80200000` 运行。
 - S-mode trap frame、10 ms 定时器、固定优先级内核线程调度已接通。
-- Sv32 页表启用；shell 在 U-mode `0x81000000` 运行，代码四页，栈在
-  `0x81004000`。
+- Sv32 页表启用；shell 在 U-mode `0x81000000` 运行，代码四页，guard 在
+  `0x81004000`，栈在 `0x81005000`。
 - `SYS_READ` 阻塞读终端，`SYS_WRITE` 输出，`SYS_EXIT` 记录退出码并退出。
 - `SYS_EXEC` 从 VFS 装入 `FEXE` 平铺镜像，跳到第二个 U-mode 程序。
 - 每个进程有 8 槽 fd 表，`0/1/2` 预置 TTY stdin/stdout/stderr；P5.0 增加
@@ -71,7 +71,7 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   把 `sepc` 指回 `ecall`、恢复原始 `a0` 重执行。用户信号帧从 136 B 变为
   148 B；独立 `/restarttest` 用 SIGCHLD 打断 pipe read 验证两条路径。
 - F003.13 增加 `SYS_SIGALTSTACK(44)` 和 `SA_ONSTACK(2)`。备用栈必须完全落在
-  唯一可写的用户栈页 `0x81004000..0x81005000` 内，16 B 对齐、至少 256 B；
+  唯一可写的用户栈页 `0x81005000..0x81006000` 内，16 B 对齐、至少 256 B；
   `base=size=0` 关闭并可通过 `oldp` 回写旧区间。带 `SA_ONSTACK` 的 handler
   把 148 B 信号帧放到备用栈顶，`sigreturn` 恢复原 `sp`；未配置时回退普通栈。
   独立 `/altstacktest` 验证备用栈路径、`oldp` 和禁用后的回退。
@@ -118,6 +118,13 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   设置返回 -1，跨会话组被拒绝。`/jobctltest` 覆盖自查询、非法 fd/pgid、
   子组建组后切换、子会话失败和跨会话设置失败。ramfs 加 `/jobctltest` 后为
   15 个文件，加磁盘 4 个共 19 槽，`VFS_MAX_NODES` 从 20 扩到 22。
+- F003.22 修复 U-mode trap 的 `pad[1]` 多加 16 B 导致内核栈顶每次上漂、最终
+  踩坏 `current_thread` 的 bug；F003.23 把 U-mode load/store/instruction page
+  fault 转成 `SIGSEGV(11)`，默认终止、handler 可捕获，`/faulttest` 验收；
+  F003.24 把栈页移到 `0x81005000..0x81005fff`，代码和栈之间留一页未映射
+  guard，syscall 用户指针校验拒绝 guard，`/faulttest` 增加踩 guard 的子进程。
+  ramfs 加 `/faulttest` 后为 16 个文件，加磁盘 4 个共 20 槽，`VFS_MAX_NODES`
+  从 22 扩到 23。
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断/删除/重命名、块缓存计数、
   tick、线程槽查询、`SYS_GETPID`、`SYS_THREAD_PID`、`SYS_PROC_STATE`、
   `SYS_PROC_BLOCKS`、`SYS_FORK`、`SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、
@@ -142,9 +149,11 @@ F003.12 已补 `EINTR` 和 `SA_RESTART`，F003.13 已补备用信号栈，F003.1
 `SIGSTOP/SIGCONT`，F003.15 已补进程组/会话和组信号，F003.16 已补 shell
 输入重定向，F003.17 已补无读端 `EPIPE(-32)`，F003.18 已补 `>>` 追加重定向，
 F003.19 已补普通文件删除，F003.20 已补同层重命名，F003.21 已补控制终端会话
-和前台组查询/设置；F003 剩余是 `SIGTTIN/SIGTTOU/SIGTSTP`、TTY 前后台读写
-拦截、完整作业控制和多段管道。P4.5 还剩块位图和根目录 inode 回收，可以独立
-推进。
+和前台组查询/设置，F003.22 已修 U-mode trap 栈顶漂移，F003.23 已把 U-mode
+页错误转成 `SIGSEGV`，F003.24 已补用户栈 guard；F003 剩余是
+`SIGTTIN/SIGTTOU/SIGTSTP`、TTY 前后台读写拦截、完整作业控制和多段管道。
+页错误下一步是 COW 和按需分页；shell `.user` 距 guard 只剩 48 B。P4.5 还剩
+块位图和根目录 inode 回收，可以独立推进。
 
 ## 当前文件
 
@@ -194,6 +203,7 @@ src/kernel/fortuna/
    ├─ unlinktest.c
    ├─ renametest.c
    ├─ jobctltest.c
+   ├─ faulttest.c
    ├─ user.ld
    └─ README.md
 ```

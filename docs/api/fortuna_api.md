@@ -91,8 +91,8 @@ F003.20 增加 `SYS_VFS_RENAME(50)`，在同层目录内重命名普通文件；
   内核大页和 `0x81000000` 引导镜像大页。
 - `vm_enable()`：写 `satp`、`sfence.vma`，并设置 `sstatus.SUM`。
 - `vm_space_create_image(space, slot, src, size)`：按进程槽清代码四页和栈页，
-  复制用户镜像，建 5 项二级页表；代码四页 `0x81000000..0x81003fff` 为 U|RX，
-  栈页 `0x81004000..0x81004fff` 为 U|RW。
+  复制用户镜像，建 6 项二级页表；代码四页 `0x81000000..0x81003fff` 为 U|RX，
+  第 4 项 `0x81004000` 保持 0 作为 guard，栈页 `0x81005000..0x81005fff` 为 U|RW。
 - `vm_space_clone(dst, src, slot)`：深拷贝父进程代码四页和栈页到目标槽，
   建独立根表和二级表；`fork` 使用。
 - `vm_space_free(space)`：清 `used`，页帧留给同槽下一次创建；不释放堆。
@@ -247,7 +247,7 @@ TTY 轮询每 10 ms 阻塞一次，所以 `SYS_PROC_BLOCKS` 统计的是 sleep �
 
 `SYS_EXEC` 只接受 `FEXE` 头 + 平铺 RV32 正文，正文最多 4092 字节；
 入口是 `0x81000004`。它清空代码页、写入正文、切换 PTE 权限、清零 trap frame，
-保留 `x2=0x81005000`，然后返回用户态。成功 exec 不返回；路径不存在、文件太大
+保留 `x2=0x81006000`，然后返回用户态。成功 exec 不返回；路径不存在、文件太大
 或缺 `FEXE` 头返回 -1。没有 argv/envp，也没有 ELF 解析。
 
 `SYS_FORK` 深拷贝父进程四页用户代码、一页用户栈和 8 槽 fd 表，给子进程分配
@@ -269,7 +269,7 @@ BLOCKED”时子进程退出的丢唤醒窗口。回收会释放子线程槽、�
 之外的信号；`handler=0` 是 `SIG_DFL`，`handler=1` 是 `SIG_IGN`，其他非零
 值必须是用户代码 `0x81000000..0x81003fff` 内且 2 B 对齐的地址。
 `SYS_SIGRETURN(frame)` 只允许正在 handler 中的进程调用；`frame` 必须在用户
-栈 `0x81004000..0x81004fff`、4 B 对齐、magic 为 `0x53494746`，保存的
+栈 `0x81005000..0x81005fff`、4 B 对齐、magic 为 `0x53494746`，保存的
 `sepc`/sp 必须落在用户代码/栈范围。成功时内核恢复帧里的 regs/sepc，并强制
 `sstatus=SPIE|SUM`；失败返回 -1。用户 handler ABI 是 `handler(sig, frame)`，
 返回前必须调 `user_sigreturn(frame)`。`in_handler` 非 0 时除 `SIGKILL` 外的
@@ -286,7 +286,7 @@ pending。`SIG_LAST` 仍记录最近一次发送。不影响 SIGKILL。
 
 `SYS_SIGALTSTACK(base, size, oldp)` 为当前进程设置备用信号栈。
 `base=size=0` 表示关闭；非空区间要求 `base`/`size` 都 16 B 对齐、`size`
-至少 256 B、完全落在 `0x81004000..0x81005000` 的用户栈页内。`oldp` 非空时
+至少 256 B、完全落在 `0x81005000..0x81006000` 的用户栈页内。`oldp` 非空时
 必须是用户栈上容纳两个 `u32` 的可写范围，成功时依次写回旧 `base`、`size`。
 handler 正在备用栈上运行时修改返回 -1。成功返回 0，无效进程、非法区间、
 非法 `oldp` 或修改发生在 handler 期间返回 -1。

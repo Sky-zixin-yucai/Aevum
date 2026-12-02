@@ -517,7 +517,7 @@ make debug
   `SA_RESTART` 下同一次 read 自动重启。
 - F003.13 增加 `SYS_SIGALTSTACK`（44）和 `FORTUNA_SA_ONSTACK=2`。
   `sigaltstack(base,size,oldp)` 在唯一的可写用户栈页
-  `0x81004000..0x81005000` 内登记一段至少 256 B、16 B 对齐的备用栈，
+  `0x81005000..0x81006000` 内登记一段至少 256 B、16 B 对齐的备用栈，
   `base=size=0` 关闭并回写旧值；handler 运行期间拒绝修改。返回 U-mode
   前，带 `SA_ONSTACK` 的 handler 把 148 B 信号帧放在备用栈顶，handler
   返回后由 `sigreturn` 恢复原栈；备用栈未配置时回退普通用户栈。`fork`

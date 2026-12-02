@@ -1,6 +1,6 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
@@ -13,7 +13,7 @@ F003.2 增加 4 个匿名 pipe、`SYS_PIPE/DUP/DUP2`、fd 端点引用计数，�
 的 `a | sink` 管道和 `cmd > path`/`cmd < path` 重定向；F003.3 增加 per-process pending
 位图、`SYS_KILL/SIG_PENDING/SIG_LAST`，在返回 U-mode 前按默认动作终止，并用
 `SYS_SLEEP` + shell `spawn/kill/wait` 验证。用户代码扩到四页，栈移到
-`0x81004000`；F003.4 增加父进程退出时的直接子进程 reparent、`SYS_PROC_PPID`
+`0x81005000`，代码末尾 `0x81004000..0x81005000` 留作未映射 guard 页；F003.4 增加父进程退出时的直接子进程 reparent、`SYS_PROC_PPID`
 和 shell `ppid/orphan`；F003.5 增加最小用户信号 handler，
 `SYS_SIGACTION/SYS_SIGRETURN` 和独立 `/sigtest`；F003.6 增加每进程
 `sig_blocked` 位图、`SIG_IGN` 和 `SYS_SIGPROCMASK`，被屏蔽信号解除后
@@ -47,7 +47,10 @@ F003.22 修复 U-mode trap 的 `pad[1]` 多加 16 B 导致内核栈顶每次上�
 踩坏 `current_thread` 的问题；F003.23 把 U-mode 的 load/store/instruction
 page fault 转成 `SIGSEGV(11)`：默认终止，handler 可捕获，handler 内再次
 fault、SIGSEGV 被屏蔽或设为 `SIG_IGN` 时强制终止，`/faulttest` 验收默认
-终止和 handler 退出码 77。
+终止和 handler 退出码 77。F003.24 把栈页移到 `0x81005000..0x81006000`，
+在代码末尾 `0x81004000..0x81005000` 留一页未映射 guard；syscall 用户指针
+校验只接受代码页和栈页，拒绝 guard；`/faulttest` 增加踩 guard 的子进程，
+验证同样收到 `SIGSEGV`。
 
 ## 已接通
 
@@ -58,7 +61,7 @@ fault、SIGSEGV 被屏蔽或设为 `SIG_IGN` 时强制终止，`/faulttest` 验�
   `SIGSEGV` 投递，S-mode 页错误仍然 panic。
 - `sched.c` 提供 8 个线程槽、32 级优先级、10 ms 定时抢占、定时阻塞和 idle。
 - `user/shell.c` 链接在 `0x81000000`，运行 U-mode shell；提示符 `fortuna> `。
-  用户代码四页、栈一页，每个进程映射到独立物理页。
+  用户代码四页、栈一页，代码与栈之间的 guard 页不映射；每个进程映射到独立物理页。
 - `SYS_READ` 阻塞等待终端行；`SYS_WRITE` 输出；`SYS_EXIT` 记录退出码并退出线程。
 - `SYS_EXEC` 接受 `FEXE` 头的平铺镜像，把正文拷到当前进程的用户代码页
   `0x81000004`，重新设置 trap frame 后返回 U-mode。
@@ -81,7 +84,7 @@ fault、SIGSEGV 被屏蔽或设为 `SIG_IGN` 时强制终止，`/faulttest` 验�
   `SYS_THREAD_PID` 返回线程槽绑定的 PID，`SYS_PROC_STATE/SYS_PROC_BLOCKS`
   读进程状态和阻塞计数。
 - F003.1 的 `vm.c` 为 16 个进程槽静态分配根页表、二级页表、四页用户代码和
-  一页用户栈。`SYS_FORK` 深拷贝父进程五页用户页和 fd 表，建立子进程与子线程；
+  一页用户栈；代码与栈之间留一页 guard，不分配物理页。`SYS_FORK` 深拷贝父进程五页用户页和 fd 表，建立子进程与子线程；
   父进程返回子 PID，子进程返回 0。`SYS_WAIT(pid, code_ptr)` 阻塞等待子进程，
   回收线程槽、页表和 PCB，并把退出码写回用户指针；`SYS_EXIT` 保存退出码，
   有父进程等待时唤醒父进程。
@@ -129,7 +132,7 @@ fault、SIGSEGV 被屏蔽或设为 `SIG_IGN` 时强制终止，`/faulttest` 验�
 - F003.13 在每个进程保存 `sig_alt_base/size/valid/active`，新增
   `SYS_SIGALTSTACK(44)` 和 `SA_ONSTACK(2)`。`base=size=0` 关闭备用栈；
   非空区间必须 16 B 对齐、至少 256 B，并完全落在唯一可写用户栈页
-  `0x81004000..0x81005000` 内；handler 运行期间拒绝修改。`deliver_handler`
+  `0x81005000..0x81006000` 内；handler 运行期间拒绝修改。`deliver_handler`
   在信号带 `SA_ONSTACK` 且备用栈有效时把 148 B 用户信号帧放到
   `base+size` 顶部，否则退回原用户栈；`sigreturn` 恢复原 `sp` 后回到原栈。
   `fork` 复制区间但子进程 `active=0`，`exec` 清空。独立 `/altstacktest`
@@ -431,10 +434,10 @@ altstack: fallback PASS
 altstack: PASS
 ```
 
-程序把 `SIGINT` handler 注册为 `SA_ONSTACK`，配置 `0x81004000 + 0x800`
+程序把 `SIGINT` handler 注册为 `SA_ONSTACK`，配置 `0x81005000 + 0x800`
 备用栈；handler 通过信号帧地址判断自己是否落在备用栈区间，并把
 `sigreturn` 恢复的 `a0` 写成不同标记。关闭备用栈后再次发 `SIGINT`，handler
-必须回退普通栈；`oldp` 同时验证旧区间为 `base=0x81004000, size=0x800`。
+必须回退普通栈；`oldp` 同时验证旧区间为 `base=0x81005000, size=0x800`。
 
 F003.14 的停/续用独立 `/stopconttest` 验收；另起一轮启动：
 
@@ -564,25 +567,28 @@ jobctltest: finish PASS
 -1，父进程也无法把前台组切到该子会话的组。前台组只在控制会话内有效，没有
 `SIGTTIN/SIGTTOU`、后台读写拦截和 `SIGTSTP` 作业控制；这些留给下一层。
 
-F003.23 的 U-mode 页错误用独立 `/faulttest` 验收；另起一轮启动：
+F003.23/F003.24 的 U-mode 页错误和 guard 用独立 `/faulttest` 验收；另起一轮启动：
 
 ```text
 fortuna> exec /faulttest
 faulttest: start
-Fortuna user page fault: scause=13 code=13 stval=2164285440 sepc=2164261130 pid=2 tid=2
+Fortuna user page fault: scause=13 code=13 stval=2164285440 sepc=2164261200 pid=2 tid=2
 faulttest: default sig 11 PASS
-Fortuna user page fault: scause=13 code=13 stval=2164285440 sepc=2164261468 pid=3 tid=2
+Fortuna user page fault: scause=13 code=13 stval=2164277248 sepc=2164261442 pid=3 tid=2
+faulttest: guard sig 11 PASS
+Fortuna user page fault: scause=13 code=13 stval=2164285440 sepc=2164261780 pid=4 tid=2
 faulttest: handler
 faulttest: handler code 77 PASS
 faulttest: PASS
 ```
 
-两个子进程都访问未映射的 `0x81006000`：第一个没有 handler，内核打印
+三个子进程：第一个访问栈上方的未映射 `0x81006000`，没有 handler，内核打印
 `scause=13 / stval=0x81006000 / pid=2` 后按默认动作终止，父进程 `wait` 得到
-`0x8000000b`（`sig 11`）；第二个先注册 `SIGSEGV` handler，再访问同一地址，
-handler 打印 `faulttest: handler` 后 `exit(77)`，父进程得到 77。`SIGSEGV`
-不能设为 `SIG_IGN`；handler 运行中再次 fault 或 SIGSEGV 被屏蔽时直接按默认
-动作终止，避免故障指令反复重入。S-mode 页错误仍走 `panic_code`。
+`0x8000000b`（`sig 11`）；第二个访问代码和栈之间的 guard `0x81004000`，同样
+默认终止，验证 guard 页确实未映射；第三个先注册 `SIGSEGV` handler，再访问
+`0x81006000`，handler 打印 `faulttest: handler` 后 `exit(77)`，父进程得到 77。
+`SIGSEGV` 不能设为 `SIG_IGN`；handler 运行中再次 fault 或 SIGSEGV 被屏蔽时
+直接按默认动作终止，避免故障指令反复重入。S-mode 页错误仍走 `panic_code`。
 
 F003.7 的无读端 pipe 用独立 `/pipetest` 验收；另起一轮启动，因为 `exec`
 会替换 shell：
@@ -672,7 +678,7 @@ fortuna/
    ├─ unlinktest.c             # F003.19 删除、目录项压缩、重建和非法路径测试程序
    ├─ renametest.c             # F003.20 同层重命名、内容保持、目标冲突和持久化测试程序
    ├─ jobctltest.c             # F003.21 控制终端、前台组切换和跨会话拒绝测试程序
-   ├─ faulttest.c              # F003.23 默认 SIGSEGV 终止与 handler 捕获测试程序
+   ├─ faulttest.c              # F003.23/F003.24 页错误、SIGSEGV 与 guard 测试程序
    ├─ user.ld                  # 测试镜像链接到 0x81000004
    └─ README.md
 ```
@@ -681,9 +687,10 @@ fortuna/
 `clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`。
 用户 shell 先编译成对象，再由 `llvm-objcopy` 把 `.text/.rodata` 改名为
 `.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.18 的 shell `.user`
-为 16,336 B，占 `0x81000000..0x81003fcf`，16 KiB 仅余 48 B；用户栈仍在
-`0x81004000..0x81004fff`；syscall 用户指针范围保持
-`0x81000000..0x81004fff`。shell 输入对象 `llvm-size` 合计 16,476 B；链接器
+为 16,336 B，占 `0x81000000..0x81003fcf`，16 KiB 仅余 48 B；用户栈在
+`0x81005000..0x81005fff`，代码和栈之间的 `0x81004000..0x81004fff` 是未映射
+guard；syscall 用户指针范围只接受 `0x81000000..0x81003fff` 和
+`0x81005000..0x81005fff`。shell 输入对象 `llvm-size` 合计 16,476 B；链接器
 合并去重后 `.user` 输出 16,336 B，16 KiB 只余 48 B。每个进程槽有独立的代码四页和栈一页，
 `fork` 复制五页。`exec.c`/`sigtest.c`/`pipetest.c`/`suspendtest.c`/`sigwaittest.c`/
 `restarttest.c`/`altstacktest.c`/`stopconttest.c`/`pgrptest.c`/`unlinktest.c`/
@@ -698,8 +705,8 @@ F003.17 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,614 B，
 `restarttest.bin` 为 1,128 B，`altstacktest.bin` 为 844 B，
 `stopconttest.bin` 为 1,617 B，`pgrptest.bin` 为 3,026 B，
 `unlinktest.bin` 为 1,730 B，`renametest.bin` 为 2,371 B，`jobctltest.bin` 为
-2,362 B，`faulttest.bin` 为 1,165 B；`kernel.elf` 为 109,404 B；`llvm-size`
-text 54,846 / data 23,820 / bss 548,832 / dec 627,498 / hex 9932a。
+2,362 B，`faulttest.bin` 为 1,567 B；`kernel.elf` 为 109,460 B；`llvm-size`
+text 59,536 / data 24,220 / bss 548,832 / dec 632,588 / hex 9a70c。
 
 ## 当前边界
 
@@ -736,7 +743,7 @@ text 54,846 / data 23,820 / bss 548,832 / dec 627,498 / hex 9932a。
   与已有数据不因 pending 信号被误 interrupt。`SA_RESTART` 只重启原始
   `ecall`，不恢复已写入的局部状态；没有 `ERESTARTSYS` 内部返回。
 - 备用信号栈没有独立页：它必须落在当前唯一可写的用户栈页
-  `0x81004000..0x81005000` 内，至少 256 B、16 B 对齐；handler 运行期间不能
+  `0x81005000..0x81006000` 内，至少 256 B、16 B 对齐；handler 运行期间不能
   修改，`SA_ONSTACK` 且未配置时回退普通栈。用户信号帧仍固定 148 B。
 - STOPPED 不保存被冻结前的 READY/BLOCKED 原因；SIGCONT 后线程按 READY
   重新竞争，原阻塞系统调用由内核栈里的循环自行重判。SIGSTOP 不进入
@@ -767,8 +774,8 @@ text 54,846 / data 23,820 / bss 548,832 / dec 627,498 / hex 9932a。
   只读，覆盖写只对 `/disk` 生效。
 - 块设备用轮询等待 used ring，没有中断、DMA 描述符链扩展和批量请求；
   virtio-blk 每次只发一个 512 B 读或写。
-- 每线程内核栈固定 4 KiB，线程槽 8 个；用户地址空间只有四页代码和一页栈，
-  没有按需分页、COW、堆增长和 guard page。U-mode 的页错误已经投递
+- 每线程内核栈固定 4 KiB，线程槽 8 个；用户地址空间四页代码、一页未映射
+  guard 和一页栈，没有按需分页、COW 和用户堆增长。U-mode 的页错误已经投递
   `SIGSEGV`，但不会补页或做 COW；S-mode 页错误仍然 panic。第四页让 16 个
   进程槽的代码页 BSS 增加 64 KiB。
 - `exec` 仍只接受不超过 4 KiB 的 `FEXE` 平铺正文，在本进程页表里临时把第一页
@@ -782,7 +789,8 @@ F003.14 已补齐 `SIGSTOP/SIGCONT`，F003.15 已补齐进程组/会话和组信
 F003.16 已补齐 `<` 输入重定向，F003.17 已补齐无读端写的 `EPIPE(-32)`，
 F003.18 已补齐 `>>` 追加重定向，F003.19 已补齐普通文件删除，F003.20 已补齐
 同层重命名，F003.21 已补齐控制终端会话和前台组查询/设置，F003.23 已补齐
-U-mode 页错误的 `SIGSEGV` 投递。下一步实现 `SIGTTIN/SIGTTOU`、TTY 前后台
-读写拦截和 `SIGTSTP` 作业控制；再补多段管道（需先减 shell 体积）。页错误
-方向下一步是 guard page 和 COW，FortunaFS 的块位图、fsck 和根目录 inode
-回收可以独立推进。
+U-mode 页错误的 `SIGSEGV` 投递，F003.24 已补上代码和栈之间的 guard 页。
+下一步实现 `SIGTTIN/SIGTTOU`、TTY 前后台读写拦截和 `SIGTSTP` 作业控制；再补
+多段管道（需先减 shell 体积）。页错误方向下一步是 COW 和按需分页；shell
+`.user` 距 guard 只剩 48 B，扩代码前要先压缩。FortunaFS 的块位图、fsck 和
+根目录 inode 回收可以独立推进。

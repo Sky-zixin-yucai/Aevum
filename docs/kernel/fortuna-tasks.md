@@ -2636,12 +2636,50 @@ bss 548,832 / dec 625,840 / hex 98cb0；`jobctltest.bin` 2,362 B；shell
 提交：`8064c00 feat(fortuna): 用户页错误投递 SIGSEGV`。
 
 边界：这不是按需分页或 COW；页错误只投递信号，不补页。S-mode 页错误仍然
-panic，用户地址空间仍是四页代码加一页栈，没有 guard page 和用户堆。
+panic，用户地址空间仍是四页代码加一页栈；guard page 由 F003.24 补上。
+
+## F003.24 用户栈 guard page
+
+状态：已完成（QEMU `virt` 回归）。
+
+实现：
+
+- 用户布局改为代码 `0x81000000..0x81003fff`、guard
+  `0x81004000..0x81004fff`、栈 `0x81005000..0x81005fff`，栈顶为
+  `0x81006000`。
+- `vm.c` 仍只映射代码四页和栈页，guard 对应的二级页表项保持 0；`fork`
+  复制五页用户页，guard 仍是空洞。
+- `syscall.c` 的用户指针校验拆成代码区和栈区两段，guard 不属于任何一段；
+  `user_string_ok()` 逐字节校验，路径字符串跨到 guard 时直接返回失败，不会
+  让内核先读再触发 S-mode 页错误。
+- `linker.ld` 增加 `0x81004000..0x81005000` 的 `.user_guard` NOLOAD 段；
+  `.user_stack` 移到 `0x81005000`。
+- `sigaltstack` 的合法区间随之移到 `0x81005000..0x81006000`；
+  `/altstacktest` 改用 `0x81005000 + 0x800`。
+- `/faulttest` 增加第三个子进程访问 `0x81004000`，验证 guard 也按
+  `SIGSEGV` 默认动作终止；handler 子进程仍访问 `0x81006000`。
+
+验收：
+
+- `exec /faulttest`：
+  - `stval=2164285440`（`0x81006000`）默认终止，`wait` 得到 sig 11；
+  - `stval=2164277248`（`0x81004000`）guard 默认终止，`wait` 得到 sig 11；
+  - handler 子进程 `stval=2164285440`，打印 `faulttest: handler` 后退出 77；
+  - 最后 `faulttest: PASS`。
+- `exec /sigtest` 全 PASS；`exec /altstacktest` 全 PASS；
+  `exec /jobctltest` 全 PASS。
+- `cat /README`、`ps` 正常；`make test` 三组 OK。
+
+提交：`a7947a8 feat(fortuna): 增加用户栈 guard page`。
+
+边界：guard 只拦住代码页和栈之间的越界，不是完整地址空间隔离；仍没有
+COW、按需分页和用户堆增长。shell `.user` 当前 16,336 B，距 guard 只剩
+48 B，扩 shell 代码前必须先压缩。
 
 ## 后续
 
 - F003 剩余：`SIGTTIN/SIGTTOU/SIGTSTP`、TTY 前后台读写拦截和完整作业控制。
 - 多段管道、引号/转义和并发命令组；shell 先要减体积。
-- COW、按需分页、用户堆和 guard page。
+- COW、按需分页和用户堆增长。
 - ELF 加载、argv/envp。
 - FortunaFS 的块位图、fsck 和根目录 inode 回收可以独立推进。

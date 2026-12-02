@@ -476,7 +476,7 @@ altstack: PASS
 ```
 
 程序把 SIGINT handler 注册为 `SA_ONSTACK`，配置
-`0x81004000 + 0x800` 的备用栈；handler 根据 148 B 信号帧地址判断实际栈，
+`0x81005000 + 0x800` 的备用栈；handler 根据 148 B 信号帧地址判断实际栈，
 把 `sigreturn` 恢复的 `a0` 写成不同标记。随后 `sigaltstack(0,0,&old)`
 关闭并确认旧区间，再发 SIGINT，handler 必须退回普通栈。无盘、legacy 和
 modern 三种启动都通过。
@@ -642,7 +642,7 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
   没有 `pipe2`、多段管道和并发命令组；向无读端 pipe 写会收到 `SIGPIPE`，
   默认终止，忽略或屏蔽时返回 `EPIPE(-32)`。
 - 备用信号栈没有独立页，必须落在唯一可写的用户栈页
-  `0x81004000..0x81005000` 内，至少 256 B、16 B 对齐；handler 运行期间不能
+  `0x81005000..0x81006000` 内，至少 256 B、16 B 对齐；handler 运行期间不能
   修改，未配置时带 `SA_ONSTACK` 的 handler 回退普通栈。
 - STOPPED 不保存冻结前的 READY/BLOCKED 原因，SIGCONT 后按 READY 重新竞争；
   单进程冻结只作用于一个绑定线程；F003.15 的组 STOP 会遍历组内成员。

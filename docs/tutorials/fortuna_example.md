@@ -314,7 +314,7 @@ altstack: fallback PASS
 altstack: PASS
 ```
 
-程序配置 `0x81004000 + 0x800` 的备用栈，把 SIGINT handler 注册为
+程序配置 `0x81005000 + 0x800` 的备用栈，把 SIGINT handler 注册为
 `SA_ONSTACK`。handler 根据 148 B 信号帧地址判断自己是否在备用栈内，并把
 `sigreturn` 恢复的 `a0` 写成不同标记；关闭备用栈后再发一次 SIGINT，handler
 退回普通栈。`oldp` 回写也验证了旧区间。
