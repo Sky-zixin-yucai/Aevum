@@ -2577,11 +2577,39 @@ bss 548,832 / dec 625,840 / hex 98cb0；`jobctltest.bin` 2,362 B；shell
 `.user` 仍 16,336 B，16 KiB 余 48 B。增幅来自 tty/process/syscall 代码和
 嵌入的验收 blob。
 
+## F003.22 U-mode trap 栈顶漂移修复
+
+状态：已完成（QEMU `virt` 回归）。
+
+根因：
+
+- `arch/riscv/trap.S` 的 U-mode 入口把 `pad[1]` 写成
+  `sp + TF_SIZE + STASH_SIZE`，多加了 16 B 的用户 stash。
+- 返回前把 `pad[1]` 写回 `sscratch`，下一次 trap 的 `sp` 就比上次高 16 B。
+- 内核栈顶每次 U-mode 陷入上漂 16 B，最终从 `stacks[1]` 漂到
+  `stacks[7]` 末尾，覆盖紧邻的 `current_thread`，触发
+  `scause=13` 的低地址 load page fault。
+
+实现：
+
+- 改成 `sp + TF_SIZE`，`pad[1]` 等于该线程内核栈顶。
+- `arch/riscv/README.md` 记录“不要加 stash”的栈布局不变量。
+
+验收：
+
+- 连续 8 次 `cat /disk/long.txt` 不再 panic。
+- `ps`、`fork`、`uptime`、`cat /README`、`cache` 正常。
+- `exec /sigtest` 全 PASS；`exec /jobctltest` 全 PASS。
+- `make test` 三组 OK。
+
+提交：`cc7ca2f fix(fortuna): 修复 U-mode trap 内核栈顶漂移`。
+
+边界：这是 trap 栈布局 bug，不是缺页处理缺失；用户态真实页错误仍未处理。
+
 ## 后续
 
 - F003 剩余：`SIGTTIN/SIGTTOU/SIGTSTP`、TTY 前后台读写拦截和完整作业控制。
 - 多段管道、引号/转义和并发命令组；shell 先要减体积。
-- 排查连续 `cat` 大文件触发 `sched_on_trap` 缺页 panic 的问题。
 - COW、页错误处理、按需分页、用户堆和 guard page。
 - ELF 加载、argv/envp。
 - FortunaFS 的块位图、fsck 和根目录 inode 回收可以独立推进。
