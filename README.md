@@ -26,6 +26,7 @@ Aevum 是一个开源 3D 角色与世界运行时。当前仓库的重点是两�
 | 串口桥 | `src/kernel/host/bridge/` | 把内核 COM1 差量帧/状态帧转为 WebSocket，并下发 `B/J/R` 命令 |
 | Web / 桌面呈现层 | `interface/` | world、desktop、console；不属于引擎核心 |
 | 控制平面 | `control/` | 运行时登记、进程启停、状态汇总、纯内存中继 |
+| 归档杂项 | `scripts/attic/` | 不参与构建；保留 USB 设备排查脚本与玩具车纸板外壳草图，供以后参考 |
 
 > The repository separates the render engine, the runnable bare-metal kernel, the Fortuna kernel under development, the serial bridge and the presentation layer. The engine, the robot kernel and Fortuna's QEMU RV32 path are the runnable parts today.
 

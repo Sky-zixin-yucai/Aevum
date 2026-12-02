@@ -1,0 +1,648 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TOY CAR CAD / 02 · 20 cm 玩具车拼装草图</title>
+<style>
+  :root{
+    --ink:#1e1d1a;
+    --muted:#746d61;
+    --paper:#f3eee2;
+    --card:#fbf8ef;
+    --line:#d8d0c1;
+    --line-strong:#b9ae9b;
+    --accent:#d9552f;
+    --accent-soft:#f4d8cc;
+    --metal:#c8d1d4;
+    --cardboard:#dfc39a;
+    --case:#c9d6d5;
+    --wood:#a9744f;
+    --ok:#2f7d57;
+    --warn:#a87218;
+    --bad:#a33d2e;
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;padding:0;}
+  body{
+    background:
+      radial-gradient(circle at 18% 8%, rgba(255,255,255,.55), transparent 32%),
+      linear-gradient(135deg,#e9e2d3 0%,#efe9dc 55%,#e4dccb 100%);
+    color:var(--ink);
+    font-family:"Noto Sans SC","Microsoft YaHei","PingFang SC",sans-serif;
+    line-height:1.55;
+  }
+  .app{max-width:1480px;margin:0 auto;padding:18px;}
+  .topbar{
+    position:sticky;top:0;z-index:20;
+    display:flex;align-items:center;gap:16px;
+    padding:14px 18px;
+    background:rgba(243,238,226,.92);
+    border:1px solid var(--line);
+    border-radius:16px;
+    backdrop-filter:blur(12px);
+    box-shadow:0 8px 26px rgba(69,53,31,.08);
+  }
+  .brand{display:flex;align-items:baseline;gap:10px;min-width:250px;}
+  .brand strong{font-size:18px;letter-spacing:.14em;}
+  .brand span{font-size:12px;color:var(--accent);letter-spacing:.16em;}
+  .topbar .meta{flex:1;color:var(--muted);font-size:13px;}
+  .topbar .actions{display:flex;gap:8px;flex-wrap:wrap;}
+  button{
+    appearance:none;border:1px solid var(--line-strong);
+    background:var(--card);color:var(--ink);
+    padding:8px 12px;border-radius:999px;
+    font:inherit;font-size:12px;cursor:pointer;
+    transition:transform .15s ease,border-color .15s ease,background .15s ease;
+  }
+  button:hover{transform:translateY(-1px);border-color:var(--accent);}
+  button.active{background:var(--accent);color:#fff;border-color:var(--accent);}
+  .layout{
+    display:grid;grid-template-columns:330px minmax(0,1fr);
+    gap:18px;margin-top:18px;align-items:start;
+  }
+  .panel{
+    background:rgba(251,248,239,.92);
+    border:1px solid var(--line);
+    border-radius:16px;
+    padding:16px;
+    box-shadow:0 8px 22px rgba(69,53,31,.06);
+  }
+  .panel + .panel{margin-top:14px;}
+  .panel h2{
+    font-size:12px;letter-spacing:.16em;text-transform:uppercase;
+    color:var(--muted);margin:0 0 12px;font-weight:700;
+  }
+  .panel h2::before{content:"/ ";color:var(--accent);}
+  .fit-equation{
+    display:grid;grid-template-columns:1fr;gap:8px;
+    font-family:"Consolas","SFMono-Regular",monospace;
+    font-size:12px;color:var(--ink);
+    background:#f6efe0;border:1px dashed var(--line-strong);
+    border-radius:12px;padding:12px;
+  }
+  .fit-equation b{color:var(--accent);}
+  .fit-equation span{display:block;color:var(--muted);font-family:inherit;font-size:11px;}
+  .mat{display:flex;gap:10px;align-items:flex-start;padding:9px 0;border-bottom:1px dashed var(--line);}
+  .mat:last-child{border-bottom:0;padding-bottom:0;}
+  .swatch{width:16px;height:16px;border-radius:4px;flex:0 0 auto;margin-top:2px;border:1px solid rgba(0,0,0,.15);}
+  .swatch.cardboard{background:var(--cardboard);}
+  .swatch.paper{background:#f1e8d2;}
+  .swatch.metal{background:var(--metal);}
+  .swatch.case{background:var(--case);}
+  .swatch.wood{background:var(--wood);}
+  .swatch.sticker{background:var(--accent);}
+  .swatch.wheel{background:#3e3a35;}
+  .mat b{display:block;font-size:13px;}
+  .mat small{display:block;color:var(--muted);font-size:11px;line-height:1.45;}
+  .measure-list{margin:0;padding-left:18px;color:var(--muted);font-size:12px;}
+  .measure-list li{margin:0 0 8px;}
+  .measure-list b{color:var(--ink);font-weight:600;}
+  .note-box{
+    border-left:3px solid var(--accent);
+    background:var(--accent-soft);
+    padding:10px 12px;border-radius:0 10px 10px 0;
+    font-size:12px;color:#51362b;
+  }
+  .canvas{min-width:0;display:flex;flex-direction:column;gap:14px;}
+  .view-tabs{display:flex;gap:8px;flex-wrap:wrap;align-items:center;}
+  .view-tabs .hint{margin-left:auto;color:var(--muted);font-size:11px;}
+  .stage{
+    position:relative;
+    background:var(--card);
+    border:1px solid var(--line);
+    border-radius:18px;
+    padding:12px;
+    box-shadow:0 12px 30px rgba(69,53,31,.08);
+    overflow:hidden;
+  }
+  .stage svg{display:block;width:100%;height:auto;aspect-ratio:16/10;border-radius:12px;background:#f6f1e6;}
+  .stage-caption{
+    position:absolute;left:26px;bottom:22px;
+    background:rgba(30,29,26,.84);color:#f6f1e6;
+    font-size:11px;letter-spacing:.08em;
+    padding:5px 9px;border-radius:999px;
+    pointer-events:none;
+  }
+  .controls{
+    display:flex;align-items:center;gap:16px;flex-wrap:wrap;
+    background:rgba(251,248,239,.92);
+    border:1px solid var(--line);border-radius:14px;
+    padding:12px 14px;
+  }
+  .control-group{display:flex;align-items:center;gap:9px;font-size:12px;color:var(--muted);}
+  .control-group label{display:flex;align-items:center;gap:6px;cursor:pointer;}
+  input[type="range"]{width:160px;accent-color:var(--accent);}
+  .ext-readout{font-family:"Consolas","SFMono-Regular",monospace;color:var(--accent);font-size:12px;min-width:56px;}
+  .sheet{display:grid;grid-template-columns:1.05fr .95fr;gap:14px;}
+  .sheet .panel{margin:0;}
+  .step-list{margin:0;padding-left:20px;font-size:13px;}
+  .step-list li{margin:0 0 10px;}
+  .step-list b{color:var(--accent);}
+  .chips{display:flex;flex-direction:column;gap:8px;}
+  .chip{display:flex;gap:8px;align-items:flex-start;font-size:12px;line-height:1.5;padding:8px 10px;border-radius:10px;border:1px solid var(--line);}
+  .chip .dot{width:7px;height:7px;border-radius:50%;margin-top:5px;flex:0 0 auto;}
+  .chip.ok{background:#edf6f0;border-color:#cfe3d6;}
+  .chip.ok .dot{background:var(--ok);}
+  .chip.warn{background:#fbf3df;border-color:#e8d6ad;}
+  .chip.warn .dot{background:var(--warn);}
+  .chip.bad{background:#fbebe7;border-color:#e8c7bd;}
+  .chip.bad .dot{background:var(--bad);}
+  .questions{margin:0;padding-left:18px;font-size:12px;color:var(--muted);}
+  .questions li{margin:0 0 8px;}
+  .footer{
+    display:flex;align-items:center;justify-content:space-between;gap:18px;
+    margin-top:16px;padding:12px 4px 0;color:var(--muted);font-size:11px;
+    border-top:1px solid var(--line);flex-wrap:wrap;
+  }
+  .print-scale{display:flex;align-items:center;gap:10px;}
+  .scale-line{
+    width:50mm;height:8px;
+    border-left:1px solid var(--ink);border-right:1px solid var(--ink);
+    background:repeating-linear-gradient(90deg,var(--ink) 0 1px,transparent 1px 5mm);
+  }
+  .is-hidden{display:none !important;}
+  .label{font-size:4.0px;fill:#1e1d1a;font-weight:700;letter-spacing:.02em;}
+  .small{font-size:3.0px;fill:#746d61;}
+  .dim-text{font-size:3.1px;fill:#d9552f;font-weight:700;}
+  @media (max-width:980px){
+    .layout{grid-template-columns:1fr;}
+    .sheet{grid-template-columns:1fr;}
+    .topbar{flex-wrap:wrap;}
+    .topbar .meta{flex-basis:100%;}
+  }
+  @media print{
+    @page{size:A4 landscape;margin:8mm;}
+    body{background:#fff;}
+    .app{max-width:none;padding:0;}
+    .topbar,.sidebar,.view-tabs,.controls,.stage-caption,.footer .no-print{display:none !important;}
+    .layout{display:block;margin:0;}
+    .canvas{gap:8mm;}
+    .stage{border:0;box-shadow:none;padding:0;background:#fff;}
+    .stage svg{background:#fff;border-radius:0;}
+    .sheet{grid-template-columns:1fr 1fr;gap:8mm;}
+    .panel{box-shadow:none;background:#fff;}
+    .footer{border-top:1px solid #999;}
+  }
+</style>
+</head>
+<body>
+<div class="app">
+
+  <header class="topbar">
+    <div class="brand">
+      <strong>TOY CAR CAD</strong>
+      <span>02 / 20 cm 玩具车</span>
+    </div>
+    <div class="meta">两个 100×100 纸盒 + 两个 200×50 眼镜盒 + 钛合金滑板 + 4 个轮位 · 先做底盘和外观，轮子后装</div>
+    <div class="actions">
+      <button id="printBtn" type="button">打印 1:1 检查页</button>
+    </div>
+  </header>
+
+  <main class="layout">
+
+    <aside class="sidebar">
+      <section class="panel">
+        <h2>尺寸刚好</h2>
+        <div class="fit-equation">
+          <div><b>200</b> = 100 + 100 <span>两个纸盒首尾接 → 车长 200 mm</span></div>
+          <div><b>100</b> = 50 + 50 <span>两个眼镜盒并排 → 车宽 100 mm</span></div>
+          <div><b>85</b> = 35 + 45 + 5 <span>眼镜盒 + 纸盒 + 钛板 → 总高约 85 mm</span></div>
+        </div>
+        <p style="margin:10px 0 0;color:var(--muted);font-size:11px;">这组材料刚好能拼出一个 20×10×8.5 cm 的方盒玩具车，比例很像“方盒子小汽车”。</p>
+      </section>
+
+      <section class="panel">
+        <h2>材料清单</h2>
+        <div class="mat">
+          <span class="swatch metal"></span>
+          <div><b>钛合金可拉伸底板 ×1</b><small>示意 230×100 mm；前段留 30 mm 行程，画 4 个轮轴接入点</small></div>
+        </div>
+        <div class="mat">
+          <span class="swatch case"></span>
+          <div><b>眼镜盒 ×2</b><small>每个约 200×50×35 mm；并排当底舱/侧裙</small></div>
+        </div>
+        <div class="mat">
+          <span class="swatch cardboard"></span>
+          <div><b>正方形硬纸盒 ×2</b><small>每个约 100×100 mm；切高 45 mm，当前盒和后盒</small></div>
+        </div>
+        <div class="mat">
+          <span class="swatch paper"></span>
+          <div><b>硬卡纸 ×2–3 张</b><small>伸缩中段、前挡、车顶、侧板和轮拱补片</small></div>
+        </div>
+        <div class="mat">
+          <span class="swatch wood"></span>
+          <div><b>木条 / 木块</b><small>当轮轴座、保险杠、垫块；不切，按现成尺寸用</small></div>
+        </div>
+        <div class="mat">
+          <span class="swatch sticker"></span>
+          <div><b>贴纸 ×6</b><small>车灯、号码、条纹、限位和接缝遮盖</small></div>
+        </div>
+        <div class="mat">
+          <span class="swatch wheel"></span>
+          <div><b>轮子 ×4（以后）</b><small>示意 40 mm 直径；轴距 140–170 mm，轮距 130 mm</small></div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>先量这 5 个尺寸</h2>
+        <ol class="measure-list">
+          <li><b>两个纸盒</b>：是各 100×100，还是一个 10 cm 方盒对半切？如果是 100×50 半盒，车身要改成四块侧板。</li>
+          <li><b>眼镜盒</b>：长、宽、高是不是 200×50×35；两个盒子高度差最好小于 2 mm。</li>
+          <li><b>钛板</b>：实际长、宽、厚、可拉伸行程，以及有没有 4 个轮轴孔。没有孔就别用剪刀钻。</li>
+          <li><b>轮子</b>：直径、轴径、轴长。40 mm 轮径只是示意，轮子太大要改轮拱。</li>
+          <li><b>木条</b>：长、宽、厚、根数；能不能当轴座或保险杠。</li>
+        </ol>
+      </section>
+
+      <section class="panel">
+        <h2>剪刀边界</h2>
+        <div class="note-box">
+          小剪刀只切硬纸板、硬卡纸和贴纸。钛板、木条、眼镜盒整件使用，不切、不削、不打孔。轮子要装，得靠钛板原有孔位，或者用木块/纸板做夹持式轴座。
+        </div>
+      </section>
+    </aside>
+
+    <section class="canvas">
+
+      <div class="view-tabs" role="tablist" aria-label="视图切换">
+        <button class="tab active" type="button" data-view-target="top" aria-pressed="true">01 俯视底盘</button>
+        <button class="tab" type="button" data-view-target="side" aria-pressed="false">02 侧视高度</button>
+        <button class="tab" type="button" data-view-target="exploded" aria-pressed="false">03 爆炸层叠</button>
+        <span class="hint">拖动滑块，看前盒和前轮一起前移 0–30 mm</span>
+      </div>
+
+      <div class="stage">
+        <svg id="drawing" viewBox="0 0 320 200" role="img" aria-label="用两个纸盒、两个眼镜盒和钛板拼出的玩具车底盘草图">
+          <defs>
+            <pattern id="grid" width="10" height="10" patternUnits="userSpaceOnUse">
+              <path d="M0 0H10M0 0V10" fill="none" stroke="#ded7c8" stroke-width="0.4"/>
+            </pattern>
+            <pattern id="metalHatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(24)">
+              <line x1="0" y1="0" x2="0" y2="6" stroke="#aab5b8" stroke-width="0.55"/>
+            </pattern>
+            <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+              <path d="M0 0L7 3.5L0 7Z" fill="#d9552f"/>
+            </marker>
+          </defs>
+
+          <rect x="0" y="0" width="320" height="200" fill="#f6f1e6"/>
+          <rect x="10" y="10" width="300" height="180" fill="url(#grid)" opacity="0.85"/>
+
+          <!-- ===== 视图 01：俯视底盘 ===== -->
+          <g id="topView" data-view="top">
+
+            <!-- 钛板：比车身长 30 mm，给前段拉伸留行程 -->
+            <rect x="30" y="50" width="230" height="100" rx="3" fill="#c8d1d4" stroke="#2b2f31" stroke-width="1.2"/>
+            <rect x="30" y="50" width="230" height="100" rx="3" fill="url(#metalHatch)" opacity="0.32"/>
+            <text x="34" y="47" class="small">钛合金滑板 230×100：车头多留 30 mm 行程</text>
+
+            <!-- 后盒固定 -->
+            <g data-layer="boxes">
+              <rect x="160" y="50" width="100" height="100" rx="2" fill="#e8d3b0" stroke="#4b3b29" stroke-width="1"/>
+              <rect x="164" y="54" width="92" height="92" rx="1" fill="none" stroke="#b69a73" stroke-width="0.5" stroke-dasharray="2 2"/>
+              <text x="168" y="68" class="label">后盒</text>
+              <text x="168" y="75" class="small">100×100×45</text>
+            </g>
+
+            <!-- 前组：前盒 + 前轮 + 前轴，一起前移 -->
+            <g id="frontGroup" transform="translate(0 0)">
+              <g data-layer="boxes">
+                <rect x="60" y="50" width="100" height="100" rx="2" fill="#e8d3b0" stroke="#4b3b29" stroke-width="1"/>
+                <rect x="64" y="54" width="92" height="92" rx="1" fill="none" stroke="#b69a73" stroke-width="0.5" stroke-dasharray="2 2"/>
+                <text x="68" y="68" class="label">前盒</text>
+                <text x="68" y="75" class="small">100×100×45</text>
+              </g>
+
+              <g data-layer="wheels">
+                <circle cx="90" cy="35" r="20" fill="none" stroke="#d9552f" stroke-width="1" stroke-dasharray="3 2"/>
+                <circle cx="90" cy="165" r="20" fill="none" stroke="#d9552f" stroke-width="1" stroke-dasharray="3 2"/>
+                <circle cx="90" cy="35" r="8" fill="none" stroke="#3e3a35" stroke-width="0.8"/>
+                <circle cx="90" cy="165" r="8" fill="none" stroke="#3e3a35" stroke-width="0.8"/>
+                <line x1="90" y1="50" x2="90" y2="42" stroke="#3e3a35" stroke-width="0.8"/>
+                <line x1="90" y1="150" x2="90" y2="158" stroke="#3e3a35" stroke-width="0.8"/>
+              </g>
+
+              <g data-layer="stickers">
+                <circle cx="70" cy="60" r="3.2" fill="#d9552f"/>
+                <circle cx="70" cy="140" r="3.2" fill="#d9552f"/>
+                <text x="77" y="61" class="small">车灯贴纸</text>
+              </g>
+            </g>
+
+            <!-- 伸缩中段：前盒右边缘到后盒左边缘 -->
+            <rect id="stretchPanel" x="160" y="50" width="0" height="100" rx="1" fill="#f1e8d2" stroke="#b7a98e" stroke-width="0.7" stroke-dasharray="2 2" data-layer="paper"/>
+            <text id="stretchLabel" x="160" y="45" class="small" data-layer="paper"></text>
+
+            <!-- 后轮固定 -->
+            <g data-layer="wheels">
+              <circle cx="230" cy="35" r="20" fill="none" stroke="#d9552f" stroke-width="1" stroke-dasharray="3 2"/>
+              <circle cx="230" cy="165" r="20" fill="none" stroke="#d9552f" stroke-width="1" stroke-dasharray="3 2"/>
+              <circle cx="230" cy="35" r="8" fill="none" stroke="#3e3a35" stroke-width="0.8"/>
+              <circle cx="230" cy="165" r="8" fill="none" stroke="#3e3a35" stroke-width="0.8"/>
+              <line x1="230" y1="50" x2="230" y2="42" stroke="#3e3a35" stroke-width="0.8"/>
+              <line x1="230" y1="150" x2="230" y2="158" stroke="#3e3a35" stroke-width="0.8"/>
+            </g>
+
+            <!-- 眼镜盒：并排藏在纸盒下面，用透视虚线表示 -->
+            <g data-layer="cases">
+              <rect x="60" y="50" width="200" height="50" rx="8" fill="none" stroke="#3d4a49" stroke-width="0.8" stroke-dasharray="3 2"/>
+              <rect x="60" y="100" width="200" height="50" rx="8" fill="none" stroke="#3d4a49" stroke-width="0.8" stroke-dasharray="3 2"/>
+              <text x="66" y="65" class="small">左眼镜盒 200×50×35（透视）</text>
+              <text x="66" y="115" class="small">右眼镜盒 200×50×35</text>
+            </g>
+
+            <!-- 4 个轮轴接入点 -->
+            <g data-layer="wheels">
+              <g stroke="#3e3a35" stroke-width="0.9">
+                <line x1="86" y1="50" x2="94" y2="50"/><line x1="90" y1="46" x2="90" y2="54"/>
+                <line x1="86" y1="150" x2="94" y2="150"/><line x1="90" y1="146" x2="90" y2="154"/>
+                <line x1="226" y1="50" x2="234" y2="50"/><line x1="230" y1="46" x2="230" y2="54"/>
+                <line x1="226" y1="150" x2="234" y2="150"/><line x1="230" y1="146" x2="230" y2="154"/>
+              </g>
+              <text x="180" y="47" class="small">4 个轮轴接入点</text>
+            </g>
+
+            <g class="dims">
+              <line x1="60" y1="25" x2="260" y2="25" stroke="#d9552f" stroke-width="0.7"/>
+              <line x1="60" y1="22" x2="60" y2="28" stroke="#d9552f" stroke-width="0.7"/>
+              <line x1="260" y1="22" x2="260" y2="28" stroke="#d9552f" stroke-width="0.7"/>
+              <text x="160" y="20" text-anchor="middle" class="dim-text">车身 200 mm，拉伸后 230 mm</text>
+
+              <line x1="18" y1="50" x2="18" y2="150" stroke="#d9552f" stroke-width="0.7"/>
+              <line x1="15" y1="50" x2="21" y2="50" stroke="#d9552f" stroke-width="0.7"/>
+              <line x1="15" y1="150" x2="21" y2="150" stroke="#d9552f" stroke-width="0.7"/>
+              <text x="14" y="100" text-anchor="middle" class="dim-text" transform="rotate(-90 14 100)">100 mm 宽</text>
+
+              <line x1="90" y1="184" x2="230" y2="184" stroke="#d9552f" stroke-width="0.7"/>
+              <line x1="90" y1="181" x2="90" y2="187" stroke="#d9552f" stroke-width="0.7"/>
+              <line x1="230" y1="181" x2="230" y2="187" stroke="#d9552f" stroke-width="0.7"/>
+              <text x="160" y="193" text-anchor="middle" class="dim-text">轴距 140–170 mm</text>
+
+              <line x1="290" y1="35" x2="290" y2="165" stroke="#d9552f" stroke-width="0.7"/>
+              <line x1="287" y1="35" x2="293" y2="35" stroke="#d9552f" stroke-width="0.7"/>
+              <line x1="287" y1="165" x2="293" y2="165" stroke="#d9552f" stroke-width="0.7"/>
+              <text x="299" y="100" text-anchor="middle" class="dim-text" transform="rotate(-90 299 100)">轮距 130 mm</text>
+            </g>
+
+            <line x1="90" y1="40" x2="60" y2="40" stroke="#d9552f" stroke-width="1" marker-end="url(#arrow)"/>
+            <text x="62" y="36" class="dim-text">前轴/前盒前移 0–30 mm</text>
+          </g>
+
+          <!-- ===== 视图 02：侧视高度 ===== -->
+          <g id="sideView" data-view="side" class="is-hidden">
+            <line x1="20" y1="175" x2="300" y2="175" stroke="#8b8377" stroke-width="1"/>
+            <text x="22" y="181" class="small">桌面 / 地面</text>
+
+            <g data-layer="wheels">
+              <circle cx="90" cy="155" r="18" fill="#3e3a35" stroke="#1e1d1a" stroke-width="1"/>
+              <circle cx="90" cy="155" r="8" fill="#c8d1d4" stroke="#1e1d1a" stroke-width="0.8"/>
+              <circle cx="230" cy="155" r="18" fill="#3e3a35" stroke="#1e1d1a" stroke-width="1"/>
+              <circle cx="230" cy="155" r="8" fill="#c8d1d4" stroke="#1e1d1a" stroke-width="0.8"/>
+              <text x="70" y="180" class="small">40 mm 轮径（以后装）</text>
+            </g>
+
+            <!-- 底舱：两个眼镜盒并排，侧视只看到一条 35 mm 高的长条 -->
+            <g data-layer="cases">
+              <rect x="60" y="110" width="200" height="35" rx="15" fill="#c9d6d5" stroke="#3d4a49" stroke-width="1"/>
+              <text x="66" y="132" class="small">眼镜盒 ×2 并排：底舱 / 侧裙</text>
+            </g>
+
+            <!-- 钛板 -->
+            <rect x="30" y="105" width="230" height="5" fill="#c8d1d4" stroke="#2b2f31" stroke-width="1"/>
+            <rect x="30" y="105" width="230" height="5" fill="url(#metalHatch)" opacity="0.35"/>
+            <text x="34" y="102" class="small">钛板 5 mm</text>
+
+            <!-- 前盒 + 后盒：各 100×45 -->
+            <g data-layer="boxes">
+              <path d="M60 65 H160 V110 H60 Z" fill="#e8d3b0" stroke="#4b3b29" stroke-width="1"/>
+              <path d="M160 65 H260 V110 H160 Z" fill="#e2c79f" stroke="#4b3b29" stroke-width="1"/>
+              <line x1="160" y1="65" x2="160" y2="110" stroke="#4b3b29" stroke-width="0.8"/>
+              <text x="66" y="78" class="label">前盒 100×45</text>
+              <text x="166" y="78" class="label">后盒 100×45</text>
+            </g>
+
+            <!-- 硬卡纸前挡/车顶 -->
+            <g data-layer="paper">
+              <path d="M70 65 L80 48 L150 48 L150 65 Z" fill="#f1e8d2" stroke="#b7a98e" stroke-width="0.8"/>
+              <text x="84" y="57" class="small">硬卡纸前挡/车顶</text>
+            </g>
+
+            <g data-layer="stickers">
+              <circle cx="72" cy="92" r="3" fill="#d9552f"/>
+              <circle cx="248" cy="92" r="3" fill="#d9552f"/>
+            </g>
+
+            <g class="dims">
+              <line x1="20" y1="48" x2="20" y2="155" stroke="#d9552f" stroke-width="0.7"/>
+              <line x1="17" y1="48" x2="23" y2="48" stroke="#d9552f" stroke-width="0.7"/>
+              <line x1="17" y1="155" x2="23" y2="155" stroke="#d9552f" stroke-width="0.7"/>
+              <text x="16" y="110" text-anchor="middle" class="dim-text" transform="rotate(-90 16 110)">总高约 85 mm</text>
+
+              <line x1="275" y1="65" x2="275" y2="110" stroke="#d9552f" stroke-width="0.7"/>
+              <line x1="272" y1="65" x2="278" y2="65" stroke="#d9552f" stroke-width="0.7"/>
+              <line x1="272" y1="110" x2="278" y2="110" stroke="#d9552f" stroke-width="0.7"/>
+              <text x="282" y="90" text-anchor="middle" class="dim-text" transform="rotate(-90 282 90)">盒高 45</text>
+
+              <line x1="275" y1="110" x2="275" y2="145" stroke="#d9552f" stroke-width="0.7"/>
+              <line x1="272" y1="145" x2="278" y2="145" stroke="#d9552f" stroke-width="0.7"/>
+              <text x="282" y="132" text-anchor="middle" class="dim-text" transform="rotate(-90 282 132)">盒高 35</text>
+            </g>
+
+            <line x1="90" y1="45" x2="60" y2="45" stroke="#d9552f" stroke-width="1" marker-end="url(#arrow)"/>
+            <text x="62" y="41" class="dim-text">前轴前移 0–30 mm</text>
+          </g>
+
+          <!-- ===== 视图 03：爆炸层叠 ===== -->
+          <g id="explodedView" data-view="exploded" class="is-hidden">
+            <line x1="160" y1="24" x2="160" y2="182" stroke="#b8ae9d" stroke-width="0.8" stroke-dasharray="2 3"/>
+
+            <g data-layer="stickers">
+              <circle cx="82" cy="50" r="4" fill="#d9552f"/>
+              <circle cx="112" cy="50" r="4" fill="#d9552f"/>
+              <circle cx="202" cy="50" r="4" fill="#d9552f"/>
+              <circle cx="232" cy="50" r="4" fill="#d9552f"/>
+              <text x="62" y="44" class="small">06 贴纸：车灯 / 号码 / 接缝</text>
+            </g>
+
+            <g data-layer="paper">
+              <rect x="55" y="67" width="80" height="10" fill="#f1e8d2" stroke="#b7a98e" stroke-width="0.7"/>
+              <rect x="140" y="67" width="80" height="10" fill="#f1e8d2" stroke="#b7a98e" stroke-width="0.7"/>
+              <rect x="225" y="67" width="35" height="10" fill="#f1e8d2" stroke="#b7a98e" stroke-width="0.7"/>
+              <text x="55" y="63" class="small">05 硬卡纸：伸缩中段 / 前挡 / 顶板</text>
+            </g>
+
+            <g data-layer="boxes">
+              <rect x="60" y="88" width="100" height="38" fill="#e8d3b0" stroke="#4b3b29" stroke-width="1"/>
+              <rect x="160" y="88" width="100" height="38" fill="#e2c79f" stroke="#4b3b29" stroke-width="1"/>
+              <text x="66" y="105" class="label">前盒</text>
+              <text x="166" y="105" class="label">后盒</text>
+              <text x="66" y="112" class="small">100×100×45</text>
+              <text x="166" y="112" class="small">100×100×45</text>
+              <text x="60" y="84" class="small">04 纸盒 ×2：首尾接成 200 mm 车身</text>
+            </g>
+
+            <g data-layer="cases">
+              <rect x="60" y="132" width="200" height="14" rx="7" fill="#c9d6d5" stroke="#3d4a49" stroke-width="0.8"/>
+              <rect x="60" y="146" width="200" height="14" rx="7" fill="#d2dedd" stroke="#3d4a49" stroke-width="0.8"/>
+              <text x="60" y="128" class="small">03 眼镜盒 ×2：并排成 100 mm 宽底舱</text>
+            </g>
+
+            <g data-layer="wheels">
+              <circle cx="80" cy="170" r="7" fill="#3e3a35" stroke="#1e1d1a" stroke-width="0.6"/>
+              <circle cx="120" cy="170" r="7" fill="#3e3a35" stroke="#1e1d1a" stroke-width="0.6"/>
+              <circle cx="200" cy="170" r="7" fill="#3e3a35" stroke="#1e1d1a" stroke-width="0.6"/>
+              <circle cx="240" cy="170" r="7" fill="#3e3a35" stroke="#1e1d1a" stroke-width="0.6"/>
+              <text x="70" y="165" class="small">01 轮子 ×4：以后装，40 mm</text>
+            </g>
+
+            <rect x="30" y="152" width="230" height="8" fill="#c8d1d4" stroke="#2b2f31" stroke-width="0.9"/>
+            <rect x="30" y="152" width="230" height="8" fill="url(#metalHatch)" opacity="0.35"/>
+            <text x="30" y="149" class="small">02 钛合金滑板：4 个轮轴接入点</text>
+
+            <g class="dims">
+              <line x1="290" y1="30" x2="290" y2="180" stroke="#d9552f" stroke-width="0.7"/>
+              <text x="294" y="105" text-anchor="middle" class="dim-text" transform="rotate(90 294 105)">从下往上叠</text>
+            </g>
+          </g>
+
+        </svg>
+        <div class="stage-caption" id="stageCaption">俯视：200×100 车身 + 4 个轮位</div>
+      </div>
+
+      <div class="controls">
+        <div class="control-group">
+          <span>前段拉伸</span>
+          <input id="extRange" type="range" min="0" max="30" value="0" step="5" aria-label="前段拉伸距离">
+          <span class="ext-readout" id="extLabel">0 mm</span>
+        </div>
+        <div class="control-group">
+          <label><input type="checkbox" data-layer-toggle="wheels" checked> 轮位</label>
+          <label><input type="checkbox" data-layer-toggle="boxes" checked> 纸盒</label>
+          <label><input type="checkbox" data-layer-toggle="cases" checked> 眼镜盒</label>
+          <label><input type="checkbox" data-layer-toggle="paper" checked> 硬卡纸</label>
+          <label><input type="checkbox" data-layer-toggle="stickers" checked> 贴纸</label>
+        </div>
+        <div class="control-group">
+          <label><input type="checkbox" id="dimsToggle" checked> 显示尺寸</label>
+        </div>
+      </div>
+
+      <div class="sheet">
+        <section class="panel">
+          <h2>底盘逻辑</h2>
+          <ol class="step-list">
+            <li><b>两个眼镜盒并排</b>：各 200×50，拼成 200×100 的底舱；盒盖可以留作电池/工具仓。</li>
+            <li><b>钛板压在底舱上</b>：板宽 100，长出 30 mm 给前段拉伸；在四角标 4 个轮轴接入点。</li>
+            <li><b>两个纸盒首尾接</b>：各 100×100，切高 45；前盒可在钛板上前移 0–30 mm，后盒固定。</li>
+            <li><b>前盒后盒之间</b>：用硬卡纸做伸缩中段，盖住拉开后的缝；贴纸压边，不追求无缝。</li>
+            <li><b>轮子以后装</b>：先按 40 mm 轮径留轮拱；轮轴最好利用钛板原有孔位，没有就做夹持式轴座。</li>
+          </ol>
+        </section>
+
+        <section class="panel">
+          <h2>能不能拼出来</h2>
+          <div class="chips">
+            <div class="chip ok"><span class="dot"></span><span><b>尺寸上可以：</b>200=100+100，100=50+50，35+45+5=85。你这套材料就是一辆 20×10×8.5 cm 的方盒车。</span></div>
+            <div class="chip warn"><span class="dot"></span><span><b>外观不会严丝合缝：</b>纸盒切口、眼镜盒圆角、贴纸接缝都会露出来。当手工模型看，接缝本身可以变成“拼装感”。</span></div>
+            <div class="chip bad"><span class="dot"></span><span><b>剪刀做不到：</b>切钛板、削木条、给钛板打轮轴孔。没有孔就先别装轮子，或者用木块/纸板做夹持式轴座。</span></div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <h2>先和你商量这 4 件事</h2>
+          <ul class="questions">
+            <li>两个纸盒是各 100×100，还是一个 10 cm 方盒对半切？如果是 100×50 半盒，车身要改成四块侧板。</li>
+            <li>眼镜盒要当“并排底舱”还是“左右侧裙”？图里是并排底舱，车宽刚好 100 mm。</li>
+            <li>前盒要真的能前移 30 mm 吗？如果能，硬卡纸中段就要做成可折叠的“手风琴”补片。</li>
+            <li>轮子是 40 mm 还是更大？轮子越大，纸盒上要剪的轮拱就越高，车身会更像越野车。</li>
+          </ul>
+        </section>
+
+        <section class="panel">
+          <h2>下一步</h2>
+          <ol class="step-list">
+            <li>先确认纸盒是 100×100 还是 100×50；这决定车头车尾是“两个方盒”还是“四块侧板”。</li>
+            <li>量钛板厚度、拉伸行程和 4 个孔位；没有孔就先把轮子当成“以后再说”。</li>
+            <li>用硬卡纸剪一个 1:1 的 200×100 底盘替身，摆上眼镜盒和纸盒，先看比例，不剪真材料。</li>
+            <li>比例顺眼后，再剪纸盒轮拱、贴车灯、装贴纸；最后才动钛板和轮子。</li>
+          </ol>
+        </section>
+      </div>
+
+      <footer class="footer">
+        <div class="print-scale">
+          <span>打印校验：这条线应是 50 mm</span>
+          <div class="scale-line" aria-hidden="true"></div>
+        </div>
+        <div class="no-print">示意尺寸，待实测；这是手工拼装草图，不是生产用 CAD。</div>
+      </footer>
+
+    </section>
+  </main>
+</div>
+
+<script>
+  const viewButtons = Array.from(document.querySelectorAll('[data-view-target]'));
+  const viewGroups = Array.from(document.querySelectorAll('[data-view]'));
+  const stageCaption = document.getElementById('stageCaption');
+
+  const captions = {
+    top: '俯视：200×100 车身 + 4 个轮位',
+    side: '侧视：纸盒 45 + 眼镜盒 35 + 钛板 5 ≈ 85 mm',
+    exploded: '爆炸：轮子 / 钛板 / 眼镜盒 / 纸盒 / 硬卡纸 / 贴纸'
+  };
+
+  function setView(name){
+    viewGroups.forEach(g => g.classList.toggle('is-hidden', g.dataset.view !== name));
+    viewButtons.forEach(btn => {
+      const active = btn.dataset.viewTarget === name;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    stageCaption.textContent = captions[name] || '';
+  }
+
+  viewButtons.forEach(btn => {
+    btn.addEventListener('click', () => setView(btn.dataset.viewTarget));
+  });
+
+  const extRange = document.getElementById('extRange');
+  const extLabel = document.getElementById('extLabel');
+  const frontGroup = document.getElementById('frontGroup');
+  const stretchPanel = document.getElementById('stretchPanel');
+  const stretchLabel = document.getElementById('stretchLabel');
+
+  function updateExtension(){
+    const value = Number(extRange.value);
+    frontGroup.setAttribute('transform', `translate(${-value} 0)`);
+    stretchPanel.setAttribute('x', String(160 - value));
+    stretchPanel.setAttribute('width', String(value));
+    stretchLabel.setAttribute('x', String(160 - value));
+    stretchLabel.textContent = value > 0 ? `硬卡纸补缝 ${value} mm` : '';
+    extLabel.textContent = `${value} mm`;
+  }
+  extRange.addEventListener('input', updateExtension);
+  updateExtension();
+
+  document.querySelectorAll('[data-layer-toggle]').forEach(cb => {
+    cb.addEventListener('change', () => {
+      const layer = cb.dataset.layerToggle;
+      document.querySelectorAll(`[data-layer="${layer}"]`).forEach(el => {
+        el.classList.toggle('is-hidden', !cb.checked);
+      });
+    });
+  });
+
+  const dimsToggle = document.getElementById('dimsToggle');
+  dimsToggle.addEventListener('change', () => {
+    document.querySelectorAll('.dims').forEach(el => {
+      el.classList.toggle('is-hidden', !dimsToggle.checked);
+    });
+  });
+
+  document.getElementById('printBtn').addEventListener('click', () => window.print());
+</script>
+</body>
+</html>
