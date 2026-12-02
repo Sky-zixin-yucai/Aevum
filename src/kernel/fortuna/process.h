@@ -12,6 +12,16 @@
 #define FORTUNA_SIGINT 2u
 #define FORTUNA_SIGKILL 9u
 #define FORTUNA_SIGSEGV 11u
+
+/*
+ * F003.27：SYS_WAIT 的 a2 选项。默认 0 保持 F003.3 的“只等退出”语义；
+ * WUNTRACED 额外报告 STOPPED，WCONTINUED 额外报告一次 SIGCONT 恢复。
+ * 事件码用独立高位标记，避免和普通退出码或 0x80000000|sig 混淆。
+ */
+#define FORTUNA_WAIT_WUNTRACED 1u
+#define FORTUNA_WAIT_WCONTINUED 2u
+#define FORTUNA_WAIT_STOP_CODE(sig) (0x40000000u | (u32)(sig))
+#define FORTUNA_WAIT_CONTINUED_CODE 0x20000000u
 #define FORTUNA_SIGPIPE 13u
 #define FORTUNA_SIGTERM 15u
 #define FORTUNA_SIGCHLD 17u
@@ -85,6 +95,8 @@ struct process {
     u8 state;
     u8 slot;
     u8 waiting_child;
+    u8 stop_sig;            /* F003.27：最近一次停止信号，供 WUNTRACED 报告 */
+    u8 continued;           /* F003.27：SIGCONT 恢复事件尚未被 WCONTINUED 取走 */
     u8 in_handler;          /* F003.5：正在用户 handler 里，延迟其他信号 */
     u8 active_sig;          /* F003.12：当前 handler 对应的信号号 */
     u8 restart_valid;       /* F003.12：restart_pc/restart_a0 是否有效 */

@@ -316,6 +316,8 @@ int sched_stop_process(struct process *p)
         return -1;
     if (t->state == THREAD_STOPPED)
         return 0;
+    p->stop_sig = (u8)p->last_sig;
+    p->continued = 0;
     set_thread_state(t, THREAD_STOPPED);
     sched_request();
     return 1;
@@ -330,6 +332,8 @@ int sched_continue_process(struct process *p)
     t = p->thread;
     if (t->process != p || t->state != THREAD_STOPPED)
         return 0;
+    p->stop_sig = 0;
+    p->continued = 1;
     set_thread_state(t, THREAD_READY);
     sched_request();
     return 1;

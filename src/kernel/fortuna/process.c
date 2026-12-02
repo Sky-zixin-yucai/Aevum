@@ -56,6 +56,8 @@ static void process_clear(struct process *p)
     p->state = PROCESS_UNUSED;
     p->slot = 0;
     p->waiting_child = 0;
+    p->stop_sig = 0;
+    p->continued = 0;
 }
 
 static int process_transition_allowed(enum process_state from,
@@ -124,6 +126,8 @@ struct process *process_alloc(void)
         p->state = PROCESS_NEW;
         p->slot = (u8)i;
         p->waiting_child = 0;
+        p->stop_sig = 0;
+        p->continued = 0;
         return p;
     }
 

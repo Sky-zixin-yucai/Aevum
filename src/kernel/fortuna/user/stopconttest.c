@@ -43,7 +43,6 @@ void user_entry(void)
     long code = 0;
     char ready = 'R';
     char got = 0;
-    long i;
     long ret;
 
     user_puts("stopconttest: start\n");
@@ -62,12 +61,8 @@ void user_entry(void)
         if (user_fd_write(fds[1], &ready, 1) != 1)
             fail("stopconttest: child sync FAIL\n");
         user_puts("stopconttest: child running\n");
-        for (i = 0; i < 25; i++)
-            (void)user_sleep(1);
-        user_puts("stopconttest: child exit\n");
-        user_exit(0);
         for (;;)
-            ;
+            (void)user_sleep(10);
     }
 
     (void)user_close(fds[1]);
@@ -87,8 +82,17 @@ void user_entry(void)
         fail("stopconttest: stop state FAIL\n");
     user_puts("stopconttest: stopped PASS\n");
 
+    ret = user_wait_options(pid, &code, WAIT_WUNTRACED);
+    if (ret != pid || (u32)code != WAIT_STOP_CODE(SIGSTOP))
+        fail("stopconttest: wait stopped FAIL\n");
+    user_puts("stopconttest: wait stopped PASS\n");
+
     if (user_kill(pid, SIGCONT) != 0)
         fail("stopconttest: cont FAIL\n");
+    ret = user_wait_options(pid, &code, WAIT_WCONTINUED);
+    if (ret != pid || !WAIT_IS_CONTINUED(code))
+        fail("stopconttest: wait cont FAIL\n");
+    user_puts("stopconttest: wait cont PASS\n");
     (void)user_sleep(2);
 
     idx = find_slot(pid);

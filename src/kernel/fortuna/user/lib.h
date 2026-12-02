@@ -75,6 +75,18 @@
 #define SA_RESTART 1u
 #define SA_ONSTACK 2u
 
+/*
+ * F003.27：SYS_WAIT 的第三个参数。默认 0 只等退出；WUNTRACED 让 STOPPED
+ * 也返回，WCONTINUED 让一次 SIGCONT 恢复返回。事件码使用独立高位：
+ * stop = 0x40000000|sig，continue = 0x20000000。
+ */
+#define WAIT_WUNTRACED 1u
+#define WAIT_WCONTINUED 2u
+#define WAIT_STOP_CODE(sig) (0x40000000u | (u32)(sig))
+#define WAIT_CONTINUED_CODE 0x20000000u
+#define WAIT_IS_STOPPED(code) (((code) & 0xff000000u) == 0x40000000u)
+#define WAIT_IS_CONTINUED(code) ((code) == 0x20000000u)
+
 /* 无读端 pipe 写且 SIGPIPE 被忽略或屏蔽时的返回码。 */
 #define EPIPE (-32)
 
@@ -270,6 +282,11 @@ static inline long user_fork(void)
 static inline long user_wait(long pid, long *code)
 {
     return syscall3(SYS_WAIT, pid, (long)code, 0);
+}
+
+static inline long user_wait_options(long pid, long *code, long options)
+{
+    return syscall3(SYS_WAIT, pid, (long)code, options);
 }
 
 static inline long user_pipe(long *fds)

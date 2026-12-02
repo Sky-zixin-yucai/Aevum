@@ -47,6 +47,7 @@ static void child_ttin(void)
 {
     char c = 0;
 
+    (void)user_sigaction(SIGTTIN, (user_sighandler)SIG_DFL);
     (void)user_setpgid(0, 0);
     if (user_fd_read(0, &c, 1) == -3)
         user_exit(5);
@@ -79,6 +80,7 @@ static void child_ttou(long result_fd)
 {
     char c = '\0';
 
+    (void)user_sigaction(SIGTTOU, (user_sighandler)SIG_DFL);
     (void)user_setpgid(0, 0);
     for (;;) {
         long ret = user_fd_write(1, &c, 1);
@@ -180,6 +182,8 @@ static int run(void)
     long self_pgid;
 
     user_puts("ttictest: start\n");
+    if (user_sigaction(SIGTTOU, (user_sighandler)SIG_IGN) != 0)
+        return stage_fail("sigaction");
     self_pgid = user_getpgid(0);
     if (self_pgid <= 0 || user_tcgetpgrp(0) != self_pgid)
         return stage_fail("query");

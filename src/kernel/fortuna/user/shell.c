@@ -1,5 +1,20 @@
 #include "user/lib.h"
 
+/*
+ * F003.27：shell 作业表最多跟踪 4 个后台作业。用户代码页是只读的，
+ * 所以表本身放在 user_main 的栈上，通过指针传给内建命令，不设可写全局。
+ */
+#define SHELL_JOB_MAX 4u
+#define SHELL_JOB_FREE 0u
+#define SHELL_JOB_RUNNING 1u
+#define SHELL_JOB_STOPPED 2u
+
+struct shell_job {
+    u32 pid;
+    u32 pgid;
+    u8 state;
+};
+
 static void write_str(const char *s)
 {
     u32 n = 0;
@@ -106,9 +121,12 @@ static void split_cmd(char *text, char **cmd, char **arg)
     }
 }
 
-static void run_command(char *cmd, char *arg);
-static void run_pipeline(char *left, char *right);
-static void run_redirect(char *text, char *path, int mode);
+static void run_command(char *cmd, char *arg, struct shell_job *jobs);
+static void run_pipeline(char *left, char *right, struct shell_job *jobs);
+static void run_redirect(char *text, char *path, int mode,
+                         struct shell_job *jobs);
+static long job_alloc(struct shell_job *jobs, u32 pid, u32 pgid);
+static void job_child_signals(void);
 
 static void cmd_help(void)
 {
@@ -126,7 +144,10 @@ static void cmd_help(void)
     write_str("truncate shrink a disk file: truncate <path> <size>\n");
     write_str("exec    replace this image with a raw user program\n");
     write_str("fork    fork and wait: child exits with code 7\n");
-    write_str("spawn   fork a sleeping child and return its pid\n");
+    write_str("spawn   fork a sleeping background job and print pid\n");
+    write_str("jobs    list background jobs with id, pid and state\n");
+    write_str("fg      bring a job to the terminal: fg <job>\n");
+    write_str("bg      resume a stopped job in background: bg <job>\n");
     write_str("kill    send a signal: kill <pid> [sig] (default 15, 18 cont, 19 stop)\n");
     write_str("wait    reap a zombie child: wait <pid>\n");
     write_str("sig     print current pending mask and last signal\n");
@@ -415,6 +436,7 @@ static void cmd_fork(void)
         return;
     }
     if (pid == 0) {
+        job_child_signals();
         guard = 0x5678;
         write_str("child: pid ");
         write_u32((u32)user_getpid());
@@ -439,22 +461,58 @@ static void cmd_fork(void)
     write_str(guard == 0x1234 ? " stack isolated\n" : " stack shared\n");
 }
 
-static void cmd_spawn(void)
+static void cmd_spawn(struct shell_job *jobs)
 {
-    long pid = user_fork();
+    long slot;
+    long pid;
+    long job;
+    long i;
+    u32 code = 0;
 
+    for (slot = 0; slot < (long)SHELL_JOB_MAX; slot++) {
+        if (jobs[slot].state == SHELL_JOB_FREE)
+            break;
+    }
+    if (slot == (long)SHELL_JOB_MAX) {
+        write_str("spawn: job table full\n");
+        return;
+    }
+
+    pid = user_fork();
     if (pid < 0) {
         write_str("spawn: failed\n");
         return;
     }
     if (pid == 0) {
-        user_sleep(1200);
+        job_child_signals();
+        (void)user_setpgid(0, 0);
+        /*
+         * 单次长睡眠会被 SIGCONT 提前唤醒并直接退出；按 10 tick 分段，
+         * 停止再继续后仍能保持约 12 秒的运行窗口供 fg/bg 验收。
+         */
+        for (i = 0; i < 120; i++)
+            user_sleep(10);
         user_exit(0);
         for (;;)
             ;
     }
+    if (user_setpgid(pid, pid) != 0) {
+        (void)user_kill(pid, SIGKILL);
+        (void)user_wait(pid, (long *)&code);
+        write_str("spawn: setpgid failed\n");
+        return;
+    }
+    job = job_alloc(jobs, (u32)pid, (u32)pid);
+    if (job < 0) {
+        (void)user_kill(pid, SIGKILL);
+        (void)user_wait(pid, (long *)&code);
+        write_str("spawn: job table full\n");
+        return;
+    }
     write_str("spawn: pid ");
     write_u32((u32)pid);
+    write_str(" job ");
+    write_u32((u32)job);
     write_char('\n');
 }
 
@@ -504,6 +562,179 @@ static long find_thread_by_pid(u32 pid)
             return i;
     }
     return -1;
+}
+
+static void job_child_signals(void)
+{
+    (void)user_sigaction(SIGTTOU, (user_sighandler)SIG_DFL);
+    (void)user_sigaction(SIGTTIN, (user_sighandler)SIG_DFL);
+    (void)user_sigaction(SIGTSTP, (user_sighandler)SIG_DFL);
+}
+
+static long job_alloc(struct shell_job *jobs, u32 pid, u32 pgid)
+{
+    long i;
+
+    for (i = 0; i < (long)SHELL_JOB_MAX; i++) {
+        if (jobs[i].state != SHELL_JOB_FREE)
+            continue;
+        jobs[i].pid = pid;
+        jobs[i].pgid = pgid;
+        jobs[i].state = SHELL_JOB_RUNNING;
+        return i + 1;
+    }
+    return -1;
+}
+
+static void job_release(struct shell_job *jobs, long index)
+{
+    jobs[index].pid = 0;
+    jobs[index].pgid = 0;
+    jobs[index].state = SHELL_JOB_FREE;
+}
+
+/*
+ * 0 空闲，1 运行，2 停止，-1 已回收/已消失。ZOMBIE 在这里 reap，
+ * 避免 jobs 轮询留下僵尸。
+ */
+static int job_update(struct shell_job *jobs, long index)
+{
+    struct shell_job *job = &jobs[index];
+    long slot;
+    long state;
+    u32 code = 0;
+
+    if (job->state == SHELL_JOB_FREE)
+        return 0;
+    slot = find_thread_by_pid(job->pid);
+    if (slot < 0) {
+        job_release(jobs, index);
+        return -1;
+    }
+    state = user_proc_state(slot);
+    if (state == 5) {
+        if (user_wait((long)job->pid, (long *)&code) != (long)job->pid)
+            return 1;
+        job_release(jobs, index);
+        return -1;
+    }
+    if (state == 6) {
+        job->state = SHELL_JOB_STOPPED;
+        return 2;
+    }
+    job->state = SHELL_JOB_RUNNING;
+    return 1;
+}
+
+static void cmd_jobs(struct shell_job *jobs)
+{
+    long i;
+    long shown = 0;
+    long state;
+
+    for (i = 0; i < (long)SHELL_JOB_MAX; i++) {
+        struct shell_job *job = &jobs[i];
+
+        if (job->state == SHELL_JOB_FREE)
+            continue;
+        state = job_update(jobs, i);
+        if (state <= 0)
+            continue;
+        shown = 1;
+        write_u32((u32)i + 1u);
+        write_char(' ');
+        if (state == 1) {
+            write_str("pid ");
+            write_u32(job->pid);
+            write_str(" running\n");
+        } else {
+            write_str("stopped\n");
+        }
+    }
+    if (!shown)
+        write_str("jobs: none\n");
+}
+
+static void cmd_fg(struct shell_job *jobs, char *arg)
+{
+    u32 id;
+    u32 self_pgid;
+    char *p = arg ? skip_spaces(arg) : "";
+    struct shell_job *job;
+    u32 code = 0;
+    long state;
+    int restored;
+
+    if (!parse_u32(&p, &id) || id == 0 || id > SHELL_JOB_MAX ||
+        jobs[id - 1u].state == SHELL_JOB_FREE) {
+        write_str("fg: usage: fg <job>\n");
+        return;
+    }
+    state = job_update(jobs, (long)id - 1);
+    if (state <= 0) {
+        write_str("fg: done\n");
+        return;
+    }
+    job = &jobs[id - 1u];
+    self_pgid = (u32)user_getpgid(0);
+    if (self_pgid == 0)
+        self_pgid = 1u;
+    if (user_tcsetpgrp(0, (long)job->pgid) < 0) {
+        write_str("fg: tty\n");
+        return;
+    }
+    if (state == 2 && user_kill(-(long)job->pgid, SIGCONT) < 0) {
+        (void)user_tcsetpgrp(0, (long)self_pgid);
+        write_str("fg: cont\n");
+        return;
+    }
+
+    if (user_wait_options((long)job->pid, (long *)&code,
+                          WAIT_WUNTRACED) < 0) {
+        (void)user_tcsetpgrp(0, (long)self_pgid);
+        write_str("fg: wait\n");
+        return;
+    }
+    restored = user_tcsetpgrp(0, (long)self_pgid) >= 0;
+    if (WAIT_IS_STOPPED(code)) {
+        job->state = SHELL_JOB_STOPPED;
+        write_str("fg: stopped\n");
+    } else {
+        job_release(jobs, (long)id - 1);
+        write_str("fg: done\n");
+    }
+    if (!restored)
+        write_str("fg: tty restore\n");
+}
+
+static void cmd_bg(struct shell_job *jobs, char *arg)
+{
+    u32 id;
+    char *p = arg ? skip_spaces(arg) : "";
+    struct shell_job *job;
+    long state;
+
+    if (!parse_u32(&p, &id) || id == 0 || id > SHELL_JOB_MAX ||
+        jobs[id - 1u].state == SHELL_JOB_FREE) {
+        write_str("bg: usage: bg <job>\n");
+        return;
+    }
+    state = job_update(jobs, (long)id - 1);
+    if (state <= 0) {
+        write_str("bg: done\n");
+        return;
+    }
+    job = &jobs[id - 1u];
+    if (state == 1) {
+        write_str("bg: running\n");
+        return;
+    }
+    if (user_kill(-(long)job->pgid, SIGCONT) < 0) {
+        write_str("bg: cont\n");
+        return;
+    }
+    job->state = SHELL_JOB_RUNNING;
+    write_str("bg: resumed\n");
 }
 
 static long find_thread_by_ppid(u32 ppid, u32 exclude)
@@ -602,6 +833,7 @@ static void cmd_orphan(char *arg)
     if (child == 0) {
         long g;
 
+        job_child_signals();
         user_close(fds[0]);
         g = user_fork();
         if (g < 0) {
@@ -774,7 +1006,7 @@ static void cmd_uptime(void)
     write_str(" s)\n");
 }
 
-static void run_command(char *cmd, char *arg)
+static void run_command(char *cmd, char *arg, struct shell_job *jobs)
 {
     if (streq(cmd, "help")) {
         cmd_help();
@@ -806,7 +1038,13 @@ static void run_command(char *cmd, char *arg)
     } else if (streq(cmd, "fork")) {
         cmd_fork();
     } else if (streq(cmd, "spawn")) {
-        cmd_spawn();
+        cmd_spawn(jobs);
+    } else if (streq(cmd, "jobs")) {
+        cmd_jobs(jobs);
+    } else if (streq(cmd, "fg")) {
+        cmd_fg(jobs, arg);
+    } else if (streq(cmd, "bg")) {
+        cmd_bg(jobs, arg);
     } else if (streq(cmd, "kill")) {
         cmd_kill(arg);
     } else if (streq(cmd, "wait")) {
@@ -828,7 +1066,7 @@ static void run_command(char *cmd, char *arg)
     }
 }
 
-static void run_pipeline(char *left, char *right)
+static void run_pipeline(char *left, char *right, struct shell_job *jobs)
 {
     char *lcmd;
     char *larg;
@@ -863,11 +1101,12 @@ static void run_pipeline(char *left, char *right)
         return;
     }
     if (pid == 0) {
+        job_child_signals();
         user_close(fds[0]);
         if (user_dup2(fds[1], 1) < 0)
             user_exit(9);
         user_close(fds[1]);
-        run_command(lcmd, larg);
+        run_command(lcmd, larg, jobs);
         user_exit(0);
     }
 
@@ -880,7 +1119,7 @@ static void run_pipeline(char *left, char *right)
         return;
     }
     user_close(fds[0]);
-    run_command(rcmd, rarg);
+    run_command(rcmd, rarg, jobs);
     user_dup2(saved, 0);
     user_close(saved);
 
@@ -896,7 +1135,8 @@ static void run_pipeline(char *left, char *right)
     write_char('\n');
 }
 
-static void run_redirect(char *text, char *path, int mode)
+static void run_redirect(char *text, char *path, int mode,
+                         struct shell_job *jobs)
 {
     char *cmd;
     char *arg;
@@ -937,7 +1177,7 @@ static void run_redirect(char *text, char *path, int mode)
         return;
     }
     user_close(fd);
-    run_command(cmd, arg);
+    run_command(cmd, arg, jobs);
     user_dup2(saved, target);
     user_close(saved);
 
@@ -947,11 +1187,33 @@ static void run_redirect(char *text, char *path, int mode)
     write_char('\n');
 }
 
+static void shell_job_init(void)
+{
+    u32 pgid = (u32)user_getpgid(0);
+
+    if (pgid == 0)
+        pgid = 1u;
+    /*
+     * shell 在 fg 子进程停下后要从前台组收回终端，此时 shell 自己是后台；
+     * POSIX shell 同样忽略这三个作业控制信号，否则收回动作会被 SIGTTOU
+     * 停住。spawn/fork 的子进程会重置回默认动作。
+     */
+    (void)user_sigaction(SIGTTOU, (user_sighandler)SIG_IGN);
+    (void)user_sigaction(SIGTTIN, (user_sighandler)SIG_IGN);
+    (void)user_sigaction(SIGTSTP, (user_sighandler)SIG_IGN);
+    (void)user_tcsetpgrp(0, (long)pgid);
+}
+
 static void user_main(void)
 {
     char line[128];
+    struct shell_job jobs[SHELL_JOB_MAX];
+    long i;
 
+    for (i = 0; i < (long)SHELL_JOB_MAX; i++)
+        jobs[i].state = SHELL_JOB_FREE;
     write_str("Fortuna user shell (U-mode)\n");
+    shell_job_init();
 
     for (;;) {
         long len;
@@ -993,14 +1255,15 @@ static void user_main(void)
                 continue;
             }
             if (op == '|')
-                run_pipeline(left, right);
+                run_pipeline(left, right, jobs);
             else
-                run_redirect(left, right, op == 'A' ? 2 : op == '>');
+                run_redirect(left, right, op == 'A' ? 2 : op == '>',
+                             jobs);
             continue;
         }
 
         split_cmd(cmd, &cmd, &left);
-        run_command(cmd, left);
+        run_command(cmd, left, jobs);
     }
 }
 

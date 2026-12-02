@@ -546,9 +546,11 @@ static void sys_proc_blocks(struct trap_frame *frame)
     frame->regs[9] = sched_thread_proc_blocks(frame->regs[9]);
 }
 
-static struct process *child_find(struct process *parent, u32 pid)
+static struct process *child_find(struct process *parent, u32 pid, u32 options)
 {
     struct process *first = 0;
+    struct process *stopped = 0;
+    struct process *continued = 0;
     u32 i;
 
     for (i = 0; i < process_capacity(); i++) {
@@ -562,7 +564,22 @@ static struct process *child_find(struct process *parent, u32 pid)
             return p;
         if (first == 0)
             first = p;
+        if (continued == 0 && p->continued != 0 &&
+            (options & FORTUNA_WAIT_WCONTINUED) != 0)
+            continued = p;
+        if (stopped == 0 && p->state == PROCESS_STOPPED &&
+            p->stop_sig != 0 &&
+            (options & FORTUNA_WAIT_WUNTRACED) != 0)
+            stopped = p;
     }
+    /*
+     * 恢复事件先于后续停止事件；stop_sig 在一次 WUNTRACED 报告后清零，
+     * 避免同一个 STOPPED 状态被重复取走。
+     */
+    if (continued != 0)
+        return continued;
+    if (stopped != 0)
+        return stopped;
     return first;
 }
 
@@ -645,18 +662,20 @@ static void sys_wait(struct trap_frame *frame)
 {
     u32 pid = frame->regs[9];
     u32 code_ptr = frame->regs[10];
+    u32 options = frame->regs[11];
     struct process *parent = process_current();
     struct process *child;
     u32 child_pid;
     u32 code;
 
-    if (parent == 0 || !user_range_ok(code_ptr, sizeof(u32))) {
+    if (parent == 0 || !user_range_ok(code_ptr, sizeof(u32)) ||
+        (options & ~(FORTUNA_WAIT_WUNTRACED | FORTUNA_WAIT_WCONTINUED)) != 0) {
         frame->regs[9] = (u32)-1;
         return;
     }
 
     for (;;) {
-        child = child_find(parent, pid);
+        child = child_find(parent, pid, options);
         if (child == 0) {
             parent->waiting_child = 0;
             frame->regs[9] = (u32)-1;
@@ -671,6 +690,24 @@ static void sys_wait(struct trap_frame *frame)
             *(volatile u32 *)code_ptr = code;
             process_signal_clear(parent, FORTUNA_SIGCHLD);
             frame->regs[9] = child_pid;
+            return;
+        }
+        if (child->continued != 0 &&
+            (options & FORTUNA_WAIT_WCONTINUED) != 0) {
+            parent->waiting_child = 0;
+            child->continued = 0;
+            *(volatile u32 *)code_ptr = FORTUNA_WAIT_CONTINUED_CODE;
+            frame->regs[9] = child->pid;
+            return;
+        }
+        if (child->state == PROCESS_STOPPED && child->stop_sig != 0 &&
+            (options & FORTUNA_WAIT_WUNTRACED) != 0) {
+            u32 sig = child->stop_sig;
+
+            parent->waiting_child = 0;
+            child->stop_sig = 0;
+            *(volatile u32 *)code_ptr = FORTUNA_WAIT_STOP_CODE(sig);
+            frame->regs[9] = child->pid;
             return;
         }
 
@@ -691,20 +728,28 @@ static void sys_wait(struct trap_frame *frame)
 
 static int kill_deliver(struct process *target, u32 sig, u32 self)
 {
+    u32 handler;
+
     if (sig == 0)
         return 1;
     if (process_signal_send(target, sig) != 0)
         return 0;
+    handler = process_signal_handler(target, sig);
     if (target->pid != self)
         (void)sched_wake_process(target);
 
     /*
-     * F003.14：SIGSTOP 立即冻结目标，SIGCONT 立即解冻；SIGKILL 也要先
-     * 解冻，否则停在 STOPPED 的进程收不到致命信号。SIGSTOP 不进 pending，
-     * 避免 SIGCONT 后又被同一信号停一次。
+     * F003.14/F003.27：SIGSTOP 立即冻结目标；默认动作的 SIGTSTP/TTIN/TTOU
+     * 也走同一条路径。若只挂 pending，进程从 STOPPED 恢复后再次收到
+     * SIGTSTP 时，睡眠系统调用会连续返回 -3，信号却可能赶不上在返回
+     * 用户态前投递，作业会直接跑完退出。这里在发送点冻结，并清掉 pending，
+     * 语义仍是“默认动作=停止”，自定义 handler / SIG_IGN 不受影响。
      */
-    if (sig == FORTUNA_SIGSTOP) {
-        (void)process_signal_clear(target, FORTUNA_SIGSTOP);
+    if (sig == FORTUNA_SIGSTOP ||
+        (handler == FORTUNA_SIG_DFL &&
+         (sig == FORTUNA_SIGTSTP || sig == FORTUNA_SIGTTIN ||
+          sig == FORTUNA_SIGTTOU))) {
+        (void)process_signal_clear(target, sig);
         return sched_stop_process(target) >= 0;
     }
     if (sig == FORTUNA_SIGCONT || sig == FORTUNA_SIGKILL)
@@ -885,15 +930,35 @@ static void sys_tcsetpgrp(struct trap_frame *frame)
 {
     struct process *p = process_current();
     u32 pgid = frame->regs[10];
+    u32 fg;
+    u32 ttou_bit;
 
-    if (p == 0 || !current_fd_is_tty((int)frame->regs[9]) ||
-        tty_foreground_pgrp(p->sid) == 0 || pgid == 0 ||
-        !process_group_in_session(pgid, p->sid) ||
-        tty_set_foreground(p->sid, pgid) != 0) {
+    if (p == 0 || !current_fd_is_tty((int)frame->regs[9])) {
         frame->regs[9] = (u32)-1;
         return;
     }
-    frame->regs[9] = 0;
+    fg = tty_foreground_pgrp(p->sid);
+    if (fg == 0 || pgid == 0 || !process_group_in_session(pgid, p->sid)) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+
+    /*
+     * F003.27：POSIX 作业控制要求后台调用者在未忽略、未屏蔽 SIGTTOU 时
+     * 先收到 SIGTTOU。默认动作会把调用者停住，本次 tcsetpgrp 返回 -3；
+     * shell 在启动时把 SIGTTOU 设为 SIG_IGN，才能在前台作业结束后收回
+     * 控制终端。
+     */
+    ttou_bit = 1u << (FORTUNA_SIGTTOU - 1u);
+    if (p->pgid != fg &&
+        process_signal_handler(p, FORTUNA_SIGTTOU) != FORTUNA_SIG_IGN &&
+        (process_signal_mask(p) & ttou_bit) == 0) {
+        (void)process_signal_send(p, FORTUNA_SIGTTOU);
+        frame->regs[9] = (u32)-3;
+        return;
+    }
+
+    frame->regs[9] = tty_set_foreground(p->sid, pgid) == 0 ? 0u : (u32)-1;
 }
 
 static void sys_sigreturn(struct trap_frame *frame)
