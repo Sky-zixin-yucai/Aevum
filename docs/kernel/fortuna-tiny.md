@@ -149,17 +149,20 @@ ESP32-C3（LuatOS Core / SuperMini，Tiny，100 元）
 
 ## 九、代码落地状态
 
-代码目录已创建为 `src/kernel/fortuna-tiny/`，和 `src/kernel/fortuna/` 平级。第一批只做 P0-1：
+代码目录已创建为 `src/kernel/fortuna-tiny/`，和 `src/kernel/fortuna/` 平级。当前完成 P0-1 和 P0-2 的时基部分：
 
 - `arch/rv32m/start.S`：C3 M-mode 启动、`.data` 搬运、`.bss` 清零。
 - `arch/rv32m/trap.S`、`trap.c`：最小 trap 帧和异常打印。
+- `arch/rv32m/timebase.c`：C3 SYSTIMER UNIT0 轮询时基，CNT_CLK 平均 16 MHz；`main` 每 10 ms 调用一次 `sched_tick()`，形成 100 Hz 软件 tick。
 - `board/c3_luatos_core/uart.c`：UART0 115200 8N1，LuatOS C3 核心板板载 USB-UART。
-- `board/c3_luatos_core/board.c`：板载 LED GPIO12/13 高电平点亮；`main` 用忙等循环让状态灯心跳。
+- `board/c3_luatos_core/board.c`：板载 LED GPIO12/13 高电平点亮；状态灯以 1 Hz 心跳闪烁。
 - `core/task.c`：静态任务表、固定优先级选择、同优先级轮转；host 单测通过。
 - `Makefile`：`-march=rv32imc -mabi=ilp32` 的 C3 ELF 构建。
 - `tools/make-image.ps1`：调用 esptool `elf2image` 生成 C3 烧录映像；`tools/flash.ps1 -Port COMx` 构建、转映像并烧到 `0x0`。
 
-当前 ELF 仍是 RAM 链接（IRAM `0x40380000` / DRAM `0x3FC80000`），直接 `esptool write-flash` 不能烧。现在已经用 esptool `elf2image` 生成 `build/fortuna-tiny-image.bin`：2,816 B、两个 RAM 段、入口 `0x40380000`、checksum 有效；烧录偏移 `0x0`，由 C3 ROM 直接加载，暂不使用分区表。这个映像还没有上板验证，第一次烧录结果就是验收。当前 LuatOS 核心板是板载 USB-UART（CH343/CH340 一类），USB-C 同时用于烧录和控制台；如果是 USB-direct 版本，UART0 需要外接 USB-TTL。
+当前 ELF 仍是 RAM 链接（IRAM `0x40380000` / DRAM `0x3FC80000`）。已生成 `build/fortuna-tiny-image.bin`：3,152 B、两个 RAM 段、入口 `0x40380000`、checksum `0x69` 有效；烧录偏移 `0x0`，由 C3 ROM 直接加载，暂不使用分区表。这个映像还没有上板验证，第一次烧录结果就是验收。当前 LuatOS 核心板是板载 USB-UART（CH343/CH340 一类），USB-C 同时用于烧录和控制台；如果是 USB-direct 版本，UART0 需要外接 USB-TTL。
+
+注意：当前 100 Hz 是 **轮询软件 tick**，还不是 SYSTIMER 比较器中断，也没有上下文切换。下一步才是“比较器中断 + 真实上下文切换 + 每任务栈”。
 
 ## 十、文档关系
 

@@ -6,13 +6,15 @@ VFS.  It is not the S-mode Fortuna App in `../fortuna/`.
 
 ## Status
 
-This is the first code cut, P0-1 only:
+This is the first code cut, P0-1 plus the P0-2 time base:
 
 - C3 M-mode reset path (`arch/rv32m/start.S`)
 - RAM-linked linker map for the C3 SRAM windows
 - minimal trap entry and exception print
 - UART0 115200 8N1 console over the on-board USB-UART bridge
-- two on-board LEDs (GPIO12/13, active-high), status LED heartbeat in `main`
+- two on-board LEDs (GPIO12/13, active-high), 1 Hz status heartbeat driven by SYSTIMER
+- C3 SYSTIMER time base at 16 MHz, polled from `arch/rv32m/timebase.c`
+- 100 Hz software tick: `main` calls `sched_tick()` every 10 ms
 - host-testable static task table and fixed-priority picker
 - `make test` host test
 - flashable C3 image via `tools/make-image.ps1` (esptool `elf2image`)
@@ -21,7 +23,8 @@ Not done yet:
 
 - on-board verification: the image is generated and checksum-valid, but has
   **not** been flashed to the real board yet
-- timer tick and context switch
+- SYSTIMER comparator interrupt and a real context switch; the current 100 Hz
+  tick is polled, not preemptive
 - U-mode/PMP task isolation
 - TB6612, N20 encoder, MPU6050, OLED, ESP-01S drivers
 - 100 Hz control loop and safety state machine
@@ -74,12 +77,13 @@ Expected artifacts:
 - `build/fortuna-tiny-image.bin` — ESP32-C3 image for `esptool`
 - `build/fortuna-tiny.map`
 
-The image is 2,816 bytes with two RAM segments, entry `0x40380000`, and a
+The image is 3,152 bytes with two RAM segments, entry `0x40380000`, and a
 valid checksum.  It is an application image written at flash offset `0x0`
 so the C3 ROM loads it directly; no partition table is used yet.
 
 ## Next
 
 1. Flash the image to the real board and confirm UART0 banner + LED heartbeat.
-2. Add SYSTIMER tick at 100 Hz and a real context switch.
+2. Turn the polled 100 Hz tick into a SYSTIMER comparator interrupt, then add
+   a real context switch and per-task stacks.
 3. Then TB6612 and the safety stop path.

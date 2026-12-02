@@ -1,13 +1,13 @@
 #include "board.h"
 #include "config.h"
 #include "task.h"
+#include "timebase.h"
 #include "trap.h"
-
-static void busy_wait(void);
 
 int main(void)
 {
     trap_init();
+    timebase_init();
     board_init();
     task_init();
 
@@ -23,7 +23,9 @@ int main(void)
     uart_puts(" MHz\n");
     uart_puts("  tick      : ");
     uart_put_u32(CONFIG_TICK_HZ);
-    uart_puts(" Hz (target)\n");
+    uart_puts(" Hz (software, SYSTIMER ");
+    uart_put_u32(CONFIG_SYSTIMER_HZ / 1000000u);
+    uart_puts(" MHz)\n");
     uart_puts("  tasks     : ");
     uart_put_u32(task_count());
     uart_puts(" static slots\n");
@@ -37,25 +39,51 @@ int main(void)
     uart_puts("/");
     uart_put_u32(BOARD_LED_AUX_GPIO);
     uart_puts(" active-high\n");
-    uart_puts("  stage     : P0-1 boot + trap + static task table\n");
+    uart_puts("  stage     : P0-2 SYSTIMER timebase + 100 Hz software tick\n");
     uart_puts("  image     : tools/make-image.ps1 -> build/fortuna-tiny-image.bin\n");
     uart_puts("\n");
 
-    /*
-     * Board bring-up heartbeat.  This is a rough busy-wait, not a timer:
-     * it only proves that the CPU reaches main() and can toggle a GPIO.
-     */
-    for (;;) {
-        board_led_set(BOARD_LED_STATUS, true);
-        busy_wait();
-        board_led_set(BOARD_LED_STATUS, false);
-        busy_wait();
-    }
-}
+    {
+        uint32_t next_tick = timebase_ticks();
+        uint32_t next_heartbeat = timebase_ticks();
+        uint32_t next_report = timebase_ticks();
+        bool led_on = false;
 
-static void busy_wait(void)
-{
-    for (volatile uint32_t i = 0; i < 3000000u; ++i) {
-        __asm__ volatile("nop");
+        /*
+         * Bench loop: the SYSTIMER gives a real 16 MHz time base, but the
+         * scheduler is still driven by polling.  This is a 100 Hz software
+         * tick, not a preemptive timer interrupt yet.
+         */
+        for (;;) {
+            uint32_t now = timebase_ticks();
+
+            if ((uint32_t)(now - next_tick) >= CONFIG_TICK_TICKS) {
+                next_tick += CONFIG_TICK_TICKS;
+                sched_tick();
+            }
+
+            if ((uint32_t)(now - next_heartbeat) >=
+                (CONFIG_SYSTIMER_HZ / 2u)) {
+                next_heartbeat += CONFIG_SYSTIMER_HZ / 2u;
+                led_on = !led_on;
+                board_led_set(BOARD_LED_STATUS, led_on);
+            }
+
+            if ((uint32_t)(now - next_report) >= CONFIG_SYSTIMER_HZ) {
+                int current;
+
+                next_report += CONFIG_SYSTIMER_HZ;
+                uart_puts("  tick=");
+                uart_put_u32(sched_ticks());
+                uart_puts("  current=");
+                current = sched_current();
+                if (current < 0) {
+                    uart_puts("-");
+                } else {
+                    uart_put_u32((uint32_t)current);
+                }
+                uart_puts("\n");
+            }
+        }
     }
 }

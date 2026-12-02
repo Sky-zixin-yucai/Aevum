@@ -28,6 +28,7 @@ SRCS     := main.c \
             arch/rv32m/start.S \
             arch/rv32m/trap.S \
             arch/rv32m/trap.c \
+            arch/rv32m/timebase.c \
             board/c3_luatos_core/board.c \
             board/c3_luatos_core/uart.c
 OBJS     := $(addprefix build/,$(SRCS:=.o))
