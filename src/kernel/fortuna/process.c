@@ -478,6 +478,12 @@ int process_sigaction_flags(struct process *p, u32 sig, u32 handler, u32 flags)
     if (sig == 0 || sig > FORTUNA_SIG_MAX ||
         sig == FORTUNA_SIGKILL || sig == FORTUNA_SIGSTOP)
         return -1;
+    /*
+     * 页错误必须先能投递出 SIGSEGV；忽略它会让故障指令反复重入。
+     * 这里直接拒绝，避免用户态把缺页变成死循环。
+     */
+    if (sig == FORTUNA_SIGSEGV && handler == FORTUNA_SIG_IGN)
+        return -1;
     if ((flags & ~(FORTUNA_SA_RESTART | FORTUNA_SA_ONSTACK)) != 0)
         return -1;
     if (handler != FORTUNA_SIG_DFL && handler != FORTUNA_SIG_IGN) {

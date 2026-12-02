@@ -19,8 +19,13 @@
 #define SIE_SEIE (1u << 9)
 #define SSTATUS_SIE (1u << 1)
 #define SSTATUS_SPIE (1u << 5)
+#define SSTATUS_SPP (1u << 8)
 #define SSTATUS_SUM (1u << 18)
 #define SIP_SSIP (1u << 1)
+
+#define SCAUSE_INST_PAGE_FAULT 12u
+#define SCAUSE_LOAD_PAGE_FAULT 13u
+#define SCAUSE_STORE_PAGE_FAULT 15u
 
 #define TIMER_INTERVAL 100000u /* QEMU virt 10 MHz timebase，10 ms */
 
@@ -136,6 +141,23 @@ static int deliver_handler(struct trap_frame *frame, struct process *p,
     return 0;
 }
 
+static void terminate_process(struct process *p, u32 sig)
+{
+    struct process *parent;
+
+    if (p == 0)
+        return;
+    parent = p->parent;
+    (void)process_set_exit_code(p, 0x80000000u | sig);
+    (void)process_reparent_orphans(p);
+    fd_table_close_all(&p->fds);
+    if (parent != 0 &&
+        process_signal_send(parent, FORTUNA_SIGCHLD) == 0 &&
+        parent->waiting_child)
+        (void)sched_wake_process(parent);
+    sched_exit_current();
+}
+
 static void deliver_signals(struct trap_frame *frame)
 {
     struct process *p = process_current();
@@ -143,7 +165,6 @@ static void deliver_signals(struct trap_frame *frame)
     if (p == 0 || p->state == PROCESS_ZOMBIE)
         return;
     for (;;) {
-        struct process *parent;
         u32 handler;
         u32 pending = process_signal_pending(p);
         u32 sig = ((pending & (1u << (FORTUNA_SIGKILL - 1u))) != 0) ?
@@ -176,17 +197,52 @@ static void deliver_signals(struct trap_frame *frame)
             deliver_handler(frame, p, sig, handler) == 0)
             return;
 
-        parent = p->parent;
-        (void)process_set_exit_code(p, 0x80000000u | sig);
-        (void)process_reparent_orphans(p);
-        fd_table_close_all(&p->fds);
-        if (parent != 0 &&
-            process_signal_send(parent, FORTUNA_SIGCHLD) == 0 &&
-            parent->waiting_child)
-            (void)sched_wake_process(parent);
-        sched_exit_current();
+        terminate_process(p, sig);
         return;
     }
+}
+
+static void handle_user_page_fault(struct trap_frame *frame, u32 code, u32 scause)
+{
+    struct process *p = process_current();
+    u32 bit = 1u << (FORTUNA_SIGSEGV - 1u);
+    u32 stval;
+
+    __asm__ volatile("csrr %0, stval" : "=r"(stval));
+
+    uart_puts("Fortuna user page fault: scause=");
+    uart_put_u32(scause);
+    uart_puts(" code=");
+    uart_put_u32(code);
+    uart_puts(" stval=");
+    uart_put_u32(stval);
+    uart_puts(" sepc=");
+    uart_put_u32(frame->sepc);
+    uart_puts(" pid=");
+    uart_put_u32(p != 0 ? p->pid : 0);
+    uart_puts(" tid=");
+    uart_put_u32(sched_current_index());
+    uart_puts("\n");
+
+    if (p == 0 || p->state == PROCESS_ZOMBIE) {
+        panic_code("user page fault without process", scause, frame->sepc,
+                   frame);
+    }
+
+    /*
+     * 页错误不能像普通信号那样延迟：handler 里再 fault、信号被屏蔽，
+     * 或用户把 SIGSEGV 设成 SIG_IGN，都会让故障指令反复重入。
+     * 这几种情况直接按默认动作终止。
+     */
+    if (process_signal_in_handler(p) ||
+        (process_signal_mask(p) & bit) != 0 ||
+        process_signal_handler(p, FORTUNA_SIGSEGV) == FORTUNA_SIG_IGN) {
+        terminate_process(p, FORTUNA_SIGSEGV);
+        return;
+    }
+
+    if (process_signal_send(p, FORTUNA_SIGSEGV) != 0)
+        terminate_process(p, FORTUNA_SIGSEGV);
 }
 
 struct trap_frame *trap_handler(struct trap_frame *frame)
@@ -220,6 +276,12 @@ struct trap_frame *trap_handler(struct trap_frame *frame)
                 process_syscall_restart_record(process_current(),
                                                frame->sepc - 4u,
                                                frame->pad[0]);
+        } else if (code == SCAUSE_INST_PAGE_FAULT ||
+                   code == SCAUSE_LOAD_PAGE_FAULT ||
+                   code == SCAUSE_STORE_PAGE_FAULT) {
+            if ((frame->sstatus & SSTATUS_SPP) != 0)
+                panic_code("kernel page fault", scause, frame->sepc, frame);
+            handle_user_page_fault(frame, code, scause);
         } else {
             panic_code("unexpected exception", scause, frame->sepc, frame);
         }

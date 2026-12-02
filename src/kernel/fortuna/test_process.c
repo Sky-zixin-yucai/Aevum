@@ -469,6 +469,8 @@ static void test_signal_mask_state(void)
     CHECK(process_signal_handler(parent, FORTUNA_SIGINT) == FORTUNA_SIG_IGN);
     CHECK(process_sigaction(parent, FORTUNA_SIGKILL, FORTUNA_SIG_IGN) == -1);
     CHECK(process_sigaction(parent, 19u, FORTUNA_SIG_IGN) == -1);
+    CHECK(process_sigaction(parent, FORTUNA_SIGSEGV, FORTUNA_SIG_IGN) == -1);
+    CHECK(process_sigaction(parent, FORTUNA_SIGSEGV, FORTUNA_SIG_DFL) == 0);
 
     CHECK(process_signal_mask_set(parent, FORTUNA_SIG_BLOCK,
                                  (1u << (FORTUNA_SIGINT - 1u)) |

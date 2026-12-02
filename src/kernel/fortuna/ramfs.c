@@ -26,6 +26,8 @@ extern unsigned char renametest_program_bin[];
 extern unsigned int renametest_program_bin_len;
 extern unsigned char jobctltest_program_bin[];
 extern unsigned int jobctltest_program_bin_len;
+extern unsigned char faulttest_program_bin[];
+extern unsigned int faulttest_program_bin_len;
 
 static const char motd[] =
     "Fortuna RV32\n"
@@ -68,4 +70,6 @@ void ramfs_init(void)
                  renametest_program_bin_len);
     vfs_register("/jobctltest", (const char *)jobctltest_program_bin,
                  jobctltest_program_bin_len);
+    vfs_register("/faulttest", (const char *)faulttest_program_bin,
+                 faulttest_program_bin_len);
 }
