@@ -42,7 +42,7 @@ src/kernel/fortuna/
 ├─ arch/riscv/
 │  ├─ start.S         # 设置栈、清 BSS、跳 main
 │  ├─ trap.S          # 保存 x1..x31/sepc/sstatus，支持换栈
-│  ├─ linker.ld       # 内核 0x80200000，用户代码 0x81000000，guard 0x81004000，栈 0x81005000
+│  ├─ linker.ld       # 内核 0x80200000，用户代码 0x81000000，guard 0x81005000，栈 0x81006000
 │  └─ README.md
 ├─ drivers/
 │  ├─ uart.c / .h      # 16550 输出；RX 交给 tty
@@ -84,14 +84,14 @@ src/kernel/fortuna/
 
 - 内核根表 `kernel_pt[1024]` 映射 PLIC `0x0c000000`、UART `0x10000000`、
   `0x80000000` 4 MiB 内核大页和 `0x81000000` 引导镜像大页。
-- 每个进程槽有独立 `space_roots[16][1024]`、`space_l1[16][1024]`、四页代码
-  `space_code[16][0x4000]` 和一页栈 `space_stack[16][4096]`，全部 4 KiB 对齐。
-- 进程二级表第 0..3 项：四页代码 `0x81000000..0x81003fff` 为 U|RX；第 4 项
-  `0x81004000` 保持 0 作为 guard；第 5 项栈页 `0x81005000..0x81005fff` 为
+- 每个进程槽有独立 `space_roots[16][1024]`、`space_l1[16][1024]`、五页代码
+  `space_code[16][0x5000]` 和一页栈 `space_stack[16][4096]`，全部 4 KiB 对齐。
+- 进程二级表第 0..4 项：五页代码 `0x81000000..0x81004fff` 为 U|RX；第 5 项
+  `0x81005000` 保持 0 作为 guard；第 6 项栈页 `0x81006000..0x81006fff` 为
   U|RW；不同进程同一 VA 指向不同物理页。
 - `satp` 使用 Sv32，ASID 0；`vm_space_activate()` 切换进程根表，无当前进程时
   回内核根表并 `sfence.vma`。
-- `SYS_FORK` 用 `vm_space_clone()` 深拷贝五页；`SYS_WAIT` 回收后
+- `SYS_FORK` 用 `vm_space_clone()` 深拷贝六页；`SYS_WAIT` 回收后
   `vm_space_free()` 只清 `used`，页帧留给同槽下次分配。
 - `SYS_EXEC` 通过 `vm_space_code_writable()` 把当前进程第一页代码临时改成
   U|RW，复制完再用 `vm_space_code_executable()` 改回 U|RX，并执行
@@ -221,7 +221,7 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
 - F003.13 的 `struct process` 增加 `sig_alt_base/size/valid/active`。
   `SYS_SIGALTSTACK(44)` 用 `a0=base`、`a1=size`、`a2=oldp` 设置备用栈：
   `base=size=0` 关闭；非空区间必须 16 B 对齐、至少 256 B，且完全落在
-  `0x81005000..0x81006000` 用户栈页内；handler 运行期间拒绝修改。
+  `0x81006000..0x81007000` 用户栈页内；handler 运行期间拒绝修改。
   `SYS_SIGACTION_FLAGS(43)` 增加 `SA_ONSTACK=2`；`deliver_handler` 在该信号
   带 `SA_ONSTACK` 且备用栈有效时，把 148 B 信号帧放到 `base+size` 顶部，
   handler 的 `sp` 从帧下方开始，否则继续用原用户栈。`SYS_SIGRETURN` 恢复
@@ -298,7 +298,7 @@ U-mode 返回前写回 `sscratch`。`thread_create_user/thread_fork_user` 都把
   ramfs 增加 `/ttictest` 后为 17 个文件，加磁盘 4 个共 21 槽，
   `VFS_MAX_NODES` 仍是 23。
 - `SYS_EXEC` 只接受 `FEXE` 头的平铺 RV32 镜像；把正文拷到当前进程
-  `0x81000004`，清零通用寄存器（保留 `x2=0x81006000`），设置 `sepc/sstatus`
+  `0x81000004`，清零通用寄存器（保留 `x2=0x81007000`），设置 `sepc/sstatus`
   后 `sret`。成功后不返回；失败返回 -1。第二个程序退出后只剩 idle，没有
   shell 重启。
 

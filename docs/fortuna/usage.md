@@ -497,7 +497,7 @@ altstack: PASS
 ```
 
 程序把 SIGINT handler 注册为 `SA_ONSTACK`，配置
-`0x81005000 + 0x800` 的备用栈；handler 根据 148 B 信号帧地址判断实际栈，
+`0x81006000 + 0x800` 的备用栈；handler 根据 148 B 信号帧地址判断实际栈，
 把 `sigreturn` 恢复的 `a0` 写成不同标记。随后 `sigaltstack(0,0,&old)`
 关闭并确认旧区间，再发 SIGINT，handler 必须退回普通栈。无盘、legacy 和
 modern 三种启动都通过。
@@ -666,16 +666,18 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
   没有 `pipe2`、多段管道和并发命令组；向无读端 pipe 写会收到 `SIGPIPE`，
   默认终止，忽略或屏蔽时返回 `EPIPE(-32)`。
 - 备用信号栈没有独立页，必须落在唯一可写的用户栈页
-  `0x81005000..0x81006000` 内，至少 256 B、16 B 对齐；handler 运行期间不能
+  `0x81006000..0x81007000` 内，至少 256 B、16 B 对齐；handler 运行期间不能
   修改，未配置时带 `SA_ONSTACK` 的 handler 回退普通栈。
 - STOPPED 不保存冻结前的 READY/BLOCKED 原因，SIGCONT 后按 READY 重新竞争；
   单进程冻结只作用于一个绑定线程；F003.15 的组 STOP 会遍历组内成员。
-  F003.21 已有控制终端和前台组，但 `tcsetpgrp` 不检查后台调用，也不发
-  `SIGTTOU/SIGTTIN`；没有 `SIGTSTP` 作业控制。
+  F003.21 已有控制终端和前台组；F003.25 已补 `SIGTSTP/SIGTTIN/SIGTTOU` 和
+  TTY 前后台读写拦截，但仍没有 shell `jobs/fg/bg` 作业表和 `tcsetpgrp`
+  后台调用检查。
 - 重定向支持 `cmd > path`、`cmd < path` 和 `cmd >> path`：输出目标必须是已有
   可写文件，`>` 不 truncate，`>>` 从 EOF 追加；输入目标必须是已有可读文件；
   没有引号、转义和重定向组合。
-  shell `.user` 已到 16,336 B，16 KiB 只余 48 B，新增命令前必须先减体积。
+  shell `.user` 已到 16,336 B，五页 20 KiB 余 4,144 B；仍不建议无核算地
+  堆命令文案。
 - VFS 是平铺名字表，22 个静态节点；没有目录对象、权限和动态挂载。
 - FortunaFS 支持创建空文件、追加/扩展、收缩、删除和同层重命名普通文件；
   16 个固定 inode、单块根目录（最多 16 项）、4 个直接块指针，单文件最大
@@ -688,6 +690,6 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test'
   带前导斜杠时 name 最多 18 个字符。
 - 块缓存 8 槽、写穿、轮询块设备；没有 dirty 回写、预读和并发一致性。
 - virtio-blk 只做单扇区读/写和轮询完成，没有批量请求和分区扫描。
-- 每线程内核栈固定 4 KiB；用户地址空间固定四页代码加一页栈，没有按需分页、
-  页错误处理、堆增长和 guard page。
+- 每线程内核栈固定 4 KiB；用户地址空间固定五页代码、一页 guard 和一页栈，
+  没有按需分页、COW 和用户堆增长。U-mode 页错误投递 `SIGSEGV`，不补页。
 - 没有优先级继承和硬实时最坏延迟统计。

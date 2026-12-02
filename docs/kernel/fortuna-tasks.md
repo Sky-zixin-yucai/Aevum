@@ -2730,6 +2730,74 @@ ttictest: PASS
 `SIGTTOU`；停止/继续仍靠显式 `kill`。TTY 读写仍用 1 tick 轮询，不是等待
 队列。没有 COW、按需分页和用户堆增长。
 
+## F003.26 用户代码段扩到五页
+
+状态：已完成（QEMU `virt` 回归）。
+
+动机：F003.25 之后 shell `.user` 为 16,336 B，四页代码上限 16,384 B，只剩
+48 B。下一步 shell 作业表、`jobs/fg/bg` 需要静态空间，因此先把用户代码扩到
+五页，guard 和用户栈各上移一页，不改页表结构。
+
+实现：
+
+- `vm.h` 的 `VM_USER_CODE_SIZE` 从 `0x4000` 改为 `0x5000`，派生宏变为：
+  `VM_USER_CODE_END=0x81005000`、`VM_USER_GUARD_BASE=0x81005000`、
+  `VM_USER_STACK_BASE=0x81006000`、`VM_USER_TOP=0x81007000`。
+- `linker.ld` 的 `.user` 断言改为 `__user_end <= 0x81005000`；
+  `.user_guard` 改为 `0x81005000`，`.user_stack` 改为 `0x81006000`。
+- `vm.c` 继续用 `VM_USER_CODE_PAGES` 建二级表：第 0..4 项为代码 U|RX，
+  第 5 项保持 0 作为 guard，第 6 项为栈 U|RW。每槽 `space_code` 从
+  `0x4000` 增至 `0x5000`，`fork` 的深拷贝也随之复制五页代码。
+- `/faulttest` 的 `FAULT_ADDR` 改为 `0x81007000`，`GUARD_ADDR` 改为
+  `0x81005000`；`/altstacktest` 的 `ALT_BASE` 改为 `0x81006000`，大小仍
+  `0x800`。
+- `test_process` 的合法备用栈改为 `0x81006400 + 0x400`；非对齐、太小、
+  越界和栈顶以上四组非法地址同步上移。`exec` 仍只把正文装进代码第一页，
+  本任务没有扩大 `FEXE` 载荷。
+
+验收：
+
+- `make all` 通过；`make test` 三组 OK：
+
+```text
+fortuna process tests: OK
+fortuna fd tests: OK
+fortuna vfs tests: OK
+```
+
+- `exec /faulttest` 在新布局下：
+
+```text
+faulttest: start
+Fortuna user page fault: scause=13 code=13 stval=2164289536 sepc=2164261200 pid=2 tid=2
+faulttest: default sig 11 PASS
+Fortuna user page fault: scause=13 code=13 stval=2164281344 sepc=2164261442 pid=3 tid=2
+faulttest: guard sig 11 PASS
+Fortuna user page fault: scause=13 code=13 stval=2164289536 sepc=2164261780 pid=4 tid=2
+faulttest: handler
+faulttest: handler code 77 PASS
+faulttest: PASS
+```
+
+  `2164289536=0x81007000` 是栈顶以上，`2164281344=0x81005000` 是 guard；
+  第三段注册 `SIGSEGV` handler 后仍退出 77。连续三次运行 `/faulttest` 均 PASS。
+- 回归：`/altstacktest`、`/sigtest`、`/stopconttest`、`/jobctltest`、
+  `/ttictest` 全部 PASS；`/ttictest` 的 TTIN/TTOU/TSTP 三段均通过。
+- 构建尺寸：`kernel.elf` 114,104 B；`llvm-size` text 60,116 / data 26,684 /
+  bss 614,368 / dec 701,168；BSS 比 F003.25 增加 65,536 B（每槽代码多
+  4 KiB × 16 槽）。`.user` 仍为 16,336 B，五页 20,480 B 余 4,144 B；
+  `faulttest.bin` 1,567 B，`altstacktest.bin` 844 B。
+
+说明：验证中曾出现一次 `faulttest: FAIL handler code`；重新 `make all` 链接后
+连续三次通过，期间没有为 handler 路径改代码，之后未再复现。
+
+边界：代码页仍是按进程槽静态分配的固定五页，不是按需分页或 ELF 段映射；
+`exec` 仍只支持不超过 4 KiB 的 `FEXE` 正文，只写代码第一页。guard 只覆盖
+代码与栈之间一页，不是完整地址空间隔离。仍没有 shell `jobs/fg/bg` 作业表、
+`tcsetpgrp` 后台调用检查、`wait` 的 STOPPED/CONTINUED 状态和孤儿组规则。
+
+提交：`762cc2e feat(fortuna): 用户代码段扩到五页`。本地提交，不 push。
+
 ## 后续
 
 - shell 作业表、`jobs/fg/bg`，以及 `tcsetpgrp` 对后台调用者投 `SIGTTOU`。

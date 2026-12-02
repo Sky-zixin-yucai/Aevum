@@ -177,9 +177,10 @@ jobctltest: finish PASS
 ```
 
 控制终端固定为 PID 1 的会话；`setsid` 后的新会话失去 console，查询和设置
-返回 -1。当前只实现前台组状态，不产生 `SIGTTIN/SIGTTOU`，也不拦截后台读写。
+返回 -1。F003.25 已补后台读写拦截和 `SIGTTIN/SIGTTOU/SIGTSTP`，shell 仍没有
+`jobs/fg/bg` 作业表。
 
-`fork` 复制当前 shell 的四页代码、一页栈和 fd 表，子进程从同一个 `ecall` 后
+`fork` 复制当前 shell 的五页代码、一页栈和 fd 表，子进程从同一个 `ecall` 后
 返回 0，父进程拿到子 PID。父进程随后阻塞在 `SYS_WAIT`；子进程打印 PID 并以
 7 退出，父进程回收后打印 `code 7`。`stack isolated` 说明父子栈页是深拷贝：
 父进程的 guard 仍是 `0x1234`，子进程改写的是自己的副本。`ps` 在回收后只剩
@@ -315,7 +316,7 @@ altstack: fallback PASS
 altstack: PASS
 ```
 
-程序配置 `0x81005000 + 0x800` 的备用栈，把 SIGINT handler 注册为
+程序配置 `0x81006000 + 0x800` 的备用栈，把 SIGINT handler 注册为
 `SA_ONSTACK`。handler 根据 148 B 信号帧地址判断自己是否在备用栈内，并把
 `sigreturn` 恢复的 `a0` 写成不同标记；关闭备用栈后再发一次 SIGINT，handler
 退回普通栈。`oldp` 回写也验证了旧区间。

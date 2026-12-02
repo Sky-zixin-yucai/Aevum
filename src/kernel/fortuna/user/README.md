@@ -7,8 +7,8 @@
   /sigaction/sigaction_flags/sigaltstack/sigreturn/sigprocmask/sigsuspend/sigpending/sigwait
   /getpgid/setpgid/getsid/setsid/tcgetpgrp/tcsetpgrp/vfs_remove/vfs_rename
   包装，不链接 libc。
-- `shell.c`：交互 shell，链接 `0x81000000`，代码四页，栈
-  `0x81005000..0x81005fff`，代码和栈之间的 `0x81004000..0x81004fff` 是 guard。
+- `shell.c`：交互 shell，链接 `0x81000000`，代码五页，栈
+  `0x81006000..0x81006fff`，代码和栈之间的 `0x81005000..0x81005fff` 是 guard。
 - `exec.c`：第二个程序，链接 `0x81000004`，由 `SYS_EXEC` 从 ramfs 装入。
 - `sigtest.c`：F003.5/F003.6/F003.9 的独立信号测试程序，链接 `0x81000004`，
   注册为 `/sigtest`；覆盖 `SIG_IGN`、block/unblock、SIGINT handler 内延迟
@@ -28,7 +28,7 @@
   flags=0 验证返回 -3 后第二次读 EOF，`SA_RESTART` 验证同一个 read 自动
   重启后读 EOF。
 - `altstacktest.c`：F003.13 的独立备用信号栈测试程序，链接 `0x81000004`，
-  注册为 `/altstacktest`；配置 `0x81005000 + 0x800` 备用栈，SIGINT handler
+  注册为 `/altstacktest`；配置 `0x81006000 + 0x800` 备用栈，SIGINT handler
   带 `SA_ONSTACK`，通过信号帧地址验证备用栈；关闭备用栈后再发 SIGINT，
   验证退回普通栈。
 - `stopconttest.c`：F003.14 的独立冻结/恢复测试程序，链接 `0x81000004`，
@@ -48,8 +48,8 @@
   `/jobctltest`；验证 fd0/fd2 前台组、非法 fd/pgid、子组建组后切换、子会话
   和跨会话拒绝。
 - `faulttest.c`：F003.23/F003.24 的独立页错误测试程序，链接 `0x81000004`，注册为
-  `/faulttest`；三个子进程分别访问栈上方的 `0x81006000`、guard
-  `0x81004000` 和再次访问 `0x81006000`：前两个走默认动作并验证 `wait`
+  `/faulttest`；三个子进程分别访问栈上方的 `0x81007000`、guard
+  `0x81005000` 和再次访问 `0x81007000`：前两个走默认动作并验证 `wait`
   得到 `0x8000000b`，第三个注册 `SIGSEGV` handler 后 `exit(77)`。
 - `ttictest.c`：F003.25 的独立作业控制测试程序，链接 `0x81000004`，注册为
   `/ttictest`；验证后台组读 fd0 收到 `SIGTTIN`、写 fd1 收到 `SIGTTOU`，
@@ -172,7 +172,7 @@ altstack: fallback PASS
 altstack: PASS
 ```
 
-程序把 SIGINT handler 注册为 `SA_ONSTACK`，配置 `0x81005000 + 0x800` 备用栈；
+程序把 SIGINT handler 注册为 `SA_ONSTACK`，配置 `0x81006000 + 0x800` 备用栈；
 handler 根据 148 B 信号帧地址判断实际栈，并把 `sigreturn` 恢复的 `a0` 写成
 不同标记。`user_sigaltstack(0,0,&old)` 关闭后确认旧区间，再发 SIGINT 时
 handler 回退普通栈。

@@ -29,7 +29,10 @@ STOPPED，冻结只改进程/线程状态，恢复重新竞争 CPU；F003.15 增
 `cmd < path` 的 fd0 文件重定向；F003.17 把无读端 pipe 写的公开错误码定为
 `EPIPE(-32)`；F003.18 增加 `>>` 追加重定向和 `FD_APPEND`；F003.19 增加
 `SYS_VFS_REMOVE` 的普通文件删除；F003.20 增加 `SYS_VFS_RENAME` 的同层重命名；
-F003.21 增加控制终端会话、前台进程组和 `SYS_TCGETPGRP/SYS_TCSETPGRP`。
+F003.21 增加控制终端会话、前台进程组和 `SYS_TCGETPGRP/SYS_TCSETPGRP`；
+F003.22 修复 U-mode trap 栈顶漂移；F003.23 把用户页错误转成 `SIGSEGV`；
+F003.24 增加用户栈 guard page；F003.25 增加 TTY 前后台停止信号；
+F003.26 把用户代码从四页扩到五页，guard 和栈各上移一页。
 
 ## P2.2.2 边界
 
@@ -53,8 +56,8 @@ P2.2.2 不做：
 
 - 编译 `user/shell.c`，用 `llvm-objcopy` 把 `.text/.rodata` 改名为
   `.user.text/.user.rodata`，链接到 `.user` 段 `0x81000000`。
-- 用户代码占 `0x81000000..0x81003fff` 四个 4 KiB 页；guard
-  `0x81004000..0x81004fff` 不映射；用户栈 `0x81005000..0x81005fff`，4 KiB。
+- 用户代码占 `0x81000000..0x81004fff` 五个 4 KiB 页；guard
+  `0x81005000..0x81005fff` 不映射；用户栈 `0x81006000..0x81006fff`，4 KiB。
 - `user/lib.h` 提供 `syscall3/syscall4`、`user_write/user_puts/user_read/user_exit/user_exec` 等最小包装。
 - shell 只使用栈上 `line[128]`、`name[24]`、`buf[128]`。
 - 命令：`help/echo/uptime/ps/pid/fork/spawn/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/touch/append/truncate/exec/clear`，
@@ -86,11 +89,11 @@ P2.2.2 不做：
 `SYS_EXEC`：
 
 - 校验路径和 `FEXE` 头；失败返回 -1。
-- 文件必须不大于 4 KiB 用户代码页。
+- 文件必须不大于 4 KiB，正文只装入用户代码第一页。
 - `vm_space_code_writable()` 把当前进程第一页代码临时设为 U|RW，清页并把正文
   拷到 `0x81000004`。
 - `vm_space_code_executable()` 恢复 U|RX，执行 `sfence.vma` 和 `fence.i`。
-- 清零 trap frame 的通用寄存器，保留 `x2=0x81006000` 作为新用户栈顶，
+- 清零 trap frame 的通用寄存器，保留 `x2=0x81007000` 作为新用户栈顶，
   `sepc=0x81000004`，`sstatus=SPIE|SUM`。
 - `sret` 到新程序；成功不返回。第二个程序调用 `SYS_EXIT`，之后只剩 idle。
 
@@ -104,12 +107,12 @@ P2.2.2 不做：
 - 公共内核根表 `kernel_pt` 只映射 PLIC `0x0c000000`、UART `0x10000000`、
   内核 `0x80000000` 起 4 MiB 大页，以及 `0x81000000` 的引导镜像大页。
 - 每份进程根表另有 `space_roots[slot][1024]`、二级表 `space_l1[slot][1024]`，
-  以及四页代码 `space_code[slot][0x4000]` 和一页栈 `space_stack[slot][4096]`。
-- 二级表第 0..3 项：`0x81000000..0x81003fff` 四页代码 U|RX；第 4 项
-  `0x81004000` 保持 0，作为 guard；第 5 项 `0x81005000` 栈 U|RW；不同进程的
+  以及五页代码 `space_code[slot][0x5000]` 和一页栈 `space_stack[slot][4096]`。
+- 二级表第 0..4 项：`0x81000000..0x81004fff` 五页代码 U|RX；第 5 项
+  `0x81005000` 保持 0，作为 guard；第 6 项 `0x81006000` 栈 U|RW；不同进程的
   相同 VA 指向不同物理页。
 - `vm_space_create_image()` 按槽清页、复制 shell 镜像并建表；
-  `vm_space_clone()` 深拷贝父进程五页，给子进程建新根表和二级表；
+  `vm_space_clone()` 深拷贝父进程六页，给子进程建新根表和二级表；
   `vm_space_activate()` 切换 `satp`，无进程时回内核根表。
 - `vm_space_code_writable/executable()` 只改当前进程第一页代码的 PTE，
   `SYS_EXEC` 不再需要全局单页表。
@@ -123,7 +126,7 @@ P2.2.2 不做：
 `SYS_FORK`（26）：
 
 1. `process_alloc()` 分配子 PCB，`process_set_parent()` 记录父指针。
-2. `vm_space_clone()` 深拷贝父进程代码四页和栈一页。
+2. `vm_space_clone()` 深拷贝父进程代码五页和栈一页。
 3. `fd_table_clone()` 按字段复制 8 槽 fd 表；子进程的 offset 和槽位独立。
 4. `thread_fork_user()` 在子线程内核栈上复制父 trap frame，`a0=0`，
    `sepc` 指向父进程 `ecall` 之后，子进程从 `fork` 返回 0。
@@ -138,7 +141,7 @@ P2.2.2 不做：
   子进程 `SYS_EXIT` 保存退出码，发现父进程在等待就 `sched_wake_process()`。
 - 子进程线程槽、页表和 PCB 都在 `wait` 里回收；`ps` 不再显示已回收的子进程。
 
-边界：`fork` 是深拷贝，不是 COW；用户地址空间固定为四页代码加一页栈，没有
+边界：`fork` 是深拷贝，不是 COW；用户地址空间固定为五页代码加一页栈，没有
 堆、按需分页和页错误处理；线程槽 8 个、进程/地址空间 16 个。F003.1 当时没有
 reparent，F003.4 已把父进程退出后的直接子进程收养到 PID 1；ZOMBIE 仍要父进程
 或收养者 `wait` 才回收。
@@ -253,7 +256,7 @@ F003.5 补最小用户态信号处理路径：进程注册 handler，内核在�
 - 每进程 `sig_handler[32]` 按信号号存用户 handler，0 表示 `SIG_DFL`；
   `in_handler` 是单层“正在 handler”标志。`sigaction` 只接受 1..31 中除
   `SIGKILL(9)`、`SIGSTOP(19)` 之外的信号；handler 非 0 时必须在用户代码
-  `0x81000000..0x81003fff` 内且 2 B 对齐。
+  `0x81000000..0x81004fff` 内且 2 B 对齐。
 - `SYS_SIGACTION=37`：`a0=sig`、`a1=handler`。`SYS_SIGRETURN=38`：
   `a0=signal_frame`。dispatch 在返回 U-mode 前处理 `kill` 置位的 pending。
 - `struct signal_frame` 为 `magic + regs[31] + sepc + sstatus + restart_pc +
@@ -262,7 +265,7 @@ F003.5 补最小用户态信号处理路径：进程注册 handler，内核在�
   地址按 16 B 向下对齐。进入 handler 时 `a0=sig`、`a1=帧指针`、`sp=帧`、
   `sepc=handler`，并强制 `sstatus=SPIE|SUM`；handler 通过
   `user_sigreturn(frame)` 返回。
-- `sigreturn` 校验帧指针在用户栈 `0x81005000..0x81005fff`、4 B 对齐、magic
+- `sigreturn` 校验帧指针在用户栈 `0x81006000..0x81006fff`、4 B 对齐、magic
   正确；保存的 `sepc` 在用户代码页且 2 B 对齐，保存的 sp 在用户栈范围。
   恢复时重新置 `sstatus=SPIE|SUM`，不直接信任用户帧里的 sstatus。
 - `in_handler` 非 0 时，除 `SIGKILL` 外不再投递新信号，pending 留到
@@ -410,7 +413,7 @@ F003.10 补最小 `sigwait`：等待集合里已经 blocked 的 pending 信号�
 - `set` 必须非空，且 `(set & ~sig_blocked) == 0`。如果集合里有未屏蔽信号，
   直接返回 -1，避免把本该投递给 handler 的信号从投递路径偷走。POSIX 的
   `sigwait` 要求这些信号先被屏蔽，这里把这个前提做成显式检查。
-- `sig` 必须非零并落在用户栈 `0x81005000..0x81005fff` 的 4 B 范围内；
+- `sig` 必须非零并落在用户栈 `0x81006000..0x81006fff` 的 4 B 范围内；
   空指针、越界指针、无效进程返回 -1。
 - `process_signal_take(p, set)` 只扫描 `pending & set`，取最低信号号，清对应
   pending 位并更新 `last_sig`；其他 pending 位不动。内核单核，检查与清除
@@ -497,14 +500,14 @@ F003.13 在不新增用户页的前提下，把唯一可写栈页切成两半：
   接受 `SA_RESTART|SA_ONSTACK`，设成 `SIG_DFL/SIG_IGN` 时 flags 清 0。
 - 新增 `SYS_SIGALTSTACK(44)`，参数 `a0=base`、`a1=size`、`a2=oldp`。
   `base=size=0` 关闭；非空区间要求 16 B 对齐、`size >= 256`、完全落在
-  `0x81005000..0x81006000` 内。`oldp` 非空时必须是用户栈上两个 `u32` 的
+  `0x81006000..0x81007000` 内。`oldp` 非空时必须是用户栈上两个 `u32` 的
   可写范围，成功写回旧区间。handler 运行期间 `active=1`，修改返回 -1。
 - `deliver_handler` 先取该信号 flags；若带 `SA_ONSTACK` 且备用栈有效，就把
   `sp = base + size`，148 B 信号帧放在备用栈顶，handler 的栈从帧下方开始；
   否则继续使用 `frame->regs[1]` 的普通用户栈。入口仍走 `process_signal_enter_alt`，
   记录本次是否在备用栈上。
 - `sys_sigreturn` 的帧范围校验不变，因为备用栈也在
-  `0x81005000..0x81005fff` 这一页内；恢复 `regs[1]` 后自然回到原栈，
+  `0x81006000..0x81006fff` 这一页内；恢复 `regs[1]` 后自然回到原栈，
   `process_signal_leave` 同时清 `sig_alt_active`。
 - `fork` 复制 base/size/valid，但子进程 `active=0`；`exec` 经
   `process_signal_reset` 清空备用栈。
@@ -598,7 +601,7 @@ F003.16 只补 shell 的 `<`，不改系统调用：fd 表、`SYS_OPEN`、`SYS_D
   `open` 路径，不用 fd0，不能用来验证 `<`。`/missing` 走打开失败路径。
 - 只接受已有可读文件，没有 truncate、`>>`、引号/转义和重定向组合。
 
-F003.16 边界：shell `.user` 已到 16,304 B，16 KiB 代码页只余 80 B；再加
+F003.16 边界：当时 shell `.user` 已到 16,304 B，16 KiB 代码页只余 80 B；再加
 命令或解析逻辑前必须先减体积。多段管道仍未做，右侧仍固定 `sink`。
 
 ## 无读端 EPIPE（F003.17）
@@ -644,7 +647,7 @@ VFS，不新增 syscall。
 
 F003.18 边界：只支持已有普通文件，没有 `O_CREAT/O_TRUNC`；ramfs 只读节点
 在 `fd_open` 阶段失败。`>>` 只支持单文件单命令，不支持多段管道、引号、转义
-或重定向组合。shell `.user` 到 16,336 B，16 KiB 余 48 B。
+或重定向组合。shell `.user` 到 16,336 B，五页 20 KiB 余 4,144 B。
 
 已知限制：同一镜像连续执行两次 `cat /disk/hello.txt` 会在第二次输出末尾触发
 `sched_on_trap` 缺页 panic；F003.18 修复前已能复现，和 append 写入路径没有
@@ -962,7 +965,8 @@ sector 3..       文件数据块
 | 51 | `SYS_TCGETPGRP` | `a0=fd` | 控制会话前台组；fd 非 TTY/非控制会话 -1 |
 | 52 | `SYS_TCSETPGRP` | `a0=fd`，`a1=pgid` | 0；fd 非 TTY/非控制会话/跨会话组/不存在组/`pgid=0` -1 |
 
-所有用户指针限定在 `0x81000000..0x81004fff`；路径扫描也在同一范围。
+所有用户指针要么落在代码 `0x81000000..0x81004fff`，要么落在用户栈
+`0x81006000..0x81007000`；guard 不被接受，路径扫描也遵守同一范围。
 `SYS_VFS_CREATE` 只接受 `/disk/<name>` 或 `disk/<name>`，名字不能含 `/`。
 `SYS_VFS_APPEND` 由 VFS 以当前 node size 作为 offset 调写回调；
 `SYS_VFS_TRUNCATE` 只把文件缩短到新大小，不能扩大。

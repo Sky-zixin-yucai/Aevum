@@ -3,12 +3,12 @@
 Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
 它从零实现，不复用旧 x86 内核的代码；旧 x86 内核只作为行为对照。
 
-当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24 + F003.25：
+当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24 + F003.25 + F003.26：
 
 - OpenSBI 以 M-mode 引导，内核在 S-mode、`0x80200000` 运行。
 - S-mode trap frame、10 ms 定时器、固定优先级内核线程调度已接通。
-- Sv32 页表启用；shell 在 U-mode `0x81000000` 运行，代码四页，guard 在
-  `0x81004000`，栈在 `0x81005000`。
+- Sv32 页表启用；shell 在 U-mode `0x81000000` 运行，代码五页，guard 在
+  `0x81005000`，栈在 `0x81006000`。
 - `SYS_READ` 阻塞读终端，`SYS_WRITE` 输出，`SYS_EXIT` 记录退出码并退出。
 - `SYS_EXEC` 从 VFS 装入 `FEXE` 平铺镜像，跳到第二个 U-mode 程序。
 - 每个进程有 8 槽 fd 表，`0/1/2` 预置 TTY stdin/stdout/stderr；P5.0 增加
@@ -17,8 +17,8 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   绑定一个线程；shell 是 PID 1，`ps` 显示 `PID TID PRI TSTATE PSTATE BLK`，
   `pid` 打印当前 PID。F002.2 让进程状态跟随线程状态，BLK 记录进入 BLOCKED
   的累计次数。
-- F003.1 给每个进程独立 Sv32 根页表和用户页帧：当前四页代码、一页栈，按进程槽
-  静态分配。`SYS_FORK` 深拷贝五页和 fd 表，父进程返回子 PID，子进程返回 0；
+- F003.1 给每个进程独立 Sv32 根页表和用户页帧：当前五页代码、一页栈，按进程槽
+  静态分配。`SYS_FORK` 深拷贝六页和 fd 表，父进程返回子 PID，子进程返回 0；
   `SYS_WAIT` 阻塞等待并回收子进程，返回子 PID 和退出码。每线程有独立 4 KiB
   内核栈，trap frame 经 `sscratch` 从用户栈切到内核栈。
 - F003.2 增加 4 个 64 B 匿名 pipe、`SYS_PIPE/SYS_DUP/SYS_DUP2` 和 fd 端点
@@ -71,7 +71,7 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   把 `sepc` 指回 `ecall`、恢复原始 `a0` 重执行。用户信号帧从 136 B 变为
   148 B；独立 `/restarttest` 用 SIGCHLD 打断 pipe read 验证两条路径。
 - F003.13 增加 `SYS_SIGALTSTACK(44)` 和 `SA_ONSTACK(2)`。备用栈必须完全落在
-  唯一可写的用户栈页 `0x81005000..0x81006000` 内，16 B 对齐、至少 256 B；
+  唯一可写的用户栈页 `0x81006000..0x81007000` 内，16 B 对齐、至少 256 B；
   `base=size=0` 关闭并可通过 `oldp` 回写旧区间。带 `SA_ONSTACK` 的 handler
   把 148 B 信号帧放到备用栈顶，`sigreturn` 恢复原 `sp`；未配置时回退普通栈。
   独立 `/altstacktest` 验证备用栈路径、`oldp` 和禁用后的回退。
@@ -123,12 +123,18 @@ Fortuna 是 Aevum 的目标 RISC-V 内核，代码在 `src/kernel/fortuna/`。
   fault 转成 `SIGSEGV(11)`，默认终止、handler 可捕获，`/faulttest` 验收；
   F003.24 把栈页移到 `0x81005000..0x81005fff`，代码和栈之间留一页未映射
   guard，syscall 用户指针校验拒绝 guard，`/faulttest` 增加踩 guard 的子进程。
+  F003.26 把代码扩到五页，guard 和栈再上移一页。
   ramfs 加 `/faulttest` 后为 16 个文件，加磁盘 4 个共 20 槽，`VFS_MAX_NODES`
   从 22 扩到 23。
 - F003.25 增加 `SIGTSTP(20)`/`SIGTTIN(21)`/`SIGTTOU(22)`，默认动作改成停止；
   后台进程组读控制终端投 `SIGTTIN`、写投 `SIGTTOU`，前台组不受影响。
   `/ttictest` 验收后台读、后台写和 TSTP 停止；ramfs 加 `/ttictest` 后为
   17 个文件，加磁盘 4 个共 21 槽，`VFS_MAX_NODES` 仍是 23。
+- F003.26 把用户代码从四页扩到五页：`VM_USER_CODE_SIZE=0x5000`，
+  `VM_USER_CODE_END`/guard 为 `0x81005000`，用户栈为
+  `0x81006000..0x81007000`。shell `.user` 仍为 16,336 B，余量从 48 B 增到
+  4,144 B；16 个进程槽的代码 BSS 再增 64 KiB。`/faulttest` 改用栈顶
+  `0x81007000` 和 guard `0x81005000`，`/altstacktest` 改用 `0x81006000`。
 - syscall 还提供 VFS 枚举/读取/覆盖写/创建/追加/截断/删除/重命名、块缓存计数、
   tick、线程槽查询、`SYS_GETPID`、`SYS_THREAD_PID`、`SYS_PROC_STATE`、
   `SYS_PROC_BLOCKS`、`SYS_FORK`、`SYS_WAIT`、`SYS_PIPE`、`SYS_DUP`、

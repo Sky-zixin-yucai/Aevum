@@ -450,7 +450,7 @@ make debug
 - F002.2 在线程 READY/RUNNING/BLOCKED/ZOMBIE 切换点同步进程状态，进程进入
   BLOCKED 时递增 `blocks`；syscall 24/25 提供 `SYS_PROC_STATE`/
   `SYS_PROC_BLOCKS`，`ps` 的 PSTATE/BLK 直接读这两个值。
-- F003.1 给每个进程独立 Sv32 根页表和用户页帧，四页代码、一页栈按进程槽静态
+- F003.1 给每个进程独立 Sv32 根页表和用户页帧，五页代码、一页栈按进程槽静态
   分配；`SYS_FORK`（26）深拷贝五页和 fd 表，父进程返回子 PID，子进程返回 0；
   `SYS_WAIT`（27）阻塞等待、回收子线程/vm/PCB 并写回退出码。每线程另有 4 KiB
   内核栈，U-mode trap 经 `sscratch` 换栈，trap frame 不再放用户栈。`fork`
@@ -517,7 +517,7 @@ make debug
   `SA_RESTART` 下同一次 read 自动重启。
 - F003.13 增加 `SYS_SIGALTSTACK`（44）和 `FORTUNA_SA_ONSTACK=2`。
   `sigaltstack(base,size,oldp)` 在唯一的可写用户栈页
-  `0x81005000..0x81006000` 内登记一段至少 256 B、16 B 对齐的备用栈，
+  `0x81006000..0x81007000` 内登记一段至少 256 B、16 B 对齐的备用栈，
   `base=size=0` 关闭并回写旧值；handler 运行期间拒绝修改。返回 U-mode
   前，带 `SA_ONSTACK` 的 handler 把 148 B 信号帧放在备用栈顶，handler
   返回后由 `sigreturn` 恢复原栈；备用栈未配置时回退普通用户栈。`fork`
@@ -574,12 +574,18 @@ make debug
   page fault 转成 `SIGSEGV(11)`，默认终止、handler 可捕获；F003.24 把栈页
   移到 `0x81005000`，代码和栈之间留一页未映射 guard，syscall 用户指针校验
   拒绝 guard，`/faulttest` 覆盖两个默认终止子进程和一个 handler 子进程。
+  F003.26 又把代码扩到五页，guard/栈分别上移到 `0x81005000`/`0x81006000`。
 - F003.25 增加 `SIGTSTP(20)`/`SIGTTIN(21)`/`SIGTTOU(22)`，默认动作改为
   停止。后台进程组读控制终端投 `SIGTTIN`、写投 `SIGTTOU`，前台组不受影响；
   `SIG_IGN` 时放行。TTY 读写被拦截时返回 -3，返回 U-mode 前停住进程。
   `/ttictest` 验收后台读、后台写和 TSTP 停止；ramfs 加该程序后为 17 个文件，
   加磁盘 4 个共 21 槽，`VFS_MAX_NODES` 仍是 23。仍没有 shell `jobs/fg/bg`
   作业表和 `tcsetpgrp` 后台检查。
+- F003.26 把用户代码从四页扩到五页，`VM_USER_CODE_SIZE=0x5000`；guard
+  移到 `0x81005000`，用户栈移到 `0x81006000`，栈顶为 `0x81007000`。
+  shell `.user` 仍是 16,336 B，五页上限下余量从 48 B 增到 4,144 B；16 个
+  进程槽的代码 BSS 再增 64 KiB。`/faulttest` 改用新栈顶和 guard 地址，
+  `/altstacktest` 改用 `0x81006000 + 0x800`。
 
 构建与验收：
 
@@ -637,12 +643,13 @@ ZOMBIE，`wait 2` 输出 `wait: pid 2 code 2147483663 sig 15`；`orphan` 输出
 重启 QEMU 不重做镜像，内容仍在。`touch /disk/demo.txt`
 后 `append` 写入、`truncate` 收缩，重启后 `files` 变成 5，`cat` 仍是截断后的
 内容。`make test` 输出 `fortuna process tests: OK`、
-`fortuna fd tests: OK` 和 `fortuna vfs tests: OK`；链接后 shell `.user` 为 16,336 B，16 KiB
-链接预算余 48 B；`sigtest.bin` 3,809 B，`pipetest.bin` 1,614 B，
+`fortuna fd tests: OK` 和 `fortuna vfs tests: OK`；链接后 shell `.user` 为 16,336 B，五页
+20 KiB 预算余 4,144 B；`sigtest.bin` 3,809 B，`pipetest.bin` 1,614 B，
 `suspendtest.bin` 1,684 B，`sigwaittest.bin` 2,324 B，`restarttest.bin` 1,128 B，
 `altstacktest.bin` 844 B，`stopconttest.bin` 1,617 B，`pgrptest.bin` 3,026 B，
-`unlinktest.bin` 1,730 B，`renametest.bin` 2,371 B；`kernel.elf` 104,340 B，
-`llvm-size` text 53,826 / data 20,280 / bss 548,720 / dec 622,826 / hex 980ea。
+`unlinktest.bin` 1,730 B，`renametest.bin` 2,371 B，`jobctltest.bin` 2,362 B，
+`faulttest.bin` 1,567 B，`ttictest.bin` 2,460 B；`kernel.elf` 114,104 B，
+`llvm-size` text 60,116 / data 26,684 / bss 614,368 / dec 701,168 / hex ab2f0。
 详细边界见
 `docs/fortuna/usage.md`。
 
