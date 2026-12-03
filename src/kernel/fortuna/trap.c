@@ -149,7 +149,7 @@ static void terminate_process(struct process *p, u32 sig)
     if (p == 0)
         return;
     parent = process_parent(p);
-    (void)process_set_exit_code(p, 0x80000000u | sig);
+    (void)process_set_exit_code(p, PROC_EXIT_STATUS(sig));
     (void)process_reparent_orphans(p);
     fd_table_close_all(&p->fds);
     if (parent != 0 &&

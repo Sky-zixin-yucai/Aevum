@@ -42,6 +42,10 @@ App（Fortuna，RV32 S-mode）与 Tiny（Fortuna Tiny，ESP32-C3 M-mode）是
   `stride` 是一个宿主槽的字节数，描述符内嵌在更大结构里时按下标寻址仍正确。
 - 状态机只允许 `PROC_STATE_*` 之间的白名单迁移；`UNUSED` 只能由
   `proc_table_release` 直接置位，不参与迁移表。
+- 退出码统一用 `PROC_EXIT_STATUS(sig)` 表示“被信号终止”：高位
+  `0x80000000` 标记 + 低 7 位信号号；普通退出码不置高位，
+  `PROC_EXIT_IS_SIGNAL/PROC_EXIT_SIGNAL` 负责判读。stop/continued
+  的 wait 事件码仍由各内核的 wait ABI 定义，不混进退出码。
 - wait 的选择顺序固定在 `proc_table_wait_scan`：ZOMBIE 立即返回；否则
   `WCONTINUED` 事件优先于 `WUNTRACED` 停止事件，两者都没有才回退到第一个
   活着的子进程。`pid==0` 表示任意直系子进程；`first_out` 让内核区分

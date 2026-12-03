@@ -298,6 +298,17 @@ static void test_table_wait_scan(void)
     CHECK(first == live);
 }
 
+static void test_exit_status(void)
+{
+    proc_u32 status = PROC_EXIT_STATUS(PROC_SIGKILL);
+
+    CHECK(PROC_EXIT_IS_SIGNAL(status) != 0);
+    CHECK(PROC_EXIT_SIGNAL(status) == PROC_SIGKILL);
+    CHECK(PROC_EXIT_IS_SIGNAL(7u) == 0);
+    CHECK(PROC_EXIT_CODE(7u) == 7u);
+    CHECK(PROC_EXIT_STATUS(0u) == PROC_EXIT_SIGNAL_FLAG);
+}
+
 static void test_state_machine(void)
 {
     CHECK(proc_state_transition_allowed(PROC_STATE_NEW, PROC_STATE_READY) != 0);
@@ -324,6 +335,7 @@ int main(void)
     test_table_embedded();
     test_table_family();
     test_table_wait_scan();
+    test_exit_status();
     test_state_machine();
 
     if (failures != 0) {

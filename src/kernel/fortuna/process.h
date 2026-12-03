@@ -37,7 +37,7 @@
 /*
  * F003.27：SYS_WAIT 的 a2 选项。默认 0 保持 F003.3 的“只等退出”语义；
  * WUNTRACED 额外报告 STOPPED，WCONTINUED 额外报告一次 SIGCONT 恢复。
- * 事件码用独立高位标记，避免和普通退出码或 0x80000000|sig 混淆。
+ * 事件码用独立高位标记，避免和普通退出码或 PROC_EXIT_STATUS(sig) 混淆。
  */
 #define FORTUNA_WAIT_WUNTRACED 1u
 #define FORTUNA_WAIT_WCONTINUED 2u

@@ -382,7 +382,7 @@ int process_kill(uint32_t pid, uint32_t sig)
     if (proc_sig_fatal_default(sig) &&
         (proc->sig.blocked & PROC_SIG_BIT(sig)) == 0u) {
         (void)proc_set_state(proc, TINY_PROC_ZOMBIE);
-        proc->desc.exit_code = 128u + sig;
+        proc->desc.exit_code = PROC_EXIT_STATUS(sig);
         if (proc->task_id >= 0)
             (void)task_exit((task_id_t)proc->task_id);
     }
@@ -477,7 +477,7 @@ int process_check_signals(trap_frame_t *frame)
         return 1;
     }
     if (proc_sig_fatal_default(sig)) {
-        (void)process_mark_exit(128u + sig);
+        (void)process_mark_exit(PROC_EXIT_STATUS(sig));
         return 1;
     }
     return 0;

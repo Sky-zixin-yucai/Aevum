@@ -104,7 +104,7 @@ int main(void)
     check_int("term state", child != NULL ? (int)child->desc.state : -1,
               TINY_PROC_ZOMBIE);
     check_int("term code", child != NULL ? (int)child->desc.exit_code : -1,
-              128 + (int)TINY_SIGKILL);
+              (int)PROC_EXIT_STATUS(TINY_SIGKILL));
 
     check_int("release child", process_release(pid2), ERR_OK);
     check_int("child gone", process_find(pid2) == NULL, 1);

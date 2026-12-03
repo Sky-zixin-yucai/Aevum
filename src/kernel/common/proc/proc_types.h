@@ -23,6 +23,18 @@ _Static_assert(sizeof(proc_u32) == 4u, "proc_u32 must be 32-bit");
 #define PROC_WAIT_WUNTRACED 0x1u
 #define PROC_WAIT_WCONTINUED 0x2u
 
+/*
+ * 退出码的“被信号终止”编码：高位标记 + 低 7 位信号号。
+ * 普通退出码不置高位；stop/continued 事件码由各内核的 wait ABI 另行定义。
+ */
+#define PROC_EXIT_SIGNAL_FLAG 0x80000000u
+#define PROC_EXIT_STATUS(sig) \
+    (PROC_EXIT_SIGNAL_FLAG | ((proc_u32)(sig) & 0x7fu))
+#define PROC_EXIT_IS_SIGNAL(code) (((code) & PROC_EXIT_SIGNAL_FLAG) != 0u)
+#define PROC_EXIT_SIGNAL(code) ((code) & 0x7fu)
+#define PROC_EXIT_CODE(code) ((code) & 0xffu)
+
+
 #define PROC_SIG_DFL 0u
 #define PROC_SIG_IGN 1u
 
