@@ -1,0 +1,10 @@
+mach create "fortuna"
+machine LoadPlatformDescription @src/kernel/fortuna/arch/riscv/renode/fortuna-riscv_virt.repl
+sysbus LoadBinary @src/kernel/fortuna/build/rv32-renode/fortuna-mmode.bin 0x80000000
+sysbus LoadELF @src/kernel/fortuna/build/rv32-renode/kernel.elf
+sysbus.cpu PC 0x80000000
+showAnalyzer sysbus.uart0
+start
+sleep 2
+# Renode 的 RiscV32 没有 S-mode timer，首次 UART 输入用于把 shell 从启动路径推进到 read。
+sysbus.uart0 WriteChar 10

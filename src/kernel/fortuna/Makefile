@@ -1,4 +1,5 @@
 RT_BG_TASKS ?= 0
+RENODE ?= 0
 CC := clang
 LD := ld.lld
 HOSTCC ?= cc
@@ -13,7 +14,15 @@ HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I. -I../common/geometry \
               -I../common/motion -I../common/libc -I../common/libc/include
 HOSTTOOL_CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror
 LDFLAGS ?= -m elf32lriscv
+ifeq ($(RENODE),1)
+CFLAGS += -DFORTUNA_RENODE
+BUILD ?= build/rv32-renode
+else
 BUILD ?= build/rv32
+endif
+RENODE_BUILD := build/rv32-renode
+RENODE_STUB_OBJ := $(RENODE_BUILD)/fortuna-mmode.o
+RENODE_STUB := $(RENODE_BUILD)/fortuna-mmode.bin
 HOST_BUILD ?= build/host
 
 START_OBJ := $(BUILD)/start.o
@@ -168,7 +177,7 @@ else
 HOST_EXE :=
 endif
 
-.PHONY: all run run-disk disk test clean
+.PHONY: all run run-disk disk test clean renode
 
 all: $(KERNEL)
 
@@ -566,6 +575,22 @@ $(MKFFS): mkffs.c | $(HOST_BUILD)
 
 disk: $(MKFFS) | $(BUILD)
 	./$(MKFFS) $(DISK)
+
+ifneq ($(BUILD),$(RENODE_BUILD))
+$(RENODE_BUILD):
+	mkdir -p $(RENODE_BUILD)
+endif
+
+$(RENODE_STUB_OBJ): arch/riscv/renode/fortuna-mmode.S | $(BUILD)
+	$(CC) --target=riscv32-unknown-elf -march=rv32imac_zicsr -mabi=ilp32 \
+		-c $< -o $@
+
+$(RENODE_STUB): $(RENODE_STUB_OBJ)
+	$(LD) -Ttext=0x80000000 --oformat=binary $< -o $@
+
+renode:
+	$(MAKE) RENODE=1 all
+	$(MAKE) RENODE=1 $(RENODE_STUB)
 
 run: $(KERNEL)
 	qemu-system-riscv32 -machine virt -m 128M -nographic -monitor none -bios default \

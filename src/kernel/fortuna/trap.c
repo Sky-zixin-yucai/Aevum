@@ -32,6 +32,20 @@
 
 extern void trap_entry(void);
 
+#ifdef FORTUNA_RENODE
+/*
+ * Renode 的 RiscV32 不实现 S-mode timer 的 STIP 注入，M-mode 垫片改用
+ * SSIP 转发节拍。只有从未收到过真正的 S-timer 中断时才用 SSIP 当 tick，
+ * QEMU 下不受影响。
+ */
+static int timer_irq_seen;
+
+int timer_irq_present(void)
+{
+    return timer_irq_seen;
+}
+#endif
+
 static void panic_code(const char *message, u32 scause, u32 sepc,
                        struct trap_frame *frame)
 {
@@ -269,11 +283,20 @@ struct trap_frame *trap_handler(struct trap_frame *frame)
         u32 code = scause & SCAUSE_CODE_MASK;
 
         if (code == IRQ_S_TIMER) {
+#ifdef FORTUNA_RENODE
+            timer_irq_seen = 1;
+#endif
             rt_platform_tick_stamp();
             sched_tick();
             sbi_set_timer(rdtime() + TIMER_INTERVAL);
         } else if (code == IRQ_S_SOFTWARE) {
             __asm__ volatile("csrc sip, %0" : : "r"(SIP_SSIP) : "memory");
+#ifdef FORTUNA_RENODE
+            if (!timer_irq_seen) {
+                rt_platform_tick_stamp();
+                sched_tick();
+            }
+#endif
             sched_mark_resched();
         } else if (code == IRQ_S_EXTERNAL) {
             plic_handle();

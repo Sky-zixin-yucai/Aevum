@@ -22,6 +22,10 @@ static struct thread *entity_thread[SCHED_POLICY_MAX];
 #define SSTATUS_SIE (1u << 1)
 #define SIP_SSIP (1u << 1)
 
+#ifdef FORTUNA_RENODE
+extern int timer_irq_present(void);
+#endif
+
 static void idle_main(void *arg)
 {
     (void)arg;
@@ -534,6 +538,15 @@ void thread_sleep(u32 sleep_ticks)
         thread_yield();
         return;
     }
+
+#ifdef FORTUNA_RENODE
+    /*
+     * Renode 的 RiscV32 没有可用的 S-mode timer 中断，休眠线程无人唤醒。
+     * 直接返回，让 shell 轮询继续推进。
+     */
+    if (!timer_irq_present())
+        return;
+#endif
 
     current_thread->wake_tick = ticks + sleep_ticks;
     set_thread_state(current_thread, THREAD_BLOCKED);

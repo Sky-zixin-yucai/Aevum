@@ -160,7 +160,9 @@ int main(void)
 
     vm_enable();
     uart_puts("shell ready\n");
+#ifndef FORTUNA_RENODE
     rt_control_start();
+#endif
     timer_start();
 
     thread_exit();
