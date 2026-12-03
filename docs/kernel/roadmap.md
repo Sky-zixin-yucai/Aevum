@@ -14,7 +14,7 @@
 
 ## 1. 当前事实
 
-- Fortuna App：`src/kernel/fortuna/`，RV32IMAC、S-mode、Sv32、U-mode、OpenSBI，当前只在 QEMU `virt` 验证；已接入共享 Q16.16 `LINE`/`ARC`、RT/fair/idle 双队列、100 Hz 抢占定时器、1000 周期硬实时夹具与 `common/proc` 进程层；0/4/8/12 后台全部零 miss。
+- Fortuna App：`src/kernel/fortuna/`，RV32IMAC、S-mode、Sv32、U-mode、OpenSBI，当前只在 QEMU `virt` 验证；已接入共享 Q16.16 `LINE`/`ARC`、RT/fair/idle 双队列、100 Hz 抢占定时器、1000 周期硬实时夹具与 `common/proc` 进程层；0/4/8/12 后台全部零 miss。App 控制入口已从串口 `P` 切到 UDP goal：`common/control` 编解码、`common/motion` 目标跟踪、`virtio-net` + 最小 ARP/IPv4/UDP，QEMU 实测 MOVE/替换/TURN/DRIVE/STOP 跑通；Tiny 暂不承诺网络能力。
 - Fortuna Tiny：P0-1 至 P0-3 已落地（C3 M-mode 启动、UART0、SYSTIMER 100 Hz 比较器中断、抢占式上下文切换、每任务栈），并有 12 槽进程层（fork/wait/exec/信号/fd），其进程描述符、信号与进程表与 App 共用 `common/proc` 同一份实现；已接入同一套几何层与 RT 夹具；目标板为 ESP32-C3（当前 LuatOS/AirM2M Core Board，USB-UART 版），400 KB SRAM、4 MB Flash、Wi-Fi/BLE、USB-C；尚未上板验证。
 - x86 参考实现（`src/kernel/host/console/robot/`）已封存为只读基线，不再新增进程/调度/几何功能；新语义只进 `src/kernel/common/`，见该目录 `FROZEN.md`。
 - C3 的 Wi-Fi/BLE 是闭源二进制，裸机内核不直接驱动；用 ESP-01S 做 UART 无线协处理器。

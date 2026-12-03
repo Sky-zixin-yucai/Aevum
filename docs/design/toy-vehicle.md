@@ -246,18 +246,30 @@ node interface/web/models/arm/arm-model.test.js
 
 `ARC` 的曲率按车体 `yaw` 对弧长定义：正扫角 `kappa=-1/r`，负扫角 `kappa=+1/r`。前轮转角由身体参数里的轴距换算 `atan(wheelbase * kappa)`，这只是身体层映射，不是内核里的车辆动力学。
 
-当前 `LINE` 和 `ARC` 已接入内核 Makefile、UART 通用 `P` 命令和 `0x05` 路径状态帧，并在 Forge 上完成 0.40 m 直线、90° 圆弧和整圆验收：内核按 100 Hz 推进 `s`，输出路径点、切向和曲率，页面只呈现位姿、前轮转角和轮子滚角，不本地积分。同一套 Q16.16 几何已抽到 `src/kernel/common/geometry`，Fortuna App 和 Fortuna Tiny 都已接入并跑启动自检。Fortuna App 已在 QEMU virt 上补齐 `P` 解析和 `0x05` 发送，路径执行仍调用同一份 `common/geometry`；Fortuna Tiny 仍只有几何自检，没有 UART 协议层。
+当前 `LINE` 和 `ARC` 已接入内核 Makefile、共享几何和 App 的 100 Hz 控制任务，并在此前串口路径上完成 0.40 m 直线、90° 圆弧和整圆验收：内核按 100 Hz 推进 `s`，输出路径点、切向和曲率，页面只呈现位姿、前轮转角和轮子滚角，不本地积分。同一套 Q16.16 几何已抽到 `src/kernel/common/geometry`，Fortuna App 和 Fortuna Tiny 都已接入并跑启动自检。Fortuna App 已把控制入口从串口 `P` 切到 UDP 目标协议，路径执行仍调用同一份 `common/geometry`；Fortuna Tiny 仍只有几何自检，没有网络协议层。
+
+整圆不新增独立的 `CIRCLE` 类型，而是 `ORBIT`/`ARC` 的扫角取 `±2π`；连续多圈取 `±2πN`。这样 `arc2` 只有一种圆弧语义，长度、切向和曲率仍由同一套几何计算，不引入重复路径 kind。
+
+### 2.1 网络目标链路（App 第一阶段）
+
+App 的控制入口现在是 UDP goal，不再是串口 `P`：
+
+- 传输：QEMU virt 的 `virtio-net-device`，guest 静态 `10.0.2.15/24`，网关 `10.0.2.2`，控制端口 UDP `5556`。QEMU 启动器用 `hostfwd=udp:127.0.0.1:5556-:5556` 把宿主端口映射到 guest。
+- 目标帧：`G | version | flags | kind | goal_id u32 | ttl_ms u16 | count u8 | rsvd`，后面是 `count` 个 `type u8 | len u8 | value` TLV。未知参数保留，未知目标类型由 motion 层拒绝。
+- 第一版原语：`MOVE{distance}`、`TURN{angle}`、`ORBIT{angle}`、`DRIVE`、`STOP`、`HOLD`；`GOTO{x,z,yaw}` 预留给第二阶段。
+- 执行权：外部只给目标空间的值（米、弧度、位姿），内核决定路径、速度、曲率、限幅和超时。`MOVE` 的 1.0 m 和 0.5 m 都是同一个原语的不同目标量。
+- 换目标：`goal_id` 单调递增，默认 latest-wins；新目标以收到命令时的当前位姿为基准重规划。`APPEND` 标志把目标追加到 4 项队列，默认不排队。
+- 状态：`0x05` 路径状态帧继续供任何解析它的调试端画车；另外回传 `0x53` goal status（`goal_id/state/kind/fault/tick`），控制端可以判断 `ACCEPTED/RUN/DONE/REJECTED/HOLD`。
+- 串口：只保留日志输出，`P` 解析已移除；串口不再是控制路径。
 
 App 的联调入口：
 
 1. `cd src/kernel/fortuna && make all` 生成 `build/rv32/kernel.elf`。
-2. `.\scripts\kernel\run-qemu-app.ps1 -SerialPort 5555`（WSL 里执行 `scripts/kernel/run-qemu-app.sh` 等价），串口以 TCP 服务端暴露给桥。
-3. `.\scripts\kernel\run-bridge.ps1 -SerialPort 5555 -WsPort 8765`，桥把 `P` 写成 `P + kind + 8×i32 LE`，把 `0x05` 解成 `type:"path"`。
-4. 用 HTTP 打开 `interface/web/forge/`，页面自动连 `ws://127.0.0.1:8765`；车辆模型下底部 `KERNEL PATH` 的直线/左弧/右弧/整圈按钮只发路径参数，位姿完全由 `0x05` 回流。
+2. `.\scripts\kernel\run-qemu-app.ps1 -SerialPort 5555 -UdpPort 5556`（WSL 里执行 `scripts/kernel/run-qemu-app.sh` 等价），QEMU 同时暴露 TCP 串口日志和 UDP 控制端口。
+3. 等 App 跑完 1000 周期 RT 跑分（约 10 s），然后运行 `python3 scripts/kernel/udp_goal_smoke.py --wait-boot 0 --script move --distance 1.0`。
+4. 换目标验证：`--script replace` 先发 1.0 m，0.6 s 后发 0.5 m；`--script turn --id 3 --angle 90`；`--script drive-stop`。
 
-App 启动后先跑 1000 周期 RT 跑分（约 10 s），随后进入常驻 100 Hz 控制循环；跑分期间收到有效 `P` 也会立即接管并停止自检 LINE。`P` 只在 UART 空闲态识别，终端里手动输入的 `P` 会被当作路径命令头，联调时不要用交互 shell 输入以 `P` 开头的普通文本。
-
-整圆不新增独立的 `CIRCLE` 类型，而是 `ARC` 的扫角取 `±2π`；连续多圈取 `±2πN`。这样 `arc2` 只有一种圆弧语义，长度、切向和曲率仍由同一套几何计算，不引入重复路径 kind。
+App 启动后先跑 1000 周期 RT 跑分（约 10 s），随后进入常驻 100 Hz 控制循环；跑分期间 UDP 包会留在 virtio-net 接收环里，控制线程启动后再处理。网络地址目前是 QEMU 静态配置，真实 LAN 用编译宏 `AEVUM_NET_IP/AEVUM_NET_GATEWAY/AEVUM_NET_MASK` 覆盖，DHCP 尚未实现。
 
 ### 3. 内核每周期做什么
 
@@ -292,6 +304,7 @@ App 启动后先跑 1000 周期 RT 跑分（约 10 s），随后进入常驻 100
 ### 6. 状态与证据
 
 - 状态帧沿用通用几何路径状态帧 `0x05`，不新增车辆专用状态帧。字段为 `tick/kind/state/fault/s/t/x/z/dx/dz/kappa/speed/length`。
+- 网络控制另外回传 `0x53` goal status（`goal_id/state/kind/fault/tick`），只描述目标生命周期，不替代 `0x05` 的几何状态。
 - 状态里必须能看出：周期、`s/t`、路径点、通道指令、反馈有无、故障。
 - 没有反馈传感器时，只能写“开环指令验证”，不能写“轨迹跟踪成功”。
 - 页面显示的状态必须来自内核状态，不得由页面自己推算。

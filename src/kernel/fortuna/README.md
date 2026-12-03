@@ -70,9 +70,10 @@ F003.27 增加 `wait` 的 STOPPED/CONTINUED 事件、`tcsetpgrp` 后台 `SIGTTOU
   `SIGSEGV` 投递，S-mode 页错误仍然 panic。
 - `sched.c` 提供 8 个线程槽、32 级优先级、10 ms 定时抢占、定时阻塞和 idle。
 - `../common/geometry` 提供 Q16.16 定点 `LINE`/`ARC` 与 100 Hz
-  `path_step()`；`main.c` 启动时跑 0.30 m 直线和 90° 圆弧自检，证明
-  几何层在 S-mode 内核里可执行。它还没有接 UART `P` 命令、`0x05`
-  状态帧或电机驱动。
+  `path_step()`；`../common/motion` 把目标转成路径，`../common/control`
+  负责 goal/status 编解码。App 启动后由 100 Hz 控制线程推进路径，串口只输出
+  日志。`drivers/virtio_net.c` + `net/net.c` 提供最小 ARP/IPv4/UDP，
+  控制端口 `5556`，静态 `10.0.2.15/24`。
 - `user/shell.c` 链接在 `0x81000000`，运行 U-mode shell；提示符 `fortuna> `。
   用户代码五页、栈一页，代码与栈之间的 guard 页不映射；每个进程映射到独立物理页。
 - `SYS_READ` 阻塞等待终端行；`SYS_WRITE` 输出；`SYS_EXIT` 记录退出码并退出线程。
@@ -234,6 +235,17 @@ qemu-system-riscv32 -machine virt -m 128M -nographic -bios default \
 -drive file=build/rv32/disk.img,if=none,format=raw,id=hd0 \
 -device virtio-blk-device,drive=hd0
 ```
+
+网络控制用 `scripts/kernel/run-qemu-app.ps1 -SerialPort 5555 -UdpPort 5556`
+（或 WSL 的 `run-qemu-app.sh`）。它额外加：
+
+```bash
+-netdev user,id=n0,hostfwd=udp:127.0.0.1:5556-:5556 \
+-device virtio-net-device,netdev=n0
+```
+
+guest 固定 `10.0.2.15/24`、网关 `10.0.2.2`，UDP 控制端口 `5556`；宿主用
+`scripts/kernel/udp_goal_smoke.py` 发 goal。串口只输出日志，不再接受控制命令。
 
 预期输出开头：
 
@@ -728,6 +740,9 @@ fortuna/
 ├─ ramfs.c / ramfs.h
 ├─ fortunafs.c / fortunafs.h
 ├─ block_cache.c / block_cache.h
+├─ net/                         # Ethernet/ARP/IPv4/UDP 与 UDP goal 接入
+│  ├─ net.c / net.h
+│  └─ README.md
 ├─ mkffs.c                    # host 端镜像生成器，不链接内核
 ├─ process.c / process.h      # 16 个进程槽、fd/vm/父子/退出码/pending 信号；已链接内核
 ├─ test_process.c              # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15/F003.21/F003.23 进程/信号单测
@@ -743,6 +758,7 @@ fortuna/
 │  ├─ uart.c / uart.h
 │  ├─ plic.c / plic.h
 │  ├─ virtio_blk.c / virtio_blk.h
+│  ├─ virtio_net.c / virtio_net.h
 │  └─ README.md
 └─ user/
    ├─ lib.h                    # syscall 包装，header-only
