@@ -3,4 +3,6 @@
 
 #include "libc.h"
 
+#define MB_CUR_MAX 1
+
 #endif

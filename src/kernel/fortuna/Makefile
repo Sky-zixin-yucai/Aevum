@@ -26,6 +26,7 @@ CONTROL_GOAL_OBJ := $(BUILD)/goal.o
 CONTROL_STATUS_OBJ := $(BUILD)/status.o
 MOTION_OBJ := $(BUILD)/motion.o
 LIBC_OBJ := $(BUILD)/libc.o
+LIBC_HEADERS := $(wildcard ../common/libc/include/*.h)
 BLOCK_CACHE_OBJ := $(BUILD)/block_cache.o
 SCHED_OBJ := $(BUILD)/sched.o
 SCHED_POLICY_OBJ := $(BUILD)/sched_policy.o
@@ -205,7 +206,7 @@ $(MOTION_OBJ): ../common/motion/motion.c ../common/motion/motion.h ../common/con
 	$(CC) $(CFLAGS) -c ../common/motion/motion.c -o $(MOTION_OBJ)
 
 $(LIBC_OBJ): ../common/libc/libc.c ../common/libc/libc.h \
-             ../common/libc/include/errno.h | $(BUILD)
+             $(LIBC_HEADERS) | $(BUILD)
 	$(CC) $(CFLAGS) -c ../common/libc/libc.c -o $(LIBC_OBJ)
 
 $(BLOCK_CACHE_OBJ): block_cache.c block_cache.h drivers/virtio_blk.h types.h | $(BUILD)
@@ -618,7 +619,7 @@ $(MOTION_TEST): ../common/motion/motion.c ../common/motion/motion.h \
 		-o $(MOTION_TEST)
 
 $(LIBC_TEST): ../common/libc/libc.c ../common/libc/libc.h \
-             ../common/libc/tests/host/test_libc.c | $(HOST_BUILD)
+              ../common/libc/tests/host/test_libc.c $(LIBC_HEADERS) | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) -fno-builtin \
 		../common/libc/libc.c \
 		../common/libc/tests/host/test_libc.c \

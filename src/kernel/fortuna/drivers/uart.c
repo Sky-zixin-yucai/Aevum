@@ -1,5 +1,7 @@
 #include "uart.h"
 
+#include <stddef.h>
+
 #include "status.h"
 #include "tty.h"
 
@@ -27,6 +29,14 @@ void uart_puts(const char *s)
         uart_putc(*s);
         s++;
     }
+}
+
+void libc_console_write(const char *text, size_t len)
+{
+    size_t i;
+
+    for (i = 0; i < len; i++)
+        uart_putc(text[i]);
 }
 
 void uart_put_u32(u32 value)
