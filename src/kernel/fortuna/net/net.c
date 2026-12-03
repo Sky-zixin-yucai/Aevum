@@ -20,6 +20,7 @@ struct arp_entry {
 struct udp_slot {
     u32 src_ip;
     u16 src_port;
+    u16 dst_port;
     u16 len;
     u8 data[UDP_MAX];
 };
@@ -225,7 +226,8 @@ static int ip_send(u32 dst_ip, u8 protocol, const u8 *payload, u32 len)
     return virtio_net_send(frame, ETH_HDR + 20u + len);
 }
 
-static void udp_push(u32 src_ip, u16 src_port, const u8 *data, u32 len)
+static void udp_push(u32 src_ip, u16 src_port, u16 dst_port, const u8 *data,
+                     u32 len)
 {
     struct udp_slot *slot;
 
@@ -235,6 +237,7 @@ static void udp_push(u32 src_ip, u16 src_port, const u8 *data, u32 len)
     slot = &udp_queue[udp_tail];
     slot->src_ip = src_ip;
     slot->src_port = src_port;
+    slot->dst_port = dst_port;
     slot->len = (u16)len;
     copy_bytes(slot->data, data, len);
     udp_tail = (u8)((udp_tail + 1u) % UDP_QUEUE);
@@ -278,13 +281,14 @@ static void ip_handle(const u8 *frame, u32 len)
 
     udp = ip + ihl;
     dst_port = get_be16(udp + 2);
-    if (dst_port != NET_CONTROL_PORT)
+    if (dst_port != NET_CONTROL_PORT && dst_port != NET_WAN_PORT)
         return;
     udp_len = get_be16(udp + 4);
     if (udp_len < 8u || ihl + udp_len > total)
         return;
 
-    udp_push(src_ip, get_be16(udp), udp + 8u, (u32)udp_len - 8u);
+    udp_push(src_ip, get_be16(udp), dst_port, udp + 8u,
+             (u32)udp_len - 8u);
 }
 
 int net_init(void)
@@ -345,7 +349,8 @@ int net_udp_send(u32 dst_ip, u16 dst_port, u16 src_port, const void *data,
     return ip_send(dst_ip, IP_PROTO_UDP, udp, len + 8u);
 }
 
-int net_udp_recv(u8 *buf, u32 cap, u32 *out_len, u32 *src_ip, u16 *src_port)
+int net_udp_recv_port(u8 *buf, u32 cap, u32 *out_len, u32 *src_ip,
+                      u16 *src_port, u16 dst_port)
 {
     struct udp_slot *slot;
     u32 len;
@@ -354,6 +359,9 @@ int net_udp_recv(u8 *buf, u32 cap, u32 *out_len, u32 *src_ip, u16 *src_port)
         return 0;
 
     slot = &udp_queue[udp_head];
+    if (slot->dst_port != dst_port)
+        return 0;
+
     len = slot->len;
     if (len > cap)
         len = cap;
@@ -366,6 +374,12 @@ int net_udp_recv(u8 *buf, u32 cap, u32 *out_len, u32 *src_ip, u16 *src_port)
     udp_head = (u8)((udp_head + 1u) % UDP_QUEUE);
     udp_count--;
     return 1;
+}
+
+int net_udp_recv(u8 *buf, u32 cap, u32 *out_len, u32 *src_ip, u16 *src_port)
+{
+    return net_udp_recv_port(buf, cap, out_len, src_ip, src_port,
+                             NET_CONTROL_PORT);
 }
 
 u32 net_local_ip(void)

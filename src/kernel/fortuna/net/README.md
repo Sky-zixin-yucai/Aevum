@@ -7,23 +7,70 @@ Fortuna App 的最小网络栈，跑在 `drivers/virtio_net.c` 之上。
 - Ethernet：14 字节头，识别 ARP `0x0806` 和 IPv4 `0x0800`。
 - ARP：请求/应答、4 项缓存；收到 IP 包时学习源 MAC，保证 QEMU user-net 回包。
 - IPv4：20 字节头、校验和、分片不重组；只接受本机地址和广播。
-- UDP：控制端口 `5556`，接收队列 4 项，每项最多 1024 字节。
+- UDP：接收队列 4 项，每项最多 1024 字节，记录目的端口。
+- 控制端口：`5556` 是旧 goal 协议，`5557` 是 WAN intent 协议。
 
 ## 配置
 
 guest 默认：
 
 ```text
-ip      10.0.2.15
-gateway 10.0.2.2
-mask    255.255.255.0
-port    5556
+ip          10.0.2.15
+gateway     10.0.2.2
+mask        255.255.255.0
+goal port   5556
+wan port    5557
+wan server  10.0.2.2:5557
 ```
 
-编译宏可覆盖：`AEVUM_NET_IP`、`AEVUM_NET_GATEWAY`、`AEVUM_NET_MASK`。
-DHCP、TCP、TLS、鉴权、重放保护、心跳/看门狗均未实现。
+编译宏可覆盖：`AEVUM_NET_IP`、`AEVUM_NET_GATEWAY`、`AEVUM_NET_MASK`、
+`AEVUM_WAN_SERVER_IP`、`AEVUM_WAN_SERVER_PORT`。
+DHCP、TCP、TLS、鉴权均未实现。
 
-## 数据流
+## WAN 入口
+
+设备永远主动发起，服务器只回复观察到的 UDP 源地址，因此可以穿过 NAT，
+设备侧不需要公网入站端口。
+
+```text
+设备                          服务器
+  HELLO  (device_id, joints) →
+                             ←  HELLO_ACK (session, 500 ms, 0)
+  HEARTBEAT / STATUS         →
+                             ←  INTENT (BIND / JOINT / MOVE / TURN / STOP)
+  RESULT + STATUS            →
+```
+
+WAN 头 20 字节：
+
+```text
+W | ver | type | flags | device_id u32 | session u32 | seq u32 | ttl_ms u16 | payload_len u16
+```
+
+- `type`：HELLO 1、HELLO_ACK 2、INTENT 3、RESULT 4、STATUS 5、HEARTBEAT 6、PING 7、PONG 8。
+- `session` 由 HELLO_ACK 分配；后续 INTENT 必须匹配，`seq` 必须递增。
+- `STATUS` 携带 8 个关节的 `q` 和 `target`，Q16.16。
+- `WAN_MAX_WIRE` 532 字节（20 字节头 + 最多 512 字节 intent 负载）。
+
+服务器：
+
+```bash
+python3 scripts/kernel/wan_server.py --listen 0.0.0.0:5557
+python3 scripts/kernel/wan_server.py --demo --timeout 10
+```
+
+`--demo` 等第一台设备注册，声明两个关节，下发 `MOVE 1.0`，再打印回传的
+`q/target`。QEMU 联调：
+
+```bash
+-netdev user,id=n0 -device virtio-net-device,netdev=n0
+```
+
+不需要 `hostfwd`：guest 主动发往 `10.0.2.2:5557`。
+
+## 旧 goal 入口
+
+`5556` 仍保留给 Forge 和 `udp_goal_smoke.py`。数据流：
 
 ```text
 virtio-net RX → net_poll() → UDP 队列
@@ -33,15 +80,6 @@ virtio-net RX → net_poll() → UDP 队列
   → 每 3 个控制周期回 0x05 路径帧 + 0x53 goal status
 ```
 
-## QEMU
-
-```bash
--netdev user,id=n0,hostfwd=udp:127.0.0.1:5556-:5556 \
--device virtio-net-device,netdev=n0
-```
-
-宿主发：
-
 ```bash
 python3 scripts/kernel/udp_goal_smoke.py --script move --distance 1.0
 ```
@@ -49,5 +87,9 @@ python3 scripts/kernel/udp_goal_smoke.py --script move --distance 1.0
 ## 边界
 
 - 只有单播 IPv4/UDP，没有分片、ICMP、DNS。
-- 无连接状态；UDP 收到即处理，不保证顺序和去重，靠 `goal_id` 判 stale。
-- 真实 LAN 需要改静态地址或补 DHCP；WAN 还没有入口。
+- UDP 不保证顺序和去重；WAN 用 `session + seq` 做最小重放保护，
+  没有加密、签名或 HMAC，公网部署前必须补。
+- `WAN_TYPE_DISCOVER/ANNOUNCE` 只预留了类型号，局域网发现尚未实现。
+- 真实 LAN 需要改静态地址或补 DHCP。
+- 旧 goal 和新 intent 目前是两个外部入口；后续应把 5556 适配到 intent
+  或直接废弃。

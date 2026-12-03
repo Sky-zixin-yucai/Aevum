@@ -3,8 +3,10 @@
 #include "drivers/uart.h"
 #include "fixed.h"
 #include "goal.h"
+#include "joint.h"
 #include "motion.h"
 #include "net/net.h"
+#include "net/wan.h"
 #include "path.h"
 #include "rt_loop.h"
 #include "sched.h"
@@ -179,8 +181,10 @@ static void control_send_status(void)
 void rt_platform_work(void)
 {
     net_poll();
+    wan_poll();
     control_accept_goal();
     motion_tick();
+    joint_tick();
     control_send_status();
 }
 
@@ -240,6 +244,8 @@ void rt_control_start(void)
     u32 i;
 
     motion_init();
+    joint_init();
+    wan_init();
     t = thread_create(rt_control_thread, 0, RT_CONTROL_PRIORITY);
     uart_puts("rt control: create ");
     uart_put_u32(t != 0 ? 1u : 0u);
