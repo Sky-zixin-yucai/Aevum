@@ -84,6 +84,60 @@ virtio-net RX → net_poll() → UDP 队列
 python3 scripts/kernel/udp_goal_smoke.py --script move --distance 1.0
 ```
 
+## 蓝牙 HCI 演示传输
+
+这里不是射频蓝牙，也没有配对、加密或真实芯片。内核跑真实的 HCI 命令/事件
+状态机，下面挂一个本地虚拟控制器，用来验证协议和驱动分层：
+
+```text
+HCI 命令/事件 → virtio-console → QEMU chardev(TCP) → bt_hci_demo.py
+```
+
+QEMU 侧：
+
+```bash
+python3 scripts/kernel/bt_hci_demo.py --listen 127.0.0.1:5558
+qemu-system-riscv32 ... \
+  -chardev socket,id=bt,host=127.0.0.1,port=5558 \
+  -device virtio-serial-device \
+  -device virtconsole,chardev=bt,nr=0
+```
+
+驱动协商 `VIRTIO_CONSOLE_F_MULTIPORT`：队列 0/1 是 port 0 的数据
+RX/TX，队列 2/3 是控制 RX/TX。初始化时发送 `DEVICE_READY`，收到
+`PORT_ADD` 后回 `PORT_READY`，再回 `PORT_OPEN`，之后数据队列才可用。
+这部分握手是必需的，少了它 QEMU 会读走 host 数据但不会投递给 guest。
+
+当前 HCI 流程：
+
+```text
+Reset → Read BD_ADDR → Set Event Mask
+      → LE Set Scan Params → LE Set Scan Enable
+      → LE Advertising Report
+```
+
+串口输出：
+
+```text
+bt: hci transport up
+bt: reset ok
+bt: local 66:55:44:33:22:11
+bt: scanning
+bt: adv 11:22:33:44:55:66 name=Fortuna-BLE rssi=-42
+```
+
+虚拟控制器会模拟 `Fortuna-BLE`、`Aevum-Sensor`、`Edifier-BT` 三台设备。
+它只支持演示所需命令，未知命令回 `Command Complete(status=1)`。
+
+一条命令同时验收 WAN 和 HCI：
+
+```bash
+bash scripts/kernel/demo_bt_wan.sh
+```
+
+脚本会构建内核、启动 WAN 服务器和虚拟控制器、跑一个 QEMU guest，并断言
+WAN 关节移动、HCI Reset、本地地址和 LE 广播都出现。
+
 ## 边界
 
 - 只有单播 IPv4/UDP，没有分片、ICMP、DNS。
@@ -93,3 +147,5 @@ python3 scripts/kernel/udp_goal_smoke.py --script move --distance 1.0
 - 真实 LAN 需要改静态地址或补 DHCP。
 - 旧 goal 和新 intent 目前是两个外部入口；后续应把 5556 适配到 intent
   或直接废弃。
+- 蓝牙只有 HCI 字节流和扫描演示；没有 RF、配对、加密、GATT 或连接管理，
+  virtio-console 也只适合本地演示和 CI。

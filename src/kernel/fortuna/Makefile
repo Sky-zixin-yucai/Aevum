@@ -32,6 +32,8 @@ PLIC_OBJ := $(BUILD)/plic.o
 VIRTIO_BLK_OBJ := $(BUILD)/virtio_blk.o
 VIRTIO_NET_OBJ := $(BUILD)/virtio_net.o
 NET_OBJ := $(BUILD)/net.o
+VIRTIO_BT_OBJ := $(BUILD)/virtio_bt.o
+BT_OBJ := $(BUILD)/bt.o
 CONTROL_GOAL_OBJ := $(BUILD)/goal.o
 CONTROL_INTENT_OBJ := $(BUILD)/intent.o
 CONTROL_JOINT_OBJ := $(BUILD)/joint.o
@@ -212,6 +214,12 @@ $(VIRTIO_NET_OBJ): drivers/virtio_net.c drivers/virtio_net.h sbi.h types.h | $(B
 
 $(NET_OBJ): net/net.c net/net.h drivers/virtio_net.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c net/net.c -o $(NET_OBJ)
+
+$(VIRTIO_BT_OBJ): drivers/virtio_bt.c drivers/virtio_bt.h sbi.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c drivers/virtio_bt.c -o $(VIRTIO_BT_OBJ)
+
+$(BT_OBJ): net/bt.c net/bt.h drivers/uart.h drivers/virtio_bt.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c net/bt.c -o $(BT_OBJ)
 
 $(CONTROL_GOAL_OBJ): ../common/control/goal.c ../common/control/goal.h ../common/geometry/geom_types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c ../common/control/goal.c -o $(CONTROL_GOAL_OBJ)
@@ -569,14 +577,14 @@ $(BUILD)/geom_%.o: ../common/geometry/%.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-           $(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(BLOCK_CACHE_OBJ) \
+           $(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(VIRTIO_BT_OBJ) $(BT_OBJ) $(BLOCK_CACHE_OBJ) \
            $(CONTROL_GOAL_OBJ) $(CONTROL_INTENT_OBJ) $(CONTROL_JOINT_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) $(LIBC_OBJ) \
            $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
            $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-		$(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(BLOCK_CACHE_OBJ) \
+		$(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(VIRTIO_BT_OBJ) $(BT_OBJ) $(BLOCK_CACHE_OBJ) \
 		$(CONTROL_GOAL_OBJ) $(CONTROL_INTENT_OBJ) $(CONTROL_JOINT_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) $(LIBC_OBJ) \
 		$(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
