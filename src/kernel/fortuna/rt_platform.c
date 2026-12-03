@@ -10,6 +10,7 @@
 #define RT_CONTROL_PRIORITY FORTUNA_RT_PRIORITY
 #define RT_PERIOD_US 10000u
 #define RT_QEMU_TIMEBASE_HZ 10000000u
+#define FRAME_PATH_COUNT 13u
 
 #ifndef RT_BG_TASKS
 #define RT_BG_TASKS 0
@@ -17,6 +18,8 @@
 
 static u32 g_rt_latency[RT_LOOP_DEFAULT_CYCLES];
 static volatile u64 g_tick_stamp_us;
+static u8 g_control_active;
+static u32 g_frame_div;
 
 static u64 rdtime64(void)
 {
@@ -54,19 +57,70 @@ void rt_platform_sleep_period(void)
     thread_sleep(1u);
 }
 
+static void control_accept_input(void)
+{
+    struct uart_command cmd;
+
+    while (uart_poll_command(&cmd)) {
+        if (cmd.type == UART_CMD_PATH) {
+            if (path_start((int)cmd.kind, cmd.values, 8) == 0)
+                continue;
+            /* 一旦宿主发过有效路径，就不再自动跑自检 LINE，控制权归宿主。 */
+            g_control_active = 1u;
+            g_frame_div = 0u;
+        }
+    }
+}
+
+/*
+ * 0x05 路径状态帧按 3 个控制周期发一次（约 33 Hz）。
+ * 字段顺序与 bridge 的 PATH_FIELDS 一一对应。
+ */
+static void control_send_status(void)
+{
+    struct path_status st;
+    s32 v[13];
+
+    if (g_control_active == 0u)
+        return;
+    if (++g_frame_div < 3u)
+        return;
+    g_frame_div = 0u;
+
+    path_status_get(&st);
+    v[0] = st.tick;
+    v[1] = (s32)st.kind;
+    v[2] = (s32)st.state;
+    v[3] = (s32)st.fault;
+    v[4] = st.s;
+    v[5] = st.t;
+    v[6] = st.x;
+    v[7] = st.z;
+    v[8] = st.dx;
+    v[9] = st.dz;
+    v[10] = st.kappa;
+    v[11] = st.speed;
+    v[12] = st.length;
+    uart_path_frame(v, FRAME_PATH_COUNT);
+}
+
 void rt_platform_work(void)
 {
     struct path_status status;
 
-    path_status_get(&status);
-    if (status.state != PATH_STATE_RUN) {
-        struct path_line_params line = {
-            0, 0, FXONE * 3 / 10, 0, FXONE / 10, 0, 1000
-        };
+    control_accept_input();
+    if (g_control_active == 0u) {
+        path_status_get(&status);
+        if (status.state != PATH_STATE_RUN) {
+            struct path_line_params line = {
+                0, 0, FXONE * 3 / 10, 0, FXONE / 10, 0, 1000
+            };
 
-        (void)path_line_start(&line);
+            (void)path_line_start(&line);
+        }
     }
     path_step();
+    control_send_status();
 }
 
 static void rt_control_thread(void *arg)
@@ -100,8 +154,11 @@ static void rt_control_thread(void *arg)
     uart_put_u32(span_ticks);
     uart_puts(" ticks\n");
 
-    for (;;)
-        thread_sleep(100u);
+    /* 跑分结束后继续做 100 Hz 控制任务，直到收到宿主的 P 命令。 */
+    for (;;) {
+        thread_sleep(1u);
+        rt_platform_work();
+    }
 }
 
 static void rt_bg_thread(void *arg)

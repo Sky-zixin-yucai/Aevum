@@ -121,6 +121,14 @@
         <circle cx="38" cy="54" r="2" fill="#c6d1da"/>
       </svg>
     </div>
+    <div class="path-pad" id="pathPad" aria-label="内核路径控制">
+      <span class="path-pad-title">KERNEL PATH</span>
+      <button type="button" class="btn ghost" data-path="line">直线 1 m</button>
+      <button type="button" class="btn ghost" data-path="left">左弧 90°</button>
+      <button type="button" class="btn ghost" data-path="right">右弧 90°</button>
+      <button type="button" class="btn ghost" data-path="circle">整圈</button>
+    </div>
+
     <div class="hint">W A S D <b>kernel target</b> · LMB <b>orbit</b> · MMB <b>pan</b> · WHEEL <b>zoom</b> · F <b>frame</b></div>
   </section>
 
@@ -195,5 +203,6 @@
 <script src="js/app/frame-loop.js?v=94"></script>
 <script src="api.js?v=94"></script>
 <script src="app.js?v=94"></script>
+<script src="js/app/path-pad.js?v=95"></script>
 </body>
 </html>

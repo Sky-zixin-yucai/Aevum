@@ -103,3 +103,17 @@
   .hint,.axis-triad{display:none}
   .transport{bottom:10px}
 }
+
+/* 内核路径控制：按钮只发 P 命令，位姿由 0x05 回流。 */
+.path-pad{
+  position:absolute;left:50%;bottom:16px;transform:translateX(-50%);
+  display:flex;align-items:center;gap:6px;padding:6px 8px;
+  border:1px solid #2a343d;border-radius:8px;background:rgba(14,19,24,.78);
+  backdrop-filter:blur(6px);z-index:5
+}
+.path-pad-title{
+  font-family:var(--font-mono);font-size:.62rem;letter-spacing:.08em;
+  color:#6d7c87;margin-right:2px
+}
+.path-pad .btn{padding:4px 8px;font-size:.7rem}
+@media (max-width:900px){.path-pad{bottom:64px}}

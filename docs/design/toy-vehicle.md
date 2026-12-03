@@ -246,7 +246,16 @@ node interface/web/models/arm/arm-model.test.js
 
 `ARC` 的曲率按车体 `yaw` 对弧长定义：正扫角 `kappa=-1/r`，负扫角 `kappa=+1/r`。前轮转角由身体参数里的轴距换算 `atan(wheelbase * kappa)`，这只是身体层映射，不是内核里的车辆动力学。
 
-当前 `LINE` 和 `ARC` 已接入内核 Makefile、UART 通用 `P` 命令和 `0x05` 路径状态帧，并在 Forge 上完成 0.40 m 直线、90° 圆弧和整圆验收：内核按 100 Hz 推进 `s`，输出路径点、切向和曲率，页面只呈现位姿、前轮转角和轮子滚角，不本地积分。同一套 Q16.16 几何已抽到 `src/kernel/common/geometry`，Fortuna App 和 Fortuna Tiny 都已接入并跑启动自检；UART `P` 命令和 `0x05` 状态帧仍只在 x86 宿主内核，两个 RISC-V 内核还没有协议适配层。
+当前 `LINE` 和 `ARC` 已接入内核 Makefile、UART 通用 `P` 命令和 `0x05` 路径状态帧，并在 Forge 上完成 0.40 m 直线、90° 圆弧和整圆验收：内核按 100 Hz 推进 `s`，输出路径点、切向和曲率，页面只呈现位姿、前轮转角和轮子滚角，不本地积分。同一套 Q16.16 几何已抽到 `src/kernel/common/geometry`，Fortuna App 和 Fortuna Tiny 都已接入并跑启动自检。Fortuna App 已在 QEMU virt 上补齐 `P` 解析和 `0x05` 发送，路径执行仍调用同一份 `common/geometry`；Fortuna Tiny 仍只有几何自检，没有 UART 协议层。
+
+App 的联调入口：
+
+1. `cd src/kernel/fortuna && make all` 生成 `build/rv32/kernel.elf`。
+2. `.\scripts\kernel\run-qemu-app.ps1 -SerialPort 5555`（WSL 里执行 `scripts/kernel/run-qemu-app.sh` 等价），串口以 TCP 服务端暴露给桥。
+3. `.\scripts\kernel\run-bridge.ps1 -SerialPort 5555 -WsPort 8765`，桥把 `P` 写成 `P + kind + 8×i32 LE`，把 `0x05` 解成 `type:"path"`。
+4. 用 HTTP 打开 `interface/web/forge/`，页面自动连 `ws://127.0.0.1:8765`；车辆模型下底部 `KERNEL PATH` 的直线/左弧/右弧/整圈按钮只发路径参数，位姿完全由 `0x05` 回流。
+
+App 启动后先跑 1000 周期 RT 跑分（约 10 s），随后进入常驻 100 Hz 控制循环；跑分期间收到有效 `P` 也会立即接管并停止自检 LINE。`P` 只在 UART 空闲态识别，终端里手动输入的 `P` 会被当作路径命令头，联调时不要用交互 shell 输入以 `P` 开头的普通文本。
 
 整圆不新增独立的 `CIRCLE` 类型，而是 `ARC` 的扫角取 `±2π`；连续多圈取 `±2πN`。这样 `arc2` 只有一种圆弧语义，长度、切向和曲率仍由同一套几何计算，不引入重复路径 kind。
 
