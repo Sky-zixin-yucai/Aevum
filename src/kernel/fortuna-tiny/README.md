@@ -20,6 +20,8 @@ This is the first code cut, P0-1 through P0-3:
   not wired yet
 - host-testable static task table, fixed-priority picker, tick sleep/wake,
   and initial trap-frame checks
+- shared Q16.16 `LINE`/`ARC` geometry and 100 Hz path executor from
+  `../common/geometry`, with a boot smoke test for 0.30 m line and 90° arc
 - `make test` host test
 - flashable C3 image via `tools/make-image.ps1` (esptool `elf2image`)
 
@@ -31,6 +33,7 @@ Not done yet:
   is cooperative (`task_yield()` -> `ecall`)
 - U-mode/PMP task isolation
 - TB6612, N20 encoder, MPU6050, OLED, ESP-01S drivers
+- UART `P` command / `0x05` path-status frame, and geometry-to-motor mapping
 - 100 Hz control loop and safety state machine
 - black-box log
 
@@ -47,6 +50,7 @@ fortuna-tiny/
   include/        shared types, config, error codes
   core/           scheduler and kernel services (no board registers)
   arch/rv32m/     startup, trap entry, context switch, linker script
+  ../common/geometry/  shared Q16.16 LINE/ARC and 100 Hz path executor
   board/c3_luatos_core/  pin map, clock, UART, LEDs, later PWM/ADC/I2C
   drivers/        TB6612, N20 encoder, MPU6050, OLED, ESP-01S
   tasks/          control, telemetry, safety
@@ -81,14 +85,14 @@ Expected artifacts:
 - `build/fortuna-tiny-image.bin` — ESP32-C3 image for `esptool`
 - `build/fortuna-tiny.map`
 
-The image is 4,512 bytes with two RAM segments, entry `0x40380000`, and a
-valid checksum (`0x14`).  It is an application image written at flash offset
+The image is 8,608 bytes with two RAM segments, entry `0x40380000`, and a
+valid checksum (`0x66`).  It is an application image written at flash offset
 `0x0` so the C3 ROM loads it directly; no partition table is used yet.
 
 ## Next
 
-1. Flash the image to the real board and confirm UART0 banner, task output,
-   and both LED patterns.
+1. Flash the image to the real board and confirm UART0 banner, geometry
+   LINE/ARC self-test output, task output, and both LED patterns.
 2. Replace the polled time base with a SYSTIMER comparator interrupt, then
    drive `sched_tick()` from the trap path for preemptive scheduling.
 3. Then TB6612 and the safety stop path.

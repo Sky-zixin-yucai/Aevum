@@ -69,6 +69,10 @@ F003.27 增加 `wait` 的 STOPPED/CONTINUED 事件、`tcsetpgrp` 后台 `SIGTTOU
   PLIC 外部中断可用。U-mode 的 load/store/instruction page fault 现在按
   `SIGSEGV` 投递，S-mode 页错误仍然 panic。
 - `sched.c` 提供 8 个线程槽、32 级优先级、10 ms 定时抢占、定时阻塞和 idle。
+- `../common/geometry` 提供 Q16.16 定点 `LINE`/`ARC` 与 100 Hz
+  `path_step()`；`main.c` 启动时跑 0.30 m 直线和 90° 圆弧自检，证明
+  几何层在 S-mode 内核里可执行。它还没有接 UART `P` 命令、`0x05`
+  状态帧或电机驱动。
 - `user/shell.c` 链接在 `0x81000000`，运行 U-mode shell；提示符 `fortuna> `。
   用户代码五页、栈一页，代码与栈之间的 guard 页不映射；每个进程映射到独立物理页。
 - `SYS_READ` 阻塞等待终端行；`SYS_WRITE` 输出；`SYS_EXIT` 记录退出码并退出线程。

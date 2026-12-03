@@ -158,11 +158,12 @@ ESP32-C3（LuatOS Core / SuperMini，Tiny，100 元）
 - `board/c3_luatos_core/uart.c`：UART0 115200 8N1，LuatOS C3 核心板板载 USB-UART。
 - `board/c3_luatos_core/board.c`：板载 LED GPIO12/13 高电平点亮。
 - `core/task.c`：静态任务表、固定优先级选择、同优先级轮转、按 tick 睡眠/唤醒；新增每任务初始 trap 帧、`sched_start()`、`task_yield()`、`sched_yield_frame()` 和任务退出路径；host 单测覆盖帧布局与让出帧选择。
-- `main.c`：创建 control/telemetry/idle 三个演示任务，验证协作切换和每任务栈。
-- `Makefile`：`-march=rv32imc -mabi=ilp32` 的 C3 ELF 构建，加入 `context.S`。
+- `main.c`：创建 control/telemetry/idle 三个演示任务，验证协作切换和每任务栈；启动时跑共享几何层的 LINE 0.30 m / ARC 90° 自检。
+- `../common/geometry`：Q16.16 定点、`LINE`/`ARC`、100 Hz `path_step()` 的共用实现；App 和 Tiny 都已接入，x86 仍是参考实现。
+- `Makefile`：`-march=rv32imc -mabi=ilp32` 的 C3 ELF 构建，加入 `context.S` 和共享几何对象。
 - `tools/make-image.ps1`：调用 esptool `elf2image` 生成 C3 烧录映像；`tools/flash.ps1 -Port COMx` 构建、转映像并烧到 `0x0`。
 
-当前 ELF 仍是 RAM 链接（IRAM `0x40380000` / DRAM `0x3FC80000`）。已生成 `build/fortuna-tiny-image.bin`：4,512 B、两个 RAM 段、入口 `0x40380000`、checksum `0x14` 有效；烧录偏移 `0x0`，由 C3 ROM 直接加载，暂不使用分区表。这个映像还没有上板验证，第一次烧录结果就是验收。当前 LuatOS 核心板是板载 USB-UART（CH343/CH340 一类），USB-C 同时用于烧录和控制台；如果是 USB-direct 版本，UART0 需要外接 USB-TTL。
+当前 ELF 仍是 RAM 链接（IRAM `0x40380000` / DRAM `0x3FC80000`）。已生成 `build/fortuna-tiny-image.bin`：8,608 B、两个 RAM 段、入口 `0x40380000`、checksum `0x66` 有效；烧录偏移 `0x0`，由 C3 ROM 直接加载，暂不使用分区表。这个映像还没有上板验证，第一次烧录结果就是验收。当前 LuatOS 核心板是板载 USB-UART（CH343/CH340 一类），USB-C 同时用于烧录和控制台；如果是 USB-direct 版本，UART0 需要外接 USB-TTL。
 
 注意：当前切换是 **协作式**，任务必须调用 `task_yield()`（内部 `ecall`）才会让出；100 Hz 仍是 `sched_tick()` 的软件簿记，SYSTIMER 比较器中断和抢占尚未接入。下一步是“比较器中断 + 中断驱动的 tick + 抢占切换”，然后再接 TB6612 和急停。
 

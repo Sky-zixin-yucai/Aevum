@@ -2,8 +2,9 @@ CC := clang
 LD := ld.lld
 HOSTCC ?= cc
 CFLAGS ?= --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
-          -ffreestanding -fno-builtin -nostdlib -O2 -Wall -Wextra -Werror -I.
-HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I.
+          -ffreestanding -fno-builtin -nostdlib -O2 -Wall -Wextra -Werror \
+          -I. -I../common/geometry
+HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I. -I../common/geometry
 LDFLAGS ?= -m elf32lriscv
 BUILD ?= build/rv32
 HOST_BUILD ?= build/host
@@ -111,12 +112,20 @@ TTICTEST_BODY := $(BUILD)/ttictest.body
 TTICTEST_BIN := $(BUILD)/ttictest.bin
 TTICTEST_BLOB_C := $(BUILD)/ttictest_blob.c
 TTICTEST_BLOB_OBJ := $(BUILD)/ttictest_blob.o
+GEOM_FIXED_OBJ := $(BUILD)/geom_fixed.o
+GEOM_TRIG_OBJ := $(BUILD)/geom_trig.o
+GEOM_LINE_OBJ := $(BUILD)/geom_line.o
+GEOM_ARC_OBJ := $(BUILD)/geom_arc.o
+GEOM_PATH_OBJ := $(BUILD)/geom_path.o
+GEOM_OBJS := $(GEOM_FIXED_OBJ) $(GEOM_TRIG_OBJ) $(GEOM_LINE_OBJ) \
+             $(GEOM_ARC_OBJ) $(GEOM_PATH_OBJ)
 MAIN_OBJ := $(BUILD)/main.o
 KERNEL := $(BUILD)/kernel.elf
 
 HOST_TEST := $(HOST_BUILD)/test_process
 FD_TEST := $(HOST_BUILD)/test_fd
 VFS_TEST := $(HOST_BUILD)/test_vfs
+GEOM_TEST := $(HOST_BUILD)/test_geometry
 MKFFS := $(HOST_BUILD)/mkffs
 
 ifeq ($(OS),Windows_NT)
@@ -469,15 +478,18 @@ $(TTICTEST_BLOB_OBJ): $(TTICTEST_BLOB_C)
 $(MAIN_OBJ): main.c block_cache.h drivers/plic.h drivers/uart.h drivers/virtio_blk.h process.h fortunafs.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c main.c -o $(MAIN_OBJ)
 
+$(BUILD)/geom_%.o: ../common/geometry/%.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
            $(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-           $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) arch/riscv/linker.ld
+           $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) -o $(KERNEL)
+		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) -o $(KERNEL)
 
 DISK ?= $(BUILD)/disk.img
 
@@ -506,10 +518,22 @@ $(FD_TEST): fd.c fd.h pipe.c pipe.h test_fd.c tty.h vfs.h drivers/uart.h types.h
 $(VFS_TEST): vfs.c vfs.h test_vfs.c types.h | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) vfs.c test_vfs.c -o $(VFS_TEST)
 
-test: $(HOST_TEST) $(FD_TEST) $(VFS_TEST)
+$(GEOM_TEST): ../common/geometry/fixed.c ../common/geometry/trig.c \
+              ../common/geometry/line.c ../common/geometry/arc.c \
+              ../common/geometry/path.c \
+              ../common/geometry/tests/host/test_geometry.c | $(HOST_BUILD)
+	$(HOSTCC) $(HOSTCFLAGS) \
+		../common/geometry/fixed.c ../common/geometry/trig.c \
+		../common/geometry/line.c ../common/geometry/arc.c \
+		../common/geometry/path.c \
+		../common/geometry/tests/host/test_geometry.c \
+		-o $(GEOM_TEST)
+
+test: $(HOST_TEST) $(FD_TEST) $(VFS_TEST) $(GEOM_TEST)
 	./$(HOST_TEST)
 	./$(FD_TEST)
 	./$(VFS_TEST)
+	./$(GEOM_TEST)
 
 clean:
 	rm -rf build
