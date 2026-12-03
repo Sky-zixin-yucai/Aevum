@@ -195,10 +195,21 @@ F003.27 增加 `wait` 的 STOPPED/CONTINUED 事件、`tcsetpgrp` 后台 `SIGTTOU
   直接子进程移到 PID 1；PID 1 自己退出/不可用时父指针清 0。`SYS_PROC_PPID(36)`
   按线程槽返回父 PID。`SYS_SLEEP` 进入阻塞前检查会终止的 pending，`SYS_WAIT` 用
   1 tick 重查兜住丢唤醒窗口。
-- `tty.c` 维护编辑行、4 行输入队列、回显、退格和 Ctrl-C；F003.21 增加
+- `tty.c` 是 canonical（行缓冲）行规程：维护编辑行、4 行输入队列、回显、
+  光标、8 条历史、kill/yank 缓冲和 Ctrl-C/Ctrl-D/Ctrl-Z；F003.21 增加
   控制终端会话和前台进程组状态，PID 1 的会话在启动时认领 console，子会话
   只能查询/设置本会话的前台组。F003.25 增加后台组读写拦截和
   `SIGTTIN/SIGTTOU/SIGTSTP` 默认停止。
+  - 光标：左右方向键、Home/End、Delete、Insert；插入/覆盖、行中退格/删除。
+  - readline 常用键：Ctrl-A/E/B/F 行首/行尾/左/右，Ctrl-K/U/W 删到行尾/
+    行首/前一个词，Ctrl-Y 粘贴最后一次 kill，Ctrl-P/N 和上下方向键翻历史，
+    Ctrl-L 清屏重画，Ctrl-C 中断当前行，Ctrl-D 空行返回 EOF。
+  - `tty_write()` 记录控制台最后一行可见文本，shell 不需要注册 prompt；
+    `SYS_READ` 仍只在整行就绪时返回，用户态看到的接口和 Linux canonical
+    read 一致。`exit` 和 Ctrl-D 都退出 shell。
+  - 边界：没有 termios/ioctl、UTF-8 宽字符、Tab 补全、横向滚动和自动换行
+    重画；Tab 只响铃，不插入空格。Ctrl-Z 只负责向前台进程组投递 SIGTSTP，
+    shell 的任意前台命令停止回收还未全部接入 `WUNTRACED`。
 - `vfs.c` + `ramfs.c`：23 个静态节点；ramfs 注册十七个 `.rodata` 文件。
 - `fortunafs.c`：解析 virtio-blk 上的 FortunaFS v1 镜像，把根目录条目
   以 `disk/<name>` 形式注册到 VFS；文件按 512 字节块从磁盘按需读取，
@@ -216,8 +227,8 @@ F003.27 增加 `wait` 的 STOPPED/CONTINUED 事件、`tcsetpgrp` 后台 `SIGTTOU
 
 ```bash
 make          # RV32 S-mode + U-mode 内核
-make test     # process/fd/vfs 三组 host 单测；未覆盖 F003.8-F003.10 syscall
-make run      # OpenSBI + QEMU virt，无块设备
+make test     # process/fd/tty/vfs/geometry/goal/motion/libc/sched host 单测
+make run      # OpenSBI + QEMU virt，无块设备；Ctrl-A/Ctrl-K 等直接给 shell
 make disk     # mkffs 生成 1 MiB FortunaFS build/rv32/disk.img
 make run-disk # QEMU + virtio-blk，挂上面的 disk.img
 ```
@@ -225,7 +236,7 @@ make run-disk # QEMU + virtio-blk，挂上面的 disk.img
 `make run` 等价于：
 
 ```bash
-qemu-system-riscv32 -machine virt -m 128M -nographic -bios default \
+qemu-system-riscv32 -machine virt -m 128M -nographic -monitor none -bios default \
   -kernel build/rv32/kernel.elf
 ```
 
@@ -747,6 +758,7 @@ fortuna/
 ├─ process.c / process.h      # 16 个进程槽、fd/vm/父子/退出码/pending 信号；已链接内核
 ├─ test_process.c              # F001/F002.1/F002.2/F003.1/F003.3-F003.6/F003.10-F003.15/F003.21/F003.23 进程/信号单测
 ├─ test_fd.c                   # P5.0/F002.1/F003.2/F003.7/F003.16/F003.17/F003.18 fd/pipe/EPIPE/append 单测
+├─ test_tty.c                  # 行编辑、光标、历史、kill/yank、Ctrl-C/D 单测
 ├─ test_vfs.c                  # F003.19/F003.20 VFS 注册/注销/重命名/容量单测
 ├─ Makefile
 ├─ arch/riscv/
@@ -814,7 +826,8 @@ F003.17 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,614 B，
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
 - 常驻用户进程仍只有 PID 1 的 shell；`fork` 子进程打印 PID 后立即退出并被
   `wait` 回收。没有多线程进程、COW 和完整 POSIX 作业控制；F003.27 已有
-  4 槽 shell 作业表和 `jobs/fg/bg`，但没有 Ctrl-Z 行规程。父进程先于子进程
+  4 槽 shell 作业表和 `jobs/fg/bg`，行规程已有 Ctrl-Z 投递 SIGTSTP，但
+  非 `fg` 路径的前台命令停止回收尚未全部接入 `WUNTRACED`。父进程先于子进程
   退出时，直接子进程 reparent 到 PID 1；PID 1 自己退出时父指针清 0。
 - F003.3 只有 pending 位图和默认动作（SIGCHLD 除外）：没有用户 handler 时
   所有信号都终止进程。F003.5 增加最小用户 handler、`sigaction/sigreturn`；
@@ -831,8 +844,8 @@ F003.17 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,614 B，
   同会话。F003.21 增加控制终端会话和同会话前台组查询/设置；F003.25 增加
   `SIGTTIN/SIGTTOU/SIGTSTP` 默认停止和后台 TTY 读写拦截；F003.27 增加
   `tcsetpgrp` 后台 `SIGTTOU` 检查、wait 停止/继续事件和 shell 4 槽
-  `jobs/fg/bg` 作业表。仍没有终端行规程 Ctrl-Z、孤儿组规则和 stopped 作业
-  超时清理。
+  `jobs/fg/bg` 作业表。行规程已支持 Ctrl-Z 投递；仍没有孤儿组规则和
+  stopped 作业超时清理。
   `kill` 的组形式不实现 POSIX “-1 所有进程”。管道写端关闭后写会收到
   `SIGPIPE`，默认终止；忽略或屏蔽 SIGPIPE 时返回 `EPIPE(-32)`。
   `SIGSUSPEND` 和 `SIGWAIT` 都用 1 tick 轮询，不是信号等待队列。
@@ -895,7 +908,8 @@ F003.18 已补齐 `>>` 追加重定向，F003.19 已补齐普通文件删除，F
 U-mode 页错误的 `SIGSEGV` 投递，F003.24 已补上代码和栈之间的 guard 页，
 F003.25 已补齐后台 TTY 读写拦截和 `SIGTTIN/SIGTTOU/SIGTSTP` 默认停止；
 F003.26 已补五页代码布局；F003.27 已补 wait 停止/继续事件、`tcsetpgrp`
-后台检查和 shell `jobs/fg/bg`。下一步补终端行规程 Ctrl-Z、完整 POSIX 作业
-控制和多段管道（需先减 shell 体积）。页错误方向下一步是 COW 和按需分页；
+后台检查和 shell `jobs/fg/bg`。终端行规程已支持 Linux 常用编辑键、8 条历史
+和 Ctrl-Z 投递；下一步补 shell 对任意前台命令的 stopped 回收、完整 POSIX
+作业控制和多段管道（需先减 shell 体积）。页错误方向下一步是 COW 和按需分页；
 shell `.user` 为 19,040 B，五页 20 KiB 余 1,440 B，扩代码前要先压缩。
 FortunaFS 的块位图、fsck 和根目录 inode 回收可以独立推进。

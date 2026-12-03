@@ -104,7 +104,6 @@ static void sys_write(struct trap_frame *frame)
 {
     u32 ptr = frame->regs[9];
     u32 len = frame->regs[10];
-    u32 i;
 
     if (!user_range_ok(ptr, len)) {
         frame->regs[9] = (u32)-1;
@@ -115,8 +114,7 @@ static void sys_write(struct trap_frame *frame)
         return;
     }
 
-    for (i = 0; i < len; i++)
-        uart_putc((char)((volatile u8 *)ptr)[i]);
+    tty_write((const char *)ptr, len);
 
     frame->regs[9] = len;
 }

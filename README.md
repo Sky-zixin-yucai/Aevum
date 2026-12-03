@@ -431,8 +431,10 @@ make debug
 `src/kernel/fortuna/` 从零实现，目标 RV32。P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24 + F003.25 + F003.26 + F003.27 当前状态：
 
 - OpenSBI 引导，内核 S-mode `0x80200000`；Sv32 页表，shell 在 U-mode `0x81000000`。
-- U-mode shell：`help/echo/uptime/ps/pid/fork/spawn/jobs/fg/bg/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/touch/append/truncate/exec/clear`，提示符 `fortuna> `。
-- `SYS_READ` 阻塞读终端；`SYS_WRITE` 输出；`SYS_EXIT` 退出。
+- U-mode shell：`help/echo/uptime/ps/pid/fork/spawn/jobs/fg/bg/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/touch/append/truncate/exec/clear/exit`，提示符 `fortuna> `。
+- `SYS_READ` 阻塞读终端；`SYS_WRITE` 输出；`SYS_EXIT` 退出。终端是
+  canonical 行规程，支持方向键、Home/End、Delete/Insert、8 条历史、
+  Ctrl-A/E/B/F/K/U/W/Y/L/P/N/C/D/Z；Ctrl-D 空行退出 shell。
 - `SYS_EXEC` 从 VFS 装入 `FEXE` 平铺镜像，跳到 `0x81000004` 的第二个程序。
 - 只读 ramfs 注册 `/motd`、`/README`、`/hello.txt`、`/exec`、`/sigtest`、
   `/pipetest`、`/suspendtest`、`/sigwaittest`、`/restarttest`、`/altstacktest`、
@@ -757,8 +759,9 @@ ZOMBIE，`wait 2` 输出 `wait: pid 2 code 2147483663 sig 15`；`orphan` 输出
 > segment to five pages; F003.27 adds WUNTRACED/WCONTINUED wait events, a
 > background-caller SIGTTOU check in `tcsetpgrp`, and a four-slot shell job
 > table with `jobs/fg/bg`. Ramfs has 17 files and `VFS_MAX_NODES` is 23.
-> The image still cannot create nested directories; there is no Ctrl-Z terminal
-> line discipline, orphaned-process-group rule or full POSIX job control yet.
+> The image still cannot create nested directories; the line discipline now
+> posts SIGTSTP on Ctrl-Z, but there is no orphaned-process-group rule or full
+> POSIX job control yet.
 
 ### 3. 串口桥 / Serial bridge
 

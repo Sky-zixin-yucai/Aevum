@@ -11,7 +11,7 @@ static int failures;
 #define CHECK(cond)                                                         \
     do {                                                                    \
         if (!(cond)) {                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
             failures++;                                                     \
         }                                                                   \
     } while (0)
@@ -645,7 +645,7 @@ int main(void)
     test_state_names();
 
     if (failures != 0) {
-        fprintf(stderr, "fortuna process tests: %d failure(s)\n", failures);
+        printf("fortuna process tests: %d failure(s)\n", failures);
         return 1;
     }
 

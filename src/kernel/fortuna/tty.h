@@ -7,6 +7,7 @@ struct process;
 
 void tty_init(void);
 void tty_input(char c);
+void tty_write(const char *buf, u32 len);
 int tty_read_line(char *buf, u32 cap);
 
 /* F003.21：控制终端属于控制会话，控制会话记录前台进程组。 */

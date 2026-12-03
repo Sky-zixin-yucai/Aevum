@@ -108,15 +108,13 @@ int fd_write(struct fd_table *table, int fd, const void *buf, u32 len)
 {
     struct fd_entry *file = file_at(table, fd);
     int count;
-    u32 i;
 
     if (file == 0 || !file->writable || buf == 0)
         return -1;
     if (len == 0)
         return 0;
     if (file->type == FD_TYPE_TTY) {
-        for (i = 0; i < len; i++)
-            uart_putc(((const char *)buf)[i]);
+        tty_write((const char *)buf, len);
         return (int)len;
     }
     if (file->type == FD_TYPE_PIPE)

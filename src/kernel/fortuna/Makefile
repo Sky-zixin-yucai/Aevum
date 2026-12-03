@@ -11,6 +11,7 @@ CFLAGS ?= --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
 HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I. -I../common/geometry \
               -I../common/sched -I../common/proc -I../common/control \
               -I../common/motion -I../common/libc -I../common/libc/include
+HOSTTOOL_CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror
 LDFLAGS ?= -m elf32lriscv
 BUILD ?= build/rv32
 HOST_BUILD ?= build/host
@@ -143,6 +144,7 @@ KERNEL := $(BUILD)/kernel.elf
 HOST_TEST := $(HOST_BUILD)/test_process
 PROC_CORE_TEST := $(HOST_BUILD)/test_proc_core
 FD_TEST := $(HOST_BUILD)/test_fd
+TTY_TEST := $(HOST_BUILD)/test_tty
 VFS_TEST := $(HOST_BUILD)/test_vfs
 GEOM_TEST := $(HOST_BUILD)/test_geometry
 GOAL_TEST := $(HOST_BUILD)/test_goal
@@ -155,6 +157,7 @@ ifeq ($(OS),Windows_NT)
 HOST_EXE := .exe
 HOST_TEST := $(HOST_TEST)$(HOST_EXE)
 FD_TEST := $(FD_TEST)$(HOST_EXE)
+TTY_TEST := $(TTY_TEST)$(HOST_EXE)
 VFS_TEST := $(VFS_TEST)$(HOST_EXE)
 GOAL_TEST := $(GOAL_TEST)$(HOST_EXE)
 MOTION_TEST := $(MOTION_TEST)$(HOST_EXE)
@@ -559,17 +562,17 @@ $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 DISK ?= $(BUILD)/disk.img
 
 $(MKFFS): mkffs.c | $(HOST_BUILD)
-	$(HOSTCC) $(HOSTCFLAGS) mkffs.c -o $(MKFFS)
+	$(HOSTCC) $(HOSTTOOL_CFLAGS) mkffs.c -o $(MKFFS)
 
 disk: $(MKFFS) | $(BUILD)
 	./$(MKFFS) $(DISK)
 
 run: $(KERNEL)
-	qemu-system-riscv32 -machine virt -m 128M -nographic -bios default \
+	qemu-system-riscv32 -machine virt -m 128M -nographic -monitor none -bios default \
 		-kernel $(KERNEL)
 
 run-disk: $(KERNEL) disk
-	qemu-system-riscv32 -machine virt -m 128M -nographic -bios default \
+	qemu-system-riscv32 -machine virt -m 128M -nographic -monitor none -bios default \
 		-kernel $(KERNEL) \
 		-drive file=$(DISK),if=none,format=raw,id=hd0 \
 		-device virtio-blk-device,drive=hd0
@@ -582,6 +585,9 @@ $(PROC_CORE_TEST): ../common/proc/signal.c ../common/proc/table.c ../common/proc
 
 $(FD_TEST): fd.c fd.h pipe.c pipe.h test_fd.c tty.h vfs.h drivers/uart.h types.h | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) fd.c pipe.c test_fd.c -o $(FD_TEST)
+
+$(TTY_TEST): tty.c tty.h process.h sched.h drivers/uart.h types.h test_tty.c | $(HOST_BUILD)
+	$(HOSTCC) $(HOSTCFLAGS) tty.c test_tty.c -o $(TTY_TEST)
 
 $(VFS_TEST): vfs.c vfs.h test_vfs.c types.h | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) vfs.c test_vfs.c -o $(VFS_TEST)
@@ -633,9 +639,10 @@ $(SCHED_POLICY_TEST): ../common/sched/sched_policy.c \
 		../common/sched/tests/host/test_sched_policy.c \
 		-o $(SCHED_POLICY_TEST)
 
-test: $(HOST_TEST) $(FD_TEST) $(VFS_TEST) $(GEOM_TEST) $(GOAL_TEST) $(MOTION_TEST) $(LIBC_TEST) $(SCHED_POLICY_TEST) $(PROC_CORE_TEST)
+test: $(HOST_TEST) $(FD_TEST) $(TTY_TEST) $(VFS_TEST) $(GEOM_TEST) $(GOAL_TEST) $(MOTION_TEST) $(LIBC_TEST) $(SCHED_POLICY_TEST) $(PROC_CORE_TEST)
 	./$(HOST_TEST)
 	./$(FD_TEST)
+	./$(TTY_TEST)
 	./$(VFS_TEST)
 	./$(GEOM_TEST)
 	./$(GOAL_TEST)

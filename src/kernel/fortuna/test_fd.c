@@ -8,7 +8,7 @@
 #define CHECK(cond)                                                         \
     do {                                                                    \
         if (!(cond)) {                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
             failures++;                                                     \
         }                                                                   \
     } while (0)
@@ -118,6 +118,12 @@ int tty_read_line(char *buf, u32 cap)
     buf[0] = 'T';
     buf[1] = 'T';
     return 2;
+}
+
+void tty_write(const char *buf, u32 len)
+{
+    (void)buf;
+    tty_writes += (int)len;
 }
 
 void uart_putc(char c)

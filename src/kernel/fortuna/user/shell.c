@@ -158,6 +158,7 @@ static void cmd_help(void)
     write_str("a | b   one pipe: left stdout -> right stdin (b=sink)\n");
     write_str("cmd > p, cmd < p, cmd >> p redirect\n");
     write_str("clear   clear the terminal\n");
+    write_str("exit    leave the shell (also Ctrl-D)\n");
 }
 
 static void cmd_ls(void)
@@ -1059,6 +1060,8 @@ static void run_command(char *cmd, char *arg, struct shell_job *jobs)
         cmd_sink();
     } else if (streq(cmd, "clear")) {
         write_str("\033[2J\033[H");
+    } else if (streq(cmd, "exit")) {
+        user_exit(0);
     } else {
         write_str("sh: ");
         write_str(cmd);
@@ -1225,6 +1228,10 @@ static void user_main(void)
 
         write_str("fortuna> ");
         len = user_read(line, sizeof(line));
+        if (len == 0) {
+            write_str("exit\n");
+            user_exit(0);
+        }
         if (len < 0)
             continue;
 

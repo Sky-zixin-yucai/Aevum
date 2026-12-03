@@ -5,7 +5,7 @@
 #define CHECK(cond)                                                         \
     do {                                                                    \
         if (!(cond)) {                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
             failures++;                                                     \
         }                                                                   \
     } while (0)
@@ -63,7 +63,7 @@ int main(void)
     CHECK(vfs_has_free_slot());
 
     if (failures != 0) {
-        fprintf(stderr, "fortuna vfs tests: %d failure(s)\n", failures);
+        printf("fortuna vfs tests: %d failure(s)\n", failures);
         return 1;
     }
     printf("fortuna vfs tests: OK\n");
