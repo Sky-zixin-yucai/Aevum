@@ -6,10 +6,11 @@ CFLAGS ?= --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
           -ffreestanding -fno-builtin -nostdlib -O2 -Wall -Wextra -Werror \
           -I. -I../common/geometry -I../common/sched -I../common/rt -I../common/proc \
           -I../common/control -I../common/motion \
+          -I../common/libc -I../common/libc/include \
           -DRT_BG_TASKS=$(RT_BG_TASKS)
 HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I. -I../common/geometry \
               -I../common/sched -I../common/proc -I../common/control \
-              -I../common/motion
+              -I../common/motion -I../common/libc -I../common/libc/include
 LDFLAGS ?= -m elf32lriscv
 BUILD ?= build/rv32
 HOST_BUILD ?= build/host
@@ -24,6 +25,7 @@ NET_OBJ := $(BUILD)/net.o
 CONTROL_GOAL_OBJ := $(BUILD)/goal.o
 CONTROL_STATUS_OBJ := $(BUILD)/status.o
 MOTION_OBJ := $(BUILD)/motion.o
+LIBC_OBJ := $(BUILD)/libc.o
 BLOCK_CACHE_OBJ := $(BUILD)/block_cache.o
 SCHED_OBJ := $(BUILD)/sched.o
 SCHED_POLICY_OBJ := $(BUILD)/sched_policy.o
@@ -144,6 +146,7 @@ VFS_TEST := $(HOST_BUILD)/test_vfs
 GEOM_TEST := $(HOST_BUILD)/test_geometry
 GOAL_TEST := $(HOST_BUILD)/test_goal
 MOTION_TEST := $(HOST_BUILD)/test_motion
+LIBC_TEST := $(HOST_BUILD)/test_libc
 SCHED_POLICY_TEST := $(HOST_BUILD)/test_sched_policy
 MKFFS := $(HOST_BUILD)/mkffs
 
@@ -154,6 +157,7 @@ FD_TEST := $(FD_TEST)$(HOST_EXE)
 VFS_TEST := $(VFS_TEST)$(HOST_EXE)
 GOAL_TEST := $(GOAL_TEST)$(HOST_EXE)
 MOTION_TEST := $(MOTION_TEST)$(HOST_EXE)
+LIBC_TEST := $(LIBC_TEST)$(HOST_EXE)
 SCHED_POLICY_TEST := $(SCHED_POLICY_TEST)$(HOST_EXE)
 MKFFS := $(MKFFS)$(HOST_EXE)
 else
@@ -199,6 +203,9 @@ $(CONTROL_STATUS_OBJ): ../common/control/status.c ../common/control/status.h ../
 
 $(MOTION_OBJ): ../common/motion/motion.c ../common/motion/motion.h ../common/control/goal.h ../common/geometry/path.h | $(BUILD)
 	$(CC) $(CFLAGS) -c ../common/motion/motion.c -o $(MOTION_OBJ)
+
+$(LIBC_OBJ): ../common/libc/libc.c ../common/libc/libc.h | $(BUILD)
+	$(CC) $(CFLAGS) -c ../common/libc/libc.c -o $(LIBC_OBJ)
 
 $(BLOCK_CACHE_OBJ): block_cache.c block_cache.h drivers/virtio_blk.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c block_cache.c -o $(BLOCK_CACHE_OBJ)
@@ -535,14 +542,14 @@ $(BUILD)/geom_%.o: ../common/geometry/%.c | $(BUILD)
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
            $(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(BLOCK_CACHE_OBJ) \
-           $(CONTROL_GOAL_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) \
+           $(CONTROL_GOAL_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) $(LIBC_OBJ) \
            $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
            $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(BLOCK_CACHE_OBJ) \
-		$(CONTROL_GOAL_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) \
+		$(CONTROL_GOAL_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) $(LIBC_OBJ) \
 		$(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
 		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) -o $(KERNEL)
@@ -609,6 +616,13 @@ $(MOTION_TEST): ../common/motion/motion.c ../common/motion/motion.h \
 		../common/motion/tests/host/test_motion.c \
 		-o $(MOTION_TEST)
 
+$(LIBC_TEST): ../common/libc/libc.c ../common/libc/libc.h \
+             ../common/libc/tests/host/test_libc.c | $(HOST_BUILD)
+	$(HOSTCC) $(HOSTCFLAGS) -fno-builtin \
+		../common/libc/libc.c \
+		../common/libc/tests/host/test_libc.c \
+		-o $(LIBC_TEST)
+
 $(SCHED_POLICY_TEST): ../common/sched/sched_policy.c \
                       ../common/sched/sched_policy.h \
                       ../common/sched/tests/host/test_sched_policy.c | $(HOST_BUILD)
@@ -617,13 +631,14 @@ $(SCHED_POLICY_TEST): ../common/sched/sched_policy.c \
 		../common/sched/tests/host/test_sched_policy.c \
 		-o $(SCHED_POLICY_TEST)
 
-test: $(HOST_TEST) $(FD_TEST) $(VFS_TEST) $(GEOM_TEST) $(GOAL_TEST) $(MOTION_TEST) $(SCHED_POLICY_TEST) $(PROC_CORE_TEST)
+test: $(HOST_TEST) $(FD_TEST) $(VFS_TEST) $(GEOM_TEST) $(GOAL_TEST) $(MOTION_TEST) $(LIBC_TEST) $(SCHED_POLICY_TEST) $(PROC_CORE_TEST)
 	./$(HOST_TEST)
 	./$(FD_TEST)
 	./$(VFS_TEST)
 	./$(GEOM_TEST)
 	./$(GOAL_TEST)
 	./$(MOTION_TEST)
+	./$(LIBC_TEST)
 	./$(SCHED_POLICY_TEST)
 	./$(PROC_CORE_TEST)
 
