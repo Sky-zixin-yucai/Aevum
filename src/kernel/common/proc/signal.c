@@ -214,7 +214,8 @@ proc_u32 proc_sig_interrupt_pending(const struct proc_sig *sig)
 int proc_sig_fatal_default(proc_u32 number)
 {
     return number == PROC_SIGKILL || number == PROC_SIGTERM ||
-           number == PROC_SIGSEGV || number == PROC_SIGPIPE;
+           number == PROC_SIGSEGV || number == PROC_SIGPIPE ||
+           number == PROC_SIGQUIT;
 }
 
 int proc_sig_inherit(struct proc_sig *child, const struct proc_sig *parent)

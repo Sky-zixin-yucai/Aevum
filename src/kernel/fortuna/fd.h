@@ -126,5 +126,6 @@ int fd_seek(struct fd_table *table, int fd, u32 offset);
 int fd_pipe(struct fd_table *table, int fds[2]);
 int fd_dup(struct fd_table *table, int fd);
 int fd_dup2(struct fd_table *table, int fd, int newfd);
+int fd_is_tty(const struct fd_table *table, int fd);
 
 #endif

@@ -2,6 +2,7 @@
 #define FORTUNA_USER_LIB_H
 
 #include "types.h"
+#include "termios.h"
 
 #define SYS_WRITE 1u
 #define SYS_EXIT 2u
@@ -55,8 +56,10 @@
 #define SYS_VFS_RENAME 50u
 #define SYS_TCGETPGRP 51u
 #define SYS_TCSETPGRP 52u
+#define SYS_IOCTL 53u
 
 #define SIGINT 2u
+#define SIGQUIT 3u
 #define SIGKILL 9u
 #define SIGSEGV 11u
 #define SIGPIPE 13u
@@ -67,6 +70,7 @@
 #define SIGTSTP 20u
 #define SIGTTIN 21u
 #define SIGTTOU 22u
+#define SIGWINCH 28u
 #define SIG_DFL 0u
 #define SIG_IGN 1u
 #define SIG_BLOCK 0u
@@ -272,6 +276,11 @@ static inline long user_tcgetpgrp(long fd)
 static inline long user_tcsetpgrp(long fd, long pgid)
 {
     return syscall3(SYS_TCSETPGRP, fd, pgid, 0);
+}
+
+static inline long user_ioctl(long fd, unsigned long request, void *arg)
+{
+    return syscall3(SYS_IOCTL, fd, (long)request, (long)arg);
 }
 
 static inline long user_fork(void)

@@ -194,6 +194,9 @@ static void deliver_signals(struct trap_frame *frame)
         }
         if (handler == FORTUNA_SIG_IGN && sig != FORTUNA_SIGKILL)
             continue;
+        /* SIGWINCH 的默认动作是忽略，不是终止。 */
+        if (handler == FORTUNA_SIG_DFL && sig == FORTUNA_SIGWINCH)
+            continue;
         /*
          * F003.25：SIGTSTP/SIGTTIN/SIGTTOU 的默认动作是停止，
          * 不是终止；SIG_IGN 已在上面跳过，handler 走正常用户栈。

@@ -99,7 +99,8 @@ static void trim_tail(char *s)
 
     while (s[n] != '\0')
         n++;
-    while (n != 0 && (s[n - 1u] == ' ' || s[n - 1u] == '\t'))
+    while (n != 0 && (s[n - 1u] == ' ' || s[n - 1u] == '\t' ||
+                      s[n - 1u] == '\r' || s[n - 1u] == '\n'))
         n--;
     s[n] = '\0';
 }
@@ -127,12 +128,16 @@ static void run_redirect(char *text, char *path, int mode,
                          struct shell_job *jobs);
 static long job_alloc(struct shell_job *jobs, u32 pid, u32 pgid);
 static void job_child_signals(void);
+static int foreground_begin(long pid);
+static void foreground_end(void);
+static int wait_foreground(long pid, u32 *code, struct shell_job *jobs);
 
 static void cmd_help(void)
 {
     write_str("help    show this list\n");
     write_str("echo    print arguments\n");
     write_str("uptime  print scheduler ticks\n");
+    write_str("stty    show termios flags and window size\n");
     write_str("ps      list slots, process state and block count\n");
     write_str("pid     print current process id\n");
     write_str("ls      list ramfs and disk files\n");
@@ -224,6 +229,8 @@ static void cmd_sink(void)
 
     while ((n = user_fd_read(0, buf, sizeof(buf))) > 0)
         user_fd_write(1, buf, (u32)n);
+    if (n < 0)
+        write_char('\n');
 }
 
 static void cmd_write(char *arg)
@@ -425,12 +432,12 @@ static void cmd_exec(const char *path)
     }
 }
 
-static void cmd_fork(void)
+static void cmd_fork(struct shell_job *jobs)
 {
     volatile long guard = 0x1234;
     long pid = user_fork();
     long code = 0;
-    long reaped;
+    int waited;
 
     if (pid < 0) {
         write_str("fork: failed\n");
@@ -438,6 +445,7 @@ static void cmd_fork(void)
     }
     if (pid == 0) {
         job_child_signals();
+        (void)user_setpgid(0, 0);
         guard = 0x5678;
         write_str("child: pid ");
         write_u32((u32)user_getpid());
@@ -447,16 +455,20 @@ static void cmd_fork(void)
             ;
     }
 
+    (void)foreground_begin(pid);
     write_str("parent: forked ");
     write_u32((u32)pid);
     write_char('\n');
-    reaped = user_wait(pid, &code);
-    if (reaped < 0) {
+    waited = wait_foreground(pid, (u32 *)&code, jobs);
+    foreground_end();
+    if (waited < 0) {
         write_str("wait: failed\n");
         return;
     }
+    if (waited == 1)
+        return;
     write_str("parent: wait pid ");
-    write_u32((u32)reaped);
+    write_u32((u32)pid);
     write_str(" code ");
     write_u32((u32)code);
     write_str(guard == 0x1234 ? " stack isolated\n" : " stack shared\n");
@@ -587,11 +599,69 @@ static long job_alloc(struct shell_job *jobs, u32 pid, u32 pgid)
     return -1;
 }
 
+static long job_find(struct shell_job *jobs, u32 pid)
+{
+    long i;
+
+    for (i = 0; i < (long)SHELL_JOB_MAX; i++) {
+        if (jobs[i].state != SHELL_JOB_FREE && jobs[i].pid == pid)
+            return i;
+    }
+    return -1;
+}
+
 static void job_release(struct shell_job *jobs, long index)
 {
     jobs[index].pid = 0;
     jobs[index].pgid = 0;
     jobs[index].state = SHELL_JOB_FREE;
+}
+
+static int foreground_begin(long pid)
+{
+    if (pid <= 0)
+        return -1;
+    (void)user_setpgid(pid, pid);
+    return user_tcsetpgrp(0, pid) >= 0 ? 0 : -1;
+}
+
+static void foreground_end(void)
+{
+    u32 pgid = (u32)user_getpgid(0);
+
+    if (pgid == 0)
+        pgid = 1u;
+    (void)user_tcsetpgrp(0, (long)pgid);
+}
+
+/*
+ * 前台子进程被 Ctrl-Z 停住时，waitpid(..., WUNTRACED) 会返回停止事件。
+ * 把它登记进作业表并收回终端，后续 fg/bg 可以继续。
+ */
+static int wait_foreground(long pid, u32 *code, struct shell_job *jobs)
+{
+    long reaped = user_wait_options(pid, (long *)code, WAIT_WUNTRACED);
+
+    if (reaped < 0)
+        return -1;
+    if (reaped != pid)
+        return -1;
+    if (WAIT_IS_STOPPED(*code)) {
+        long index = job_find(jobs, (u32)pid);
+
+        if (index < 0)
+            index = job_alloc(jobs, (u32)pid, (u32)pid) - 1;
+        if (index >= 0 && index < (long)SHELL_JOB_MAX) {
+            jobs[index].state = SHELL_JOB_STOPPED;
+            write_str("[");
+            write_u32((u32)index + 1u);
+            write_str("]+ Stopped\n");
+        } else {
+            write_str("sh: job table full\n");
+        }
+        return 1;
+    }
+    return 0;
 }
 
 /*
@@ -1007,6 +1077,217 @@ static void cmd_uptime(void)
     write_str(" s)\n");
 }
 
+static void cmd_stty(char *arg)
+{
+    struct termios term;
+    struct winsize win;
+    char *p;
+    int changed = 0;
+    int win_changed = 0;
+
+    if (user_ioctl(0, TCGETS, &term) != 0 ||
+        user_ioctl(0, TIOCGWINSZ, &win) != 0) {
+        write_str("stty: fd0 is not a tty\n");
+        return;
+    }
+    if (arg == 0 || streq(arg, "-a"))
+        arg = "";
+    p = arg;
+    while (*p != '\0') {
+        char *start;
+        char *end;
+        char saved;
+        int on = 1;
+        const char *name;
+
+        p = skip_spaces(p);
+        if (*p == '\0')
+            break;
+        start = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t')
+            p++;
+        end = p;
+        saved = *p;
+        *p = '\0';
+        if (*start == '-') {
+            on = 0;
+            start++;
+        }
+        name = start;
+        if (streq(name, "raw")) {
+            term.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP |
+                              INLCR | IGNCR | ICRNL | IXON);
+            term.c_oflag &= ~OPOST;
+            term.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+            term.c_cflag &= ~(CSIZE | PARENB);
+            term.c_cflag |= CS8;
+            term.c_cc[VMIN] = 1;
+            term.c_cc[VTIME] = 0;
+            changed = 1;
+        } else if (streq(name, "sane")) {
+            term.c_iflag = ICRNL | BRKINT | IXON | IMAXBEL | IUTF8;
+            term.c_oflag = OPOST | ONLCR;
+            term.c_cflag = CS8 | CREAD | HUPCL;
+            term.c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK |
+                           ECHOCTL | ECHOKE | IEXTEN;
+            term.c_cc[VINTR] = 3;
+            term.c_cc[VQUIT] = 28;
+            term.c_cc[VERASE] = 127;
+            term.c_cc[VKILL] = 21;
+            term.c_cc[VEOF] = 4;
+            term.c_cc[VSTART] = 17;
+            term.c_cc[VSTOP] = 19;
+            term.c_cc[VSUSP] = 26;
+            term.c_cc[VMIN] = 1;
+            term.c_cc[VTIME] = 0;
+            changed = 1;
+        } else if (streq(name, "rows") || streq(name, "cols")) {
+            u32 value = 0;
+            char *q;
+
+            *end = saved;
+            q = skip_spaces(end);
+            if (!parse_u32(&q, &value) || value == 0) {
+                write_str("stty: bad window size\n");
+                return;
+            }
+            if (streq(name, "rows"))
+                win.ws_row = (unsigned short)value;
+            else
+                win.ws_col = (unsigned short)value;
+            win_changed = 1;
+            p = q;
+            continue;
+        } else {
+            struct {
+                const char *name;
+                u32 bit;
+                u8 field;
+            } const flags[] = {
+                { "icanon", ICANON, 2 }, { "echo", ECHO, 2 },
+                { "echoe", ECHOE, 2 }, { "echok", ECHOK, 2 },
+                { "echonl", ECHONL, 2 }, { "echoctl", ECHOCTL, 2 },
+                { "echoke", ECHOKE, 2 }, { "echoprt", ECHOPRT, 2 },
+                { "isig", ISIG, 2 }, { "iexten", IEXTEN, 2 },
+                { "noflsh", NOFLSH, 2 }, { "tostop", TOSTOP, 2 },
+                { "icrnl", ICRNL, 0 }, { "inlcr", INLCR, 0 },
+                { "igncr", IGNCR, 0 }, { "brkint", BRKINT, 0 },
+                { "ignbrk", IGNBRK, 0 }, { "ixon", IXON, 0 },
+                { "ixoff", IXOFF, 0 }, { "imaxbel", IMAXBEL, 0 },
+                { "iutf8", IUTF8, 0 }, { "opost", OPOST, 1 },
+                { "onlcr", ONLCR, 1 }, { "ocrnl", OCRNL, 1 },
+                { "onocr", ONOCR, 1 }, { "onlret", ONLRET, 1 },
+                { "olcuc", OLCUC, 1 }, { "ofill", OFILL, 1 },
+            };
+            u32 i;
+            int found = 0;
+
+            for (i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
+                if (!streq(name, flags[i].name))
+                    continue;
+                found = 1;
+                if (flags[i].field == 0) {
+                    if (on)
+                        term.c_iflag |= flags[i].bit;
+                    else
+                        term.c_iflag &= ~flags[i].bit;
+                } else if (flags[i].field == 1) {
+                    if (on)
+                        term.c_oflag |= flags[i].bit;
+                    else
+                        term.c_oflag &= ~flags[i].bit;
+                } else {
+                    if (on)
+                        term.c_lflag |= flags[i].bit;
+                    else
+                        term.c_lflag &= ~flags[i].bit;
+                }
+                changed = 1;
+                break;
+            }
+            if (!found) {
+                write_str("stty: unknown option ");
+                write_str(name);
+                write_str("\n");
+                return;
+            }
+        }
+        *end = saved;
+        if (saved != '\0')
+            p = end + 1;
+    }
+    if (changed && user_ioctl(0, TCSETS, &term) != 0) {
+        write_str("stty: TCSETS failed\n");
+        return;
+    }
+    if (win_changed && user_ioctl(0, TIOCSWINSZ, &win) != 0) {
+        write_str("stty: TIOCSWINSZ failed\n");
+        return;
+    }
+    if (arg[0] == '\0' || streq(arg, "-a")) {
+    write_str("speed 115200 baud; rows ");
+    write_u32(win.ws_row);
+    write_str("; columns ");
+    write_u32(win.ws_col);
+    write_str("\n");
+    write_str((term.c_lflag & ICANON) != 0 ? "icanon " : "-icanon ");
+    write_str((term.c_lflag & ECHO) != 0 ? "echo " : "-echo ");
+    write_str((term.c_lflag & ISIG) != 0 ? "isig " : "-isig ");
+    write_str((term.c_lflag & IEXTEN) != 0 ? "iexten " : "-iexten ");
+    write_str((term.c_iflag & ICRNL) != 0 ? "icrnl " : "-icrnl ");
+    write_str((term.c_iflag & BRKINT) != 0 ? "brkint " : "-brkint ");
+    write_str((term.c_iflag & IXON) != 0 ? "ixon " : "-ixon ");
+    write_str((term.c_iflag & IXOFF) != 0 ? "ixoff " : "-ixoff ");
+    write_str((term.c_iflag & IMAXBEL) != 0 ? "imaxbel " : "-imaxbel ");
+    write_str((term.c_iflag & IUTF8) != 0 ? "iutf8 " : "-iutf8 ");
+    write_str((term.c_oflag & OPOST) != 0 ? "opost " : "-opost ");
+    write_str((term.c_oflag & ONLCR) != 0 ? "onlcr " : "-onlcr ");
+    write_str((term.c_oflag & ONOCR) != 0 ? "onocr " : "-onocr ");
+    write_str((term.c_oflag & ONLRET) != 0 ? "onlret" : "-onlret");
+    write_str("\n");
+    write_str((term.c_lflag & ECHOE) != 0 ? "echoe " : "-echoe ");
+    write_str((term.c_lflag & ECHOK) != 0 ? "echok " : "-echok ");
+    write_str((term.c_lflag & ECHOCTL) != 0 ? "echoctl " : "-echoctl ");
+    write_str((term.c_lflag & ECHOKE) != 0 ? "echoke " : "-echoke ");
+    write_str((term.c_lflag & ECHOPRT) != 0 ? "echoprt " : "-echoprt ");
+    write_str((term.c_lflag & NOFLSH) != 0 ? "noflsh " : "-noflsh ");
+    write_str((term.c_lflag & TOSTOP) != 0 ? "tostop" : "-tostop");
+    write_str("\n");
+    }
+}
+
+static long read_command_line(char *line, u32 cap)
+{
+    u32 used = 0;
+    struct termios term;
+    int canonical = 1;
+
+    if (user_ioctl(0, TCGETS, &term) == 0)
+        canonical = (term.c_lflag & ICANON) != 0;
+
+    while (used < cap) {
+        u32 room = cap - used;
+        long n = user_read(line + used, room);
+
+        if (n <= 0)
+            return n;
+        used += (u32)n;
+        if (line[used - 1u] == '\n')
+            break;
+        /*
+         * canonical 一次 read 就是一条记录，VEOF 部分提交时没有换行；
+         * raw 模式则继续累积到换行为止。
+         */
+        if (canonical)
+            break;
+    }
+    if (used < cap)
+        line[used] = '\0';
+    else
+        line[cap - 1u] = '\0';
+    return (long)used;
+}
+
 static void run_command(char *cmd, char *arg, struct shell_job *jobs)
 {
     if (streq(cmd, "help")) {
@@ -1016,6 +1297,8 @@ static void run_command(char *cmd, char *arg, struct shell_job *jobs)
         write_char('\n');
     } else if (streq(cmd, "uptime")) {
         cmd_uptime();
+    } else if (streq(cmd, "stty")) {
+        cmd_stty(arg);
     } else if (streq(cmd, "ps")) {
         cmd_ps();
     } else if (streq(cmd, "pid")) {
@@ -1037,7 +1320,7 @@ static void run_command(char *cmd, char *arg, struct shell_job *jobs)
     } else if (streq(cmd, "exec")) {
         cmd_exec(arg);
     } else if (streq(cmd, "fork")) {
-        cmd_fork();
+        cmd_fork(jobs);
     } else if (streq(cmd, "spawn")) {
         cmd_spawn(jobs);
     } else if (streq(cmd, "jobs")) {
@@ -1105,6 +1388,7 @@ static void run_pipeline(char *left, char *right, struct shell_job *jobs)
     }
     if (pid == 0) {
         job_child_signals();
+        (void)user_setpgid(0, 0);
         user_close(fds[0]);
         if (user_dup2(fds[1], 1) < 0)
             user_exit(9);
@@ -1113,11 +1397,13 @@ static void run_pipeline(char *left, char *right, struct shell_job *jobs)
         user_exit(0);
     }
 
+    (void)foreground_begin(pid);
     saved = user_dup(0);
     user_close(fds[1]);
     if (saved < 0 || user_dup2(fds[0], 0) < 0) {
         user_close(fds[0]);
-        user_wait(pid, &code);
+        (void)user_wait(pid, &code);
+        foreground_end();
         write_str("pipe: fd setup failed\n");
         return;
     }
@@ -1126,13 +1412,16 @@ static void run_pipeline(char *left, char *right, struct shell_job *jobs)
     user_dup2(saved, 0);
     user_close(saved);
 
-    reaped = user_wait(pid, &code);
+    reaped = (long)wait_foreground(pid, (u32 *)&code, jobs);
+    foreground_end();
     if (reaped < 0) {
         write_str("pipe: wait failed\n");
         return;
     }
+    if (reaped == 1)
+        return;
     write_str("pipe: pid ");
-    write_u32((u32)reaped);
+    write_u32((u32)pid);
     write_str(" code ");
     write_u32((u32)code);
     write_char('\n');
@@ -1209,7 +1498,7 @@ static void shell_job_init(void)
 
 static void user_main(void)
 {
-    char line[128];
+    char line[512];
     struct shell_job jobs[SHELL_JOB_MAX];
     long i;
 
@@ -1227,7 +1516,7 @@ static void user_main(void)
         char op = 0;
 
         write_str("fortuna> ");
-        len = user_read(line, sizeof(line));
+        len = read_command_line(line, sizeof(line));
         if (len == 0) {
             write_str("exit\n");
             user_exit(0);

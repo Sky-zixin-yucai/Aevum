@@ -55,6 +55,7 @@
 #define SYS_VFS_RENAME 50u
 #define SYS_TCGETPGRP 51u
 #define SYS_TCSETPGRP 52u
+#define SYS_IOCTL 53u
 
 /* 无读端 pipe 写的公开错误码，与 Linux EPIPE 对齐。 */
 #define FORTUNA_EPIPE (-32)

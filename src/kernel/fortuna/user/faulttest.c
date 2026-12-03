@@ -1,7 +1,7 @@
 #include "user/lib.h"
 
-#define FAULT_ADDR 0x81007000u
-#define GUARD_ADDR 0x81005000u
+#define FAULT_ADDR 0x81008000u
+#define GUARD_ADDR 0x81006000u
 
 static void fail(const char *why)
 {

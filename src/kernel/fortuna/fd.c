@@ -146,6 +146,13 @@ int fd_seek(struct fd_table *table, int fd, u32 offset)
     return 0;
 }
 
+int fd_is_tty(const struct fd_table *table, int fd)
+{
+    if (table == 0 || fd < 0 || (u32)fd >= FD_MAX)
+        return 0;
+    return table->entries[fd].used && table->entries[fd].type == FD_TYPE_TTY;
+}
+
 int fd_pipe(struct fd_table *table, int fds[2])
 {
     struct fd_entry *read_end;

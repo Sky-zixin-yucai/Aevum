@@ -41,15 +41,15 @@ SECTIONS
         __user_end = .;
     } > RAM
 
-    ASSERT(__user_end <= 0x81005000, "user code exceeds five 4 KiB pages")
+    ASSERT(__user_end <= 0x81006000, "user code exceeds six 4 KiB pages")
 
-    .user_guard 0x81005000 (NOLOAD) : {
+    .user_guard 0x81006000 (NOLOAD) : {
         __user_guard_bottom = .;
         . += 0x1000;
         __user_guard_top = .;
     } > RAM
 
-    .user_stack 0x81006000 (NOLOAD) : {
+    .user_stack 0x81007000 (NOLOAD) : {
         __user_stack_bottom = .;
         . += 0x1000;
         __user_stack_top = .;

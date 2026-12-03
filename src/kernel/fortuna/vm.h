@@ -4,8 +4,8 @@
 #include "types.h"
 
 #define VM_USER_CODE_BASE 0x81000000u
-/* F003.26：五页代码，为 shell 作业表留出增长空间。 */
-#define VM_USER_CODE_SIZE 0x5000u
+/* F003.26：用户代码页；终端完整实现后 shell 超过五页，扩到六页。 */
+#define VM_USER_CODE_SIZE 0x6000u
 #define VM_USER_CODE_END (VM_USER_CODE_BASE + VM_USER_CODE_SIZE)
 #define VM_USER_GUARD_BASE VM_USER_CODE_END
 #define VM_USER_GUARD_SIZE 0x1000u

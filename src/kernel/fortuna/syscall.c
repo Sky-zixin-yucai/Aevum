@@ -923,6 +923,52 @@ static void sys_tcsetpgrp(struct trap_frame *frame)
     frame->regs[9] = tty_set_foreground(p->desc.sid, pgid) == 0 ? 0u : (u32)-1;
 }
 
+static void sys_ioctl(struct trap_frame *frame)
+{
+    struct process *p = process_current();
+    int fd = (int)frame->regs[9];
+    unsigned int request = frame->regs[10];
+    u32 arg = frame->regs[11];
+    u32 need = 0;
+
+    if (p == 0 || !fd_is_tty(&p->fds, fd)) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+
+    switch (request) {
+    case TCGETS:
+    case TCSETS:
+    case TCSETSW:
+    case TCSETSF:
+        need = sizeof(struct termios);
+        break;
+    case TIOCGWINSZ:
+    case TIOCSWINSZ:
+        need = sizeof(struct winsize);
+        break;
+    case TIOCGPGRP:
+    case TIOCSPGRP:
+        need = sizeof(u32);
+        break;
+    case TIOCOUTQ:
+        need = sizeof(int);
+        break;
+    case TIOCSTI:
+        need = 1u;
+        break;
+    default:
+        break;
+    }
+    if (need != 0 && (!user_range_ok(arg, need) ||
+        (need >= 2u && (arg & 3u) != 0u))) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+
+    frame->regs[9] = (u32)tty_ioctl(p, request, (void *)arg);
+}
+
 static void sys_sigreturn(struct trap_frame *frame)
 {
     struct process *p = process_current();
@@ -1209,6 +1255,9 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_TCSETPGRP:
         sys_tcsetpgrp(frame);
+        break;
+    case SYS_IOCTL:
+        sys_ioctl(frame);
         break;
     case SYS_SIGRETURN:
         sys_sigreturn(frame);

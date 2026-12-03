@@ -39,6 +39,7 @@ _Static_assert(sizeof(proc_u32) == 4u, "proc_u32 must be 32-bit");
 #define PROC_SIG_IGN 1u
 
 #define PROC_SIGINT 2u
+#define PROC_SIGQUIT 3u
 #define PROC_SIGKILL 9u
 #define PROC_SIGSEGV 11u
 #define PROC_SIGPIPE 13u
@@ -49,6 +50,7 @@ _Static_assert(sizeof(proc_u32) == 4u, "proc_u32 must be 32-bit");
 #define PROC_SIGTSTP 20u
 #define PROC_SIGTTIN 21u
 #define PROC_SIGTTOU 22u
+#define PROC_SIGWINCH 28u
 
 /* sigprocmask 的 how 取值；与 POSIX 序号一致。 */
 #define PROC_SIG_BLOCK 0u

@@ -1,6 +1,6 @@
 # Fortuna
 
-Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24 + F003.25 + F003.26 + F003.27：
+Fortuna 是目标 RISC-V 32 位的新内核。当前是 P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24 + F003.25 + F003.26 + F003.27 + F003.28：
 shell 在 U-mode，`SYS_READ` 阻塞读终端，`SYS_EXEC` 能装入第二个 U-mode 程序；ramfs
 仍是第一层，virtio-blk 上的 FortunaFS 作为第二层挂到 `/disk`，支持覆盖写、
 创建空文件、追加/扩展和截断，中间隔一层 8 槽写穿块缓存。P5.0 增加了 8 槽
@@ -56,10 +56,22 @@ fault、SIGSEGV 被屏蔽或设为 `SIG_IGN` 时强制终止，`/faulttest` 验�
 写控制终端投 `SIGTTOU`，前台进程组不受影响；同时修掉待决 SIGKILL 在
 `exit` 系统调用里输给退出码的竞态。`/ttictest` 验收 TTIN 读拦截、TTOU 写
 拦截和 TSTP 默认停止。F003.26 把用户代码从四页扩到五页，guard 和栈各上移
-一页：当前 guard 为 `0x81005000`，栈为 `0x81006000..0x81007000`。
+一页；F003.28 再扩到六页：当前 guard 为 `0x81006000`，栈为
+`0x81007000..0x81008000`。
 F003.27 增加 `wait` 的 STOPPED/CONTINUED 事件、`tcsetpgrp` 后台 `SIGTTOU`
 检查，以及 shell 4 槽 `jobs/fg/bg` 作业表；`spawn` 的子进程自建组并登记
 作业，shell 启动时忽略三个作业控制信号。
+F003.28 把 TTY 从固定行规程升级为 Linux asm-generic termios/ioctl：新增
+`SYS_IOCTL(53)`、`struct termios/winsize` 和 `TCGETS/TCSETS/TCSETSW/TCSETSF/
+TCSBRK/TCXONC/TCFLSH/TIOCEXCL/TIOCNXCL/TIOCSCTTY/TIOCGPGRP/TIOCSPGRP/
+TIOCOUTQ/TIOCSTI/TIOCGWINSZ/TIOCSWINSZ`；canonical/raw 双模式、`VMIN/VTIME`、
+完整输入/输出转换、`ECHOE/ECHOK/ECHOCTL/ECHOPRT/ECHOKE/PENDIN`、
+`ONOCR/ONLRET/OLCUC/XCASE/OFILL/OFDEL`、`IMAXBEL/IXOFF`、BREAK
+(`IGNBRK/BRKINT/PARMRK`)、`SIGQUIT/SIGWINCH`、`TOSTOP` 和 UTF-8 码点编辑；
+窗口尺寸驱动横向滚动。canonical read 像 Linux 一样把行终止符交给调用者，
+`VEOF` 在非空行上提交不带换行的部分记录；Tab 按 8 列制表位展开。shell 增加
+`stty`、512 B 行缓冲、前台命令 `WUNTRACED` 回收和重复 Ctrl-Z 作业复用；
+用户代码扩到六页以容纳新增 shell。
 
 ## 已接通
 
@@ -75,7 +87,7 @@ F003.27 增加 `wait` 的 STOPPED/CONTINUED 事件、`tcsetpgrp` 后台 `SIGTTOU
   日志。`drivers/virtio_net.c` + `net/net.c` 提供最小 ARP/IPv4/UDP，
   控制端口 `5556`，静态 `10.0.2.15/24`。
 - `user/shell.c` 链接在 `0x81000000`，运行 U-mode shell；提示符 `fortuna> `。
-  用户代码五页、栈一页，代码与栈之间的 guard 页不映射；每个进程映射到独立物理页。
+  用户代码六页、栈一页，代码与栈之间的 guard 页不映射；每个进程映射到独立物理页。
 - `SYS_READ` 阻塞等待终端行；`SYS_WRITE` 输出；`SYS_EXIT` 记录退出码并退出线程。
 - `SYS_EXEC` 接受 `FEXE` 头的平铺镜像，把正文拷到当前进程的用户代码页
   `0x81000004`，重新设置 trap frame 后返回 U-mode。
@@ -97,8 +109,8 @@ F003.27 增加 `wait` 的 STOPPED/CONTINUED 事件、`tcsetpgrp` 后台 `SIGTTOU
   记录进入 BLOCKED 的累计次数；`SYS_GETPID` 返回当前 PID，
   `SYS_THREAD_PID` 返回线程槽绑定的 PID，`SYS_PROC_STATE/SYS_PROC_BLOCKS`
   读进程状态和阻塞计数。
-- F003.1 的 `vm.c` 为 16 个进程槽静态分配根页表、二级页表、五页用户代码和
-  一页用户栈；代码与栈之间留一页 guard，不分配物理页。`SYS_FORK` 深拷贝父进程六页用户页和 fd 表，建立子进程与子线程；
+- F003.1 的 `vm.c` 为 16 个进程槽静态分配根页表、二级页表、六页用户代码和
+  一页用户栈；代码与栈之间留一页 guard，不分配物理页。`SYS_FORK` 深拷贝父进程七页用户页和 fd 表，建立子进程与子线程；
   父进程返回子 PID，子进程返回 0。`SYS_WAIT(pid, code_ptr)` 阻塞等待子进程，
   回收线程槽、页表和 PCB，并把退出码写回用户指针；`SYS_EXIT` 保存退出码，
   有父进程等待时唤醒父进程。
@@ -146,7 +158,7 @@ F003.27 增加 `wait` 的 STOPPED/CONTINUED 事件、`tcsetpgrp` 后台 `SIGTTOU
 - F003.13 在每个进程保存 `sig_alt_base/size/valid/active`，新增
   `SYS_SIGALTSTACK(44)` 和 `SA_ONSTACK(2)`。`base=size=0` 关闭备用栈；
   非空区间必须 16 B 对齐、至少 256 B，并完全落在唯一可写用户栈页
-  `0x81006000..0x81007000` 内；handler 运行期间拒绝修改。`deliver_handler`
+  `0x81007000..0x81008000` 内；handler 运行期间拒绝修改。`deliver_handler`
   在信号带 `SA_ONSTACK` 且备用栈有效时把 148 B 用户信号帧放到
   `base+size` 顶部，否则退回原用户栈；`sigreturn` 恢复原 `sp` 后回到原栈。
   `fork` 复制区间但子进程 `active=0`，`exec` 清空。独立 `/altstacktest`
@@ -517,10 +529,10 @@ altstack: fallback PASS
 altstack: PASS
 ```
 
-程序把 `SIGINT` handler 注册为 `SA_ONSTACK`，配置 `0x81006000 + 0x800`
+程序把 `SIGINT` handler 注册为 `SA_ONSTACK`，配置 `0x81007000 + 0x800`
 备用栈；handler 通过信号帧地址判断自己是否落在备用栈区间，并把
 `sigreturn` 恢复的 `a0` 写成不同标记。关闭备用栈后再次发 `SIGINT`，handler
-必须回退普通栈；`oldp` 同时验证旧区间为 `base=0x81006000, size=0x800`。
+必须回退普通栈；`oldp` 同时验证旧区间为 `base=0x81007000, size=0x800`。
 
 F003.14 的停/续用独立 `/stopconttest` 验收；另起一轮启动：
 
@@ -686,11 +698,11 @@ faulttest: handler code 77 PASS
 faulttest: PASS
 ```
 
-三个子进程：第一个访问栈上方的未映射 `0x81007000`，没有 handler，内核打印
-`scause=13 / stval=0x81007000 / pid=2` 后按默认动作终止，父进程 `wait` 得到
+三个子进程：第一个访问栈上方的未映射 `0x81008000`，没有 handler，内核打印
+`scause=13 / stval=0x81008000 / pid=2` 后按默认动作终止，父进程 `wait` 得到
 `0x8000000b`（`sig 11`）；第二个访问代码和栈之间的 guard `0x81005000`，同样
 默认终止，验证 guard 页确实未映射；第三个先注册 `SIGSEGV` handler，再访问
-`0x81007000`，handler 打印 `faulttest: handler` 后 `exit(77)`，父进程得到 77。
+`0x81008000`，handler 打印 `faulttest: handler` 后 `exit(77)`，父进程得到 77。
 `SIGSEGV` 不能设为 `SIG_IGN`；handler 运行中再次 fault 或 SIGSEGV 被屏蔽时
 直接按默认动作终止，避免故障指令反复重入。S-mode 页错误仍走 `panic_code`。
 
@@ -797,13 +809,13 @@ fortuna/
 `clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`。
 用户 shell 先编译成对象，再由 `llvm-objcopy` 把 `.text/.rodata` 改名为
 `.user.text/.user.rodata`，链接进内核的 `.user` 段。F003.18 的 shell `.user`
-当时为 16,336 B，五页 20 KiB 余 4,144 B；F003.27 当前 `.user` 为 19,040 B，
-占 `0x81000000..0x81004a5f`，五页 20 KiB 余 1,440 B。用户栈在
-`0x81006000..0x81006fff`，代码和栈之间的 `0x81005000..0x81005fff` 是未映射
-guard；syscall 用户指针范围只接受 `0x81000000..0x81004fff` 和
-`0x81006000..0x81006fff`。当前 shell 输入对象 `llvm-size` 合计 19,189 B；链接器
-合并去重后 `.user` 输出 19,040 B。每个进程槽有独立的代码五页和栈一页，
-`fork` 复制六页。`exec.c`/`sigtest.c`/`pipetest.c`/`suspendtest.c`/`sigwaittest.c`/
+当时为 16,336 B，五页 20 KiB 余 4,144 B；F003.28 当前 shell 输入对象
+`llvm-size` 合计 24,245 B，链接器合并去重后 `.user` 为 24,096 B，占
+`0x81000000..0x81005e1f`，六页 24 KiB 余 480 B。用户栈在
+`0x81007000..0x81007fff`，代码和栈之间的 `0x81006000..0x81006fff` 是未映射
+guard；syscall 用户指针范围只接受 `0x81000000..0x81005fff` 和
+`0x81007000..0x81007fff`。每个进程槽有独立的代码六页和栈一页，
+`fork` 复制七页。`exec.c`/`sigtest.c`/`pipetest.c`/`suspendtest.c`/`sigwaittest.c`/
 `restarttest.c`/`altstacktest.c`/`stopconttest.c`/`pgrptest.c`/`unlinktest.c`/
 `renametest.c`/`jobctltest.c`/`faulttest.c`/`ttictest.c`
 单独链接成 `0x81000004` 的 ELF，`llvm-objcopy -O binary` 得到正文，前面加
@@ -816,18 +828,19 @@ F003.17 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,614 B，
 `restarttest.bin` 为 1,128 B，`altstacktest.bin` 为 844 B，
 `stopconttest.bin` 为 1,617 B，`pgrptest.bin` 为 3,026 B，
 `unlinktest.bin` 为 1,730 B，`renametest.bin` 为 2,371 B，`jobctltest.bin` 为
-3,653 B，`faulttest.bin` 为 1,567 B，`ttictest.bin` 为 2,570 B，
-`stopconttest.bin` 为 1,793 B；`kernel.elf` 为 119,160 B；`llvm-size` text
-63,132 / data 28,264 / bss 614,432 / dec 705,828 / hex ac524。
+3,653 B，`faulttest.bin` 为 1,567 B，`ttictest.bin` 为 3,270 B，
+`stopconttest.bin` 为 1,793 B；`kernel.elf` 为 192,984 B；`llvm-size` text
+107,960 / data 29,044 / bss 909,552 / dec 1,046,556 / hex ff81c。
 
 ## 当前边界
 
 - `SYS_EXEC` 只认 `FEXE` + 平铺 RV32 镜像，不是 ELF 加载器；没有参数和环境。
 - 成功 exec 会替换 shell；第二个程序退出后没有 shell 重新拉起。
 - 常驻用户进程仍只有 PID 1 的 shell；`fork` 子进程打印 PID 后立即退出并被
-  `wait` 回收。没有多线程进程、COW 和完整 POSIX 作业控制；F003.27 已有
-  4 槽 shell 作业表和 `jobs/fg/bg`，行规程已有 Ctrl-Z 投递 SIGTSTP，但
-  非 `fg` 路径的前台命令停止回收尚未全部接入 `WUNTRACED`。父进程先于子进程
+  `wait` 回收。没有多线程进程和 COW；F003.27 已有 4 槽 shell 作业表和
+  `jobs/fg/bg`，F003.28 把 `fork`/管道前台命令统一接入 `WUNTRACED` 回收，
+  Ctrl-Z 停止的作业可 `fg` 继续，重复停止复用同一作业槽。仍没有孤儿进程组
+  规则、stopped 作业超时清理和 `bg` 后独立重定向恢复。父进程先于子进程
   退出时，直接子进程 reparent 到 PID 1；PID 1 自己退出时父指针清 0。
 - F003.3 只有 pending 位图和默认动作（SIGCHLD 除外）：没有用户 handler 时
   所有信号都终止进程。F003.5 增加最小用户 handler、`sigaction/sigreturn`；
@@ -852,14 +865,21 @@ F003.17 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,614 B，
 - F003.21 的控制终端状态只有 `console_session/console_fg_pgrp` 两个全局值：
   PID 1 的会话在启动时认领 console，`tcgetpgrp` 要求 fd 当前是 TTY，
   `tcsetpgrp` 要求调用者属于控制会话、目标组也属于同一会话且仍有活成员。
-  `setsid` 后 `sid` 不再等于控制会话，查询/设置都返回 -1。console 认领
-  不随 shell 退出释放，也没有 `TIOCSCTTY` 或重新认领。
+  `setsid` 后 `sid` 不再等于控制会话，查询/设置都返回 -1。F003.28 增加
+  `TIOCSCTTY`（只允许会话组长认领）和 `TIOCEXCL/TIOCNXCL`；console 认领
+  不随 shell 退出释放，也没有 tty open/close 路径来重新认领或强制独占。
+- TTY 已按 Linux asm-generic 的 `termios/ioctl` 工作，但仍有边界：
+  `SYS_READ` 用 10 ms 轮询而不是等待队列；`TIOCOUTQ` 固定返回 0（UART
+  同步写）；`OFILL/OFDEL` 只保存标志；`XCASE` 只做单字符大小写映射；
+  `TIOCEXCL` 没有 open 路径可强制执行；串口没有窗口尺寸来源，winsize 只能
+  由用户程序 `TIOCSWINSZ` 设置。shell 层 Tab 仍是响铃，没有补全和 Ctrl-R
+  反向搜索；历史固定 32 条、行缓冲固定 512 B。
 - `SYS_READ`、`SYS_FD_READ/WRITE`、`SYS_WAIT` 和 `SYS_SLEEP` 可被可投递信号
   以 `-3` 打断；已经 `PIPE_WOULD_BLOCK` 的 pipe 操作会检查信号，普通文件
   与已有数据不因 pending 信号被误 interrupt。`SA_RESTART` 只重启原始
   `ecall`，不恢复已写入的局部状态；没有 `ERESTARTSYS` 内部返回。
 - 备用信号栈没有独立页：它必须落在当前唯一可写的用户栈页
-  `0x81006000..0x81007000` 内，至少 256 B、16 B 对齐；handler 运行期间不能
+  `0x81007000..0x81008000` 内，至少 256 B、16 B 对齐；handler 运行期间不能
   修改，`SA_ONSTACK` 且未配置时回退普通栈。用户信号帧仍固定 148 B。
 - STOPPED 不保存被冻结前的 READY/BLOCKED 原因；SIGCONT 后线程按 READY
   重新竞争，原阻塞系统调用由内核栈里的循环自行重判。SIGSTOP 不进入
@@ -890,10 +910,10 @@ F003.17 的 `sigtest.bin` 为 3,809 B，`pipetest.bin` 为 1,614 B，
   只读，覆盖写只对 `/disk` 生效。
 - 块设备用轮询等待 used ring，没有中断、DMA 描述符链扩展和批量请求；
   virtio-blk 每次只发一个 512 B 读或写。
-- 每线程内核栈固定 4 KiB，线程槽 8 个；用户地址空间五页代码、一页未映射
+- 每线程内核栈固定 4 KiB，线程槽 8 个；用户地址空间六页代码、一页未映射
   guard 和一页栈，没有按需分页、COW 和用户堆增长。U-mode 的页错误已经投递
-  `SIGSEGV`，但不会补页或做 COW；S-mode 页错误仍然 panic。F003.26 把代码从
-  四页扩到五页，16 个进程槽的代码 BSS 增加 64 KiB。
+  `SIGSEGV`，但不会补页或做 COW；S-mode 页错误仍然 panic。F003.28 把代码从
+  五页扩到六页，16 个进程槽的代码 BSS 增加 16 KiB。
 - `exec` 仍只接受不超过 4 KiB 的 `FEXE` 平铺正文，在本进程页表里临时把第一页
   代码改成 RW，再改回 RX；没有 argv/envp 和 ELF 解析。
 - 没有优先级继承和硬实时最坏延迟统计。
@@ -908,8 +928,10 @@ F003.18 已补齐 `>>` 追加重定向，F003.19 已补齐普通文件删除，F
 U-mode 页错误的 `SIGSEGV` 投递，F003.24 已补上代码和栈之间的 guard 页，
 F003.25 已补齐后台 TTY 读写拦截和 `SIGTTIN/SIGTTOU/SIGTSTP` 默认停止；
 F003.26 已补五页代码布局；F003.27 已补 wait 停止/继续事件、`tcsetpgrp`
-后台检查和 shell `jobs/fg/bg`。终端行规程已支持 Linux 常用编辑键、8 条历史
-和 Ctrl-Z 投递；下一步补 shell 对任意前台命令的 stopped 回收、完整 POSIX
-作业控制和多段管道（需先减 shell 体积）。页错误方向下一步是 COW 和按需分页；
-shell `.user` 为 19,040 B，五页 20 KiB 余 1,440 B，扩代码前要先压缩。
+后台检查和 shell `jobs/fg/bg`；F003.28 已把 TTY 补成 termios/ioctl 驱动，
+含 canonical/raw、UTF-8 编辑、窗口尺寸/横向滚动、BREAK、`SIGQUIT/SIGWINCH`
+和 shell 前台 `WUNTRACED` 回收，并把用户代码扩到六页。shell 层的命令/路径
+补全、Ctrl-R 反向搜索和多段管道仍可继续扩展；TTY 读仍是 10 ms 轮询，后续
+可换成等待队列。页错误方向是 COW 和按需分页。shell `.user` 为 24,096 B，
+六页 24 KiB 余 480 B，继续扩 shell 前仍要注意体积。
 FortunaFS 的块位图、fsck 和根目录 inode 回收可以独立推进。

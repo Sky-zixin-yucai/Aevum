@@ -177,9 +177,33 @@ static int tstp_case(void)
     return 0;
 }
 
+static int winsize_case(void)
+{
+    struct winsize win;
+    u32 old_mask = 0;
+    u32 bit = 1u << (SIGWINCH - 1u);
+
+    if (user_ioctl(0, TIOCGWINSZ, &win) != 0)
+        return stage_fail("winsize get");
+    if (user_sigprocmask(SIG_BLOCK, bit, &old_mask) != 0)
+        return stage_fail("winsize block");
+    win.ws_col = (unsigned short)(win.ws_col == 81u ? 80u : 81u);
+    if (user_ioctl(0, TIOCSWINSZ, &win) != 0)
+        return stage_fail("winsize set");
+    if (((u32)user_sig_pending() & bit) == 0u)
+        return stage_fail("winsize signal");
+    win.ws_col = 80u;
+    (void)user_ioctl(0, TIOCSWINSZ, &win);
+    (void)user_sigprocmask(SIG_SETMASK, old_mask, 0);
+    user_puts("ttictest: WINCH PASS\n");
+    return 0;
+}
+
 static int run(void)
 {
     long self_pgid;
+    struct termios term;
+    tcflag_t saved_lflag;
 
     user_puts("ttictest: start\n");
     if (user_sigaction(SIGTTOU, (user_sighandler)SIG_IGN) != 0)
@@ -190,9 +214,24 @@ static int run(void)
     (void)user_tcsetpgrp(0, self_pgid);
     if (ttin_case() != 0)
         return 1;
+    /*
+     * Linux 默认 TOSTOP=0，后台写终端不产生 SIGTTOU；TTou 用例先通过
+     * termios 打开 TOSTOP，顺便验证 SYS_IOCTL 的 TCGETS/TCSETS。
+     */
+    if (user_ioctl(0, TCGETS, &term) != 0)
+        return stage_fail("TCGETS");
+    saved_lflag = term.c_lflag;
+    term.c_lflag |= TOSTOP;
+    if (user_ioctl(0, TCSETS, &term) != 0)
+        return stage_fail("TCSETS");
     if (ttou_case(self_pgid) != 0)
         return 1;
+    term.c_lflag = saved_lflag;
+    if (user_ioctl(0, TCSETS, &term) != 0)
+        return stage_fail("restore TOSTOP");
     if (tstp_case() != 0)
+        return 1;
+    if (winsize_case() != 0)
         return 1;
     user_puts("ttictest: PASS\n");
     return 0;
