@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,8 +18,40 @@ int main(void)
     assert(strcmp("abc", "abd") < 0);
     assert(strncmp("abc", "abd", 2) == 0);
     assert(strchr("abc", 'b') != 0);
+    assert(strrchr("abcb", 'b') != 0 && *strrchr("abcb", 'b') == 'b');
     assert(strstr("abcdef", "cde") != 0);
     assert(strstr("abcdef", "cdx") == 0);
+    assert(strspn("aaabc", "a") == 3);
+    assert(strcspn("abc:def", ":") == 3);
+    assert(strpbrk("abc:def", ":") != 0 && *strpbrk("abc:def", ":") == ':');
+
+    memset(copy, 0, sizeof(copy));
+    strcpy(copy, "ab");
+    strcat(copy, "cd");
+    strncat(copy, "efg", 2);
+    assert(strcmp(copy, "abcdef") == 0);
+    assert(strcoll("abc", "abd") < 0);
+    {
+        char xf[8];
+        assert(strxfrm(xf, "abc", sizeof(xf)) == 3);
+        assert(strcmp(xf, "abc") == 0);
+        assert(strxfrm(xf, "abcdef", 4) == 6);
+        assert(strcmp(xf, "abc") == 0);
+    }
+    {
+        char text[] = "a,b;;c";
+        char *token = strtok(text, ",;");
+        assert(token != 0 && strcmp(token, "a") == 0);
+        token = strtok(0, ",;");
+        assert(token != 0 && strcmp(token, "b") == 0);
+        token = strtok(0, ",;");
+        assert(token != 0 && strcmp(token, "c") == 0);
+        assert(strtok(0, ",;") == 0);
+    }
+    assert(strcmp(strerror(ERANGE), "result out of range") == 0);
+    errno = 0;
+    (void)strtol("999999999999999999999999", &end, 10);
+    assert(errno == ERANGE);
 
     assert(memcmp("abc", "abc", 3) == 0);
     assert(memcmp("abc", "abd", 3) < 0);

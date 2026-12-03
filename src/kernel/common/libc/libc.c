@@ -1,6 +1,9 @@
 #include "libc.h"
 
+#include <errno.h>
 #include <limits.h>
+
+int errno;
 
 void *memcpy(void *dst, const void *src, size_t len)
 {
@@ -126,6 +129,50 @@ char *strncpy(char *dst, const char *src, size_t len)
     return dst;
 }
 
+char *strcat(char *dst, const char *src)
+{
+    char *out = dst;
+
+    while (*dst != '\0')
+        dst++;
+    while ((*dst++ = *src++) != '\0')
+        ;
+    return out;
+}
+
+char *strncat(char *dst, const char *src, size_t len)
+{
+    char *out = dst;
+
+    while (*dst != '\0')
+        dst++;
+    while (len > 0 && *src != '\0') {
+        *dst++ = *src++;
+        len--;
+    }
+    *dst = '\0';
+    return out;
+}
+
+int strcoll(const char *lhs, const char *rhs)
+{
+    return strcmp(lhs, rhs);
+}
+
+size_t strxfrm(char *dst, const char *src, size_t len)
+{
+    size_t i = 0;
+
+    while (src[i] != '\0') {
+        if (i + 1u < len && dst != 0)
+            dst[i] = src[i];
+        i++;
+    }
+    if (len != 0 && dst != 0)
+        dst[i < len ? i : len - 1u] = '\0';
+    return i;
+}
+
 char *strchr(const char *text, int ch)
 {
     char target = (char)ch;
@@ -137,6 +184,52 @@ char *strchr(const char *text, int ch)
             return 0;
         text++;
     }
+}
+
+char *strrchr(const char *text, int ch)
+{
+    const char *last = 0;
+    char target = (char)ch;
+
+    for (;;) {
+        if (*text == target)
+            last = text;
+        if (*text == '\0')
+            break;
+        text++;
+    }
+    return (char *)last;
+}
+
+size_t strcspn(const char *text, const char *reject)
+{
+    size_t count = 0;
+
+    while (text[count] != '\0') {
+        if (strchr(reject, text[count]) != 0)
+            break;
+        count++;
+    }
+    return count;
+}
+
+char *strpbrk(const char *text, const char *accept)
+{
+    while (*text != '\0') {
+        if (strchr(accept, *text) != 0)
+            return (char *)text;
+        text++;
+    }
+    return 0;
+}
+
+size_t strspn(const char *text, const char *accept)
+{
+    size_t count = 0;
+
+    while (text[count] != '\0' && strchr(accept, text[count]) != 0)
+        count++;
+    return count;
 }
 
 char *strstr(const char *text, const char *needle)
@@ -151,6 +244,63 @@ char *strstr(const char *text, const char *needle)
         text++;
     }
     return 0;
+}
+
+char *strtok(char *text, const char *delim)
+{
+    static char *save;
+    char *start;
+
+    if (text != 0)
+        save = text;
+    if (save == 0)
+        return 0;
+
+    while (*save != '\0' && strchr(delim, *save) != 0)
+        save++;
+    if (*save == '\0') {
+        save = 0;
+        return 0;
+    }
+
+    start = save;
+    while (*save != '\0' && strchr(delim, *save) == 0)
+        save++;
+    if (*save != '\0')
+        *save++ = '\0';
+    else
+        save = 0;
+    return start;
+}
+
+char *strerror(int errnum)
+{
+    switch (errnum) {
+    case 0:
+        return (char *)"no error";
+    case EDOM:
+        return (char *)"domain error";
+    case EILSEQ:
+        return (char *)"illegal byte sequence";
+    case ERANGE:
+        return (char *)"result out of range";
+    case EINVAL:
+        return (char *)"invalid argument";
+    case ENOMEM:
+        return (char *)"out of memory";
+    case EAGAIN:
+        return (char *)"try again";
+    case ETIMEDOUT:
+        return (char *)"timed out";
+    case ECONNREFUSED:
+        return (char *)"connection refused";
+    case ENOTCONN:
+        return (char *)"not connected";
+    case EIO:
+        return (char *)"I/O error";
+    default:
+        return (char *)"unknown error";
+    }
 }
 
 static int libc_space(int ch)
@@ -236,10 +386,14 @@ unsigned long strtoul(const char *text, char **end, int base)
 
     if (end != 0)
         *end = (char *)text;
-    if (text == 0 || base == 1 || base < 0 || base > 36)
+    if (text == 0 || base == 1 || base < 0 || base > 36) {
+        errno = EINVAL;
         return 0;
+    }
 
     value = parse_magnitude(text, end, base, &negative, &overflow);
+    if (overflow)
+        errno = ERANGE;
     if (negative)
         value = 0ul - value;
     return value;
@@ -253,10 +407,14 @@ long strtol(const char *text, char **end, int base)
 
     if (end != 0)
         *end = (char *)text;
-    if (text == 0 || base == 1 || base < 0 || base > 36)
+    if (text == 0 || base == 1 || base < 0 || base > 36) {
+        errno = EINVAL;
         return 0;
+    }
 
     value = parse_magnitude(text, end, base, &negative, &overflow);
+    if (overflow)
+        errno = ERANGE;
     if (negative) {
         if (overflow || value > (unsigned long)LONG_MAX + 1ul)
             return LONG_MIN;

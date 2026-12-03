@@ -204,7 +204,8 @@ $(CONTROL_STATUS_OBJ): ../common/control/status.c ../common/control/status.h ../
 $(MOTION_OBJ): ../common/motion/motion.c ../common/motion/motion.h ../common/control/goal.h ../common/geometry/path.h | $(BUILD)
 	$(CC) $(CFLAGS) -c ../common/motion/motion.c -o $(MOTION_OBJ)
 
-$(LIBC_OBJ): ../common/libc/libc.c ../common/libc/libc.h | $(BUILD)
+$(LIBC_OBJ): ../common/libc/libc.c ../common/libc/libc.h \
+             ../common/libc/include/errno.h | $(BUILD)
 	$(CC) $(CFLAGS) -c ../common/libc/libc.c -o $(LIBC_OBJ)
 
 $(BLOCK_CACHE_OBJ): block_cache.c block_cache.h drivers/virtio_blk.h types.h | $(BUILD)

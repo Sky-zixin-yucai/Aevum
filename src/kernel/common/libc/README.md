@@ -5,8 +5,9 @@ App 和 Tiny 共用的 freestanding C 库子集。不是完整 ISO C 库，只�
 ## 范围
 
 - `mem*`：`memcpy`、`memmove`、`memset`、`memcmp`、`memchr`
-- `str*`：`strlen`、`strcmp`、`strncmp`、`strcpy`、`strncpy`、`strchr`、`strstr`
+- `str*`：`strlen`、`strcmp`、`strncmp`、`strcpy`、`strncpy`、`strcat`、`strncat`、`strcoll`、`strxfrm`、`strchr`、`strrchr`、`strcspn`、`strpbrk`、`strspn`、`strstr`、`strtok`、`strerror`
 - 数字：`strtol`、`strtoul`、`atoi`、`abs`、`labs`
+- `errno`：`EDOM/EILSEQ/ERANGE/EINVAL/ENOMEM/EAGAIN/ETIMEDOUT/ECONNREFUSED/ENOTCONN/EIO`
 - 格式化：`snprintf`、`vsnprintf`，支持 `%d/%u/%x/%X/%c/%s/%p/%%`、宽度、左对齐、零填充
 - `ctype`：`isspace`、`isdigit`、`isalpha`、`isalnum`、`tolower`、`toupper`
 
