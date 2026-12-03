@@ -162,6 +162,20 @@ int path_start(int kind, const geom_i32 *values, int count)
     return 0;
 }
 
+void path_clear(void)
+{
+    path_reset(PATH_KIND_NONE);
+    path.state = PATH_STATE_IDLE;
+}
+
+void path_hold(void)
+{
+    if (path.state == PATH_STATE_RUN) {
+        path.state = PATH_STATE_HOLD;
+        path.speed = 0;
+    }
+}
+
 void path_step(void)
 {
     geom_i32 step;

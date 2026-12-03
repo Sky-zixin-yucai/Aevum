@@ -2,8 +2,10 @@
 #include "drivers/plic.h"
 #include "drivers/uart.h"
 #include "drivers/virtio_blk.h"
+#include "drivers/virtio_net.h"
 #include "fixed.h"
 #include "fortunafs.h"
+#include "net/net.h"
 #include "path.h"
 #include "process.h"
 #include "ramfs.h"
@@ -102,6 +104,31 @@ static void geometry_selftest(void)
     uart_puts("\n");
 }
 
+static void bring_up_network(void)
+{
+    u8 mac[6];
+    u32 i;
+
+    if (net_init() != 0) {
+        uart_puts("net: no virtio-net device\n");
+        return;
+    }
+    net_mac(mac);
+    uart_puts("net: base 0x");
+    uart_put_hex(virtio_net_base());
+    uart_puts(" v");
+    uart_put_u32(virtio_net_version());
+    uart_puts(" mac ");
+    for (i = 0; i < 6u; i++) {
+        uart_put_hex(mac[i]);
+        if (i != 5u)
+            uart_putc(':');
+    }
+    uart_puts(" ip 0x");
+    uart_put_hex(net_local_ip());
+    uart_puts("\n");
+}
+
 int main(void)
 {
     struct process *shell;
@@ -118,6 +145,7 @@ int main(void)
     ramfs_init();
     mount_block_device();
     uart_enable_rx_irq();
+    bring_up_network();
 
     shell = process_alloc();
     if (shell != 0)

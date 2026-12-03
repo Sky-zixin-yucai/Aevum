@@ -2,15 +2,20 @@
 
 #include "drivers/uart.h"
 #include "fixed.h"
+#include "goal.h"
+#include "motion.h"
+#include "net/net.h"
 #include "path.h"
 #include "rt_loop.h"
 #include "sched.h"
+#include "status.h"
 #include "types.h"
 
 #define RT_CONTROL_PRIORITY FORTUNA_RT_PRIORITY
 #define RT_PERIOD_US 10000u
 #define RT_QEMU_TIMEBASE_HZ 10000000u
 #define FRAME_PATH_COUNT 13u
+#define FRAME_GOAL_DIV 3u
 
 #ifndef RT_BG_TASKS
 #define RT_BG_TASKS 0
@@ -18,8 +23,10 @@
 
 static u32 g_rt_latency[RT_LOOP_DEFAULT_CYCLES];
 static volatile u64 g_tick_stamp_us;
-static u8 g_control_active;
 static u32 g_frame_div;
+static u32 g_peer_ip;
+static u16 g_peer_port;
+static u8 g_peer_valid;
 
 static u64 rdtime64(void)
 {
@@ -57,17 +64,60 @@ void rt_platform_sleep_period(void)
     thread_sleep(1u);
 }
 
-static void control_accept_input(void)
+static void control_reply(const struct goal *goal, unsigned char state,
+                          unsigned char fault)
 {
-    struct uart_command cmd;
+    struct goal_status st;
+    unsigned char frame[32];
+    geom_u32 len = 0;
 
-    while (uart_poll_command(&cmd)) {
-        if (cmd.type == UART_CMD_PATH) {
-            if (path_start((int)cmd.kind, cmd.values, 8) == 0)
-                continue;
-            /* 一旦宿主发过有效路径，就不再自动跑自检 LINE，控制权归宿主。 */
-            g_control_active = 1u;
-            g_frame_div = 0u;
+    if (!g_peer_valid)
+        return;
+
+    st.id = goal->id;
+    st.state = state;
+    st.kind = goal->kind;
+    st.fault = fault;
+    st.reserved = 0;
+    st.tick = 0;
+    if (goal_status_encode(&st, frame, sizeof(frame), &len) != 0)
+        return;
+    (void)net_udp_send(g_peer_ip, g_peer_port, NET_CONTROL_PORT, frame, len);
+}
+
+static void control_accept_goal(void)
+{
+    unsigned char packet[GOAL_MAX_WIRE];
+    geom_u32 len;
+    u32 src_ip;
+    u16 src_port;
+
+    while (net_udp_recv(packet, sizeof(packet), &len, &src_ip, &src_port)) {
+        struct goal goal;
+
+        if (goal_decode(packet, len, &goal) != 0) {
+            uart_puts("goal: bad frame\n");
+            continue;
+        }
+
+        g_peer_ip = src_ip;
+        g_peer_port = src_port;
+        g_peer_valid = 1;
+
+        if (motion_submit(&goal) == 0) {
+            uart_puts("goal: accepted id=");
+            uart_put_u32(goal.id);
+            uart_puts(" kind=");
+            uart_put_u32(goal.kind);
+            uart_puts("\n");
+            control_reply(&goal, GOAL_STATE_ACCEPTED, GOAL_FAULT_NONE);
+        } else {
+            uart_puts("goal: rejected id=");
+            uart_put_u32(goal.id);
+            uart_puts(" kind=");
+            uart_put_u32(goal.kind);
+            uart_puts("\n");
+            control_reply(&goal, GOAL_STATE_REJECTED, GOAL_FAULT_BAD_PARAM);
         }
     }
 }
@@ -79,13 +129,19 @@ static void control_accept_input(void)
 static void control_send_status(void)
 {
     struct path_status st;
+    struct motion_status ms;
+    struct goal_status gs;
+    unsigned char path_frame[STATUS_FRAME_MAX];
+    unsigned char goal_frame[32];
+    geom_u32 path_len = 0;
+    geom_u32 goal_len = 0;
     s32 v[13];
 
-    if (g_control_active == 0u)
+    if (!g_peer_valid)
         return;
-    if (++g_frame_div < 3u)
+    if (++g_frame_div < FRAME_GOAL_DIV)
         return;
-    g_frame_div = 0u;
+    g_frame_div = 0;
 
     path_status_get(&st);
     v[0] = st.tick;
@@ -101,25 +157,30 @@ static void control_send_status(void)
     v[10] = st.kappa;
     v[11] = st.speed;
     v[12] = st.length;
-    uart_path_frame(v, FRAME_PATH_COUNT);
+    if (status_path_encode(v, FRAME_PATH_COUNT, path_frame, sizeof(path_frame),
+                           &path_len) == 0) {
+        (void)net_udp_send(g_peer_ip, g_peer_port, NET_CONTROL_PORT,
+                           path_frame, path_len);
+    }
+
+    motion_status_get(&ms);
+    gs.id = ms.goal_id;
+    gs.state = ms.state;
+    gs.kind = ms.kind;
+    gs.fault = ms.fault;
+    gs.reserved = 0;
+    gs.tick = ms.tick;
+    if (goal_status_encode(&gs, goal_frame, sizeof(goal_frame), &goal_len) == 0) {
+        (void)net_udp_send(g_peer_ip, g_peer_port, NET_CONTROL_PORT,
+                           goal_frame, goal_len);
+    }
 }
 
 void rt_platform_work(void)
 {
-    struct path_status status;
-
-    control_accept_input();
-    if (g_control_active == 0u) {
-        path_status_get(&status);
-        if (status.state != PATH_STATE_RUN) {
-            struct path_line_params line = {
-                0, 0, FXONE * 3 / 10, 0, FXONE / 10, 0, 1000
-            };
-
-            (void)path_line_start(&line);
-        }
-    }
-    path_step();
+    net_poll();
+    control_accept_goal();
+    motion_tick();
     control_send_status();
 }
 
@@ -154,7 +215,7 @@ static void rt_control_thread(void *arg)
     uart_put_u32(span_ticks);
     uart_puts(" ticks\n");
 
-    /* 跑分结束后继续做 100 Hz 控制任务，直到收到宿主的 P 命令。 */
+    /* 跑分结束后继续做 100 Hz 控制任务，网络目标由 rt_platform_work 收取。 */
     for (;;) {
         thread_sleep(1u);
         rt_platform_work();
@@ -175,9 +236,11 @@ static void rt_bg_thread(void *arg)
 
 void rt_control_start(void)
 {
-    struct thread *t = thread_create(rt_control_thread, 0, RT_CONTROL_PRIORITY);
+    struct thread *t;
     u32 i;
 
+    motion_init();
+    t = thread_create(rt_control_thread, 0, RT_CONTROL_PRIORITY);
     uart_puts("rt control: create ");
     uart_put_u32(t != 0 ? 1u : 0u);
     uart_puts("\n");

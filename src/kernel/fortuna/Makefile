@@ -5,8 +5,11 @@ HOSTCC ?= cc
 CFLAGS ?= --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
           -ffreestanding -fno-builtin -nostdlib -O2 -Wall -Wextra -Werror \
           -I. -I../common/geometry -I../common/sched -I../common/rt -I../common/proc \
+          -I../common/control -I../common/motion \
           -DRT_BG_TASKS=$(RT_BG_TASKS)
-HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I. -I../common/geometry -I../common/sched -I../common/proc
+HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I. -I../common/geometry \
+              -I../common/sched -I../common/proc -I../common/control \
+              -I../common/motion
 LDFLAGS ?= -m elf32lriscv
 BUILD ?= build/rv32
 HOST_BUILD ?= build/host
@@ -16,6 +19,11 @@ TRAP_OBJ := $(BUILD)/trap_entry.o
 UART_OBJ := $(BUILD)/uart.o
 PLIC_OBJ := $(BUILD)/plic.o
 VIRTIO_BLK_OBJ := $(BUILD)/virtio_blk.o
+VIRTIO_NET_OBJ := $(BUILD)/virtio_net.o
+NET_OBJ := $(BUILD)/net.o
+CONTROL_GOAL_OBJ := $(BUILD)/goal.o
+CONTROL_STATUS_OBJ := $(BUILD)/status.o
+MOTION_OBJ := $(BUILD)/motion.o
 BLOCK_CACHE_OBJ := $(BUILD)/block_cache.o
 SCHED_OBJ := $(BUILD)/sched.o
 SCHED_POLICY_OBJ := $(BUILD)/sched_policy.o
@@ -134,6 +142,8 @@ PROC_CORE_TEST := $(HOST_BUILD)/test_proc_core
 FD_TEST := $(HOST_BUILD)/test_fd
 VFS_TEST := $(HOST_BUILD)/test_vfs
 GEOM_TEST := $(HOST_BUILD)/test_geometry
+GOAL_TEST := $(HOST_BUILD)/test_goal
+MOTION_TEST := $(HOST_BUILD)/test_motion
 SCHED_POLICY_TEST := $(HOST_BUILD)/test_sched_policy
 MKFFS := $(HOST_BUILD)/mkffs
 
@@ -142,6 +152,8 @@ HOST_EXE := .exe
 HOST_TEST := $(HOST_TEST)$(HOST_EXE)
 FD_TEST := $(FD_TEST)$(HOST_EXE)
 VFS_TEST := $(VFS_TEST)$(HOST_EXE)
+GOAL_TEST := $(GOAL_TEST)$(HOST_EXE)
+MOTION_TEST := $(MOTION_TEST)$(HOST_EXE)
 SCHED_POLICY_TEST := $(SCHED_POLICY_TEST)$(HOST_EXE)
 MKFFS := $(MKFFS)$(HOST_EXE)
 else
@@ -164,7 +176,7 @@ $(START_OBJ): arch/riscv/start.S | $(BUILD)
 $(TRAP_OBJ): arch/riscv/trap.S | $(BUILD)
 	$(CC) $(CFLAGS) -c arch/riscv/trap.S -o $(TRAP_OBJ)
 
-$(UART_OBJ): drivers/uart.c drivers/uart.h tty.h types.h | $(BUILD)
+$(UART_OBJ): drivers/uart.c drivers/uart.h ../common/control/status.h tty.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c drivers/uart.c -o $(UART_OBJ)
 
 $(PLIC_OBJ): drivers/plic.c drivers/plic.h drivers/uart.h types.h | $(BUILD)
@@ -172,6 +184,21 @@ $(PLIC_OBJ): drivers/plic.c drivers/plic.h drivers/uart.h types.h | $(BUILD)
 
 $(VIRTIO_BLK_OBJ): drivers/virtio_blk.c drivers/virtio_blk.h sbi.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c drivers/virtio_blk.c -o $(VIRTIO_BLK_OBJ)
+
+$(VIRTIO_NET_OBJ): drivers/virtio_net.c drivers/virtio_net.h sbi.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c drivers/virtio_net.c -o $(VIRTIO_NET_OBJ)
+
+$(NET_OBJ): net/net.c net/net.h drivers/virtio_net.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c net/net.c -o $(NET_OBJ)
+
+$(CONTROL_GOAL_OBJ): ../common/control/goal.c ../common/control/goal.h ../common/geometry/geom_types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c ../common/control/goal.c -o $(CONTROL_GOAL_OBJ)
+
+$(CONTROL_STATUS_OBJ): ../common/control/status.c ../common/control/status.h ../common/geometry/geom_types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c ../common/control/status.c -o $(CONTROL_STATUS_OBJ)
+
+$(MOTION_OBJ): ../common/motion/motion.c ../common/motion/motion.h ../common/control/goal.h ../common/geometry/path.h | $(BUILD)
+	$(CC) $(CFLAGS) -c ../common/motion/motion.c -o $(MOTION_OBJ)
 
 $(BLOCK_CACHE_OBJ): block_cache.c block_cache.h drivers/virtio_blk.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c block_cache.c -o $(BLOCK_CACHE_OBJ)
@@ -185,7 +212,7 @@ $(SCHED_POLICY_OBJ): ../common/sched/sched_policy.c ../common/sched/sched_policy
 $(RT_LOOP_OBJ): ../common/rt/rt_loop.c ../common/rt/rt_loop.h | $(BUILD)
 	$(CC) $(CFLAGS) -c ../common/rt/rt_loop.c -o $(RT_LOOP_OBJ)
 
-$(RT_PLATFORM_OBJ): rt_platform.c rt_platform.h sched.h ../common/geometry/path.h | $(BUILD)
+$(RT_PLATFORM_OBJ): rt_platform.c rt_platform.h sched.h ../common/geometry/path.h ../common/motion/motion.h net/net.h ../common/control/goal.h ../common/control/status.h | $(BUILD)
 	$(CC) $(CFLAGS) -c rt_platform.c -o $(RT_PLATFORM_OBJ)
 
 $(SIGNAL_OBJ): ../common/proc/signal.c ../common/proc/signal.h ../common/proc/proc_types.h | $(BUILD)
@@ -500,19 +527,23 @@ $(TTICTEST_BLOB_C): $(TTICTEST_BIN)
 $(TTICTEST_BLOB_OBJ): $(TTICTEST_BLOB_C)
 	$(CC) $(CFLAGS) -c $(TTICTEST_BLOB_C) -o $(TTICTEST_BLOB_OBJ)
 
-$(MAIN_OBJ): main.c block_cache.h drivers/plic.h drivers/uart.h drivers/virtio_blk.h process.h fortunafs.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
+$(MAIN_OBJ): main.c block_cache.h drivers/plic.h drivers/uart.h drivers/virtio_blk.h drivers/virtio_net.h net/net.h ../common/motion/motion.h process.h fortunafs.h sched.h trap.h tty.h vm.h ramfs.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c main.c -o $(MAIN_OBJ)
 
 $(BUILD)/geom_%.o: ../common/geometry/%.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-           $(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
+           $(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(BLOCK_CACHE_OBJ) \
+           $(CONTROL_GOAL_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) \
+           $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
            $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-		$(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
+		$(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(BLOCK_CACHE_OBJ) \
+		$(CONTROL_GOAL_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) \
+		$(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
 		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) -o $(KERNEL)
 
@@ -557,6 +588,27 @@ $(GEOM_TEST): ../common/geometry/fixed.c ../common/geometry/trig.c \
 		../common/geometry/tests/host/test_geometry.c \
 		-o $(GEOM_TEST)
 
+$(GOAL_TEST): ../common/control/goal.c ../common/control/goal.h \
+              ../common/control/tests/host/test_goal.c | $(HOST_BUILD)
+	$(HOSTCC) $(HOSTCFLAGS) \
+		../common/control/goal.c \
+		../common/control/tests/host/test_goal.c \
+		-o $(GOAL_TEST)
+
+$(MOTION_TEST): ../common/motion/motion.c ../common/motion/motion.h \
+                ../common/control/goal.c ../common/control/goal.h \
+                ../common/geometry/fixed.c ../common/geometry/trig.c \
+                ../common/geometry/line.c ../common/geometry/arc.c \
+                ../common/geometry/path.c \
+                ../common/motion/tests/host/test_motion.c | $(HOST_BUILD)
+	$(HOSTCC) $(HOSTCFLAGS) \
+		../common/motion/motion.c ../common/control/goal.c \
+		../common/geometry/fixed.c ../common/geometry/trig.c \
+		../common/geometry/line.c ../common/geometry/arc.c \
+		../common/geometry/path.c \
+		../common/motion/tests/host/test_motion.c \
+		-o $(MOTION_TEST)
+
 $(SCHED_POLICY_TEST): ../common/sched/sched_policy.c \
                       ../common/sched/sched_policy.h \
                       ../common/sched/tests/host/test_sched_policy.c | $(HOST_BUILD)
@@ -565,11 +617,13 @@ $(SCHED_POLICY_TEST): ../common/sched/sched_policy.c \
 		../common/sched/tests/host/test_sched_policy.c \
 		-o $(SCHED_POLICY_TEST)
 
-test: $(HOST_TEST) $(FD_TEST) $(VFS_TEST) $(GEOM_TEST) $(SCHED_POLICY_TEST) $(PROC_CORE_TEST)
+test: $(HOST_TEST) $(FD_TEST) $(VFS_TEST) $(GEOM_TEST) $(GOAL_TEST) $(MOTION_TEST) $(SCHED_POLICY_TEST) $(PROC_CORE_TEST)
 	./$(HOST_TEST)
 	./$(FD_TEST)
 	./$(VFS_TEST)
 	./$(GEOM_TEST)
+	./$(GOAL_TEST)
+	./$(MOTION_TEST)
 	./$(SCHED_POLICY_TEST)
 	./$(PROC_CORE_TEST)
 

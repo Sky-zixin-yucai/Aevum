@@ -1,5 +1,6 @@
 param(
   [int]$SerialPort = $(if ($env:AEVUM_SERIAL_PORT) { [int]$env:AEVUM_SERIAL_PORT } else { 5555 }),
+  [int]$UdpPort = $(if ($env:AEVUM_UDP_PORT) { [int]$env:AEVUM_UDP_PORT } else { 5556 }),
   [switch]$Check
 )
 
@@ -21,8 +22,9 @@ if ($Check) {
   Write-Output "kernel: $kernel"
   Write-Output "wsl:    $wslRepo"
   Write-Output "serial: tcp:127.0.0.1:$SerialPort"
+  Write-Output "udp:    udp:127.0.0.1:$UdpPort -> guest 10.0.2.15:5556"
   exit 0
 }
 
-& wsl -e bash -lc "cd '$wslRepo' && AEVUM_SERIAL_PORT=$SerialPort exec ./scripts/kernel/run-qemu-app.sh"
+& wsl -e bash -lc "cd '$wslRepo' && AEVUM_SERIAL_PORT=$SerialPort AEVUM_UDP_PORT=$UdpPort exec ./scripts/kernel/run-qemu-app.sh"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

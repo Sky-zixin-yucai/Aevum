@@ -23,6 +23,7 @@
 #define PATH_STATE_RUN   1
 #define PATH_STATE_DONE  2
 #define PATH_STATE_FAULT 3
+#define PATH_STATE_HOLD  4
 
 #define PATH_FAULT_NONE    0
 #define PATH_FAULT_GEOM    1
@@ -75,6 +76,8 @@ int path_line_start(const struct path_line_params *params);
 int path_arc_start(const struct path_arc_params *params);
 int path_start(int kind, const geom_i32 *values, int count);
 void path_step(void);
+void path_clear(void);
+void path_hold(void);
 int path_has_status(void);
 void path_status_get(struct path_status *out);
 

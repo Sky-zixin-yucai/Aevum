@@ -6,6 +6,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 kernel="$root/src/kernel/fortuna/build/rv32/kernel.elf"
 qemu="${AEVUM_QEMU_RISCV32:-qemu-system-riscv32}"
 port="${AEVUM_SERIAL_PORT:-5555}"
+udp_port="${AEVUM_UDP_PORT:-5556}"
 
 if [[ ! -f "$kernel" ]]; then
   echo "kernel.elf not found: $kernel" >&2
@@ -24,4 +25,6 @@ exec "$qemu" \
   -display none \
   -monitor none \
   -kernel "$kernel" \
-  -serial "tcp:127.0.0.1:$port,server,nowait"
+  -serial "tcp:127.0.0.1:$port,server,nowait" \
+  -netdev "user,id=n0,hostfwd=udp:127.0.0.1:$udp_port-:5556" \
+  -device virtio-net-device,netdev=n0
