@@ -19,6 +19,10 @@ _Static_assert(sizeof(proc_u32) == 4u, "proc_u32 must be 32-bit");
 
 #define PROC_SIG_MAX 31u
 
+/* wait 扫描的选项位：与内核侧 WUNTRACED/WCONTINUED 取值保持一致。 */
+#define PROC_WAIT_WUNTRACED 0x1u
+#define PROC_WAIT_WCONTINUED 0x2u
+
 #define PROC_SIG_DFL 0u
 #define PROC_SIG_IGN 1u
 

@@ -24,6 +24,17 @@ int proc_table_live(const struct proc_table *t, proc_u32 pid);
 
 /* pid==0 表示“任意一个子进程”。 */
 struct proc_desc *proc_table_child(struct proc_table *t, proc_u32 ppid, proc_u32 pid);
+
+/*
+ * wait 的可报告子进程选择：ZOMBIE 立即返回；否则按
+ * WCONTINUED 事件、WUNTRACED 停止事件、第一个活着的子进程依次回退。
+ * pid==0 表示任意直系子进程；first_out 返回第一个活着的子进程（可为 0），
+ * 调用方用它判断“还有子进程，只是都不能报告”，从而决定阻塞还是 ECHILD。
+ */
+struct proc_desc *proc_table_wait_scan(struct proc_table *t, proc_u32 ppid,
+                                       proc_u32 pid, proc_u32 options,
+                                       struct proc_desc **first_out);
+
 int proc_table_group_exists(struct proc_table *t, proc_u32 pgid);
 int proc_table_group_in_session(struct proc_table *t, proc_u32 pgid, proc_u32 sid);
 int proc_table_session_exists(struct proc_table *t, proc_u32 sid);

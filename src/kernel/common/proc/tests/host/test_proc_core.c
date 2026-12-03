@@ -241,6 +241,63 @@ static void test_table_family(void)
     CHECK(child->ppid == init->pid);
 }
 
+static void test_table_wait_scan(void)
+{
+    static struct proc_desc slots[6];
+    struct proc_table t;
+    struct proc_desc *parent;
+    struct proc_desc *live;
+    struct proc_desc *stopped;
+    struct proc_desc *resumed;
+    struct proc_desc *first = 0;
+
+    proc_table_init(&t, slots, 6u, (proc_u32)sizeof(struct proc_desc));
+    parent = proc_table_alloc(&t);
+    live = proc_table_alloc(&t);
+    stopped = proc_table_alloc(&t);
+    resumed = proc_table_alloc(&t);
+    live->parent = parent;
+    live->ppid = parent->pid;
+    stopped->parent = parent;
+    stopped->ppid = parent->pid;
+    resumed->parent = parent;
+    resumed->ppid = parent->pid;
+
+    resumed->continued = 1u;
+    stopped->state = PROC_STATE_STOPPED;
+    stopped->stop_sig = PROC_SIGSTOP;
+
+    /* 没有可报告事件时回退到第一个活着的子进程，供调用方阻塞。 */
+    CHECK(proc_table_wait_scan(&t, parent->pid, 0u, 0u, &first) == live);
+    CHECK(first == live);
+
+    /* 恢复事件优先于停止事件，且只在 WCONTINUED 时报告。 */
+    CHECK(proc_table_wait_scan(&t, parent->pid, 0u, PROC_WAIT_WUNTRACED,
+                               &first) == stopped);
+    CHECK(proc_table_wait_scan(&t, parent->pid, 0u, PROC_WAIT_WCONTINUED,
+                               &first) == resumed);
+    CHECK(proc_table_wait_scan(&t, parent->pid, 0u,
+                               PROC_WAIT_WUNTRACED | PROC_WAIT_WCONTINUED,
+                               &first) == resumed);
+
+    /* 指定 PID 只看该子进程；非子进程返回 0 且 first 为空。 */
+    CHECK(proc_table_wait_scan(&t, parent->pid, stopped->pid, 0u, &first) ==
+          stopped);
+    CHECK(proc_table_wait_scan(&t, parent->pid, 999u, 0u, &first) == 0);
+    CHECK(first == 0);
+
+    /* stop_sig 为 0 的 STOPPED 不能被 WUNTRACED 报告，回退到第一个活子进程。 */
+    stopped->stop_sig = 0u;
+    CHECK(proc_table_wait_scan(&t, parent->pid, 0u, PROC_WAIT_WUNTRACED,
+                               &first) == live);
+
+    /* ZOMBIE 无论选项都立即返回。 */
+    live->state = PROC_STATE_ZOMBIE;
+    CHECK(proc_table_wait_scan(&t, parent->pid, 0u, PROC_WAIT_WCONTINUED,
+                               &first) == live);
+    CHECK(first == live);
+}
+
 static void test_state_machine(void)
 {
     CHECK(proc_state_transition_allowed(PROC_STATE_NEW, PROC_STATE_READY) != 0);
@@ -266,6 +323,7 @@ int main(void)
     test_table_alloc();
     test_table_embedded();
     test_table_family();
+    test_table_wait_scan();
     test_state_machine();
 
     if (failures != 0) {

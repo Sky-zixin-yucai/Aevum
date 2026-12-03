@@ -552,6 +552,22 @@ u32 process_count(void)
     return proc_table_count(&table);
 }
 
+struct process *process_wait_scan(struct process *parent, u32 pid, u32 options,
+                                  struct process **first)
+{
+    struct proc_desc *first_desc = 0;
+    struct proc_desc *d;
+
+    if (first != 0)
+        *first = 0;
+    if (parent == 0)
+        return 0;
+    d = proc_table_wait_scan(&table, parent->desc.pid, pid, options, &first_desc);
+    if (first != 0 && first_desc != 0)
+        *first = (struct process *)first_desc;
+    return d != 0 ? (struct process *)d : 0;
+}
+
 struct process *process_current(void)
 {
     return current_process;

@@ -342,6 +342,7 @@ int process_wait(uint32_t pid, uint32_t *exit_code)
 {
     struct tiny_process *parent = process_current();
     struct tiny_process *child = 0;
+    struct proc_desc *first = 0;
     int current;
 
     if (parent == 0)
@@ -349,10 +350,11 @@ int process_wait(uint32_t pid, uint32_t *exit_code)
     current = sched_current();
 
     for (;;) {
-        struct proc_desc *d = proc_table_child(&g_table, parent->desc.pid, pid);
+        struct proc_desc *d;
 
+        d = proc_table_wait_scan(&g_table, parent->desc.pid, pid, 0u, &first);
         child = d != 0 ? (struct tiny_process *)d : 0;
-        if (child == 0)
+        if (child == 0 || first == 0)
             return ERR_INVAL;
         if (child->desc.state == TINY_PROC_ZOMBIE)
             break;

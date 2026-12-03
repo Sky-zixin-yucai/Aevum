@@ -116,6 +116,52 @@ int proc_table_live(const struct proc_table *t, proc_u32 pid)
     return 0;
 }
 
+struct proc_desc *proc_table_wait_scan(struct proc_table *t, proc_u32 ppid,
+                                       proc_u32 pid, proc_u32 options,
+                                       struct proc_desc **first_out)
+{
+    struct proc_desc *first = 0;
+    struct proc_desc *stopped = 0;
+    struct proc_desc *continued = 0;
+    proc_u32 i;
+
+    if (first_out != 0)
+        *first_out = 0;
+    if (t == 0 || t->slots == 0)
+        return 0;
+
+    for (i = 0; i < t->cap; i++) {
+        struct proc_desc *d = desc_at(t, i);
+
+        if (!desc_used(d) || d->ppid != ppid)
+            continue;
+        if (pid != 0u && d->pid != pid)
+            continue;
+        if (d->state == PROC_STATE_ZOMBIE) {
+            if (first_out != 0)
+                *first_out = d;
+            return d;
+        }
+        if (first == 0)
+            first = d;
+        if (continued == 0 && d->continued != 0u &&
+            (options & PROC_WAIT_WCONTINUED) != 0u)
+            continued = d;
+        if (stopped == 0 && d->state == PROC_STATE_STOPPED &&
+            d->stop_sig != 0u && (options & PROC_WAIT_WUNTRACED) != 0u)
+            stopped = d;
+    }
+
+    if (first_out != 0)
+        *first_out = first;
+    /* 恢复事件先于后续停止事件；stop_sig 由内核在一次 WUNTRACED 报告后清零。 */
+    if (continued != 0)
+        return continued;
+    if (stopped != 0)
+        return stopped;
+    return first;
+}
+
 struct proc_desc *proc_table_child(struct proc_table *t, proc_u32 ppid, proc_u32 pid)
 {
     proc_u32 i;

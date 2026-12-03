@@ -170,6 +170,10 @@ struct process *process_at(u32 index);
 u32 process_capacity(void);
 u32 process_count(void);
 
+/* wait 的可报告子进程选择；算法在 common/proc，本处只绑定当前进程表。 */
+struct process *process_wait_scan(struct process *parent, u32 pid, u32 options,
+                                  struct process **first);
+
 struct process *process_current(void);
 int process_set_current(struct process *p);
 int process_set_state(struct process *p, enum process_state state);

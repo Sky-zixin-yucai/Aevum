@@ -546,42 +546,6 @@ static void sys_proc_blocks(struct trap_frame *frame)
     frame->regs[9] = sched_thread_proc_blocks(frame->regs[9]);
 }
 
-static struct process *child_find(struct process *parent, u32 pid, u32 options)
-{
-    struct process *first = 0;
-    struct process *stopped = 0;
-    struct process *continued = 0;
-    u32 i;
-
-    for (i = 0; i < process_capacity(); i++) {
-        struct process *p = process_at(i);
-
-        if (p == 0 || p->desc.state == PROCESS_UNUSED || process_parent(p) != parent)
-            continue;
-        if (pid != 0 && p->desc.pid != pid)
-            continue;
-        if (p->desc.state == PROCESS_ZOMBIE)
-            return p;
-        if (first == 0)
-            first = p;
-        if (continued == 0 && p->desc.continued != 0 &&
-            (options & FORTUNA_WAIT_WCONTINUED) != 0)
-            continued = p;
-        if (stopped == 0 && p->desc.state == PROCESS_STOPPED &&
-            p->desc.stop_sig != 0 &&
-            (options & FORTUNA_WAIT_WUNTRACED) != 0)
-            stopped = p;
-    }
-    /*
-     * 恢复事件先于后续停止事件；stop_sig 在一次 WUNTRACED 报告后清零，
-     * 避免同一个 STOPPED 状态被重复取走。
-     */
-    if (continued != 0)
-        return continued;
-    if (stopped != 0)
-        return stopped;
-    return first;
-}
 
 static int child_reap(struct process *child, u32 *pid, u32 *code)
 {
@@ -675,7 +639,7 @@ static void sys_wait(struct trap_frame *frame)
     }
 
     for (;;) {
-        child = child_find(parent, pid, options);
+        child = process_wait_scan(parent, pid, options, 0);
         if (child == 0) {
             parent->waiting_child = 0;
             frame->regs[9] = (u32)-1;

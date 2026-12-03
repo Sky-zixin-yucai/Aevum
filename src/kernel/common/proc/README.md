@@ -26,7 +26,7 @@ App（Fortuna，RV32 S-mode）与 Tiny（Fortuna Tiny，ESP32-C3 M-mode）是
 | --- | --- |
 | `proc_types.h` | 信号号、`PROC_SIG_BIT(sig)=1u<<(sig-1)`、`PROC_SIG_SET_MASK=0x7ffffffe`、`enum proc_state`、`struct proc_sig`、`struct proc_desc`、`struct proc_table`、`proc_mem_zero` |
 | `signal.c/h` | 信号生成/取出/查看/屏蔽字/handler 表/打断判定/默认终止/fork 继承 |
-| `table.c/h` | 槽位分配与复用、PID 递增、父子查找、进程组与会话、reparent、状态迁移表 |
+| `table.c/h` | 槽位分配与复用、PID 递增、父子查找、wait 可报告子进程选择、进程组与会话、reparent、状态迁移表 |
 
 ## 约定
 
@@ -42,6 +42,10 @@ App（Fortuna，RV32 S-mode）与 Tiny（Fortuna Tiny，ESP32-C3 M-mode）是
   `stride` 是一个宿主槽的字节数，描述符内嵌在更大结构里时按下标寻址仍正确。
 - 状态机只允许 `PROC_STATE_*` 之间的白名单迁移；`UNUSED` 只能由
   `proc_table_release` 直接置位，不参与迁移表。
+- wait 的选择顺序固定在 `proc_table_wait_scan`：ZOMBIE 立即返回；否则
+  `WCONTINUED` 事件优先于 `WUNTRACED` 停止事件，两者都没有才回退到第一个
+  活着的子进程。`pid==0` 表示任意直系子进程；`first_out` 让内核区分
+  “没有子进程（ECHILD）”和“有子进程但都不能报告（阻塞）”。
 - fd 不在本层：App 的 fd 是 VFS 节点/管道引用，Tiny 的只有 console，
   载荷与操作都不同，属于“职责不同”，强行抽象只会造出假接口。
 
