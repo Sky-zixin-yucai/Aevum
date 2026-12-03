@@ -7,12 +7,17 @@
 #include "timebase.h"
 #include "trap.h"
 #include "trig.h"
+#include "rt_loop.h"
 
 #define DEMO_STACK_SIZE 512u
+#define RT_STACK_SIZE 768u
+#define RT_PRIORITY 24u
 
 static uint8_t g_control_stack[DEMO_STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t g_telemetry_stack[DEMO_STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t g_idle_stack[DEMO_STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t g_rt_stack[RT_STACK_SIZE] __attribute__((aligned(16)));
+static uint32_t g_rt_latency[RT_LOOP_DEFAULT_CYCLES];
 
 static void control_task(void *arg)
 {
@@ -41,6 +46,36 @@ static void telemetry_task(void *arg)
         loop++;
         timebase_delay_ms(100);
         task_yield();
+    }
+}
+
+static void rt_control_task(void *arg)
+{
+    rt_loop_result_t result;
+
+    (void)arg;
+    rt_loop_run(RT_LOOP_DEFAULT_CYCLES, 10000u, g_rt_latency,
+                RT_LOOP_DEFAULT_CYCLES, &result);
+
+    uart_puts("  rt        : max=");
+    uart_put_u32(result.max_latency_us);
+    uart_puts("us p50=");
+    uart_put_u32(result.p50_latency_us);
+    uart_puts("us p99=");
+    uart_put_u32(result.p99_latency_us);
+    uart_puts("us jitter=");
+    uart_put_u32(result.max_jitter_us);
+    uart_puts("us exec=");
+    uart_put_u32(result.max_exec_us);
+    uart_puts("us miss=");
+    uart_put_u32(result.miss);
+    uart_puts(" overrun=");
+    uart_put_u32(result.overrun);
+    uart_puts("\n");
+
+    for (;;) {
+        (void)task_sleep((task_id_t)sched_current(), 100u);
+        (void)task_yield();
     }
 }
 
@@ -143,9 +178,9 @@ int main(void)
     uart_puts(" MHz\n");
     uart_puts("  tick      : ");
     uart_put_u32(CONFIG_TICK_HZ);
-    uart_puts(" Hz config, SYSTIMER ");
+    uart_puts(" Hz preemptive, SYSTIMER ");
     uart_put_u32(CONFIG_SYSTIMER_HZ / 1000000u);
-    uart_puts(" MHz, IRQ not wired\n");
+    uart_puts(" MHz, IRQ 1\n");
     uart_puts("  console   : UART0 GPIO");
     uart_put_u32(BOARD_UART0_TX_GPIO);
     uart_puts("/");
@@ -156,7 +191,7 @@ int main(void)
     uart_puts("/");
     uart_put_u32(BOARD_LED_AUX_GPIO);
     uart_puts(" active-high\n");
-    uart_puts("  stage     : P0-3 cooperative context switch + per-task stacks\n");
+    uart_puts("  stage     : P0-3 preemptive 100 Hz tick + per-task stacks\n");
     uart_puts("  image     : tools/make-image.ps1 -> build/fortuna-tiny-image.bin\n");
     uart_puts("\n");
 
@@ -173,15 +208,19 @@ int main(void)
         !task_create_and_start("telemetry", telemetry_task, NULL, 1,
                                g_telemetry_stack, sizeof(g_telemetry_stack)) ||
         !task_create_and_start("idle", idle_task, NULL, 1,
-                               g_idle_stack, sizeof(g_idle_stack))) {
+                               g_idle_stack, sizeof(g_idle_stack)) ||
+        !task_create_and_start("rt", rt_control_task, NULL, RT_PRIORITY,
+                               g_rt_stack, sizeof(g_rt_stack))) {
         uart_puts("[fortuna-tiny] task setup failed\n");
         for (;;) {
             __asm__ volatile("wfi");
         }
     }
 
-    uart_puts("  tasks     : 3 started, cooperative yield\n");
+    uart_puts("  tasks     : 4 started, 100 Hz preemptive tick\n");
     uart_puts("  scheduler : starting\n");
+
+    timebase_start_tick();
 
     if (sched_start() != ERR_OK) {
         uart_puts("[fortuna-tiny] no runnable task\n");

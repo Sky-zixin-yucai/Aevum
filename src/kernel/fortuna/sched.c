@@ -12,6 +12,9 @@ static struct thread *current_thread;
 static struct thread *idle_thread;
 static volatile u32 ticks;
 static volatile int need_resched;
+static sched_policy_t policy;
+static sched_entity_t *entity_ptr[SCHED_POLICY_MAX];
+static struct thread *entity_thread[SCHED_POLICY_MAX];
 
 #define SSTATUS_SPP (1u << 8)
 #define SSTATUS_SPIE (1u << 5)
@@ -74,23 +77,30 @@ static void wait_interrupt(void)
     __asm__ volatile("wfi");
 }
 
+/*
+ * 睡眠/让出不能再用 wfi：如果中断正好落在 wfi 上，sepc 会指回 wfi，
+ * sret 后重新执行 wfi，就会白等一个 tick。这里开中断后自旋，条件由
+ * 调度器在本线程被重新置 RUNNING 时满足。
+ */
+static void wait_running(void)
+{
+    __asm__ volatile("csrs sstatus, %0" : : "r"(SSTATUS_SIE) : "memory");
+    while (current_thread->state != THREAD_RUNNING)
+        __asm__ volatile("nop");
+}
+
 static struct thread *pick_next(void)
 {
-    struct thread *best = 0;
-    u32 i;
+    sched_entity_t *entity = sched_policy_pick(&policy);
 
-    for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
-        struct thread *t = &threads[i];
+    if (entity != 0)
+        return entity_thread[entity->id];
+    return idle_thread;
+}
 
-        if (t->state != THREAD_READY)
-            continue;
-        if (best == 0 || t->priority > best->priority)
-            best = t;
-    }
-
-    if (best == 0)
-        best = idle_thread;
-    return best;
+static int is_table_thread(const struct thread *t)
+{
+    return t >= &threads[0] && t < &threads[FORTUNA_MAX_THREADS];
 }
 
 static void set_thread_state(struct thread *t, u8 state)
@@ -101,6 +111,19 @@ static void set_thread_state(struct thread *t, u8 state)
         return;
 
     t->state = state;
+    if (is_table_thread(t)) {
+        switch (state) {
+        case THREAD_READY:
+            sched_policy_make_ready(&policy, &t->entity);
+            break;
+        case THREAD_RUNNING:
+            sched_policy_make_running(&policy, &t->entity);
+            break;
+        default:
+            sched_policy_remove(&policy, &t->entity);
+            break;
+        }
+    }
     if (t->process == 0)
         return;
 
@@ -171,7 +194,11 @@ void sched_init(void)
         threads[i].priority = 0;
         threads[i].state = THREAD_UNUSED;
         threads[i].reserved = 0;
+        entity_thread[i] = &threads[i];
+        entity_ptr[i] = &threads[i].entity;
     }
+
+    sched_policy_init(&policy, entity_ptr, FORTUNA_MAX_THREADS);
 
     boot_thread.sp = 0;
     boot_thread.wake_tick = 0;
@@ -184,6 +211,11 @@ void sched_init(void)
     need_resched = 0;
 
     idle_thread = thread_create(idle_main, 0, 0);
+    if (idle_thread != 0) {
+        sched_policy_set_idle(&idle_thread->entity, 1);
+        sched_policy_remove(&policy, &idle_thread->entity);
+        sched_policy_make_ready(&policy, &idle_thread->entity);
+    }
 }
 
 struct thread *thread_create(void (*fn)(void *), void *arg, u8 priority)
@@ -210,6 +242,10 @@ struct thread *thread_create(void (*fn)(void *), void *arg, u8 priority)
     t->wake_tick = 0;
     t->process = 0;
     t->priority = priority;
+    t->entity.priority = priority;
+    sched_policy_set_idle(&t->entity, 0);
+    sched_policy_set_rt(&t->entity, priority >= FORTUNA_RT_PRIORITY);
+    sched_policy_new(&policy, &t->entity);
     set_thread_state(t, THREAD_READY);
     return t;
 }
@@ -241,6 +277,10 @@ struct thread *thread_create_user(u32 entry, u32 user_sp, u8 priority,
     t->wake_tick = 0;
     t->process = process;
     t->priority = priority;
+    t->entity.priority = priority;
+    sched_policy_set_idle(&t->entity, 0);
+    sched_policy_set_rt(&t->entity, priority >= FORTUNA_RT_PRIORITY);
+    sched_policy_new(&policy, &t->entity);
     set_thread_state(t, THREAD_READY);
     return t;
 }
@@ -274,6 +314,10 @@ struct thread *thread_fork_user(struct trap_frame *parent,
     t->wake_tick = 0;
     t->process = process;
     t->priority = priority;
+    t->entity.priority = priority;
+    sched_policy_set_idle(&t->entity, 0);
+    sched_policy_set_rt(&t->entity, priority >= FORTUNA_RT_PRIORITY);
+    sched_policy_new(&policy, &t->entity);
     set_thread_state(t, THREAD_READY);
     return t;
 }
@@ -356,7 +400,8 @@ int sched_release_thread(struct thread *t)
     t->wake_tick = 0;
     t->process = 0;
     t->priority = 0;
-    t->state = THREAD_UNUSED;
+    t->entity.priority = 0;
+    set_thread_state(t, THREAD_UNUSED);
     return 0;
 }
 
@@ -443,6 +488,8 @@ void sched_tick(void)
 {
     u32 i;
 
+    if (is_table_thread(current_thread))
+        sched_policy_account(&policy, &current_thread->entity);
     ticks++;
     for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
         struct thread *t = &threads[i];
@@ -478,7 +525,7 @@ void thread_yield(void)
     if (current_thread->state == THREAD_RUNNING)
         set_thread_state(current_thread, THREAD_READY);
     sched_request();
-    wait_interrupt();
+    wait_running();
 }
 
 void thread_sleep(u32 sleep_ticks)
@@ -491,7 +538,7 @@ void thread_sleep(u32 sleep_ticks)
     current_thread->wake_tick = ticks + sleep_ticks;
     set_thread_state(current_thread, THREAD_BLOCKED);
     sched_request();
-    wait_interrupt();
+    wait_running();
 }
 
 void thread_exit(void)

@@ -28,9 +28,9 @@ int main(void)
     task_init();
     assert(task_count() == 0);
 
-    a = task_create("control", task_entry, NULL, 5, stacks[0], sizeof(stacks[0]));
+    a = task_create("control", task_entry, NULL, 24, stacks[0], sizeof(stacks[0]));
     b = task_create("telemetry", task_entry, NULL, 1, stacks[1], sizeof(stacks[1]));
-    c = task_create("safety", task_entry, NULL, 7, stacks[2], sizeof(stacks[2]));
+    c = task_create("safety", task_entry, NULL, 25, stacks[2], sizeof(stacks[2]));
     assert(a == 0);
     assert(b == 1);
     assert(c == 2);
@@ -49,7 +49,7 @@ int main(void)
         assert(frame->x10 == 0u);
         assert(frame->x11 == (uint32_t)(uintptr_t)task_entry);
         assert(frame->mepc != 0u);
-        assert(frame->mstatus == (3u << 11));
+        assert(frame->mstatus == ((3u << 11) | (1u << 3)));
 
         /* Once this task is current, yielding must return its saved frame. */
         assert(task_start((task_id_t)a) == ERR_OK);
@@ -93,7 +93,7 @@ int main(void)
     assert(sched_tick() == c);
 
     /* Two tasks at the same priority: round-robin after the first pick. */
-    d = task_create("extra", task_entry, NULL, 7, stacks[3], sizeof(stacks[3]));
+    d = task_create("extra", task_entry, NULL, 25, stacks[3], sizeof(stacks[3]));
     assert(d == 3);
     assert(task_start((task_id_t)d) == ERR_OK);
     assert(task_block((task_id_t)c) == ERR_OK);
@@ -102,7 +102,7 @@ int main(void)
     assert(sched_tick() == c);
     assert(sched_tick() == d);
 
-    /* Exiting both priority-7 tasks leaves the priority-5 task runnable. */
+    /* Exiting both priority-25 tasks leaves the priority-24 task runnable. */
     assert(task_exit((task_id_t)c) == ERR_OK);
     assert(task_exit((task_id_t)d) == ERR_OK);
     assert(sched_tick() == a);
@@ -113,3 +113,4 @@ int main(void)
     printf("fortuna-tiny host task tests: OK\n");
     return 0;
 }
+

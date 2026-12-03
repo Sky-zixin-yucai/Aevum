@@ -3,8 +3,8 @@ LD := ld.lld
 HOSTCC ?= cc
 CFLAGS ?= --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
           -ffreestanding -fno-builtin -nostdlib -O2 -Wall -Wextra -Werror \
-          -I. -I../common/geometry
-HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I. -I../common/geometry
+          -I. -I../common/geometry -I../common/sched -I../common/rt
+HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I. -I../common/geometry -I../common/sched
 LDFLAGS ?= -m elf32lriscv
 BUILD ?= build/rv32
 HOST_BUILD ?= build/host
@@ -16,6 +16,9 @@ PLIC_OBJ := $(BUILD)/plic.o
 VIRTIO_BLK_OBJ := $(BUILD)/virtio_blk.o
 BLOCK_CACHE_OBJ := $(BUILD)/block_cache.o
 SCHED_OBJ := $(BUILD)/sched.o
+SCHED_POLICY_OBJ := $(BUILD)/sched_policy.o
+RT_LOOP_OBJ := $(BUILD)/rt_loop.o
+RT_PLATFORM_OBJ := $(BUILD)/rt_platform.o
 TRAP_C_OBJ := $(BUILD)/trap.o
 VM_OBJ := $(BUILD)/vm.o
 PROCESS_OBJ := $(BUILD)/process.o
@@ -126,6 +129,7 @@ HOST_TEST := $(HOST_BUILD)/test_process
 FD_TEST := $(HOST_BUILD)/test_fd
 VFS_TEST := $(HOST_BUILD)/test_vfs
 GEOM_TEST := $(HOST_BUILD)/test_geometry
+SCHED_POLICY_TEST := $(HOST_BUILD)/test_sched_policy
 MKFFS := $(HOST_BUILD)/mkffs
 
 ifeq ($(OS),Windows_NT)
@@ -133,6 +137,7 @@ HOST_EXE := .exe
 HOST_TEST := $(HOST_TEST)$(HOST_EXE)
 FD_TEST := $(FD_TEST)$(HOST_EXE)
 VFS_TEST := $(VFS_TEST)$(HOST_EXE)
+SCHED_POLICY_TEST := $(SCHED_POLICY_TEST)$(HOST_EXE)
 MKFFS := $(MKFFS)$(HOST_EXE)
 else
 HOST_EXE :=
@@ -168,6 +173,15 @@ $(BLOCK_CACHE_OBJ): block_cache.c block_cache.h drivers/virtio_blk.h types.h | $
 
 $(SCHED_OBJ): sched.c sched.h process.h vm.h trap.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c sched.c -o $(SCHED_OBJ)
+
+$(SCHED_POLICY_OBJ): ../common/sched/sched_policy.c ../common/sched/sched_policy.h | $(BUILD)
+	$(CC) $(CFLAGS) -c ../common/sched/sched_policy.c -o $(SCHED_POLICY_OBJ)
+
+$(RT_LOOP_OBJ): ../common/rt/rt_loop.c ../common/rt/rt_loop.h | $(BUILD)
+	$(CC) $(CFLAGS) -c ../common/rt/rt_loop.c -o $(RT_LOOP_OBJ)
+
+$(RT_PLATFORM_OBJ): rt_platform.c rt_platform.h sched.h ../common/geometry/path.h | $(BUILD)
+	$(CC) $(CFLAGS) -c rt_platform.c -o $(RT_PLATFORM_OBJ)
 
 $(PROCESS_OBJ): process.c process.h fd.h vm.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c process.c -o $(PROCESS_OBJ)
@@ -482,12 +496,12 @@ $(BUILD)/geom_%.o: ../common/geometry/%.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-           $(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
+           $(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
            $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-		$(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
+		$(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
 		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) -o $(KERNEL)
 
@@ -529,11 +543,20 @@ $(GEOM_TEST): ../common/geometry/fixed.c ../common/geometry/trig.c \
 		../common/geometry/tests/host/test_geometry.c \
 		-o $(GEOM_TEST)
 
-test: $(HOST_TEST) $(FD_TEST) $(VFS_TEST) $(GEOM_TEST)
+$(SCHED_POLICY_TEST): ../common/sched/sched_policy.c \
+                      ../common/sched/sched_policy.h \
+                      ../common/sched/tests/host/test_sched_policy.c | $(HOST_BUILD)
+	$(HOSTCC) $(HOSTCFLAGS) \
+		../common/sched/sched_policy.c \
+		../common/sched/tests/host/test_sched_policy.c \
+		-o $(SCHED_POLICY_TEST)
+
+test: $(HOST_TEST) $(FD_TEST) $(VFS_TEST) $(GEOM_TEST) $(SCHED_POLICY_TEST)
 	./$(HOST_TEST)
 	./$(FD_TEST)
 	./$(VFS_TEST)
 	./$(GEOM_TEST)
+	./$(SCHED_POLICY_TEST)
 
 clean:
 	rm -rf build

@@ -3,6 +3,7 @@
 #include "drivers/plic.h"
 #include "drivers/uart.h"
 #include "process.h"
+#include "rt_platform.h"
 #include "sbi.h"
 #include "sched.h"
 #include "syscall.h"
@@ -265,6 +266,7 @@ struct trap_frame *trap_handler(struct trap_frame *frame)
         u32 code = scause & SCAUSE_CODE_MASK;
 
         if (code == IRQ_S_TIMER) {
+            rt_platform_tick_stamp();
             sched_tick();
             sbi_set_timer(rdtime() + TIMER_INTERVAL);
         } else if (code == IRQ_S_SOFTWARE) {

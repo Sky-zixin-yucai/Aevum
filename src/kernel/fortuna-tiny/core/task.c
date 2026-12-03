@@ -5,17 +5,32 @@
 extern void task_bootstrap(void);
 
 #define MSTATUS_MPP_M (3u << 11)
+#define MSTATUS_MIE   (1u << 3)
 
 static task_t g_tasks[CONFIG_TASK_MAX];
 static uint8_t g_count;
 static uint8_t g_next_id;
 static int g_current = -1;
-static int g_last_pick = -1;
 static uint32_t g_ticks;
+static sched_policy_t g_policy;
+static sched_entity_t *g_entity_ptr[CONFIG_TASK_MAX];
 
-static bool task_is_runnable(const task_t *task)
+static void task_set_state(task_t *task, task_state_t state)
 {
-    return task->state == TASK_READY;
+    if (task == NULL)
+        return;
+    switch (state) {
+    case TASK_READY:
+        sched_policy_make_ready(&g_policy, &task->entity);
+        break;
+    case TASK_RUNNING:
+        sched_policy_make_running(&g_policy, &task->entity);
+        break;
+    default:
+        sched_policy_remove(&g_policy, &task->entity);
+        break;
+    }
+    task->state = state;
 }
 
 static void task_context_init(task_t *task)
@@ -39,7 +54,7 @@ static void task_context_init(task_t *task)
     frame->x10 = (uint32_t)(uintptr_t)task->arg;
     frame->x11 = (uint32_t)(uintptr_t)task->entry;
     frame->mepc = (uint32_t)(uintptr_t)task_bootstrap;
-    frame->mstatus = MSTATUS_MPP_M;
+    frame->mstatus = MSTATUS_MPP_M | MSTATUS_MIE;
 
     task->sp = frame;
 }
@@ -60,12 +75,14 @@ void task_init(void)
         g_tasks[i].stack_top = NULL;
         g_tasks[i].sp = NULL;
         g_tasks[i].wake_tick = 0;
+        g_entity_ptr[i] = &g_tasks[i].entity;
     }
+
+    sched_policy_init(&g_policy, g_entity_ptr, CONFIG_TASK_MAX);
 
     g_count = 0;
     g_next_id = 0;
     g_current = -1;
-    g_last_pick = -1;
     g_ticks = 0;
 }
 
@@ -102,6 +119,10 @@ int task_create(const char *name, task_entry_t entry, void *arg,
     task->stack_top = (uint8_t *)stack + stack_size;
     task->sp = NULL;
     task->wake_tick = 0;
+    task->entity.priority = priority;
+    sched_policy_set_idle(&task->entity, 0);
+    sched_policy_set_rt(&task->entity, priority >= CONFIG_TASK_RT_PRIORITY);
+    sched_policy_new(&g_policy, &task->entity);
 
     task_context_init(task);
 
@@ -120,7 +141,7 @@ int task_start(task_id_t id)
     if (task->state != TASK_CREATED) {
         return ERR_NOT_READY;
     }
-    task->state = TASK_READY;
+    task_set_state(task, TASK_READY);
     return ERR_OK;
 }
 
@@ -134,8 +155,8 @@ int task_block(task_id_t id)
     if (task->state != TASK_READY && task->state != TASK_RUNNING) {
         return ERR_NOT_READY;
     }
-    task->state = TASK_BLOCKED;
     task->wake_tick = 0;
+    task_set_state(task, TASK_BLOCKED);
     return ERR_OK;
 }
 
@@ -153,8 +174,8 @@ int task_sleep(task_id_t id, uint32_t ticks)
         return ERR_INVAL;
     }
 
-    task->state = TASK_SLEEPING;
     task->wake_tick = g_ticks + ticks;
+    task_set_state(task, TASK_SLEEPING);
     return ERR_OK;
 }
 
@@ -168,8 +189,8 @@ int task_unblock(task_id_t id)
     if (task->state != TASK_BLOCKED && task->state != TASK_SLEEPING) {
         return ERR_NOT_READY;
     }
-    task->state = TASK_READY;
     task->wake_tick = 0;
+    task_set_state(task, TASK_READY);
     return ERR_OK;
 }
 
@@ -180,8 +201,8 @@ int task_exit(task_id_t id)
     if (task == NULL) {
         return ERR_INVAL;
     }
-    task->state = TASK_EXITED;
     task->wake_tick = 0;
+    task_set_state(task, TASK_EXITED);
     if (g_current == (int)id) {
         g_current = -1;
     }
@@ -190,41 +211,11 @@ int task_exit(task_id_t id)
 
 int sched_pick(void)
 {
-    uint8_t i;
-    uint8_t best_priority = 0;
-    bool found = false;
+    sched_entity_t *entity = sched_policy_peek(&g_policy);
 
-    for (i = 0; i < g_next_id; i++) {
-        const task_t *task = &g_tasks[i];
-
-        if (!task_is_runnable(task)) {
-            continue;
-        }
-        if (!found || task->priority > best_priority) {
-            best_priority = task->priority;
-            found = true;
-        }
-    }
-
-    if (!found) {
+    if (entity == NULL)
         return -1;
-    }
-
-    /* Round-robin inside the highest-priority runnable set. */
-    for (i = 1; i <= g_next_id; i++) {
-        int idx = (g_last_pick + (int)i) % (int)g_next_id;
-
-        if (idx < 0) {
-            idx += (int)g_next_id;
-        }
-        if (g_tasks[idx].state == TASK_READY &&
-            g_tasks[idx].priority == best_priority) {
-            g_last_pick = idx;
-            return idx;
-        }
-    }
-
-    return -1;
+    return (int)entity->id;
 }
 
 static void task_wake_sleepers(void)
@@ -236,33 +227,34 @@ static void task_wake_sleepers(void)
 
         if (task->state == TASK_SLEEPING &&
             (int32_t)(g_ticks - task->wake_tick) >= 0) {
-            task->state = TASK_READY;
             task->wake_tick = 0;
+            task_set_state(task, TASK_READY);
         }
     }
 }
 
 static int sched_switch(void)
 {
-    int next;
+    sched_entity_t *entity;
 
-    if (g_current >= 0 && g_tasks[g_current].state == TASK_RUNNING) {
-        g_tasks[g_current].state = TASK_READY;
-    }
+    if (g_current >= 0 && g_tasks[g_current].state == TASK_RUNNING)
+        task_set_state(&g_tasks[g_current], TASK_READY);
 
-    next = sched_pick();
-    if (next >= 0) {
-        g_current = next;
-        g_tasks[next].state = TASK_RUNNING;
+    entity = sched_policy_pick(&g_policy);
+    if (entity != NULL) {
+        g_current = (int)entity->id;
+        task_set_state(&g_tasks[g_current], TASK_RUNNING);
     } else {
         g_current = -1;
     }
 
-    return next;
+    return g_current;
 }
 
 int sched_tick(void)
 {
+    if (g_current >= 0 && g_tasks[g_current].state == TASK_RUNNING)
+        sched_policy_account(&g_policy, &g_tasks[g_current].entity);
     g_ticks++;
     task_wake_sleepers();
     return sched_switch();
@@ -284,8 +276,6 @@ int sched_start(void)
         return ERR_NOT_READY;
     }
 
-    /* Start with the first task in the highest-priority set, not the next. */
-    g_last_pick = -1;
     task_yield();
     return ERR_OK;
 }
@@ -304,11 +294,26 @@ int task_yield(void)
 trap_frame_t *sched_yield_frame(void)
 {
     int next = sched_switch();
+    trap_frame_t *frame;
 
     if (next < 0) {
         return NULL;
     }
-    return (trap_frame_t *)g_tasks[next].sp;
+    frame = (trap_frame_t *)g_tasks[next].sp;
+    frame->mstatus |= MSTATUS_MIE;
+    return frame;
+}
+
+trap_frame_t *sched_tick_frame(void)
+{
+    int next = sched_tick();
+    trap_frame_t *frame;
+
+    if (next < 0)
+        return NULL;
+    frame = (trap_frame_t *)g_tasks[next].sp;
+    frame->mstatus |= MSTATUS_MIE;
+    return frame;
 }
 
 void sched_note_frame(trap_frame_t *frame)

@@ -16,7 +16,7 @@ CFLAGS   := --target=riscv32-unknown-elf \
             -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
             -O2 -g -Wall -Wextra -Werror \
             -Iinclude -Icore -Iarch/rv32m -Iboard/c3_luatos_core \
-            -I../common/geometry \
+            -I../common/geometry -I../common/sched -I../common/rt \
             -DCONFIG_BOARD_C3_LUATOS_CORE=1
 LINKER   := arch/rv32m/linker.ld
 LDFLAGS  := -nostdlib -fuse-ld=lld \
@@ -26,6 +26,7 @@ LDFLAGS  := -nostdlib -fuse-ld=lld \
 
 SRCS     := main.c \
             core/task.c \
+            core/rt_platform.c \
             arch/rv32m/start.S \
             arch/rv32m/context.S \
             arch/rv32m/trap.S \
@@ -38,10 +39,14 @@ GEOM_OBJS := build/geom/fixed.o \
              build/geom/line.o \
              build/geom/arc.o \
              build/geom/path.o
-OBJS     := $(addprefix build/,$(SRCS:=.o)) $(GEOM_OBJS)
+SCHED_POLICY_OBJ := build/sched_policy.o
+RT_LOOP_OBJ      := build/rt/rt_loop.o
+OBJS     := $(addprefix build/,$(SRCS:=.o)) $(GEOM_OBJS) $(SCHED_POLICY_OBJ) \
+            $(RT_LOOP_OBJ)
 
 HOST_CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror \
-               -Iinclude -Icore -Iarch/rv32m -I../common/geometry
+               -Iinclude -Icore -Iarch/rv32m -I../common/geometry \
+               -I../common/sched
 HOST_TEST   := build/host/test_task
 GEOM_TEST   := build/host/test_geometry
 
@@ -57,6 +62,14 @@ build/geom/%.o: ../common/geometry/%.c
 	@mkdir -p build/geom
 	$(CC) $(CFLAGS) -c $< -o $@
 
+$(SCHED_POLICY_OBJ): ../common/sched/sched_policy.c ../common/sched/sched_policy.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -c ../common/sched/sched_policy.c -o $@
+
+$(RT_LOOP_OBJ): ../common/rt/rt_loop.c ../common/rt/rt_loop.h
+	@mkdir -p build/rt
+	$(CC) $(CFLAGS) -c ../common/rt/rt_loop.c -o $@
+
 build/fortuna-tiny.elf: $(OBJS) $(LINKER)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(LDFLAGS) -Wl,-e,_start $(OBJS) -o $@
@@ -64,7 +77,7 @@ build/fortuna-tiny.elf: $(OBJS) $(LINKER)
 build/fortuna-tiny.bin: build/fortuna-tiny.elf
 	llvm-objcopy -O binary $< $@
 
-$(HOST_TEST): tests/host/test_task.c core/task.c
+$(HOST_TEST): tests/host/test_task.c core/task.c ../common/sched/sched_policy.c
 	@mkdir -p build/host
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@
 

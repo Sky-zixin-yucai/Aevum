@@ -3,6 +3,7 @@
 
 #include "trap.h"
 #include "types.h"
+#include "sched_policy.h"
 
 typedef uint8_t task_id_t;
 typedef uint8_t task_priority_t;
@@ -33,6 +34,7 @@ typedef struct {
     void *sp;
 
     uint32_t wake_tick;
+    sched_entity_t entity;
 } task_t;
 
 void task_init(void);
@@ -54,6 +56,7 @@ uint32_t sched_ticks(void);
 int sched_start(void);
 int task_yield(void);
 trap_frame_t *sched_yield_frame(void);
+trap_frame_t *sched_tick_frame(void);
 void sched_note_frame(trap_frame_t *frame);
 void task_exit_current(void);
 

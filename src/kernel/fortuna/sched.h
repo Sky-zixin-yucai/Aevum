@@ -4,8 +4,12 @@
 #include "trap.h"
 #include "types.h"
 
+#include "../../common/sched/sched_policy.h"
+
 #define FORTUNA_MAX_THREADS 8u
 #define FORTUNA_STACK_SIZE 4096u
+/* 达到该优先级的线程进入 RT 类；其余进入 fair 类。 */
+#define FORTUNA_RT_PRIORITY 24u
 
 struct process;
 struct trap_frame;
@@ -27,6 +31,7 @@ struct thread {
     u8 priority;
     u8 state;
     u8 reserved;
+    sched_entity_t entity;
 };
 
 void sched_init(void);

@@ -7,6 +7,7 @@
 #include "path.h"
 #include "process.h"
 #include "ramfs.h"
+#include "rt_platform.h"
 #include "sched.h"
 #include "trap.h"
 #include "trig.h"
@@ -131,6 +132,7 @@ int main(void)
 
     vm_enable();
     uart_puts("shell ready\n");
+    rt_control_start();
     timer_start();
 
     thread_exit();
