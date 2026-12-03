@@ -10,6 +10,7 @@
 CROSS_CC ?= clang
 CC       := $(CROSS_CC)
 HOST_CC  ?= clang
+RT_BG_TASKS ?= 0
 
 CFLAGS   := --target=riscv32-unknown-elf \
             -march=rv32imc -mabi=ilp32 -mcmodel=medany \
@@ -17,6 +18,7 @@ CFLAGS   := --target=riscv32-unknown-elf \
             -O2 -g -Wall -Wextra -Werror \
             -Iinclude -Icore -Iarch/rv32m -Iboard/c3_luatos_core \
             -I../common/geometry -I../common/sched -I../common/rt \
+            -DRT_BG_TASKS=$(RT_BG_TASKS) \
             -DCONFIG_BOARD_C3_LUATOS_CORE=1
 LINKER   := arch/rv32m/linker.ld
 LDFLAGS  := -nostdlib -fuse-ld=lld \

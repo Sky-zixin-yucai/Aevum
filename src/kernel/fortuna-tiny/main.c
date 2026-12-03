@@ -13,12 +13,29 @@
 #define DEMO_STACK_SIZE 512u
 #define RT_STACK_SIZE 768u
 #define RT_PRIORITY 24u
+#ifndef RT_BG_TASKS
+#define RT_BG_TASKS 0
+#endif
+#define RT_BG_MAX 8
 
 static uint8_t g_control_stack[DEMO_STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t g_telemetry_stack[DEMO_STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t g_idle_stack[DEMO_STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t g_rt_stack[RT_STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t g_bg_stacks[RT_BG_MAX][1024] __attribute__((aligned(16)));
 static uint32_t g_rt_latency[RT_LOOP_DEFAULT_CYCLES];
+
+static void rt_bg_task(void *arg)
+{
+    volatile uint32_t state = (uint32_t)arg + 1u;
+    uint32_t i;
+
+    for (;;) {
+        for (i = 0; i < 1024u; i++)
+            state = state * 1664525u + 1013904223u;
+        __asm__ volatile("" : : "r"(state) : "memory");
+    }
+}
 
 static void control_task(void *arg)
 {
@@ -215,7 +232,22 @@ int main(void)
         }
     }
 
-    uart_puts("  tasks     : 4 started, 100 Hz preemptive tick\n");
+    {
+        uint32_t bg;
+
+        for (bg = 0; bg < RT_BG_TASKS && bg < RT_BG_MAX; bg++) {
+            if (!process_create_and_start("bg", rt_bg_task,
+                                          (void *)bg, 1,
+                                          g_bg_stacks[bg],
+                                          sizeof(g_bg_stacks[bg])))
+                break;
+        }
+        uart_puts("  bg tasks  : ");
+        uart_put_u32(bg);
+        uart_puts("\n");
+    }
+
+    uart_puts("  tasks     : 4 core + background, 100 Hz preemptive tick\n");
     uart_puts("  scheduler : starting\n");
 
     timebase_start_tick();

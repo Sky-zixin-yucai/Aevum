@@ -5,7 +5,7 @@
 #include "trap.h"
 #include "types.h"
 
-#define TINY_PROC_MAX 8u
+#define TINY_PROC_MAX 12u
 #define TINY_PID_NONE 0u
 #define TINY_PID_INIT 1u
 #define TINY_FD_MAX 8u

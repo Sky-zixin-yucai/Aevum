@@ -11,6 +11,10 @@
 #define RT_PERIOD_US 10000u
 #define RT_QEMU_TIMEBASE_HZ 10000000u
 
+#ifndef RT_BG_TASKS
+#define RT_BG_TASKS 0
+#endif
+
 static u32 g_rt_latency[RT_LOOP_DEFAULT_CYCLES];
 static volatile u64 g_tick_stamp_us;
 
@@ -100,12 +104,35 @@ static void rt_control_thread(void *arg)
         thread_sleep(100u);
 }
 
+static void rt_bg_thread(void *arg)
+{
+    volatile u32 state = (u32)arg + 1u;
+    u32 i;
+
+    for (;;) {
+        for (i = 0; i < 1024u; i++)
+            state = state * 1664525u + 1013904223u;
+        __asm__ volatile("" : : "r"(state) : "memory");
+    }
+}
+
 void rt_control_start(void)
 {
     struct thread *t = thread_create(rt_control_thread, 0, RT_CONTROL_PRIORITY);
+    u32 i;
 
     uart_puts("rt control: create ");
     uart_put_u32(t != 0 ? 1u : 0u);
+    uart_puts("\n");
+
+    for (i = 0; i < RT_BG_TASKS; i++) {
+        struct thread *bg = thread_create(rt_bg_thread, (void *)(u32)i, 1);
+
+        if (bg == 0)
+            break;
+    }
+    uart_puts("rt bg: ");
+    uart_put_u32(i);
     uart_puts("\n");
 }
 

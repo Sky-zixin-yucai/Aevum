@@ -1,9 +1,11 @@
+RT_BG_TASKS ?= 0
 CC := clang
 LD := ld.lld
 HOSTCC ?= cc
 CFLAGS ?= --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
           -ffreestanding -fno-builtin -nostdlib -O2 -Wall -Wextra -Werror \
-          -I. -I../common/geometry -I../common/sched -I../common/rt
+          -I. -I../common/geometry -I../common/sched -I../common/rt \
+          -DRT_BG_TASKS=$(RT_BG_TASKS)
 HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I. -I../common/geometry -I../common/sched
 LDFLAGS ?= -m elf32lriscv
 BUILD ?= build/rv32
