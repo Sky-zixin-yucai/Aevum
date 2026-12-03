@@ -158,14 +158,14 @@ ESP32-C3（LuatOS Core / SuperMini，Tiny，100 元）
 - `board/c3_luatos_core/uart.c`：UART0 115200 8N1，LuatOS C3 核心板板载 USB-UART。
 - `board/c3_luatos_core/board.c`：板载 LED GPIO12/13 高电平点亮。
 - `core/task.c`：静态任务表、共享 RT/fair/idle 双队列、同优先级 FIFO、按 tick 睡眠/唤醒；中断返回帧统一开 `mstatus.MIE`；host 单测覆盖帧布局、RT 选序与睡眠唤醒。
-- `core/process.c`：8 个静态进程槽、PID/PPID/PGID/SID、fork（克隆当前任务栈与 trap 帧）、wait、exec（切换静态入口）、pending/mask/handler 信号、每进程 fd 表、退出码与 ZOMBIE 回收。
-- `main.c`：创建 control/telemetry/idle/rt 四个任务，全部经 `process_create` 绑定 PID；启动时跑共享几何层的 LINE 0.30 m / ARC 90° 自检，再跑 1000 周期 RT 控制环。
+- `core/process.c`：12 个静态进程槽、PID/PPID/PGID/SID、fork（克隆当前任务栈与 trap 帧）、wait、exec（切换静态入口）、pending/mask/handler 信号、每进程 fd 表、退出码与 ZOMBIE 回收。
+- `main.c`：创建 control/telemetry/idle/rt 四个核心任务，全部经 `process_create` 绑定 PID；按 `RT_BG_TASKS` 追加最多 8 个低优先级 CPU-bound 后台任务，用于和 App/x86 的 0/4/8/12 矩阵对齐；启动时跑共享几何层的 LINE 0.30 m / ARC 90° 自检，再跑 1000 周期 RT 控制环。
 - `../common/sched`、`../common/rt`：与 App 共用 RT/fair 策略和 100 Hz 控制环夹具。
 - `../common/geometry`：Q16.16 定点、`LINE`/`ARC`、100 Hz `path_step()` 的共用实现。
 - `Makefile`：`-march=rv32imc -mabi=ilp32` 的 C3 ELF 构建，加入 `process.c`、`context.S` 和共享对象。
 - `tools/make-image.ps1`：调用 esptool `elf2image` 生成 C3 烧录映像；`tools/flash.ps1 -Port COMx` 构建、转映像并烧到 `0x0`。
 
-当前 ELF 仍是 RAM 链接（IRAM `0x40380000` / DRAM `0x3FC80000`）。加入进程层后 `text=18,588`、`data=4`、`bss=34,624`，`build/fortuna-tiny.bin` 18,592 B；尚未重新生成 `build/fortuna-tiny-image.bin`，也没有上板验证，第一次烧录结果就是验收。当前 LuatOS 核心板是板载 USB-UART（CH343/CH340 一类），USB-C 同时用于烧录和控制台；如果是 USB-direct 版本，UART0 需要外接 USB-TTL。
+当前 ELF 仍是 RAM 链接（IRAM `0x40380000` / DRAM `0x3FC80000`）。12 任务表 + 12 进程表 + 4 个后台栈后，`RT_BG_TASKS=4` 构建为 `text=16,860`、`data=4`、`bss=48,576`，`build/fortuna-tiny.bin` 16,864 B；尚未重新生成 `build/fortuna-tiny-image.bin`，也没有上板验证，第一次烧录结果就是验收。当前 LuatOS 核心板是板载 USB-UART（CH343/CH340 一类），USB-C 同时用于烧录和控制台；如果是 USB-direct 版本，UART0 需要外接 USB-TTL。
 
 注意：当前切换已是 **SYSTIMER 100 Hz 抢占式**，`task_yield()` 仍保留协作让出；RT 控制环与 App 使用同一套 1000 周期/10 ms 口径，但 Tiny 的定时器与中断矩阵行为仅按 ESP-IDF 头文件静态推断，未上板前不能宣称与 App 同水平。
 
