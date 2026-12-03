@@ -4,10 +4,16 @@
 #include "config.h"
 #include "error.h"
 #include "task.h"
+#include "trap.h"
 
 static void task_entry(void *arg)
 {
     (void)arg;
+}
+
+/* The real target defines this in arch/rv32m/context.S. */
+void task_bootstrap(void)
+{
 }
 
 static uint8_t stacks[4][CONFIG_TASK_STACK_MIN] __attribute__((aligned(16)));
@@ -30,7 +36,36 @@ int main(void)
     assert(c == 2);
     assert(task_count() == 3);
 
-    assert(task_start((task_id_t)a) == ERR_OK);
+    {
+        const task_t *task = task_get((task_id_t)a);
+        const trap_frame_t *frame;
+        const trap_frame_t *next_frame;
+
+        assert(task != NULL);
+        assert(task->sp != NULL);
+        frame = (const trap_frame_t *)task->sp;
+        assert(((uintptr_t)frame & 0xfu) == 0u);
+        assert(frame->x2 == (uint32_t)(uintptr_t)task->stack_top);
+        assert(frame->x10 == 0u);
+        assert(frame->x11 == (uint32_t)(uintptr_t)task_entry);
+        assert(frame->mepc != 0u);
+        assert(frame->mstatus == (3u << 11));
+
+        /* Once this task is current, yielding must return its saved frame. */
+        assert(task_start((task_id_t)a) == ERR_OK);
+        next_frame = sched_yield_frame();
+        assert(next_frame == frame);
+
+        /* A second yield must point at the newest frame, not the initial one. */
+        {
+            trap_frame_t saved = {0};
+
+            sched_note_frame(&saved);
+            assert(task_get((task_id_t)a)->sp == &saved);
+            sched_note_frame((trap_frame_t *)frame);
+        }
+    }
+
     assert(task_start((task_id_t)b) == ERR_OK);
     assert(task_start((task_id_t)c) == ERR_OK);
 

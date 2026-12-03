@@ -15,7 +15,7 @@
 ## 1. 当前事实
 
 - Fortuna App：`src/kernel/fortuna/`，RV32IMAC、S-mode、Sv32、U-mode、OpenSBI，当前只在 QEMU `virt` 验证。
-- Fortuna Tiny：P0-1 代码骨架已落地，目标板为 ESP32-C3（当前 LuatOS/AirM2M Core Board，USB-UART 版），400 KB SRAM、4 MB Flash、Wi-Fi/BLE、USB-C。
+- Fortuna Tiny：P0-1 至 P0-3 已落地（C3 M-mode 启动、UART0、SYSTIMER 轮询时基、协作式上下文切换、每任务栈），目标板为 ESP32-C3（当前 LuatOS/AirM2M Core Board，USB-UART 版），400 KB SRAM、4 MB Flash、Wi-Fi/BLE、USB-C；尚未上板验证，也尚未接入定时器抢占。
 - C3 的 Wi-Fi/BLE 是闭源二进制，裸机内核不直接驱动；用 ESP-01S 做 UART 无线协处理器。
 - 旧 v1 双板方案的 3S + AT8236 + MG995 + x86 宿主 BOM 已废弃，不能作为采购依据。
 - `docs/hardware/wiring-check.md` 和 `interface/hardware/aevum-actuator-node/README.md` 是旧执行器桥资料，只作历史参考。

@@ -26,6 +26,7 @@ LDFLAGS  := -nostdlib -fuse-ld=lld \
 SRCS     := main.c \
             core/task.c \
             arch/rv32m/start.S \
+            arch/rv32m/context.S \
             arch/rv32m/trap.S \
             arch/rv32m/trap.c \
             arch/rv32m/timebase.c \
@@ -33,7 +34,7 @@ SRCS     := main.c \
             board/c3_luatos_core/uart.c
 OBJS     := $(addprefix build/,$(SRCS:=.o))
 
-HOST_CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror -Iinclude -Icore
+HOST_CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror -Iinclude -Icore -Iarch/rv32m
 HOST_TEST   := build/host/test_task
 
 .PHONY: all test size clean

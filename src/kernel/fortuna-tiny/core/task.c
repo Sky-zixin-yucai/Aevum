@@ -2,6 +2,10 @@
 #include "config.h"
 #include "error.h"
 
+extern void task_bootstrap(void);
+
+#define MSTATUS_MPP_M (3u << 11)
+
 static task_t g_tasks[CONFIG_TASK_MAX];
 static uint8_t g_count;
 static uint8_t g_next_id;
@@ -12,6 +16,32 @@ static uint32_t g_ticks;
 static bool task_is_runnable(const task_t *task)
 {
     return task->state == TASK_READY;
+}
+
+static void task_context_init(task_t *task)
+{
+    trap_frame_t *frame;
+    uint32_t *words;
+    uint32_t i;
+
+    /*
+     * Leave the top 144 bytes of the task stack as the first trap frame.
+     * mret enters task_bootstrap with a0=arg and a1=entry; task_bootstrap
+     * jumps to entry and returns to task_return when entry returns.
+     */
+    frame = (trap_frame_t *)((uintptr_t)task->stack_top - TRAP_FRAME_BYTES);
+    words = (uint32_t *)frame;
+    for (i = 0; i < (TRAP_FRAME_BYTES / sizeof(uint32_t)); i++) {
+        words[i] = 0u;
+    }
+
+    frame->x2 = (uint32_t)(uintptr_t)task->stack_top;
+    frame->x10 = (uint32_t)(uintptr_t)task->arg;
+    frame->x11 = (uint32_t)(uintptr_t)task->entry;
+    frame->mepc = (uint32_t)(uintptr_t)task_bootstrap;
+    frame->mstatus = MSTATUS_MPP_M;
+
+    task->sp = frame;
 }
 
 void task_init(void)
@@ -28,6 +58,7 @@ void task_init(void)
         g_tasks[i].stack = NULL;
         g_tasks[i].stack_size = 0;
         g_tasks[i].stack_top = NULL;
+        g_tasks[i].sp = NULL;
         g_tasks[i].wake_tick = 0;
     }
 
@@ -49,6 +80,9 @@ int task_create(const char *name, task_entry_t entry, void *arg,
     if (stack_size < CONFIG_TASK_STACK_MIN) {
         return ERR_INVAL;
     }
+    if ((stack_size & 0xfu) != 0u) {
+        return ERR_INVAL;
+    }
     if (((uintptr_t)stack & 0xfu) != 0u) {
         return ERR_INVAL;
     }
@@ -66,7 +100,10 @@ int task_create(const char *name, task_entry_t entry, void *arg,
     task->stack = stack;
     task->stack_size = stack_size;
     task->stack_top = (uint8_t *)stack + stack_size;
+    task->sp = NULL;
     task->wake_tick = 0;
+
+    task_context_init(task);
 
     g_next_id++;
     g_count++;
@@ -99,9 +136,6 @@ int task_block(task_id_t id)
     }
     task->state = TASK_BLOCKED;
     task->wake_tick = 0;
-    if (g_current == (int)id) {
-        g_current = -1;
-    }
     return ERR_OK;
 }
 
@@ -121,9 +155,6 @@ int task_sleep(task_id_t id, uint32_t ticks)
 
     task->state = TASK_SLEEPING;
     task->wake_tick = g_ticks + ticks;
-    if (g_current == (int)id) {
-        g_current = -1;
-    }
     return ERR_OK;
 }
 
@@ -211,12 +242,9 @@ static void task_wake_sleepers(void)
     }
 }
 
-int sched_tick(void)
+static int sched_switch(void)
 {
     int next;
-
-    g_ticks++;
-    task_wake_sleepers();
 
     if (g_current >= 0 && g_tasks[g_current].state == TASK_RUNNING) {
         g_tasks[g_current].state = TASK_READY;
@@ -233,6 +261,13 @@ int sched_tick(void)
     return next;
 }
 
+int sched_tick(void)
+{
+    g_ticks++;
+    task_wake_sleepers();
+    return sched_switch();
+}
+
 int sched_current(void)
 {
     return g_current;
@@ -241,6 +276,66 @@ int sched_current(void)
 uint32_t sched_ticks(void)
 {
     return g_ticks;
+}
+
+int sched_start(void)
+{
+    if (sched_pick() < 0) {
+        return ERR_NOT_READY;
+    }
+
+    /* Start with the first task in the highest-priority set, not the next. */
+    g_last_pick = -1;
+    task_yield();
+    return ERR_OK;
+}
+
+int task_yield(void)
+{
+#ifdef __riscv
+    __asm__ volatile("ecall" ::: "memory");
+    return ERR_OK;
+#else
+    /* Host tests exercise the scheduler, not the trap path. */
+    return ERR_NOT_READY;
+#endif
+}
+
+trap_frame_t *sched_yield_frame(void)
+{
+    int next = sched_switch();
+
+    if (next < 0) {
+        return NULL;
+    }
+    return (trap_frame_t *)g_tasks[next].sp;
+}
+
+void sched_note_frame(trap_frame_t *frame)
+{
+    /*
+     * trap_entry saves the interrupted context on the current task's stack.
+     * Keep task->sp pointing at that newest frame, otherwise a task that
+     * yields twice would resume from its initial frame after the first
+     * switch.
+     */
+    if (g_current >= 0) {
+        g_tasks[g_current].sp = frame;
+    }
+}
+
+void task_exit_current(void)
+{
+    int id = sched_current();
+
+    if (id >= 0) {
+        (void)task_exit((task_id_t)id);
+    }
+
+    task_yield();
+    for (;;) {
+        __asm__ volatile("nop");
+    }
 }
 
 const task_t *task_get(task_id_t id)

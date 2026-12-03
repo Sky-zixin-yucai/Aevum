@@ -3,6 +3,13 @@
 
 #include "types.h"
 
+/*
+ * The frame is deliberately larger than the fields below: trap.S uses a
+ * 144-byte, 16-byte-aligned frame so a task stack can be switched by moving
+ * sp to another saved frame and running the same epilogue.
+ */
+#define TRAP_FRAME_BYTES 144u
+
 typedef struct {
     uint32_t x1;
     uint32_t x2;
@@ -37,9 +44,10 @@ typedef struct {
     uint32_t x31;
     uint32_t mcause;
     uint32_t mepc;
+    uint32_t mstatus;
 } trap_frame_t;
 
 void trap_init(void);
-void trap_handler(trap_frame_t *frame);
+trap_frame_t *trap_handler(trap_frame_t *frame);
 
 #endif

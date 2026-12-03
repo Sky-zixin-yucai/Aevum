@@ -1,6 +1,7 @@
 #ifndef FORTUNA_TINY_TASK_H
 #define FORTUNA_TINY_TASK_H
 
+#include "trap.h"
 #include "types.h"
 
 typedef uint8_t task_id_t;
@@ -29,6 +30,7 @@ typedef struct {
     void *stack;
     size_t stack_size;
     void *stack_top;
+    void *sp;
 
     uint32_t wake_tick;
 } task_t;
@@ -48,6 +50,12 @@ int sched_pick(void);
 int sched_tick(void);
 int sched_current(void);
 uint32_t sched_ticks(void);
+
+int sched_start(void);
+int task_yield(void);
+trap_frame_t *sched_yield_frame(void);
+void sched_note_frame(trap_frame_t *frame);
+void task_exit_current(void);
 
 const task_t *task_get(task_id_t id);
 uint8_t task_count(void);

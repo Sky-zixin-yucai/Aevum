@@ -4,18 +4,24 @@
 
 /*
  * Trap frame layout must match trap_frame_t in trap.h.
- * x1..x31 occupy 0..120, mcause 124, mepc 128.  The frame is 144 bytes so
- * the stack stays 16-byte aligned.  x2 is saved before sp is adjusted, so it
- * still contains the interrupted stack pointer.
+ * x1..x31 occupy 0..120, mcause 124, mepc 128, mstatus 132.  The frame is
+ * 144 bytes so the stack stays 16-byte aligned.  x2 is reconstructed from
+ * sp+144 and therefore holds the interrupted stack pointer.
  */
 trap_entry:
     addi sp, sp, -144
 
+    /*
+     * Save the interrupted t0 before borrowing it to reconstruct the
+     * interrupted sp.  x2 must hold the original stack pointer, not the
+     * address of the trap frame.
+     */
+    sw x5,  16(sp)
+    addi t0, sp, 144
     sw x1,   0(sp)
-    sw x2,   4(sp)
+    sw t0,   4(sp)
     sw x3,   8(sp)
     sw x4,  12(sp)
-    sw x5,  16(sp)
     sw x6,  20(sp)
     sw x7,  24(sp)
     sw x8,  28(sp)
@@ -47,15 +53,24 @@ trap_entry:
     sw t0, 124(sp)
     csrr t0, mepc
     sw t0, 128(sp)
+    csrr t0, mstatus
+    sw t0, 132(sp)
 
     mv a0, sp
     call trap_handler
+    /*
+     * A yielding trap returns the next task's saved frame.  Switching sp
+     * here lets the common epilogue restore that task and mret into it.
+     */
+    mv sp, a0
 
+    lw t0, 132(sp)
+    csrw mstatus, t0
     lw t0, 128(sp)
     csrw mepc, t0
 
     lw x1,   0(sp)
-    /* x2 is restored by the stack adjustment below. */
+    /* x2 is restored from the saved original sp at the end. */
     lw x3,   8(sp)
     lw x4,  12(sp)
     lw x5,  16(sp)
@@ -86,7 +101,7 @@ trap_entry:
     lw x30,116(sp)
     lw x31,120(sp)
 
-    addi sp, sp, 144
+    lw sp,   4(sp)
     mret
 
     .size trap_entry, . - trap_entry

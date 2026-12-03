@@ -1,8 +1,70 @@
 #include "board.h"
 #include "config.h"
+#include "error.h"
 #include "task.h"
 #include "timebase.h"
 #include "trap.h"
+
+#define DEMO_STACK_SIZE 512u
+
+static uint8_t g_control_stack[DEMO_STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t g_telemetry_stack[DEMO_STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t g_idle_stack[DEMO_STACK_SIZE] __attribute__((aligned(16)));
+
+static void control_task(void *arg)
+{
+    bool on = false;
+
+    (void)arg;
+    for (;;) {
+        on = !on;
+        board_led_set(BOARD_LED_STATUS, on);
+        timebase_delay_ms(20);
+        task_yield();
+    }
+}
+
+static void telemetry_task(void *arg)
+{
+    uint32_t loop = 0;
+
+    (void)arg;
+    for (;;) {
+        if ((loop % 5u) == 0u) {
+            uart_puts("  telemetry tick=");
+            uart_put_u32(timebase_ms());
+            uart_puts(" ms\n");
+        }
+        loop++;
+        timebase_delay_ms(100);
+        task_yield();
+    }
+}
+
+static void idle_task(void *arg)
+{
+    bool on = false;
+
+    (void)arg;
+    for (;;) {
+        on = !on;
+        board_led_set(BOARD_LED_AUX, on);
+        timebase_delay_ms(100);
+        task_yield();
+    }
+}
+
+static bool task_create_and_start(const char *name, task_entry_t entry,
+                                  void *arg, task_priority_t priority,
+                                  void *stack, size_t stack_size)
+{
+    int id = task_create(name, entry, arg, priority, stack, stack_size);
+
+    if (id < 0) {
+        return false;
+    }
+    return task_start((task_id_t)id) == ERR_OK;
+}
 
 int main(void)
 {
@@ -23,12 +85,9 @@ int main(void)
     uart_puts(" MHz\n");
     uart_puts("  tick      : ");
     uart_put_u32(CONFIG_TICK_HZ);
-    uart_puts(" Hz (software, SYSTIMER ");
+    uart_puts(" Hz config, SYSTIMER ");
     uart_put_u32(CONFIG_SYSTIMER_HZ / 1000000u);
-    uart_puts(" MHz)\n");
-    uart_puts("  tasks     : ");
-    uart_put_u32(task_count());
-    uart_puts(" static slots\n");
+    uart_puts(" MHz, IRQ not wired\n");
     uart_puts("  console   : UART0 GPIO");
     uart_put_u32(BOARD_UART0_TX_GPIO);
     uart_puts("/");
@@ -39,51 +98,35 @@ int main(void)
     uart_puts("/");
     uart_put_u32(BOARD_LED_AUX_GPIO);
     uart_puts(" active-high\n");
-    uart_puts("  stage     : P0-2 SYSTIMER timebase + 100 Hz software tick\n");
+    uart_puts("  stage     : P0-3 cooperative context switch + per-task stacks\n");
     uart_puts("  image     : tools/make-image.ps1 -> build/fortuna-tiny-image.bin\n");
     uart_puts("\n");
 
-    {
-        uint32_t next_tick = timebase_ticks();
-        uint32_t next_heartbeat = timebase_ticks();
-        uint32_t next_report = timebase_ticks();
-        bool led_on = false;
-
-        /*
-         * Bench loop: the SYSTIMER gives a real 16 MHz time base, but the
-         * scheduler is still driven by polling.  This is a 100 Hz software
-         * tick, not a preemptive timer interrupt yet.
-         */
+    /*
+     * Keep all three demo tasks at one priority so the same-priority
+     * round-robin actually visits every task.  Higher-priority tasks would
+     * starve the others until they blocked.
+     */
+    if (!task_create_and_start("control", control_task, NULL, 1,
+                               g_control_stack, sizeof(g_control_stack)) ||
+        !task_create_and_start("telemetry", telemetry_task, NULL, 1,
+                               g_telemetry_stack, sizeof(g_telemetry_stack)) ||
+        !task_create_and_start("idle", idle_task, NULL, 1,
+                               g_idle_stack, sizeof(g_idle_stack))) {
+        uart_puts("[fortuna-tiny] task setup failed\n");
         for (;;) {
-            uint32_t now = timebase_ticks();
-
-            if ((uint32_t)(now - next_tick) >= CONFIG_TICK_TICKS) {
-                next_tick += CONFIG_TICK_TICKS;
-                sched_tick();
-            }
-
-            if ((uint32_t)(now - next_heartbeat) >=
-                (CONFIG_SYSTIMER_HZ / 2u)) {
-                next_heartbeat += CONFIG_SYSTIMER_HZ / 2u;
-                led_on = !led_on;
-                board_led_set(BOARD_LED_STATUS, led_on);
-            }
-
-            if ((uint32_t)(now - next_report) >= CONFIG_SYSTIMER_HZ) {
-                int current;
-
-                next_report += CONFIG_SYSTIMER_HZ;
-                uart_puts("  tick=");
-                uart_put_u32(sched_ticks());
-                uart_puts("  current=");
-                current = sched_current();
-                if (current < 0) {
-                    uart_puts("-");
-                } else {
-                    uart_put_u32((uint32_t)current);
-                }
-                uart_puts("\n");
-            }
+            __asm__ volatile("wfi");
         }
+    }
+
+    uart_puts("  tasks     : 3 started, cooperative yield\n");
+    uart_puts("  scheduler : starting\n");
+
+    if (sched_start() != ERR_OK) {
+        uart_puts("[fortuna-tiny] no runnable task\n");
+    }
+
+    for (;;) {
+        __asm__ volatile("wfi");
     }
 }
