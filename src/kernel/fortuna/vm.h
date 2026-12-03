@@ -13,6 +13,10 @@
 #define VM_USER_TOP (VM_USER_STACK_BASE + 0x1000u)
 #define VM_SPACE_MAX 16u
 
+/* QEMU virt PCIe：ECAM 256 MiB，MMIO 窗口 1 GiB。 */
+#define VM_PCIE_ECAM_BASE 0x30000000u
+#define VM_PCIE_MMIO_BASE 0x40000000u
+
 /*
  * F003.1：每个进程一份 Sv32 根页表和用户页帧。
  * root/l1/code/stack 都是静态物理页，按进程槽一一对应，不做堆分配。

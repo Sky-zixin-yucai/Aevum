@@ -81,6 +81,8 @@ static void build_root(u32 *root, u32 *l1, u32 code_pa, u32 stack_pa)
     root[0x0c000000u >> 22] = pte_megapage(0x0c000000u, PTE_S_RW);
     root[0x10000000u >> 22] = pte_megapage(0x10000000u, PTE_S_RW);
     root[0x80000000u >> 22] = pte_megapage(0x80000000u, PTE_S_RWX);
+    root[VM_PCIE_ECAM_BASE >> 22] = pte_megapage(VM_PCIE_ECAM_BASE, PTE_S_RW);
+    root[VM_PCIE_MMIO_BASE >> 22] = pte_megapage(VM_PCIE_MMIO_BASE, PTE_S_RW);
     root[USER_ROOT_INDEX] = pte_page((u32)l1, PTE_V);
 
     for (i = 0; i < USER_CODE_PAGES; i++)
@@ -102,6 +104,10 @@ void vm_init(void)
     kernel_pt[0x0c000000u >> 22] = pte_megapage(0x0c000000u, PTE_S_RW);
     kernel_pt[0x10000000u >> 22] = pte_megapage(0x10000000u, PTE_S_RW);
     kernel_pt[0x80000000u >> 22] = pte_megapage(0x80000000u, PTE_S_RWX);
+    kernel_pt[VM_PCIE_ECAM_BASE >> 22] =
+        pte_megapage(VM_PCIE_ECAM_BASE, PTE_S_RW);
+    kernel_pt[VM_PCIE_MMIO_BASE >> 22] =
+        pte_megapage(VM_PCIE_MMIO_BASE, PTE_S_RW);
     kernel_pt[USER_ROOT_INDEX] = pte_megapage(VM_USER_CODE_BASE, PTE_S_RWX);
 
     kernel_satp = SATP_SV32 | ((u32)kernel_pt >> 12);

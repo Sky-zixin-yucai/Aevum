@@ -1,6 +1,7 @@
 #include "bt.h"
 
 #include "drivers/uart.h"
+#include "drivers/usb_hci.h"
 #include "drivers/virtio_bt.h"
 
 #define HCI_COMMAND 0x01u
@@ -26,6 +27,7 @@ static u8 rx_buf[BT_RX_MAX];
 static u16 rx_len;
 static u8 hci_up;
 static u8 scan_on;
+static u8 bt_usb;
 static u8 conn_state;
 static u16 conn_handle;
 static u8 conn_peer[BT_ADDR_LEN];
@@ -42,6 +44,8 @@ static int hci_cmd(u16 opcode, const u8 *params, u8 plen)
     frame[3] = plen;
     for (u8 i = 0; i < plen; i++)
         frame[4u + i] = params[i];
+    if (bt_usb)
+        return usb_hci_send(frame, 4u + plen);
     return virtio_bt_send(frame, 4u + plen);
 }
 
@@ -283,12 +287,25 @@ void bt_init(void)
     rx_len = 0;
     hci_up = 0;
     scan_on = 0;
+    bt_usb = 0;
     conn_state = BT_STATE_IDLE;
     conn_handle = 0;
-    if (virtio_bt_init() != 0) {
-        uart_puts("bt: no virtio console\n");
+
+    /*
+     * 真机路径优先：QEMU 带 xHCI + usb-host 时，HCI 由内核的 xHCI
+     * 驱动直接收发。没有 USB 控制器时退回原来的 virtio-console
+     * 虚拟控制器，保证旧 demo 仍能跑。
+     */
+    if (usb_hci_init() == 0) {
+        bt_usb = 1;
+        uart_puts("bt: usb transport\n");
+    } else if (virtio_bt_init() == 0) {
+        uart_puts("bt: virtio transport\n");
+    } else {
+        uart_puts("bt: no HCI transport\n");
         return;
     }
+
     hci_up = 1;
     uart_puts("bt: hci transport up\n");
     (void)hci_cmd(HCI_OP_RESET, &reset, 0);
@@ -301,13 +318,14 @@ int bt_ready(void)
 
 void bt_poll(void)
 {
-    u8 chunk[128];
+    u8 chunk[260];
     u32 got;
 
     if (!hci_up)
         return;
 
-    while (virtio_bt_recv(chunk, sizeof(chunk), &got)) {
+    while (bt_usb ? (usb_hci_recv(chunk, sizeof(chunk), &got) == 1)
+                  : virtio_bt_recv(chunk, sizeof(chunk), &got)) {
         if (got == 0)
             continue;
         if ((u32)rx_len + got > BT_RX_MAX) {
