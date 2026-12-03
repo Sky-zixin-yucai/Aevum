@@ -84,10 +84,93 @@ virtio-net RX → net_poll() → UDP 队列
 python3 scripts/kernel/udp_goal_smoke.py --script move --distance 1.0
 ```
 
-## 蓝牙 HCI 演示传输
+## 蓝牙 HCI
 
-这里不是射频蓝牙，也没有配对、加密或真实芯片。内核跑真实的 HCI 命令/事件
-状态机，下面挂一个本地虚拟控制器，用来验证协议和驱动分层：
+`net/bt.c` 是传输无关的 HCI 主机状态机。启动时先尝试真实 USB，失败才回退
+virtio-console 虚拟控制器：
+
+```c
+if (usb_hci_init() == 0) {
+    bt_usb = 1;                 /* 真实 USB 适配器 */
+} else if (virtio_bt_init() == 0) {
+    ...                         /* 本地虚拟控制器 */
+}
+```
+
+### 真实 USB 适配器
+
+`drivers/pci.c` 在 QEMU `virt` 的 PCIe ECAM `0x30000000` 上找 xHCI，
+`drivers/xhci.c` 初始化命令环、事件环、端口复位、地址分配和控制/中断端点，
+`drivers/usb_hci.c` 把 HCI 命令包转成 EP0 class request，事件从中断 IN
+读回。当前固定匹配 `8087:0026`（Intel AX201 蓝牙）。
+
+宿主准备（Windows + WSL2 + usbipd-win）：
+
+```powershell
+usbipd list
+usbipd bind --busid=1-14 --force
+usbipd attach --wsl --busid=1-14
+```
+
+WSL 里确认设备并让出内核驱动：
+
+```bash
+lsusb -d 8087:0026
+sudo hciconfig hci0 down
+sudo rmmod btusb
+```
+
+`btusb` 必须先移除或解绑，否则它挂起的中断 URB 会抢走 HCI 事件，guest
+只能看到 NAK 或空事件。
+
+QEMU：
+
+```bash
+qemu-system-riscv32 -machine virt -m 128M -display none -monitor none \
+  -kernel src/kernel/fortuna/build/rv32/kernel.elf -serial stdio \
+  -device qemu-xhci,id=xhci \
+  -device usb-host,hostbus=1,hostaddr=2,bus=xhci.0
+```
+
+`hostaddr` 以 WSL `lsusb` 为准；重新 attach 后可能从 `2` 变成 `3`。
+
+串口预期：
+
+```text
+usb: device 00008087:00000026
+usb: config 1 intr ep 0x00000081
+bt: usb transport
+bt: hci transport up
+bt: reset ok
+bt: local ...
+bt: scanning
+bt: connecting ...
+bt: connected ... handle=0x0100
+```
+
+shell：
+
+```text
+bt connect c8:24:78:9a:c0:27
+bt status
+bt disconnect
+```
+
+`bt status` 连接后为 `state connected`。Create Connection 若回
+`status=0x04`，是 Page Timeout，表示对端没有回寻呼；把耳机切到可连接
+或配对状态再试。
+
+测试结束把适配器还给 Windows：
+
+```powershell
+usbipd detach --busid=1-14
+usbipd unbind --busid=1-14
+```
+
+### 虚拟控制器演示
+
+这条路径没有射频、配对或真实芯片。内核仍跑真实的 HCI 命令/事件状态机，
+下面挂一个本地虚拟控制器，用来验证协议和驱动分层：
 
 ```text
 HCI 命令/事件 → virtio-console → QEMU chardev(TCP) → bt_hci_demo.py
@@ -167,7 +250,7 @@ python3 scripts/kernel/test_bt_connect.py
 脚本通过串口输入 `bt connect c8:24:78:9a:c0:27`，断言内核收到
 `Connection Complete`，再输入 `bt disconnect`，断言控制器收到
 `Disconnect` 并回 `Disconnection Complete`。这里的对端是虚拟控制器；
-它能证明 HCI 状态机，但不能证明 RF 或真实耳机。
+它能证明 HCI 状态机，不能证明 RF 或真实耳机。真实射频走上节的 USB 路径。
 
 ## 边界
 
@@ -178,5 +261,7 @@ python3 scripts/kernel/test_bt_connect.py
 - 真实 LAN 需要改静态地址或补 DHCP。
 - 旧 goal 和新 intent 目前是两个外部入口；后续应把 5556 适配到 intent
   或直接废弃。
-- 蓝牙只有 HCI 字节流和扫描演示；没有 RF、配对、加密、GATT 或连接管理，
-  virtio-console 也只适合本地演示和 CI。
+- 蓝牙有真实 USB HCI 和虚拟演示两条传输。真实路径目前只做 HCI Reset、
+  Read BD_ADDR、LE 扫描和经典 ACL Create Connection/Disconnect，没有
+  配对、加密、SCO、L2CAP、SDP、A2DP/HFP，也不支持 USB 热插拔或多适配器；
+  virtio-console 仍只适合本地演示和 CI。

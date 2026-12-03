@@ -22,7 +22,7 @@ Aevum 是一个开源 3D 角色与世界运行时。当前仓库的重点是两�
 | 渲染引擎 | `engine/` | 可运行；`validate.html` 是主要验证入口 |
 | 32 位裸机内核（旧 x86） | `src/kernel/host/console/robot/` | 原位保留，作为 Fortuna 的行为和测试对照，不再扩展功能 |
 | Forge 工作台 | `interface/web/forge/` | 3D 机械臂结构树、视口、Inspector、身体描述下发、手动目标、GRAB/SWEEP 演示；车辆作为 3R avatar，带四轮关节反馈和四态车相机 |
-| Fortuna 内核（目标 RISC-V） | `src/kernel/fortuna/` | 从零实现；P2.2.2 已在 QEMU RV32 `virt` 上跑通 S-mode、U-mode shell、阻塞 read、只读 ramfs 和最小 `exec`；P4.1 接通 virtio-blk legacy/modern MMIO 的 512B 扇区读；P4.3 增加单扇区写、8 槽写穿缓存和 FortunaFS 既有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`；F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1；F002.2 同步进程/线程状态并增加 `PSTATE/BLK` 观测；F003.1 增加每进程 Sv32 页表、`fork/wait`、子进程回收和每线程内核栈；F003.2 增加匿名 pipe、`dup2`、一段管道 `a | sink` 和输出重定向 `cmd > path`；F003.3 增加每进程 pending 信号、`kill` 默认终止和 SIGCHLD；F003.4 增加父进程退出后的孤儿 reparent、`SYS_PROC_PPID` 和 shell `ppid/orphan`；F003.5 增加最小用户信号 handler、`SYS_SIGACTION/SYS_SIGRETURN` 和 `/sigtest`；F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7 增加无读端 pipe 的 `SIGPIPE` 和 `/pipetest`；F003.8 增加原子屏蔽字替换的 `SYS_SIGSUSPEND` 和 `/suspendtest`；F003.9 增加返回 blocked pending 集合的 `SYS_SIGPENDING`；F003.10 增加等待并原子取走 blocked pending 的 `SYS_SIGWAIT` 和 `/sigwaittest`；F003.11 让 `SIG_IGN` 在信号生成时丢弃并清理已 pending 的同号信号；F003.12 增加 `EINTR(-3)`、`SYS_SIGACTION_FLAGS` 和 `SA_RESTART`，由 `sigreturn` 决定返回还是重执行原系统调用，并用 `/restarttest` 验收；F003.13 增加 `SYS_SIGALTSTACK` 与 `SA_ONSTACK`，注册该标志的 handler 在当前用户栈页内的备用栈上运行，`/altstacktest` 验证备用栈路径与无备用栈时回退普通栈；F003.14 增加 `SIGSTOP`/`SIGCONT` 和 `STOPPED` 进程状态，`SYS_KILL` 可冻结/恢复目标，`/stopconttest` 验证停止、继续、SIGCONT handler 和 STOPPED 状态下 SIGKILL；F003.15 增加 `pgid/sid`、`getpgid/setpgid/getsid/setsid` 和组信号（`kill(0, sig)` 当前组、`kill(-pgid, sig)` 指定组），`/pgrptest` 验证组管理、会话隔离与整组 STOP/CONT/KILL；F003.16 增加 shell `cmd < path` 输入重定向，`/README` 经 fd0 送入 `sink`；F003.17 把无读端 pipe 写的公开错误码从 -1 改为 `EPIPE(-32)`，`SIGPIPE` 被忽略或屏蔽时用户可区分 EPIPE 与普通失败；F003.18 增加 shell `cmd >> path` 追加重定向和 `FD_APPEND`，`dup2` 保留 append 语义；F003.19 增加 `SYS_VFS_REMOVE(49)` 和 `/unlinktest`，删除 FortunaFS 普通文件时压缩根目录项、清零 inode 并注销 VFS 节点，`VFS_MAX_NODES` 扩到 20；F003.20 增加 `SYS_VFS_RENAME(50)` 和 `/renametest`，在同层目录内改目录项名称并原地改 VFS 节点名，保留 inode/数据且不占新槽，目标已存在、目录、只读和不存在路径都拒绝；F003.21 增加控制终端会话和同会话前台进程组，PID 1 启动时认领 console，`SYS_TCGETPGRP(51)`/`SYS_TCSETPGRP(52)` 可查询/设置前台组，`/jobctltest` 验证子组切换、跨会话拒绝和 `setsid` 后失去控制终端，`VFS_MAX_NODES` 扩到 22；F003.22 修复 U-mode trap 栈顶漂移，F003.23 把 U-mode 页错误转成 `SIGSEGV`，F003.24 增加用户栈 guard page，F003.25 增加后台 TTY 读写拦截和 `SIGTSTP/SIGTTIN/SIGTTOU` 默认停止，`/faulttest`、`/ttictest` 验收，`VFS_MAX_NODES` 为 23 |
+| Fortuna 内核（目标 RISC-V） | `src/kernel/fortuna/` | 从零实现；P2.2.2 已在 QEMU RV32 `virt` 上跑通 S-mode、U-mode shell、阻塞 read、只读 ramfs 和最小 `exec`；P4.1 接通 virtio-blk legacy/modern MMIO 的 512B 扇区读；P4.3 增加单扇区写、8 槽写穿缓存和 FortunaFS 既有文件覆盖写；P4.4 增加空文件创建、追加/扩展、截断和 inode/目录回写；P5.0 增加 8 槽 fd 表和 `open/read/write/close/seek`；F002.1 把 fd 表搬进进程描述符，shell 绑定 PID 1；F002.2 同步进程/线程状态并增加 `PSTATE/BLK` 观测；F003.1 增加每进程 Sv32 页表、`fork/wait`、子进程回收和每线程内核栈；F003.2 增加匿名 pipe、`dup2`、一段管道 `a | sink` 和输出重定向 `cmd > path`；F003.3 增加每进程 pending 信号、`kill` 默认终止和 SIGCHLD；F003.4 增加父进程退出后的孤儿 reparent、`SYS_PROC_PPID` 和 shell `ppid/orphan`；F003.5 增加最小用户信号 handler、`SYS_SIGACTION/SYS_SIGRETURN` 和 `/sigtest`；F003.6 增加每进程信号屏蔽字、`SIG_IGN` 和 `SYS_SIGPROCMASK`；F003.7 增加无读端 pipe 的 `SIGPIPE` 和 `/pipetest`；F003.8 增加原子屏蔽字替换的 `SYS_SIGSUSPEND` 和 `/suspendtest`；F003.9 增加返回 blocked pending 集合的 `SYS_SIGPENDING`；F003.10 增加等待并原子取走 blocked pending 的 `SYS_SIGWAIT` 和 `/sigwaittest`；F003.11 让 `SIG_IGN` 在信号生成时丢弃并清理已 pending 的同号信号；F003.12 增加 `EINTR(-3)`、`SYS_SIGACTION_FLAGS` 和 `SA_RESTART`，由 `sigreturn` 决定返回还是重执行原系统调用，并用 `/restarttest` 验收；F003.13 增加 `SYS_SIGALTSTACK` 与 `SA_ONSTACK`，注册该标志的 handler 在当前用户栈页内的备用栈上运行，`/altstacktest` 验证备用栈路径与无备用栈时回退普通栈；F003.14 增加 `SIGSTOP`/`SIGCONT` 和 `STOPPED` 进程状态，`SYS_KILL` 可冻结/恢复目标，`/stopconttest` 验证停止、继续、SIGCONT handler 和 STOPPED 状态下 SIGKILL；F003.15 增加 `pgid/sid`、`getpgid/setpgid/getsid/setsid` 和组信号（`kill(0, sig)` 当前组、`kill(-pgid, sig)` 指定组），`/pgrptest` 验证组管理、会话隔离与整组 STOP/CONT/KILL；F003.16 增加 shell `cmd < path` 输入重定向，`/README` 经 fd0 送入 `sink`；F003.17 把无读端 pipe 写的公开错误码从 -1 改为 `EPIPE(-32)`，`SIGPIPE` 被忽略或屏蔽时用户可区分 EPIPE 与普通失败；F003.18 增加 shell `cmd >> path` 追加重定向和 `FD_APPEND`，`dup2` 保留 append 语义；F003.19 增加 `SYS_VFS_REMOVE(49)` 和 `/unlinktest`，删除 FortunaFS 普通文件时压缩根目录项、清零 inode 并注销 VFS 节点，`VFS_MAX_NODES` 扩到 20；F003.20 增加 `SYS_VFS_RENAME(50)` 和 `/renametest`，在同层目录内改目录项名称并原地改 VFS 节点名，保留 inode/数据且不占新槽，目标已存在、目录、只读和不存在路径都拒绝；F003.21 增加控制终端会话和同会话前台进程组，PID 1 启动时认领 console，`SYS_TCGETPGRP(51)`/`SYS_TCSETPGRP(52)` 可查询/设置前台组，`/jobctltest` 验证子组切换、跨会话拒绝和 `setsid` 后失去控制终端，`VFS_MAX_NODES` 扩到 22；F003.22 修复 U-mode trap 栈顶漂移，F003.23 把 U-mode 页错误转成 `SIGSEGV`，F003.24 增加用户栈 guard page，F003.25 增加后台 TTY 读写拦截和 `SIGTSTP/SIGTTIN/SIGTTOU` 默认停止，`/faulttest`、`/ttictest` 验收，`VFS_MAX_NODES` 为 23；F003.26 把用户代码扩到五页；F003.27 增加 shell 作业表、`jobs/fg/bg` 和 wait 停止/继续事件；另有内核 USB 蓝牙真机路径：PCIe/xHCI/USB 主机栈直接驱动 Intel `8087:0026`，HCI Reset、Read BD_ADDR、LE 扫描和 Create Connection 已在真机跑通 |
 | 串口桥 | `src/kernel/host/bridge/` | 把内核 COM1 差量帧/状态帧转为 WebSocket，并下发 `B/J/R` 命令 |
 | Web / 桌面呈现层 | `interface/` | world、desktop、console；不属于引擎核心 |
 | 控制平面 | `control/` | 运行时登记、进程启停、状态汇总、纯内存中继 |
@@ -428,7 +428,7 @@ make debug
 
 ### 2. Fortuna 新内核 / Fortuna kernel
 
-`src/kernel/fortuna/` 从零实现，目标 RV32。P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24 + F003.25 + F003.26 + F003.27 当前状态：
+`src/kernel/fortuna/` 从零实现，目标 RV32。P2.2.2 + P4.4 + P5.0 + F002.1 + F002.2 + F003.1 + F003.2 + F003.3 + F003.4 + F003.5 + F003.6 + F003.7 + F003.8 + F003.9 + F003.10 + F003.11 + F003.12 + F003.13 + F003.14 + F003.15 + F003.16 + F003.17 + F003.18 + F003.19 + F003.20 + F003.21 + F003.22 + F003.23 + F003.24 + F003.25 + F003.26 + F003.27，并增加 USB 蓝牙真机路径。当前状态：
 
 - OpenSBI 引导，内核 S-mode `0x80200000`；Sv32 页表，shell 在 U-mode `0x81000000`。
 - U-mode shell：`help/echo/uptime/ps/pid/fork/spawn/jobs/fg/bg/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/touch/append/truncate/exec/clear/exit`，提示符 `fortuna> `。
@@ -598,6 +598,17 @@ make debug
   `/jobctltest` 增加后台未屏蔽和屏蔽 SIGTTOU 两条用例，`/stopconttest`
   校验 wait 的停止/继续事件。shell `.user` 增至 19,040 B，五页 20,480 B
   余 1,440 B；`jobctltest.bin` 3,653 B。
+- USB 蓝牙真机路径不经过 virtio：`drivers/pci.c` 扫 PCIe ECAM 并分配
+  xHCI MMIO BAR，`drivers/xhci.c` 初始化命令环/事件环、复位端口、枚举
+  `usb-host` 透传的设备并配置中断 IN 端点，`drivers/usb_hci.c` 用 EP0
+  class request 发 HCI 命令、用中断 IN 收事件。`net/bt.c` 优先走 USB，
+  初始化失败才回退旧的 virtio 虚拟控制器。真机已跑通
+  `HCI Reset -> Read BD_ADDR -> LE Set Scan Enable -> Create Connection`，
+  串口出现 `bt: usb transport`、`bt: reset ok`、`bt: local ...`、
+  `bt: scanning` 和 `bt: connected ... handle=0x0100`。这条路径需要
+  usbipd-win 把适配器透传给 WSL 里的 QEMU，并在 Linux 侧先解绑或卸载
+  `btusb`，否则宿主会消费中断端点事件；具体命令见
+  `src/kernel/fortuna/net/README.md`。
 
 构建与验收：
 

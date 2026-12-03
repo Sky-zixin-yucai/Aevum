@@ -2,9 +2,10 @@
 #define FORTUNA_BT_H
 
 /*
- * Tiny HCI host.  The transport is virtio-console; a host-side controller
- * emulator answers Reset, Read BD_ADDR, LE scan and ACL link commands.  This
- * is the kernel-side Bluetooth stack, not a radio driver.
+ * Tiny HCI host.  It prefers the real USB transport exposed by
+ * drivers/usb_hci.c and falls back to the virtio-console demo controller.
+ * This is the controller-side Bluetooth host stack, not a full radio stack:
+ * there is no pairing, encryption, SCO, L2CAP, SDP or audio profile.
  *
  * Addresses are in HCI wire order (least significant octet first), the same
  * order used by hci_cmd().
