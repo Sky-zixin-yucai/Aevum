@@ -116,6 +116,26 @@ Reset → Read BD_ADDR → Set Event Mask
       → LE Advertising Report
 ```
 
+建立 ACL 连接：
+
+```text
+bt connect c8:24:78:9a:c0:27
+bt status
+bt disconnect
+```
+
+`bt connect` 发 HCI `Create Connection`（opcode `0x0405`），控制器回
+`Command Status` 后再回 `Connection Complete`；内核打印：
+
+```text
+bt: connecting c8:24:78:9a:c0:27
+bt: connected c8:24:78:9a:c0:27 handle=00000001
+```
+
+`bt disconnect` 发 HCI `Disconnect`（opcode `0x0406`），等待
+`Disconnection Complete`。这里的地址是 HCI wire order 的反向显示顺序，
+shell 接受常见的 `aa:bb:cc:dd:ee:ff` 写法。
+
 串口输出：
 
 ```text
@@ -137,6 +157,17 @@ bash scripts/kernel/demo_bt_wan.sh
 
 脚本会构建内核、启动 WAN 服务器和虚拟控制器、跑一个 QEMU guest，并断言
 WAN 关节移动、HCI Reset、本地地址和 LE 广播都出现。
+
+连接状态机单独验收：
+
+```bash
+python3 scripts/kernel/test_bt_connect.py
+```
+
+脚本通过串口输入 `bt connect c8:24:78:9a:c0:27`，断言内核收到
+`Connection Complete`，再输入 `bt disconnect`，断言控制器收到
+`Disconnect` 并回 `Disconnection Complete`。这里的对端是虚拟控制器；
+它能证明 HCI 状态机，但不能证明 RF 或真实耳机。
 
 ## 边界
 

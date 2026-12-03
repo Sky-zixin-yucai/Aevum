@@ -20,8 +20,13 @@ import time
 HCI_COMMAND = 0x01
 HCI_EVENT = 0x04
 HCI_CMD_COMPLETE = 0x0E
+HCI_CMD_STATUS = 0x0F
+HCI_CONN_COMPLETE = 0x03
+HCI_DISCONN_COMPLETE = 0x05
 HCI_LE_META = 0x3E
 
+OP_CREATE_CONN = 0x0405
+OP_DISCONNECT = 0x0406
 OP_RESET = 0x0C03
 OP_SET_EVENT_MASK = 0x0C01
 OP_READ_BD_ADDR = 0x1009
@@ -43,6 +48,26 @@ def event(code, params):
 def command_complete(opcode, status=0, ret=b""):
     params = bytes((1, opcode & 0xFF, opcode >> 8, status)) + ret
     return event(HCI_CMD_COMPLETE, params)
+
+
+def command_status(opcode, status=0):
+    params = bytes((status, 1, opcode & 0xFF, opcode >> 8))
+    return event(HCI_CMD_STATUS, params)
+
+
+def connection_complete(addr, handle=1, status=0):
+    params = bytes((status, handle & 0xFF, handle >> 8)) + addr
+    params += bytes((0x01, 0x00))  # ACL link, no encryption
+    return event(HCI_CONN_COMPLETE, params)
+
+
+def disconnection_complete(handle=1, reason=0x13, status=0):
+    params = bytes((status, handle & 0xFF, handle >> 8, reason))
+    return event(HCI_DISCONN_COMPLETE, params)
+
+
+def format_addr(addr):
+    return ":".join("%02x" % b for b in reversed(addr))
 
 
 def adv_report(name, addr, rssi):
@@ -94,6 +119,26 @@ class Controller:
 
         if opcode == OP_RESET:
             self.send(command_complete(opcode))
+        elif opcode == OP_CREATE_CONN:
+            if len(params) < 6:
+                self.send(command_status(opcode, 0x12))
+                return
+            addr = params[:6]
+            print("ctrl: connect %s" % format_addr(addr))
+            self.send(command_status(opcode, 0))
+            threading.Timer(
+                0.35, lambda: self.send(connection_complete(addr))
+            ).start()
+        elif opcode == OP_DISCONNECT:
+            if len(params) < 2:
+                self.send(command_status(opcode, 0x12))
+                return
+            handle = params[0] | (params[1] << 8)
+            print("ctrl: disconnect handle=0x%04x" % handle)
+            self.send(command_status(opcode, 0))
+            threading.Timer(
+                0.2, lambda: self.send(disconnection_complete(handle))
+            ).start()
         elif opcode == OP_READ_BD_ADDR:
             self.send(command_complete(opcode, 0, BD_ADDR))
         elif opcode == OP_SET_EVENT_MASK:

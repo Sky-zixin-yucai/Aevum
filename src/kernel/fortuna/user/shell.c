@@ -105,6 +105,52 @@ static void trim_tail(char *s)
     s[n] = '\0';
 }
 
+static int starts_with(const char *s, const char *prefix)
+{
+    while (*prefix != '\0') {
+        if (*s++ != *prefix++)
+            return 0;
+    }
+    return 1;
+}
+
+static int hex_value(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* Parse display order aa:bb:cc:dd:ee:ff into HCI wire order. */
+static int parse_mac_addr(const char *s, u8 out[6])
+{
+    u8 display[6];
+
+    for (u32 i = 0; i < 6u; i++) {
+        int hi = hex_value(s[0]);
+        int lo = hi >= 0 ? hex_value(s[1]) : -1;
+
+        if (hi < 0 || lo < 0)
+            return 0;
+        display[i] = (u8)((hi << 4) | lo);
+        s += 2;
+        if (i != 5u) {
+            if (*s != ':')
+                return 0;
+            s++;
+        }
+    }
+    if (*s != '\0' && *s != ' ' && *s != '\t')
+        return 0;
+    for (u32 i = 0; i < 6u; i++)
+        out[i] = display[5u - i];
+    return 1;
+}
+
 static void split_cmd(char *text, char **cmd, char **arg)
 {
     char *p;
@@ -160,6 +206,7 @@ static void cmd_help(void)
     write_str("orphan  fork a child that leaves a sleeping grandchild\n");
     write_str("        orphan [child-sig] kills the child instead of exit\n");
     write_str("sink    copy fd0 to fd1\n");
+    write_str("bt      connect <mac> | disconnect | status\n");
     write_str("a | b   one pipe: left stdout -> right stdin (b=sink)\n");
     write_str("cmd > p, cmd < p, cmd >> p redirect\n");
     write_str("clear   clear the terminal\n");
@@ -1077,6 +1124,57 @@ static void cmd_uptime(void)
     write_str(" s)\n");
 }
 
+static const char *bt_state_name(long state)
+{
+    if (state == 1)
+        return "connecting";
+    if (state == 2)
+        return "connected";
+    if (state == 3)
+        return "disconnecting";
+    return "idle";
+}
+
+static void cmd_bt(char *arg)
+{
+    u8 addr[6];
+    long rc;
+
+    arg = skip_spaces(arg);
+    if (*arg == '\0' || streq(arg, "status")) {
+        write_str("bt: state ");
+        write_str(bt_state_name(user_bt_state()));
+        write_str("\n");
+        return;
+    }
+    if (starts_with(arg, "connect")) {
+        arg = skip_spaces(arg + 7);
+        if (!parse_mac_addr(arg, addr)) {
+            write_str("bt: bad address\n");
+            return;
+        }
+        rc = user_bt_connect(addr);
+        if (rc == 0)
+            write_str("bt: connect requested\n");
+        else if (rc == -2)
+            write_str("bt: busy\n");
+        else
+            write_str("bt: not ready\n");
+        return;
+    }
+    if (streq(arg, "disconnect")) {
+        rc = user_bt_disconnect();
+        if (rc == 0)
+            write_str("bt: disconnect requested\n");
+        else if (rc == -2)
+            write_str("bt: not connected\n");
+        else
+            write_str("bt: not ready\n");
+        return;
+    }
+    write_str("bt: usage: bt connect <mac> | disconnect | status\n");
+}
+
 static void cmd_stty(char *arg)
 {
     struct termios term;
@@ -1297,6 +1395,8 @@ static void run_command(char *cmd, char *arg, struct shell_job *jobs)
         write_char('\n');
     } else if (streq(cmd, "uptime")) {
         cmd_uptime();
+    } else if (streq(cmd, "bt")) {
+        cmd_bt(arg);
     } else if (streq(cmd, "stty")) {
         cmd_stty(arg);
     } else if (streq(cmd, "ps")) {

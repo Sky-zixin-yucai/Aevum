@@ -4,6 +4,7 @@
 #include "drivers/uart.h"
 #include "fd.h"
 #include "fortunafs.h"
+#include "net/bt.h"
 #include "process.h"
 #include "sched.h"
 #include "tty.h"
@@ -1152,6 +1153,30 @@ static void sys_exit(struct trap_frame *frame)
     sched_exit_current();
 }
 
+static void sys_bt_connect(struct trap_frame *frame)
+{
+    u32 ptr = frame->regs[9];
+    u8 addr[BT_ADDR_LEN];
+
+    if (!user_range_ok(ptr, BT_ADDR_LEN)) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    for (u32 i = 0; i < BT_ADDR_LEN; i++)
+        addr[i] = ((volatile u8 *)ptr)[i];
+    frame->regs[9] = (u32)bt_connect(addr);
+}
+
+static void sys_bt_disconnect(struct trap_frame *frame)
+{
+    frame->regs[9] = (u32)bt_disconnect();
+}
+
+static void sys_bt_state(struct trap_frame *frame)
+{
+    frame->regs[9] = bt_state();
+}
+
 void syscall_dispatch(struct trap_frame *frame)
 {
     u32 number = frame->regs[16]; /* a7 = x17 */
@@ -1258,6 +1283,15 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_IOCTL:
         sys_ioctl(frame);
+        break;
+    case SYS_BT_CONNECT:
+        sys_bt_connect(frame);
+        break;
+    case SYS_BT_DISCONNECT:
+        sys_bt_disconnect(frame);
+        break;
+    case SYS_BT_STATE:
+        sys_bt_state(frame);
         break;
     case SYS_SIGRETURN:
         sys_sigreturn(frame);

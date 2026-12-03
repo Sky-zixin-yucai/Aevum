@@ -295,7 +295,7 @@ $(FORTUNAFS_OBJ): fortunafs.c fortunafs.h vfs.h block_cache.h drivers/virtio_blk
 	$(CC) $(CFLAGS) -c fortunafs.c -o $(FORTUNAFS_OBJ)
 
 $(USER_RAW_OBJ): user/shell.c user/lib.h types.h | $(BUILD)
-	$(CC) $(CFLAGS) -c user/shell.c -o $(USER_RAW_OBJ)
+	$(CC) $(CFLAGS) -Oz -c user/shell.c -o $(USER_RAW_OBJ)
 
 $(USER_OBJ): $(USER_RAW_OBJ)
 	llvm-objcopy --rename-section .text=.user.text \

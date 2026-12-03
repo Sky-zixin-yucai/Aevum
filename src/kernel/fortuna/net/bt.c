@@ -7,8 +7,12 @@
 #define HCI_EVENT 0x04u
 #define HCI_CMD_COMPLETE 0x0Eu
 #define HCI_CMD_STATUS 0x0Fu
+#define HCI_CONN_COMPLETE 0x03u
+#define HCI_DISCONN_COMPLETE 0x05u
 #define HCI_LE_META 0x3Eu
 
+#define HCI_OP_CREATE_CONN 0x0405u
+#define HCI_OP_DISCONNECT 0x0406u
 #define HCI_OP_RESET 0x0C03u
 #define HCI_OP_SET_EVENT_MASK 0x0C01u
 #define HCI_OP_READ_BD_ADDR 0x1009u
@@ -16,11 +20,15 @@
 #define HCI_OP_LE_SET_SCAN_ENABLE 0x200Cu
 
 #define BT_RX_MAX 1024u
+#define BT_CONN_REASON_REMOTE 0x13u
 
 static u8 rx_buf[BT_RX_MAX];
 static u16 rx_len;
 static u8 hci_up;
 static u8 scan_on;
+static u8 conn_state;
+static u16 conn_handle;
+static u8 conn_peer[BT_ADDR_LEN];
 
 static int hci_cmd(u16 opcode, const u8 *params, u8 plen)
 {
@@ -51,6 +59,64 @@ static void bt_print_addr(const u8 *addr)
         else
             uart_putc((char)('a' + (addr[i] & 0x0fu) - 10));
     }
+}
+
+int bt_connect(const unsigned char addr[BT_ADDR_LEN])
+{
+    u8 params[13];
+
+    if (!hci_up)
+        return -1;
+    if (conn_state != BT_STATE_IDLE)
+        return -2;
+    if (addr == 0)
+        return -1;
+
+    for (u8 i = 0; i < BT_ADDR_LEN; i++)
+        params[i] = addr[i];
+    params[6] = 0x08;  /* DM1 */
+    params[7] = 0x00;
+    params[8] = 0x02;  /* page scan repetition: repeat R1 */
+    params[9] = 0x00;  /* reserved */
+    params[10] = 0x00; /* clock offset */
+    params[11] = 0x00;
+    params[12] = 0x01; /* allow role switch */
+
+    if (hci_cmd(HCI_OP_CREATE_CONN, params, sizeof(params)) != 0)
+        return -1;
+
+    for (u8 i = 0; i < BT_ADDR_LEN; i++)
+        conn_peer[i] = addr[i];
+    conn_handle = 0;
+    conn_state = BT_STATE_CONNECTING;
+    uart_puts("bt: connecting ");
+    bt_print_addr(conn_peer);
+    uart_puts("\n");
+    return 0;
+}
+
+int bt_disconnect(void)
+{
+    u8 params[3];
+
+    if (!hci_up)
+        return -1;
+    if (conn_state != BT_STATE_CONNECTED)
+        return -2;
+
+    params[0] = (u8)(conn_handle & 0xffu);
+    params[1] = (u8)(conn_handle >> 8);
+    params[2] = BT_CONN_REASON_REMOTE;
+    if (hci_cmd(HCI_OP_DISCONNECT, params, sizeof(params)) != 0)
+        return -1;
+    conn_state = BT_STATE_DISCONNECTING;
+    uart_puts("bt: disconnecting\n");
+    return 0;
+}
+
+unsigned int bt_state(void)
+{
+    return conn_state;
 }
 
 static void bt_start_scan(void)
@@ -129,6 +195,41 @@ static void bt_handle_event(const u8 *p, u16 len)
 {
     u8 event = p[0];
 
+    if (event == HCI_CONN_COMPLETE && len >= 13u) {
+        u8 status = p[2];
+        u16 handle = (u16)p[3] | ((u16)p[4] << 8);
+
+        if (status != 0) {
+            conn_state = BT_STATE_IDLE;
+            uart_puts("bt: connect failed status=");
+            uart_put_hex(status);
+            uart_puts("\n");
+            return;
+        }
+        conn_handle = handle;
+        for (u8 i = 0; i < BT_ADDR_LEN; i++)
+            conn_peer[i] = p[5u + i];
+        conn_state = BT_STATE_CONNECTED;
+        uart_puts("bt: connected ");
+        bt_print_addr(conn_peer);
+        uart_puts(" handle=");
+        uart_put_hex(conn_handle);
+        uart_puts("\n");
+        return;
+    }
+
+    if (event == HCI_DISCONN_COMPLETE && len >= 6u) {
+        u8 status = p[2];
+        u16 handle = (u16)p[3] | ((u16)p[4] << 8);
+
+        if (status == 0 && handle == conn_handle)
+            conn_state = BT_STATE_IDLE;
+        uart_puts("bt: disconnected reason=");
+        uart_put_hex(p[5]);
+        uart_puts("\n");
+        return;
+    }
+
     if (event == HCI_CMD_COMPLETE && len >= 6u) {
         u16 opcode = (u16)p[3] | ((u16)p[4] << 8);
         u8 status = p[5];
@@ -158,6 +259,12 @@ static void bt_handle_event(const u8 *p, u16 len)
         u16 opcode = (u16)p[3] | ((u16)p[4] << 8);
         u8 status = p[2];
 
+        if (opcode == HCI_OP_CREATE_CONN && status != 0) {
+            conn_state = BT_STATE_IDLE;
+            uart_puts("bt: connect rejected status=");
+            uart_put_hex(status);
+            uart_puts("\n");
+        }
         if (opcode == HCI_OP_LE_SET_SCAN_ENABLE && status == 0 && !scan_on) {
             scan_on = 1;
             uart_puts("bt: scanning\n");
@@ -176,6 +283,8 @@ void bt_init(void)
     rx_len = 0;
     hci_up = 0;
     scan_on = 0;
+    conn_state = BT_STATE_IDLE;
+    conn_handle = 0;
     if (virtio_bt_init() != 0) {
         uart_puts("bt: no virtio console\n");
         return;

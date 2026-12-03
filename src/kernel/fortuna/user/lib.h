@@ -57,6 +57,9 @@
 #define SYS_TCGETPGRP 51u
 #define SYS_TCSETPGRP 52u
 #define SYS_IOCTL 53u
+#define SYS_BT_CONNECT 54u
+#define SYS_BT_DISCONNECT 55u
+#define SYS_BT_STATE 56u
 
 #define SIGINT 2u
 #define SIGQUIT 3u
@@ -281,6 +284,21 @@ static inline long user_tcsetpgrp(long fd, long pgid)
 static inline long user_ioctl(long fd, unsigned long request, void *arg)
 {
     return syscall3(SYS_IOCTL, fd, (long)request, (long)arg);
+}
+
+static inline long user_bt_connect(const unsigned char *addr)
+{
+    return syscall3(SYS_BT_CONNECT, (long)addr, 0, 0);
+}
+
+static inline long user_bt_disconnect(void)
+{
+    return syscall3(SYS_BT_DISCONNECT, 0, 0, 0);
+}
+
+static inline long user_bt_state(void)
+{
+    return syscall3(SYS_BT_STATE, 0, 0, 0);
 }
 
 static inline long user_fork(void)

@@ -56,6 +56,9 @@
 #define SYS_TCGETPGRP 51u
 #define SYS_TCSETPGRP 52u
 #define SYS_IOCTL 53u
+#define SYS_BT_CONNECT 54u
+#define SYS_BT_DISCONNECT 55u
+#define SYS_BT_STATE 56u
 
 /* 无读端 pipe 写的公开错误码，与 Linux EPIPE 对齐。 */
 #define FORTUNA_EPIPE (-32)
