@@ -66,7 +66,7 @@ int main(void)
     check_int("first pid", (int)pid1, 1);
     proc = process_find(pid1);
     check_int("first found", proc != NULL, 1);
-    check_int("first state", proc != NULL ? (int)proc->state : -1,
+    check_int("first state", proc != NULL ? (int)proc->desc.state : -1,
               TINY_PROC_READY);
     check_int("first fd count", proc != NULL ? (int)proc->fd_count : -1, 3);
     check_int("first task bound", proc != NULL ? (int)proc->task_id : -1, 0);
@@ -75,7 +75,7 @@ int main(void)
                                     stacks[1], sizeof(stacks[1]), pid1);
     check_int("second pid", (int)pid2, 2);
     child = process_find(pid2);
-    check_int("second ppid", child != NULL ? (int)child->ppid : -1, (int)pid1);
+    check_int("second ppid", child != NULL ? (int)child->desc.ppid : -1, (int)pid1);
     check_int("second pgid inherits", (int)process_getpgid(pid2), (int)pid1);
     check_int("second sid inherits", (int)process_getsid(pid2), (int)pid1);
     check_int("setpgid", process_setpgid(pid2, 7u), ERR_OK);
@@ -87,23 +87,23 @@ int main(void)
 
     check_int("sigaction", process_sigaction(pid2, 10u, 0x1234u), ERR_OK);
     check_int("handler stored", child != NULL ?
-              (int)child->sig_handler[10] : -1, 0x1234);
+              (int)child->sig.handler[10] : -1, 0x1234);
     check_int("sigkill handler rejected",
               process_sigaction(pid2, TINY_SIGKILL, 0x1234u), ERR_INVAL);
     check_int("sigmask", process_sigmask(pid2, 0xffffffffu), ERR_OK);
-    check_int("mask low bits", child != NULL ? (int)child->sig_blocked : -1,
-              0x7ffffffe);
+    check_int("mask low bits", child != NULL ? (int)child->sig.blocked : -1,
+              0x7ffbfefeu);
 
     check_int("kill blocked term", process_kill(pid2, TINY_SIGTERM), ERR_OK);
-    check_int("term deferred", child != NULL ? (int)child->state : -1,
+    check_int("term deferred", child != NULL ? (int)child->desc.state : -1,
               TINY_PROC_READY);
-    check_int("term pending", child != NULL ? (int)child->pending : -1,
-              1 << (int)TINY_SIGTERM);
+    check_int("term pending", child != NULL ? (int)child->sig.pending : -1,
+              (int)PROC_SIG_BIT(TINY_SIGTERM));
 
     check_int("kill term", process_kill(pid2, TINY_SIGKILL), ERR_OK);
-    check_int("term state", child != NULL ? (int)child->state : -1,
+    check_int("term state", child != NULL ? (int)child->desc.state : -1,
               TINY_PROC_ZOMBIE);
-    check_int("term code", child != NULL ? (int)child->exit_code : -1,
+    check_int("term code", child != NULL ? (int)child->desc.exit_code : -1,
               128 + (int)TINY_SIGKILL);
 
     check_int("release child", process_release(pid2), ERR_OK);

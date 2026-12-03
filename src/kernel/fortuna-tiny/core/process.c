@@ -5,10 +5,15 @@
 #include "task.h"
 #include "uart.h"
 
+/*
+ * 进程身份、父子/组会话、信号位图与进程表全部来自 common/proc。
+ * 本文件只保留 Tiny 的载荷（静态栈、任务绑定、console fd、trap 帧）
+ * 以及 M-mode 特有的 fork/exec/sigreturn 现场处理。
+ */
 static struct tiny_process g_procs[TINY_PROC_MAX];
+static struct proc_table g_table;
 static uint8_t g_proc_stacks[TINY_PROC_MAX][TINY_PROC_STACK_SIZE]
     __attribute__((aligned(16)));
-static uint8_t g_proc_count;
 
 static void mem_copy(void *dst, const void *src, size_t len)
 {
@@ -43,41 +48,36 @@ void *memset(void *dst, int value, size_t len)
     return dst;
 }
 
-static uint8_t lowest_signal(uint32_t bits)
+static void proc_payload_reset(struct tiny_process *p)
 {
-    uint8_t sig = 1u;
+    uint32_t offset = (uint32_t)__builtin_offsetof(struct tiny_process, sig);
 
-    while (sig <= TINY_SIG_MAX) {
-        if ((bits & (1u << sig)) != 0u)
-            return sig;
-        sig++;
-    }
-    return 0u;
+    mem_clear((uint8_t *)p + offset, (uint32_t)sizeof(*p) - offset);
+    p->task_id = -1;
 }
 
-static int signal_fatal(uint32_t sig)
+static int proc_set_state(struct tiny_process *p, uint8_t state)
 {
-    return sig == TINY_SIGKILL || sig == TINY_SIGTERM;
+    if (p->desc.state == state)
+        return ERR_OK;
+    if (!proc_state_transition_allowed(p->desc.state, state))
+        return ERR_INVAL;
+    p->desc.state = state;
+    return ERR_OK;
 }
 
-static struct tiny_process *process_slot_alloc(uint32_t *pid_out)
+static struct tiny_process *proc_alloc(uint32_t *pid_out)
 {
-    uint8_t i;
+    struct proc_desc *d = proc_table_alloc(&g_table);
+    struct tiny_process *p;
 
-    for (i = 0; i < TINY_PROC_MAX; i++) {
-        if (g_procs[i].state != TINY_PROC_UNUSED)
-            continue;
-        mem_clear(&g_procs[i], sizeof(g_procs[i]));
-        g_procs[i].slot = i;
-        g_procs[i].pid = (uint32_t)i + 1u;
-        g_procs[i].task_id = -1;
-        g_procs[i].state = TINY_PROC_READY;
-        g_proc_count++;
-        if (pid_out != 0)
-            *pid_out = g_procs[i].pid;
-        return &g_procs[i];
-    }
-    return 0;
+    if (d == 0)
+        return 0;
+    p = (struct tiny_process *)d;
+    proc_payload_reset(p);
+    if (pid_out != 0)
+        *pid_out = d->pid;
+    return p;
 }
 
 void process_system_init(void)
@@ -85,11 +85,10 @@ void process_system_init(void)
     uint8_t i;
 
     mem_clear(g_procs, sizeof(g_procs));
-    for (i = 0; i < TINY_PROC_MAX; i++) {
-        g_procs[i].slot = i;
+    for (i = 0; i < TINY_PROC_MAX; i++)
         g_procs[i].task_id = -1;
-    }
-    g_proc_count = 0u;
+    proc_table_init(&g_table, &g_procs[0].desc, TINY_PROC_MAX,
+                    (uint32_t)sizeof(struct tiny_process));
 }
 
 int process_create(const char *name, task_entry_t entry, void *arg,
@@ -102,47 +101,44 @@ int process_create(const char *name, task_entry_t entry, void *arg,
     size_t size = stack_size;
     int task_id;
 
-    proc = process_slot_alloc(&pid);
+    proc = proc_alloc(&pid);
     if (proc == 0)
         return ERR_NO_SPACE;
     if (stack_base == 0) {
-        stack_base = g_proc_stacks[proc->slot];
+        stack_base = g_proc_stacks[proc->desc.slot];
         size = TINY_PROC_STACK_SIZE;
     }
     if (size == 0u) {
-        proc->state = TINY_PROC_UNUSED;
-        g_proc_count--;
+        (void)proc_table_release(&g_table, &proc->desc);
         return ERR_INVAL;
     }
 
     task_id = task_create(name, entry, arg, priority, stack_base, size);
     if (task_id < 0) {
-        proc->state = TINY_PROC_UNUSED;
-        g_proc_count--;
+        (void)proc_table_release(&g_table, &proc->desc);
         return task_id;
     }
     if (task_start((task_id_t)task_id) != ERR_OK) {
-        proc->state = TINY_PROC_UNUSED;
-        g_proc_count--;
+        (void)task_exit((task_id_t)task_id);
+        (void)proc_table_release(&g_table, &proc->desc);
         return ERR_NOT_READY;
     }
 
-    proc->ppid = parent_pid;
-    proc->pgid = pid;
-    proc->sid = pid;
+    proc->desc.ppid = parent_pid;
     if (parent_pid != 0u) {
         struct tiny_process *parent = process_find(parent_pid);
 
         if (parent != 0) {
-            proc->pgid = parent->pgid;
-            proc->sid = parent->sid;
+            proc->desc.parent = &parent->desc;
+            proc->desc.pgid = parent->desc.pgid;
+            proc->desc.sid = parent->desc.sid;
         }
     }
     proc->task_id = (int8_t)task_id;
     proc->stack = stack_base;
     proc->stack_size = size;
-    proc->exit_code = 0u;
-    (void)task_set_pid((task_id_t)task_id, (uint8_t)pid);
+    (void)proc_set_state(proc, TINY_PROC_READY);
+    (void)task_set_pid((task_id_t)task_id, pid);
     (void)process_fd_open_console(pid);
     (void)process_fd_open_console(pid);
     (void)process_fd_open_console(pid);
@@ -154,28 +150,19 @@ int process_release(uint32_t pid)
 {
     struct tiny_process *proc = process_find(pid);
 
-    if (proc == 0 || proc->state == TINY_PROC_UNUSED)
+    if (proc == 0 || proc->desc.state == TINY_PROC_UNUSED)
         return ERR_INVAL;
     if (proc->task_id >= 0)
         (void)task_exit((task_id_t)proc->task_id);
-    proc->state = TINY_PROC_UNUSED;
     proc->task_id = -1;
-    if (g_proc_count > 0u)
-        g_proc_count--;
-    return ERR_OK;
+    return proc_table_release(&g_table, &proc->desc) == 0 ? ERR_OK : ERR_INVAL;
 }
 
 struct tiny_process *process_find(uint32_t pid)
 {
-    uint8_t i;
+    struct proc_desc *d = proc_table_find(&g_table, pid);
 
-    if (pid == TINY_PID_NONE)
-        return 0;
-    for (i = 0; i < TINY_PROC_MAX; i++) {
-        if (g_procs[i].state != TINY_PROC_UNUSED && g_procs[i].pid == pid)
-            return &g_procs[i];
-    }
-    return 0;
+    return d != 0 ? (struct tiny_process *)d : 0;
 }
 
 struct tiny_process *process_current(void)
@@ -195,7 +182,7 @@ uint32_t process_current_pid(void)
 {
     struct tiny_process *proc = process_current();
 
-    return proc != 0 ? proc->pid : TINY_PID_NONE;
+    return proc != 0 ? proc->desc.pid : TINY_PID_NONE;
 }
 
 static void relocate_stack_words(trap_frame_t *frame, uintptr_t old_base,
@@ -233,44 +220,40 @@ trap_frame_t *process_fork_frame(trap_frame_t *frame)
         parent_task->stack_size > TINY_PROC_STACK_SIZE)
         return frame;
 
-    child = process_slot_alloc(&child_pid);
+    child = proc_alloc(&child_pid);
     if (child == 0)
         return frame;
 
     child_task_id = task_create("fork", parent_task->entry, parent_task->arg,
                                 parent_task->priority,
-                                g_proc_stacks[child->slot],
+                                g_proc_stacks[child->desc.slot],
                                 parent_task->stack_size);
     if (child_task_id < 0) {
-        child->state = TINY_PROC_UNUSED;
-        g_proc_count--;
+        (void)proc_table_release(&g_table, &child->desc);
         return frame;
     }
     if (task_start((task_id_t)child_task_id) != ERR_OK) {
-        child->state = TINY_PROC_UNUSED;
-        g_proc_count--;
+        (void)task_exit((task_id_t)child_task_id);
+        (void)proc_table_release(&g_table, &child->desc);
         return frame;
     }
 
-    child->ppid = parent->pid;
-    child->pgid = parent->pgid;
-    child->sid = parent->sid;
+    child->desc.ppid = parent->desc.pid;
+    child->desc.parent = &parent->desc;
+    child->desc.pgid = parent->desc.pgid;
+    child->desc.sid = parent->desc.sid;
     child->task_id = (int8_t)child_task_id;
-    child->stack = g_proc_stacks[child->slot];
+    child->stack = g_proc_stacks[child->desc.slot];
     child->stack_size = parent_task->stack_size;
-    child->exit_code = 0u;
     mem_copy(child->fds, parent->fds, sizeof(parent->fds));
-    mem_clear(&child->saved_frame, sizeof(child->saved_frame));
-    child->sig_blocked = parent->sig_blocked;
-    mem_copy(child->sig_handler, parent->sig_handler,
-             sizeof(parent->sig_handler));
     child->fd_count = parent->fd_count;
-    (void)task_set_pid((task_id_t)child_task_id, (uint8_t)child_pid);
+    proc_sig_inherit(&child->sig, &parent->sig);
+    (void)proc_set_state(child, TINY_PROC_READY);
+    (void)task_set_pid((task_id_t)child_task_id, child_pid);
 
     child_task = task_get_mut((task_id_t)child_task_id);
     if (child_task == 0) {
-        child->state = TINY_PROC_UNUSED;
-        g_proc_count--;
+        (void)proc_table_release(&g_table, &child->desc);
         return frame;
     }
 
@@ -288,7 +271,7 @@ trap_frame_t *process_fork_frame(trap_frame_t *frame)
 
     parent_frame->x10 = child_pid;
     parent_frame->mepc += 4u;
-    parent->state = TINY_PROC_RUNNING;
+    (void)proc_set_state(parent, TINY_PROC_RUNNING);
     return frame;
 }
 
@@ -298,9 +281,10 @@ int process_mark_exit(uint32_t code)
     int id = sched_current();
 
     if (proc != 0) {
-        proc->state = TINY_PROC_ZOMBIE;
-        proc->exit_code = code;
-        proc->sig_active = 0u;
+        (void)proc_set_state(proc, TINY_PROC_ZOMBIE);
+        proc->desc.exit_code = code;
+        proc->sig.active_sig = 0u;
+        proc->sig.in_handler = 0u;
     }
     if (id >= 0)
         (void)task_exit((task_id_t)id);
@@ -319,10 +303,10 @@ trap_frame_t *process_sigreturn_frame(trap_frame_t *frame)
 {
     struct tiny_process *proc = process_current();
 
-    if (proc == 0 || !proc->sig_active)
+    if (proc == 0 || proc->sig.active_sig == 0u)
         return frame;
     mem_copy(frame, &proc->saved_frame, sizeof(*frame));
-    proc->sig_active = 0u;
+    (void)proc_sig_leave(&proc->sig);
     return frame;
 }
 
@@ -341,7 +325,8 @@ trap_frame_t *process_exec_frame(trap_frame_t *frame, void (*entry)(void *),
     if (task == 0)
         return frame;
 
-    proc->sig_active = 0u;
+    proc->sig.active_sig = 0u;
+    proc->sig.in_handler = 0u;
     mem_clear(frame, sizeof(*frame));
     frame->x2 = (uint32_t)(uintptr_t)task->stack_top;
     frame->x10 = (uint32_t)(uintptr_t)arg;
@@ -349,7 +334,7 @@ trap_frame_t *process_exec_frame(trap_frame_t *frame, void (*entry)(void *),
     frame->mepc = (uint32_t)(uintptr_t)task_bootstrap;
     frame->mstatus = (3u << 11) | (1u << 3);
     task->sp = frame;
-    proc->state = TINY_PROC_RUNNING;
+    (void)proc_set_state(proc, TINY_PROC_RUNNING);
     return frame;
 }
 
@@ -364,28 +349,21 @@ int process_wait(uint32_t pid, uint32_t *exit_code)
     current = sched_current();
 
     for (;;) {
-        uint8_t i;
-        child = 0;
-        for (i = 0; i < TINY_PROC_MAX; i++) {
-            if (g_procs[i].state != TINY_PROC_UNUSED &&
-                g_procs[i].ppid == parent->pid &&
-                (pid == 0u || g_procs[i].pid == pid)) {
-                child = &g_procs[i];
-                break;
-            }
-        }
+        struct proc_desc *d = proc_table_child(&g_table, parent->desc.pid, pid);
+
+        child = d != 0 ? (struct tiny_process *)d : 0;
         if (child == 0)
             return ERR_INVAL;
-        if (child->state == TINY_PROC_ZOMBIE)
+        if (child->desc.state == TINY_PROC_ZOMBIE)
             break;
         (void)task_sleep((task_id_t)current, 1u);
         (void)task_yield();
     }
 
     if (exit_code != 0)
-        *exit_code = child->exit_code;
+        *exit_code = child->desc.exit_code;
     {
-        uint32_t child_pid = child->pid;
+        uint32_t child_pid = child->desc.pid;
         (void)process_release(child_pid);
         return (int)child_pid;
     }
@@ -397,11 +375,12 @@ int process_kill(uint32_t pid, uint32_t sig)
 
     if (proc == 0 || sig == 0u || sig > TINY_SIG_MAX)
         return ERR_INVAL;
-    proc->pending |= (1u << sig);
-    if (signal_fatal(sig) &&
-        (sig == TINY_SIGKILL || (proc->sig_blocked & (1u << sig)) == 0u)) {
-        proc->state = TINY_PROC_ZOMBIE;
-        proc->exit_code = 128u + sig;
+    if (proc_sig_send(&proc->sig, sig) != 0)
+        return ERR_INVAL;
+    if (proc_sig_fatal_default(sig) &&
+        (proc->sig.blocked & PROC_SIG_BIT(sig)) == 0u) {
+        (void)proc_set_state(proc, TINY_PROC_ZOMBIE);
+        proc->desc.exit_code = 128u + sig;
         if (proc->task_id >= 0)
             (void)task_exit((task_id_t)proc->task_id);
     }
@@ -414,7 +393,7 @@ int process_signal_pending(uint32_t pid)
 
     if (proc == 0)
         return ERR_INVAL;
-    return (int)proc->pending;
+    return (int)proc_sig_pending(&proc->sig);
 }
 
 int process_setpgid(uint32_t pid, uint32_t pgid)
@@ -423,7 +402,7 @@ int process_setpgid(uint32_t pid, uint32_t pgid)
 
     if (proc == 0 || pgid == 0u)
         return ERR_INVAL;
-    proc->pgid = pgid;
+    proc->desc.pgid = pgid;
     return ERR_OK;
 }
 
@@ -431,14 +410,14 @@ uint32_t process_getpgid(uint32_t pid)
 {
     struct tiny_process *proc = process_find(pid);
 
-    return proc != 0 ? proc->pgid : 0u;
+    return proc != 0 ? proc->desc.pgid : 0u;
 }
 
 uint32_t process_getsid(uint32_t pid)
 {
     struct tiny_process *proc = process_find(pid);
 
-    return proc != 0 ? proc->sid : 0u;
+    return proc != 0 ? proc->desc.sid : 0u;
 }
 
 int process_sigmask(uint32_t pid, uint32_t mask)
@@ -447,20 +426,20 @@ int process_sigmask(uint32_t pid, uint32_t mask)
 
     if (proc == 0)
         return ERR_INVAL;
-    proc->sig_blocked = mask & 0x7ffffffeu;
-    return ERR_OK;
+    return proc_sig_mask_set(&proc->sig, PROC_SIG_SETMASK, mask) == 0
+               ? ERR_OK
+               : ERR_INVAL;
 }
 
 int process_sigaction(uint32_t pid, uint32_t sig, uint32_t handler)
 {
     struct tiny_process *proc = process_find(pid);
 
-    if (proc == 0 || sig == 0u || sig > TINY_SIG_MAX)
+    if (proc == 0)
         return ERR_INVAL;
-    if (sig == TINY_SIGKILL)
-        return ERR_INVAL;
-    proc->sig_handler[sig] = handler;
-    return ERR_OK;
+    return proc_sig_set_handler(&proc->sig, sig, handler, 0u) == 0
+               ? ERR_OK
+               : ERR_INVAL;
 }
 
 static void signal_return_stub(void)
@@ -478,27 +457,24 @@ static void signal_return_stub(void)
 int process_check_signals(trap_frame_t *frame)
 {
     struct tiny_process *proc = process_current();
-    uint32_t deliver;
-    uint8_t sig;
+    uint32_t sig;
 
-    if (proc == 0 || frame == 0 || proc->sig_active)
+    if (proc == 0 || frame == 0 || proc->sig.in_handler != 0u)
         return 0;
-    deliver = proc->pending & ~proc->sig_blocked & 0x7ffffffeu;
-    if (deliver == 0u)
+    sig = proc_sig_peek_unblocked(&proc->sig);
+    if (sig == 0u)
         return 0;
-    sig = lowest_signal(deliver);
-    proc->pending &= ~(1u << sig);
+    (void)proc_sig_clear(&proc->sig, sig);
 
-    if (proc->sig_handler[sig] != 0u &&
-        proc->sig_handler[sig] != 1u) {
+    if (proc_sig_handler(&proc->sig, sig) > PROC_SIG_IGN) {
         proc->saved_frame = *frame;
-        proc->sig_active = 1u;
+        (void)proc_sig_enter(&proc->sig, sig);
         frame->x1 = (uint32_t)(uintptr_t)signal_return_stub;
         frame->x10 = sig;
-        frame->mepc = proc->sig_handler[sig];
+        frame->mepc = proc_sig_handler(&proc->sig, sig);
         return 1;
     }
-    if (signal_fatal(sig)) {
+    if (proc_sig_fatal_default(sig)) {
         (void)process_mark_exit(128u + sig);
         return 1;
     }

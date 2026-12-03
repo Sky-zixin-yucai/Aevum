@@ -14,8 +14,8 @@
 
 ## 1. 当前事实
 
-- Fortuna App：`src/kernel/fortuna/`，RV32IMAC、S-mode、Sv32、U-mode、OpenSBI，当前只在 QEMU `virt` 验证；已接入共享 Q16.16 `LINE`/`ARC`、RT/fair/idle 双队列、100 Hz 抢占定时器和 1000 周期硬实时夹具；0/4/8/12 后台全部零 miss。
-- Fortuna Tiny：P0-1 至 P0-3 已落地（C3 M-mode 启动、UART0、SYSTIMER 100 Hz 比较器中断、抢占式上下文切换、每任务栈），并已有 12 槽静态进程层（fork/wait/exec/信号/fd）；已接入同一套几何层与 RT 夹具；目标板为 ESP32-C3（当前 LuatOS/AirM2M Core Board，USB-UART 版），400 KB SRAM、4 MB Flash、Wi-Fi/BLE、USB-C；尚未上板验证。
+- Fortuna App：`src/kernel/fortuna/`，RV32IMAC、S-mode、Sv32、U-mode、OpenSBI，当前只在 QEMU `virt` 验证；已接入共享 Q16.16 `LINE`/`ARC`、RT/fair/idle 双队列、100 Hz 抢占定时器、1000 周期硬实时夹具与 `common/proc` 进程层；0/4/8/12 后台全部零 miss。
+- Fortuna Tiny：P0-1 至 P0-3 已落地（C3 M-mode 启动、UART0、SYSTIMER 100 Hz 比较器中断、抢占式上下文切换、每任务栈），并有 12 槽进程层（fork/wait/exec/信号/fd），其进程描述符、信号与进程表与 App 共用 `common/proc` 同一份实现；已接入同一套几何层与 RT 夹具；目标板为 ESP32-C3（当前 LuatOS/AirM2M Core Board，USB-UART 版），400 KB SRAM、4 MB Flash、Wi-Fi/BLE、USB-C；尚未上板验证。
 - C3 的 Wi-Fi/BLE 是闭源二进制，裸机内核不直接驱动；用 ESP-01S 做 UART 无线协处理器。
 - 旧 v1 双板方案的 3S + AT8236 + MG995 + x86 宿主 BOM 已废弃，不能作为采购依据。
 - `docs/hardware/wiring-check.md` 和 `interface/hardware/aevum-actuator-node/README.md` 是旧执行器桥资料，只作历史参考。
@@ -28,7 +28,7 @@
 | 地址空间 | Sv32 页表、每进程地址空间 | 无 MMU，物理地址 + PMP 区域隔离 |
 | 启动 | OpenSBI → S-mode | 板级启动链 → M-mode |
 | 内存 | 600 KB 以上 | 64–128 KB 内核预算；C3 400 KB 够用 |
-| 进程模型 | 进程、fork/exec、VFS、pipe、信号 | 静态进程表、fork/wait/exec、信号、fd、每进程栈 |
+| 进程模型 | 进程、fork/exec、VFS、pipe、信号；`common/proc` 共享 | 静态进程表、fork/wait/exec、信号、fd、每进程栈；同一份 `common/proc` |
 | 目标 | QEMU、后续 RV64 S-mode 板 | 100 元级单车控制 |
 
 同一套代码库，多个板级构建；不承诺一个二进制跨板、跨 profile。

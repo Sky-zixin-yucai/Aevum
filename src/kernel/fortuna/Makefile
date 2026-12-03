@@ -4,9 +4,9 @@ LD := ld.lld
 HOSTCC ?= cc
 CFLAGS ?= --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
           -ffreestanding -fno-builtin -nostdlib -O2 -Wall -Wextra -Werror \
-          -I. -I../common/geometry -I../common/sched -I../common/rt \
+          -I. -I../common/geometry -I../common/sched -I../common/rt -I../common/proc \
           -DRT_BG_TASKS=$(RT_BG_TASKS)
-HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I. -I../common/geometry -I../common/sched
+HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I. -I../common/geometry -I../common/sched -I../common/proc
 LDFLAGS ?= -m elf32lriscv
 BUILD ?= build/rv32
 HOST_BUILD ?= build/host
@@ -19,6 +19,8 @@ VIRTIO_BLK_OBJ := $(BUILD)/virtio_blk.o
 BLOCK_CACHE_OBJ := $(BUILD)/block_cache.o
 SCHED_OBJ := $(BUILD)/sched.o
 SCHED_POLICY_OBJ := $(BUILD)/sched_policy.o
+SIGNAL_OBJ := $(BUILD)/signal.o
+TABLE_OBJ := $(BUILD)/table.o
 RT_LOOP_OBJ := $(BUILD)/rt_loop.o
 RT_PLATFORM_OBJ := $(BUILD)/rt_platform.o
 TRAP_C_OBJ := $(BUILD)/trap.o
@@ -128,6 +130,7 @@ MAIN_OBJ := $(BUILD)/main.o
 KERNEL := $(BUILD)/kernel.elf
 
 HOST_TEST := $(HOST_BUILD)/test_process
+PROC_CORE_TEST := $(HOST_BUILD)/test_proc_core
 FD_TEST := $(HOST_BUILD)/test_fd
 VFS_TEST := $(HOST_BUILD)/test_vfs
 GEOM_TEST := $(HOST_BUILD)/test_geometry
@@ -184,6 +187,12 @@ $(RT_LOOP_OBJ): ../common/rt/rt_loop.c ../common/rt/rt_loop.h | $(BUILD)
 
 $(RT_PLATFORM_OBJ): rt_platform.c rt_platform.h sched.h ../common/geometry/path.h | $(BUILD)
 	$(CC) $(CFLAGS) -c rt_platform.c -o $(RT_PLATFORM_OBJ)
+
+$(SIGNAL_OBJ): ../common/proc/signal.c ../common/proc/signal.h ../common/proc/proc_types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c ../common/proc/signal.c -o $(SIGNAL_OBJ)
+
+$(TABLE_OBJ): ../common/proc/table.c ../common/proc/table.h ../common/proc/proc_types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c ../common/proc/table.c -o $(TABLE_OBJ)
 
 $(PROCESS_OBJ): process.c process.h fd.h vm.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c process.c -o $(PROCESS_OBJ)
@@ -498,12 +507,12 @@ $(BUILD)/geom_%.o: ../common/geometry/%.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-           $(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
+           $(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
            $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-		$(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
+		$(VIRTIO_BLK_OBJ) $(BLOCK_CACHE_OBJ) $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
 		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) -o $(KERNEL)
 
@@ -525,8 +534,11 @@ run-disk: $(KERNEL) disk
 		-drive file=$(DISK),if=none,format=raw,id=hd0 \
 		-device virtio-blk-device,drive=hd0
 
-$(HOST_TEST): process.c process.h fd.h pipe.c pipe.h types.h test_process.c | $(HOST_BUILD)
-	$(HOSTCC) $(HOSTCFLAGS) process.c pipe.c test_process.c -o $(HOST_TEST)
+$(HOST_TEST): process.c process.h fd.h pipe.c pipe.h types.h test_process.c ../common/proc/signal.c ../common/proc/table.c | $(HOST_BUILD)
+	$(HOSTCC) $(HOSTCFLAGS) process.c pipe.c ../common/proc/signal.c ../common/proc/table.c test_process.c -o $(HOST_TEST)
+
+$(PROC_CORE_TEST): ../common/proc/signal.c ../common/proc/table.c ../common/proc/tests/host/test_proc_core.c | $(HOST_BUILD)
+	$(HOSTCC) $(HOSTCFLAGS) ../common/proc/signal.c ../common/proc/table.c ../common/proc/tests/host/test_proc_core.c -o $(PROC_CORE_TEST)
 
 $(FD_TEST): fd.c fd.h pipe.c pipe.h test_fd.c tty.h vfs.h drivers/uart.h types.h | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) fd.c pipe.c test_fd.c -o $(FD_TEST)
@@ -553,12 +565,13 @@ $(SCHED_POLICY_TEST): ../common/sched/sched_policy.c \
 		../common/sched/tests/host/test_sched_policy.c \
 		-o $(SCHED_POLICY_TEST)
 
-test: $(HOST_TEST) $(FD_TEST) $(VFS_TEST) $(GEOM_TEST) $(SCHED_POLICY_TEST)
+test: $(HOST_TEST) $(FD_TEST) $(VFS_TEST) $(GEOM_TEST) $(SCHED_POLICY_TEST) $(PROC_CORE_TEST)
 	./$(HOST_TEST)
 	./$(FD_TEST)
 	./$(VFS_TEST)
 	./$(GEOM_TEST)
 	./$(SCHED_POLICY_TEST)
+	./$(PROC_CORE_TEST)
 
 clean:
 	rm -rf build

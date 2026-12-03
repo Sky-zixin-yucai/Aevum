@@ -5,16 +5,20 @@
 #include "trap.h"
 #include "types.h"
 
+#include "signal.h"
+#include "table.h"
+
 #define TINY_PROC_MAX 12u
 #define TINY_PID_NONE 0u
 #define TINY_PID_INIT 1u
 #define TINY_FD_MAX 8u
-#define TINY_SIG_MAX 31u
 
-#define TINY_SIGKILL 9u
-#define TINY_SIGTERM 15u
-#define TINY_SIGCHLD 17u
-#define TINY_SIGCONT 18u
+/* 信号号只有一份来源：common/proc。这里保留 Tiny 的历史名字。 */
+#define TINY_SIG_MAX PROC_SIG_MAX
+#define TINY_SIGKILL PROC_SIGKILL
+#define TINY_SIGTERM PROC_SIGTERM
+#define TINY_SIGCHLD PROC_SIGCHLD
+#define TINY_SIGCONT PROC_SIGCONT
 
 #define TINY_FD_UNUSED 0u
 #define TINY_FD_CONSOLE 1u
@@ -24,13 +28,15 @@
 #define TINY_PROC_STACK_SIZE 1024u
 #define TINY_PIPE_BYTES 256u
 
+/* 状态取值来自共享状态机；SLEEPING 只是 App 侧 BLOCKED 的别名。 */
 enum tiny_proc_state {
-    TINY_PROC_UNUSED = 0,
-    TINY_PROC_READY,
-    TINY_PROC_RUNNING,
-    TINY_PROC_SLEEPING,
-    TINY_PROC_ZOMBIE,
-    TINY_PROC_STOPPED
+    TINY_PROC_UNUSED = PROC_STATE_UNUSED,
+    TINY_PROC_NEW = PROC_STATE_NEW,
+    TINY_PROC_READY = PROC_STATE_READY,
+    TINY_PROC_RUNNING = PROC_STATE_RUNNING,
+    TINY_PROC_SLEEPING = PROC_STATE_BLOCKED,
+    TINY_PROC_ZOMBIE = PROC_STATE_ZOMBIE,
+    TINY_PROC_STOPPED = PROC_STATE_STOPPED
 };
 
 struct tiny_fd {
@@ -39,20 +45,15 @@ struct tiny_fd {
     int16_t pipe;
 };
 
+/*
+ * desc/sig 必须是共享层的那些类型且 desc 在首位：身份、父子、信号位图
+ * 与进程表只有一份实现。Tiny 只补自己的载荷：静态栈、任务绑定、console fd。
+ */
 struct tiny_process {
-    uint32_t pid;
-    uint32_t ppid;
-    uint32_t pgid;
-    uint32_t sid;
-    uint32_t exit_code;
-    uint32_t pending;
-    uint32_t sig_blocked;
-    uint32_t sig_handler[TINY_SIG_MAX + 1u];
+    struct proc_desc desc;
+    struct proc_sig sig;
     int8_t task_id;
-    uint8_t state;
-    uint8_t slot;
     uint8_t fd_count;
-    uint8_t sig_active;
     struct tiny_fd fds[TINY_FD_MAX];
     void *stack;
     size_t stack_size;

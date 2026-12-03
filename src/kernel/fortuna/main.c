@@ -121,9 +121,9 @@ int main(void)
 
     shell = process_alloc();
     if (shell != 0)
-        (void)tty_claim_controlling(shell->sid, shell->pgid);
+        (void)tty_claim_controlling(shell->desc.sid, shell->desc.pgid);
     if (shell == 0 || process_set_state(shell, PROCESS_READY) != 0 ||
-        vm_space_create_image(&shell->vm, shell->slot,
+        vm_space_create_image(&shell->vm, shell->desc.slot,
                               (const void *)__user_start,
                               (u32)(__user_end - __user_start)) != 0 ||
         thread_create_user((u32)user_entry, VM_USER_TOP, 7, shell) == 0) {

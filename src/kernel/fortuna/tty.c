@@ -60,9 +60,9 @@ int tty_process_is_foreground(const struct process *p)
 {
     if (p == 0 || console_session == 0)
         return 1;
-    if (p->sid != console_session)
+    if (p->desc.sid != console_session)
         return 1;
-    return p->pgid == console_fg_pgrp;
+    return p->desc.pgid == console_fg_pgrp;
 }
 
 static int tty_job_signal(struct process *p, u32 sig)

@@ -21,6 +21,11 @@ typedef unsigned long long uint64_t;
 typedef __SIZE_TYPE__ size_t;
 typedef __UINTPTR_TYPE__ uintptr_t;
 
+/* 共享层（common 目录）只使用 u8/u32 这类短别名。 */
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef int32_t s32;
+
 /* 32-bit target now; these are the seams for a future RV64/Sv39 port. */
 typedef uint32_t vaddr_t;
 typedef uint32_t paddr_t;

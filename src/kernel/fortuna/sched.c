@@ -147,7 +147,7 @@ static void set_thread_state(struct thread *t, u8 state)
         return;
     }
 
-    if (t->process->state != pstate)
+    if (t->process->desc.state != pstate)
         (void)process_set_state(t->process, pstate);
 }
 
@@ -360,8 +360,8 @@ int sched_stop_process(struct process *p)
         return -1;
     if (t->state == THREAD_STOPPED)
         return 0;
-    p->stop_sig = (u8)p->last_sig;
-    p->continued = 0;
+    p->desc.stop_sig = (u8)p->sig.last;
+    p->desc.continued = 0;
     set_thread_state(t, THREAD_STOPPED);
     sched_request();
     return 1;
@@ -376,8 +376,8 @@ int sched_continue_process(struct process *p)
     t = p->thread;
     if (t->process != p || t->state != THREAD_STOPPED)
         return 0;
-    p->stop_sig = 0;
-    p->continued = 1;
+    p->desc.stop_sig = 0;
+    p->desc.continued = 1;
     set_thread_state(t, THREAD_READY);
     sched_request();
     return 1;
@@ -434,7 +434,7 @@ u32 sched_thread_pid(u32 index)
         threads[index].state == THREAD_UNUSED ||
         threads[index].process == 0)
         return FORTUNA_PID_NONE;
-    return threads[index].process->pid;
+    return threads[index].process->desc.pid;
 }
 
 u8 sched_thread_proc_state(u32 index)
@@ -443,7 +443,7 @@ u8 sched_thread_proc_state(u32 index)
         threads[index].state == THREAD_UNUSED ||
         threads[index].process == 0)
         return PROCESS_UNUSED;
-    return threads[index].process->state;
+    return threads[index].process->desc.state;
 }
 
 u32 sched_thread_proc_blocks(u32 index)

@@ -3,31 +3,38 @@
 /*
  * F001：进程描述符的静态存放。
  *
- * 这里不分配堆，不建 free list，不碰上下文。
- * 16 个槽位对 bring-up 足够，分配就是线性找第一个 UNUSED。
- * 等真正有调度器时再决定是否换成 free list 或 per-CPU 表。
+ * 身份、父子/进程组/会话、信号位图与状态机全部由 common/proc 提供；
+ * 本文件只保留 App 的载荷（Sv32 地址空间、fd 表、备用信号栈、重启现场）
+ * 和内核策略守卫。任何在这里重新实现共享层循环的代码都属于重复，必须删。
  */
 static struct process process_table[FORTUNA_MAX_PROCESSES];
+static struct proc_table table;
 static struct process *current_process;
-static u32 next_pid = 1u;
+
+_Static_assert(__builtin_offsetof(struct process, desc) == 0,
+               "proc_desc must be the first member of struct process");
 
 static int process_valid(const struct process *p)
 {
     return p != 0 &&
-           p->slot < FORTUNA_MAX_PROCESSES &&
-           &process_table[p->slot] == p;
+           p->desc.slot < FORTUNA_MAX_PROCESSES &&
+           &process_table[p->desc.slot] == p;
 }
 
-static void signal_handlers_clear(struct process *p)
+/* 清零 desc 之后的所有载荷，并重建 fd/vm 的空状态。 */
+static void process_payload_reset(struct process *p)
 {
-    u32 i;
+    u32 offset = (u32)__builtin_offsetof(struct process, sig);
 
-    for (i = 0; i <= FORTUNA_SIG_MAX; i++) {
-        p->sig_handler[i] = FORTUNA_SIG_DFL;
-        p->sig_flags[i] = 0;
-    }
-    p->in_handler = 0;
-    p->active_sig = 0;
+    proc_mem_zero((u8 *)p + offset, (u32)sizeof(struct process) - offset);
+    fd_table_init(&p->fds);
+    vm_space_reset(&p->vm);
+}
+
+/* exec 语义：handler/flags/备用栈/重启现场全部回到默认。 */
+static void app_signal_state_reset(struct process *p)
+{
+    proc_sig_reset_handlers(&p->sig);
     p->restart_valid = 0;
     p->restart_pc = 0;
     p->restart_a0 = 0;
@@ -37,117 +44,48 @@ static void signal_handlers_clear(struct process *p)
     p->sig_alt_active = 0;
 }
 
-static void process_clear(struct process *p)
-{
-    fd_table_close_all(&p->fds);
-    p->pid = FORTUNA_PID_NONE;
-    p->pgid = 0;
-    p->sid = 0;
-    p->blocks = 0;
-    p->exit_code = 0;
-    p->pending = 0;
-    p->last_sig = 0;
-    p->sig_blocked = 0;
-    signal_handlers_clear(p);
-    p->parent = 0;
-    p->thread = 0;
-    fd_table_init(&p->fds);
-    vm_space_reset(&p->vm);
-    p->state = PROCESS_UNUSED;
-    p->slot = 0;
-    p->waiting_child = 0;
-    p->stop_sig = 0;
-    p->continued = 0;
-}
-
-static int process_transition_allowed(enum process_state from,
-                                      enum process_state to)
-{
-    switch (from) {
-    case PROCESS_NEW:
-        return to == PROCESS_READY;
-    case PROCESS_READY:
-        return to == PROCESS_RUNNING || to == PROCESS_STOPPED ||
-               to == PROCESS_ZOMBIE;
-    case PROCESS_RUNNING:
-        return to == PROCESS_READY ||
-               to == PROCESS_BLOCKED ||
-               to == PROCESS_STOPPED ||
-               to == PROCESS_ZOMBIE;
-    case PROCESS_BLOCKED:
-        return to == PROCESS_READY || to == PROCESS_STOPPED ||
-               to == PROCESS_ZOMBIE;
-    case PROCESS_STOPPED:
-        return to == PROCESS_READY || to == PROCESS_ZOMBIE;
-    default:
-        return 0;
-    }
-}
-
 void process_system_init(void)
 {
     u32 i;
 
     for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
-        process_clear(&process_table[i]);
-        process_table[i].slot = (u8)i;
+        fd_table_close_all(&process_table[i].fds);
+        proc_mem_zero(&process_table[i], (u32)sizeof(struct process));
+        fd_table_init(&process_table[i].fds);
+        vm_space_reset(&process_table[i].vm);
     }
-
+    proc_table_init(&table, &process_table[0].desc, FORTUNA_MAX_PROCESSES,
+                    (u32)sizeof(struct process));
     current_process = 0;
-    next_pid = 1u;
 }
 
 struct process *process_alloc(void)
 {
-    u32 i;
+    struct proc_desc *d = proc_table_alloc(&table);
+    struct process *p;
 
-    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
-        struct process *p = &process_table[i];
-
-        if (p->state != PROCESS_UNUSED)
-            continue;
-
-        p->pid = next_pid++;
-        if (next_pid == FORTUNA_PID_NONE)
-            next_pid = 1u;
-
-        p->pgid = p->pid;
-        p->sid = p->pid;
-        p->blocks = 0;
-        p->exit_code = 0;
-        p->pending = 0;
-        p->last_sig = 0;
-        p->sig_blocked = 0;
-        signal_handlers_clear(p);
-        p->parent = 0;
-        p->thread = 0;
-        fd_table_init(&p->fds);
-        vm_space_reset(&p->vm);
-        p->state = PROCESS_NEW;
-        p->slot = (u8)i;
-        p->waiting_child = 0;
-        p->stop_sig = 0;
-        p->continued = 0;
-        return p;
-    }
-
-    return 0;
+    if (d == 0)
+        return 0;
+    p = (struct process *)d;
+    process_payload_reset(p);
+    return p;
 }
 
 int process_release(struct process *p)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return -1;
     if (p == current_process || p->thread != 0)
         return -1;
 
-    process_clear(p);
-    return 0;
+    fd_table_close_all(&p->fds);
+    process_payload_reset(p);
+    return proc_table_release(&table, &p->desc);
 }
 
 int process_bind_thread(struct process *p, struct thread *t)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return -1;
     if (t == 0) {
         if (p->thread == 0)
@@ -155,7 +93,7 @@ int process_bind_thread(struct process *p, struct thread *t)
         p->thread = 0;
         return 0;
     }
-    if (p->state == PROCESS_NEW || p->state == PROCESS_ZOMBIE)
+    if (p->desc.state == PROCESS_NEW || p->desc.state == PROCESS_ZOMBIE)
         return -1;
     if (p->thread != 0 && p->thread != t)
         return -1;
@@ -166,19 +104,20 @@ int process_bind_thread(struct process *p, struct thread *t)
 
 int process_set_parent(struct process *child, struct process *parent)
 {
-    if (!process_valid(child) || child->state != PROCESS_NEW ||
-        !process_valid(parent) || parent->state == PROCESS_UNUSED ||
-        parent->state == PROCESS_ZOMBIE)
+    if (!process_valid(child) || child->desc.state != PROCESS_NEW ||
+        !process_valid(parent) || parent->desc.state == PROCESS_UNUSED ||
+        parent->desc.state == PROCESS_ZOMBIE)
         return -1;
-    child->parent = parent;
+    child->desc.parent = &parent->desc;
+    child->desc.ppid = parent->desc.pid;
     return 0;
 }
 
 int process_set_exit_code(struct process *p, u32 code)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return -1;
-    p->exit_code = code;
+    p->desc.exit_code = code;
     return 0;
 }
 
@@ -187,11 +126,12 @@ int process_signal_can_send(const struct process *sender,
 {
     if (!process_valid(sender) || !process_valid(target))
         return 0;
-    if (sender->state == PROCESS_UNUSED || target->state == PROCESS_UNUSED)
+    if (sender->desc.state == PROCESS_UNUSED ||
+        target->desc.state == PROCESS_UNUSED)
         return 0;
-    if (target->state == PROCESS_ZOMBIE)
+    if (target->desc.state == PROCESS_ZOMBIE)
         return 0;
-    return sender == target || target->parent == sender;
+    return sender == target || target->desc.parent == &sender->desc;
 }
 
 /*
@@ -203,25 +143,26 @@ int process_signal_can_send_group(const struct process *sender,
 {
     if (!process_valid(sender) || !process_valid(target))
         return 0;
-    if (sender->state == PROCESS_UNUSED || target->state == PROCESS_UNUSED)
+    if (sender->desc.state == PROCESS_UNUSED ||
+        target->desc.state == PROCESS_UNUSED)
         return 0;
-    if (target->state == PROCESS_ZOMBIE)
+    if (target->desc.state == PROCESS_ZOMBIE)
         return 0;
-    return sender->sid == target->sid && target->pgid != 0;
+    return sender->desc.sid == target->desc.sid && target->desc.pgid != 0;
 }
 
 u32 process_getpgid(const struct process *p)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return 0;
-    return p->pgid;
+    return p->desc.pgid;
 }
 
 u32 process_getsid(const struct process *p)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return 0;
-    return p->sid;
+    return p->desc.sid;
 }
 
 /*
@@ -230,243 +171,130 @@ u32 process_getsid(const struct process *p)
  */
 int process_setpgid(struct process *p, u32 pgid)
 {
-    u32 i;
-    int found = 0;
-
-    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        p->state == PROCESS_ZOMBIE || pgid == 0)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED ||
+        p->desc.state == PROCESS_ZOMBIE || pgid == 0)
         return -1;
-    if (p->pid == p->sid)
+    if (p->desc.pid == p->desc.sid)
         return -1;
-    if (pgid == p->pid) {
-        p->pgid = pgid;
+    if (pgid == p->desc.pid) {
+        p->desc.pgid = pgid;
         return 0;
     }
 
     /*
-     * 组 leader 可能已经退出，但组里还有成员；不能只按 pgid==pid 找 leader。
-     * 任一活成员存在且会话一致，就说明该组可加入。
+     * 组 leader 可能已经退出，但组里还有成员；只要还有同会话的活成员，
+     * 该组就存在且可加入。跨会话的组一律拒绝。
      */
-    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
-        struct process *q = &process_table[i];
-
-        if (q->state == PROCESS_UNUSED || q->state == PROCESS_ZOMBIE ||
-            q->pgid != pgid)
-            continue;
-        if (q->sid != p->sid)
-            return -1;
-        found = 1;
-        break;
-    }
-    if (!found)
+    if (!proc_table_group_exists(&table, pgid))
         return -1;
-    p->pgid = pgid;
+    if (!proc_table_group_in_session(&table, pgid, p->desc.sid))
+        return -1;
+    p->desc.pgid = pgid;
     return 0;
 }
 
 int process_setsid(struct process *p)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        p->state == PROCESS_ZOMBIE)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED ||
+        p->desc.state == PROCESS_ZOMBIE)
         return -1;
-    if (p->pid == p->pgid)
+    if (p->desc.pid == p->desc.pgid)
         return -1;
-    p->sid = p->pid;
-    p->pgid = p->pid;
+    p->desc.sid = p->desc.pid;
+    p->desc.pgid = p->desc.pid;
     return 0;
 }
 
 int process_group_exists(u32 pgid)
 {
-    u32 i;
-
-    if (pgid == 0)
-        return 0;
-    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
-        struct process *p = &process_table[i];
-
-        if (p->state != PROCESS_UNUSED && p->state != PROCESS_ZOMBIE &&
-            p->pgid == pgid)
-            return 1;
-    }
-    return 0;
+    return proc_table_group_exists(&table, pgid);
 }
 
 int process_group_in_session(u32 pgid, u32 sid)
 {
-    u32 i;
-
-    if (pgid == 0 || sid == 0)
-        return 0;
-    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
-        struct process *p = &process_table[i];
-
-        if (p->state != PROCESS_UNUSED && p->state != PROCESS_ZOMBIE &&
-            p->pgid == pgid && p->sid == sid)
-            return 1;
-    }
-    return 0;
+    return proc_table_group_in_session(&table, pgid, sid);
 }
 
 int process_session_exists(u32 sid)
 {
-    u32 i;
-
-    if (sid == 0)
-        return 0;
-    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
-        struct process *p = &process_table[i];
-
-        if (p->state != PROCESS_UNUSED && p->state != PROCESS_ZOMBIE &&
-            p->sid == sid)
-            return 1;
-    }
-    return 0;
+    return proc_table_session_exists(&table, sid);
 }
 
+/*
+ * 以下 process_signal_* 只是 App 的状态守卫：ZOMBIE 不再收信号，UNUSED
+ * 无意义。真正的位图操作只有 common/proc 一份。
+ */
 int process_signal_send(struct process *p, u32 sig)
 {
-    u32 bit;
-
-    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        p->state == PROCESS_ZOMBIE)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED ||
+        p->desc.state == PROCESS_ZOMBIE)
         return -1;
-    if (sig == 0 || sig > FORTUNA_SIG_MAX)
-        return -1;
-    bit = 1u << (sig - 1u);
-    if (process_signal_handler(p, sig) == FORTUNA_SIG_IGN) {
-        p->pending &= ~bit;
-        p->last_sig = sig;
-        return 0;
-    }
-    p->pending |= bit;
-    p->last_sig = sig;
-    return 0;
+    return proc_sig_send(&p->sig, sig);
 }
 
 u32 process_signal_next(struct process *p)
 {
-    u32 sig;
-
-    if (!process_valid(p) || p->state == PROCESS_UNUSED || p->pending == 0)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return 0;
-    for (sig = 1; sig <= FORTUNA_SIG_MAX; sig++) {
-        u32 bit = 1u << (sig - 1u);
-
-        if ((p->pending & bit) == 0)
-            continue;
-        p->pending &= ~bit;
-        p->last_sig = sig;
-        return sig;
-    }
-    return 0;
+    return proc_sig_next(&p->sig);
 }
 
-/*
- * F003.10：只从 set 选中的 pending 里取最低信号号，其他 pending 保持不动。
- * 内核单核运行，检查与清除之间不会切到另一个进程，因此这是一次原子取走。
- */
 u32 process_signal_take(struct process *p, u32 set)
 {
-    u32 sig;
-
-    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        p->state == PROCESS_ZOMBIE || p->pending == 0 || set == 0)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED ||
+        p->desc.state == PROCESS_ZOMBIE)
         return 0;
-    for (sig = 1; sig <= FORTUNA_SIG_MAX; sig++) {
-        u32 bit = 1u << (sig - 1u);
-
-        if ((p->pending & bit) == 0 || (set & bit) == 0)
-            continue;
-        p->pending &= ~bit;
-        p->last_sig = sig;
-        return sig;
-    }
-    return 0;
+    return proc_sig_take(&p->sig, set);
 }
 
 u32 process_signal_pending(const struct process *p)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return 0;
-    return p->pending;
+    return proc_sig_pending(&p->sig);
 }
 
 u32 process_signal_last(const struct process *p)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return 0;
-    return p->last_sig;
+    return proc_sig_last(&p->sig);
 }
 
 int process_signal_clear(struct process *p, u32 sig)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        sig == 0 || sig > FORTUNA_SIG_MAX)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return -1;
-    p->pending &= ~(1u << (sig - 1u));
-    return 0;
+    return proc_sig_clear(&p->sig, sig);
 }
 
 u32 process_signal_peek(const struct process *p)
 {
-    u32 sig;
-
-    if (!process_valid(p) || p->state == PROCESS_UNUSED || p->pending == 0)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return 0;
-    for (sig = 1; sig <= FORTUNA_SIG_MAX; sig++) {
-        if ((p->pending & (1u << (sig - 1u))) != 0)
-            return sig;
-    }
-    return 0;
+    return proc_sig_peek(&p->sig);
 }
 
 u32 process_signal_peek_unblocked(const struct process *p)
 {
-    u32 sig;
-
-    if (!process_valid(p) || p->state == PROCESS_UNUSED || p->pending == 0)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return 0;
-    for (sig = 1; sig <= FORTUNA_SIG_MAX; sig++) {
-        u32 bit = 1u << (sig - 1u);
-
-        if ((p->pending & bit) == 0)
-            continue;
-        if (sig != FORTUNA_SIGKILL && (p->sig_blocked & bit) != 0)
-            continue;
-        return sig;
-    }
-    return 0;
+    return proc_sig_peek_unblocked(&p->sig);
 }
 
 u32 process_signal_mask(const struct process *p)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return 0;
-    return p->sig_blocked;
+    return proc_sig_mask(&p->sig);
 }
 
 int process_signal_mask_set(struct process *p, u32 how, u32 mask)
 {
-    u32 bits = mask & 0x7ffffffeu;
-    u32 blocked;
-
-    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        p->state == PROCESS_ZOMBIE || how > FORTUNA_SIG_SETMASK)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED ||
+        p->desc.state == PROCESS_ZOMBIE)
         return -1;
-    bits &= ~(1u << (FORTUNA_SIGKILL - 1u));
-    bits &= ~(1u << (FORTUNA_SIGSTOP - 1u));
-    blocked = p->sig_blocked;
-    if (how == FORTUNA_SIG_BLOCK)
-        blocked |= bits;
-    else if (how == FORTUNA_SIG_UNBLOCK)
-        blocked &= ~bits;
-    else
-        blocked = bits;
-    blocked &= ~(1u << (FORTUNA_SIGKILL - 1u));
-    blocked &= ~(1u << (FORTUNA_SIGSTOP - 1u));
-    p->sig_blocked = blocked;
-    return 0;
+    return proc_sig_mask_set(&p->sig, how, mask);
 }
 
 int process_sigaction(struct process *p, u32 sig, u32 handler)
@@ -476,8 +304,8 @@ int process_sigaction(struct process *p, u32 sig, u32 handler)
 
 int process_sigaction_flags(struct process *p, u32 sig, u32 handler, u32 flags)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        p->state == PROCESS_ZOMBIE)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED ||
+        p->desc.state == PROCESS_ZOMBIE)
         return -1;
     if (sig == 0 || sig > FORTUNA_SIG_MAX ||
         sig == FORTUNA_SIGKILL || sig == FORTUNA_SIGSTOP)
@@ -498,27 +326,21 @@ int process_sigaction_flags(struct process *p, u32 sig, u32 handler, u32 flags)
     } else {
         flags = 0;
     }
-    p->sig_handler[sig] = handler;
-    p->sig_flags[sig] = flags;
-    if (handler == FORTUNA_SIG_IGN)
-        p->pending &= ~(1u << (sig - 1u));
-    return 0;
+    return proc_sig_set_handler(&p->sig, sig, handler, flags);
 }
 
 u32 process_signal_handler(const struct process *p, u32 sig)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        sig == 0 || sig > FORTUNA_SIG_MAX)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return FORTUNA_SIG_DFL;
-    return p->sig_handler[sig];
+    return proc_sig_handler(&p->sig, sig);
 }
 
 u32 process_signal_flags(const struct process *p, u32 sig)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        sig == 0 || sig > FORTUNA_SIG_MAX)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return 0;
-    return p->sig_flags[sig];
+    return proc_sig_flags(&p->sig, sig);
 }
 
 /*
@@ -528,8 +350,8 @@ u32 process_signal_flags(const struct process *p, u32 sig)
  */
 int process_signal_altstack_set(struct process *p, u32 base, u32 size)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        p->state == PROCESS_ZOMBIE)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED ||
+        p->desc.state == PROCESS_ZOMBIE)
         return -1;
     if (p->sig_alt_active != 0)
         return -1;
@@ -556,7 +378,7 @@ int process_signal_altstack_get(const struct process *p, u32 *base, u32 *size)
         *base = 0;
     if (size != 0)
         *size = 0;
-    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED ||
         p->sig_alt_valid == 0)
         return 0;
     if (base != 0)
@@ -568,54 +390,23 @@ int process_signal_altstack_get(const struct process *p, u32 *base, u32 *size)
 
 int process_signal_altstack_active(const struct process *p)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return 0;
     return p->sig_alt_active != 0;
 }
 
-/*
- * F003.12：只返回“现在会打断阻塞系统调用”的信号。
- * SIGKILL 不进入延迟集合；handler 正在运行时，其他信号按 F003.5
- * 延迟，不能让 handler 自己的阻塞调用被第二次打断；SIG_IGN 和默认
- * 忽略的 SIGCHLD 也不算。
- */
 u32 process_signal_interrupt_pending(const struct process *p)
 {
-    u32 pending;
-    u32 sig;
-
-    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        p->state == PROCESS_ZOMBIE)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED ||
+        p->desc.state == PROCESS_ZOMBIE)
         return 0;
-    pending = p->pending;
-    if ((pending & (1u << (FORTUNA_SIGKILL - 1u))) != 0)
-        return FORTUNA_SIGKILL;
-    if (p->in_handler != 0)
-        return 0;
-    for (sig = 1; sig <= FORTUNA_SIG_MAX; sig++) {
-        u32 bit = 1u << (sig - 1u);
-        u32 handler;
-
-        if ((pending & bit) == 0 || (p->sig_blocked & bit) != 0)
-            continue;
-        handler = p->sig_handler[sig];
-        if (sig == FORTUNA_SIGCHLD &&
-            (handler == FORTUNA_SIG_DFL || handler == FORTUNA_SIG_IGN))
-            continue;
-        if (sig == FORTUNA_SIGCONT &&
-            (handler == FORTUNA_SIG_DFL || handler == FORTUNA_SIG_IGN))
-            continue;
-        if (handler == FORTUNA_SIG_IGN)
-            continue;
-        return sig;
-    }
-    return 0;
+    return proc_sig_interrupt_pending(&p->sig);
 }
 
 void process_syscall_restart_record(struct process *p, u32 pc, u32 a0)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        p->state == PROCESS_ZOMBIE)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED ||
+        p->desc.state == PROCESS_ZOMBIE)
         return;
     p->restart_pc = pc;
     p->restart_a0 = a0;
@@ -646,32 +437,23 @@ void process_syscall_restart_clear(struct process *p)
 int process_signal_inherit(struct process *child,
                            const struct process *parent)
 {
-    u32 i;
-
-    if (!process_valid(child) || child->state == PROCESS_UNUSED ||
-        !process_valid(parent) || parent->state == PROCESS_UNUSED)
+    if (!process_valid(child) || child->desc.state == PROCESS_UNUSED ||
+        !process_valid(parent) || parent->desc.state == PROCESS_UNUSED)
         return -1;
-    for (i = 0; i <= FORTUNA_SIG_MAX; i++) {
-        child->sig_handler[i] = parent->sig_handler[i];
-        child->sig_flags[i] = parent->sig_flags[i];
-    }
-    child->sig_blocked = parent->sig_blocked;
+    proc_sig_inherit(&child->sig, &parent->sig);
     child->sig_alt_base = parent->sig_alt_base;
     child->sig_alt_size = parent->sig_alt_size;
     child->sig_alt_valid = parent->sig_alt_valid;
     child->sig_alt_active = 0;
-    child->in_handler = 0;
-    child->active_sig = 0;
     child->restart_valid = 0;
     return 0;
 }
 
 int process_signal_reset(struct process *p)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return -1;
-    signal_handlers_clear(p);
-    p->in_handler = 0;
+    app_signal_state_reset(p);
     return 0;
 }
 
@@ -682,121 +464,92 @@ int process_signal_enter(struct process *p, u32 sig)
 
 int process_signal_enter_alt(struct process *p, u32 sig, int on_alt)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        p->in_handler != 0 || sig == 0 || sig > FORTUNA_SIG_MAX ||
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED ||
         (on_alt != 0 && p->sig_alt_valid == 0))
         return -1;
-    p->in_handler = 1;
-    p->active_sig = (u8)sig;
+    if (proc_sig_enter(&p->sig, sig) != 0)
+        return -1;
     p->sig_alt_active = on_alt != 0;
     return 0;
 }
 
 int process_signal_leave(struct process *p)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED ||
-        p->in_handler == 0)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return -1;
-    p->in_handler = 0;
-    p->active_sig = 0;
+    if (proc_sig_leave(&p->sig) != 0)
+        return -1;
     p->sig_alt_active = 0;
     return 0;
 }
 
 int process_signal_in_handler(const struct process *p)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return 0;
-    return p->in_handler != 0;
+    return proc_sig_in_handler(&p->sig);
 }
 
 int process_reparent_children(struct process *parent, struct process *new_parent)
 {
-    u32 i;
-    int moved = 0;
-
-    if (!process_valid(parent) || parent->state == PROCESS_UNUSED)
+    if (!process_valid(parent) || parent->desc.state == PROCESS_UNUSED)
         return -1;
     if (new_parent == parent)
         return -1;
     if (new_parent != 0 &&
-        (!process_valid(new_parent) || new_parent->state == PROCESS_UNUSED))
+        (!process_valid(new_parent) ||
+         new_parent->desc.state == PROCESS_UNUSED))
         return -1;
 
-    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
-        struct process *p = &process_table[i];
-
-        if (p == parent || p->state == PROCESS_UNUSED || p->parent != parent)
-            continue;
-        p->parent = new_parent;
-        moved++;
-    }
-    return moved;
+    return proc_table_reparent(&table, &parent->desc,
+                               new_parent != 0 ? &new_parent->desc : 0);
 }
 
 int process_reparent_orphans(struct process *parent)
 {
     struct process *init;
 
-    if (!process_valid(parent) || parent->state == PROCESS_UNUSED)
+    if (!process_valid(parent) || parent->desc.state == PROCESS_UNUSED)
         return -1;
 
     init = process_find(FORTUNA_INIT_PID);
-    if (init == 0 || init == parent || init->state == PROCESS_UNUSED ||
-        init->state == PROCESS_ZOMBIE)
+    if (init == 0 || init == parent || init->desc.state == PROCESS_UNUSED ||
+        init->desc.state == PROCESS_ZOMBIE)
         init = 0;
     return process_reparent_children(parent, init);
 }
 
 u32 process_parent_pid(const struct process *p)
 {
-    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return FORTUNA_PID_NONE;
-    if (p->parent == 0 || p->parent->state == PROCESS_UNUSED)
+    if (p->desc.parent == 0 || p->desc.parent->state == PROCESS_UNUSED)
         return FORTUNA_PID_NONE;
-    return p->parent->pid;
+    return p->desc.parent->pid;
 }
 
 struct process *process_find(u32 pid)
 {
-    u32 i;
+    struct proc_desc *d = proc_table_find(&table, pid);
 
-    if (pid == FORTUNA_PID_NONE)
-        return 0;
-
-    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
-        struct process *p = &process_table[i];
-
-        if (p->state != PROCESS_UNUSED && p->pid == pid)
-            return p;
-    }
-
-    return 0;
+    return d != 0 ? (struct process *)d : 0;
 }
 
 struct process *process_at(u32 index)
 {
-    if (index >= FORTUNA_MAX_PROCESSES)
-        return 0;
-    return &process_table[index];
+    struct proc_desc *d = proc_table_at(&table, index);
+
+    return d != 0 ? (struct process *)d : 0;
 }
 
 u32 process_capacity(void)
 {
-    return FORTUNA_MAX_PROCESSES;
+    return proc_table_capacity(&table);
 }
 
 u32 process_count(void)
 {
-    u32 i;
-    u32 count = 0;
-
-    for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
-        if (process_table[i].state != PROCESS_UNUSED)
-            count++;
-    }
-
-    return count;
+    return proc_table_count(&table);
 }
 
 struct process *process_current(void)
@@ -813,9 +566,9 @@ int process_set_current(struct process *p)
 
     if (!process_valid(p))
         return -1;
-    if (p->state == PROCESS_UNUSED ||
-        p->state == PROCESS_NEW ||
-        p->state == PROCESS_ZOMBIE)
+    if (p->desc.state == PROCESS_UNUSED ||
+        p->desc.state == PROCESS_NEW ||
+        p->desc.state == PROCESS_ZOMBIE)
         return -1;
 
     current_process = p;
@@ -824,20 +577,20 @@ int process_set_current(struct process *p)
 
 int process_set_state(struct process *p, enum process_state state)
 {
-    enum process_state from;
+    u8 from;
 
-    if (!process_valid(p) || p->state == PROCESS_UNUSED)
+    if (!process_valid(p) || p->desc.state == PROCESS_UNUSED)
         return -1;
 
-    from = (enum process_state)p->state;
-    if (from == state)
+    from = p->desc.state;
+    if (from == (u8)state)
         return 0;
-    if (!process_transition_allowed(from, state))
+    if (!proc_state_transition_allowed(from, (u8)state))
         return -1;
 
     if (state == PROCESS_BLOCKED)
         p->blocks++;
-    p->state = (u8)state;
+    p->desc.state = (u8)state;
     return 0;
 }
 
@@ -850,22 +603,5 @@ int process_current_set_state(enum process_state state)
 
 const char *process_state_name(enum process_state state)
 {
-    switch (state) {
-    case PROCESS_UNUSED:
-        return "unused";
-    case PROCESS_NEW:
-        return "new";
-    case PROCESS_READY:
-        return "ready";
-    case PROCESS_RUNNING:
-        return "running";
-    case PROCESS_BLOCKED:
-        return "blocked";
-    case PROCESS_ZOMBIE:
-        return "zombie";
-    case PROCESS_STOPPED:
-        return "stopped";
-    default:
-        return "unknown";
-    }
+    return proc_state_name((u8)state);
 }

@@ -5,13 +5,34 @@
 #include "types.h"
 #include "vm.h"
 
+#include "signal.h"
+#include "table.h"
+
 #define FORTUNA_MAX_PROCESSES 16u
 #define FORTUNA_PID_NONE 0u
 #define FORTUNA_INIT_PID 1u
 
-#define FORTUNA_SIGINT 2u
-#define FORTUNA_SIGKILL 9u
-#define FORTUNA_SIGSEGV 11u
+/*
+ * 信号号、位规范、handler 语义全部来自 common/proc。这里只保留历史名字，
+ * 避免调用点出现两套常量；任何一处数值都不得在本文件重新写死。
+ */
+#define FORTUNA_SIGINT PROC_SIGINT
+#define FORTUNA_SIGKILL PROC_SIGKILL
+#define FORTUNA_SIGSEGV PROC_SIGSEGV
+#define FORTUNA_SIGPIPE PROC_SIGPIPE
+#define FORTUNA_SIGTERM PROC_SIGTERM
+#define FORTUNA_SIGCHLD PROC_SIGCHLD
+#define FORTUNA_SIGCONT PROC_SIGCONT
+#define FORTUNA_SIGSTOP PROC_SIGSTOP
+#define FORTUNA_SIGTSTP PROC_SIGTSTP
+#define FORTUNA_SIGTTIN PROC_SIGTTIN
+#define FORTUNA_SIGTTOU PROC_SIGTTOU
+#define FORTUNA_SIG_MAX PROC_SIG_MAX
+#define FORTUNA_SIG_DFL PROC_SIG_DFL
+#define FORTUNA_SIG_IGN PROC_SIG_IGN
+#define FORTUNA_SIG_BLOCK PROC_SIG_BLOCK
+#define FORTUNA_SIG_UNBLOCK PROC_SIG_UNBLOCK
+#define FORTUNA_SIG_SETMASK PROC_SIG_SETMASK
 
 /*
  * F003.27：SYS_WAIT 的 a2 选项。默认 0 保持 F003.3 的“只等退出”语义；
@@ -22,20 +43,6 @@
 #define FORTUNA_WAIT_WCONTINUED 2u
 #define FORTUNA_WAIT_STOP_CODE(sig) (0x40000000u | (u32)(sig))
 #define FORTUNA_WAIT_CONTINUED_CODE 0x20000000u
-#define FORTUNA_SIGPIPE 13u
-#define FORTUNA_SIGTERM 15u
-#define FORTUNA_SIGCHLD 17u
-#define FORTUNA_SIGCONT 18u
-#define FORTUNA_SIGSTOP 19u
-#define FORTUNA_SIGTSTP 20u
-#define FORTUNA_SIGTTIN 21u
-#define FORTUNA_SIGTTOU 22u
-#define FORTUNA_SIG_MAX 31u
-#define FORTUNA_SIG_DFL 0u
-#define FORTUNA_SIG_IGN 1u
-#define FORTUNA_SIG_BLOCK 0u
-#define FORTUNA_SIG_UNBLOCK 1u
-#define FORTUNA_SIG_SETMASK 2u
 #define FORTUNA_SIGFRAME_MAGIC 0x53494746u
 #define FORTUNA_SA_RESTART 0x00000001u
 #define FORTUNA_SA_ONSTACK 0x00000002u
@@ -59,52 +66,56 @@ struct signal_frame {
     u32 flags;
 };
 
+/* 状态机取值即共享层取值，两个内核的 ps/日志不会各说各话。 */
 enum process_state {
-    PROCESS_UNUSED = 0,
-    PROCESS_NEW,
-    PROCESS_READY,
-    PROCESS_RUNNING,
-    PROCESS_BLOCKED,
-    PROCESS_ZOMBIE,
-    PROCESS_STOPPED
+    PROCESS_UNUSED = PROC_STATE_UNUSED,
+    PROCESS_NEW = PROC_STATE_NEW,
+    PROCESS_READY = PROC_STATE_READY,
+    PROCESS_RUNNING = PROC_STATE_RUNNING,
+    PROCESS_BLOCKED = PROC_STATE_BLOCKED,
+    PROCESS_ZOMBIE = PROC_STATE_ZOMBIE,
+    PROCESS_STOPPED = PROC_STATE_STOPPED
 };
 
 /*
  * F003.1：进程描述符持有身份、父子关系、退出码、每进程 fd 表、
  * 绑定线程和一份独立 Sv32 地址空间。
+ *
+ * desc/sig 必须内嵌而不是另立一份：身份与信号状态只有一套实现，
+ * 本结构只补 App 独有的载荷（地址空间、fd、备用栈、重启现场）。
  */
 struct process {
-    u32 pid;
-    u32 pgid;               /* F003.15：进程组 ID；0 只出现在 UNUSED 槽 */
-    u32 sid;                /* F003.15：会话 ID，组长进程的 sid 等于 pgrp */
+    struct proc_desc desc;  /* 必须首位：共享层用 (struct process *)desc 还原 */
+    struct proc_sig sig;
     u32 blocks;             /* 进入 BLOCKED 的累计次数 */
-    u32 exit_code;
-    u32 pending;            /* F003.3：1..31 号信号的 pending 位图 */
-    u32 last_sig;
-    u32 sig_blocked;        /* F003.6：1..31 号信号的阻塞位图 */
-    u32 sig_handler[FORTUNA_SIG_MAX + 1u]; /* F003.5：按信号号存用户 handler */
-    u32 sig_flags[FORTUNA_SIG_MAX + 1u];   /* F003.12：按信号号存 SA_RESTART/SA_ONSTACK */
     u32 restart_pc;         /* F003.12：被打断的 ecall 地址 */
     u32 restart_a0;         /* F003.12：ecall 前的原始 a0 */
     u32 sig_alt_base;       /* F003.13：备用信号栈底 */
     u32 sig_alt_size;       /* F003.13：备用信号栈大小 */
-    struct process *parent;
     struct fd_table fds;
     struct thread *thread;
     struct vm_space vm;
-    u8 state;
-    u8 slot;
     u8 waiting_child;
-    u8 stop_sig;            /* F003.27：最近一次停止信号，供 WUNTRACED 报告 */
-    u8 continued;           /* F003.27：SIGCONT 恢复事件尚未被 WCONTINUED 取走 */
-    u8 in_handler;          /* F003.5：正在用户 handler 里，延迟其他信号 */
-    u8 active_sig;          /* F003.12：当前 handler 对应的信号号 */
     u8 restart_valid;       /* F003.12：restart_pc/restart_a0 是否有效 */
     u8 sig_alt_valid;       /* F003.13：是否配置了备用信号栈 */
     u8 sig_alt_active;      /* F003.13：当前 handler 是否正在备用栈上 */
 };
 
 void process_system_init(void);
+
+/*
+ * desc 必须是宿主结构首成员，因此这两次转换是恒等的；
+ * 集中在这里，调用点就不必到处写类型转换。
+ */
+static inline struct process *process_of(struct proc_desc *d)
+{
+    return (struct process *)d;
+}
+
+static inline struct process *process_parent(const struct process *p)
+{
+    return (struct process *)p->desc.parent;
+}
 
 struct process *process_alloc(void);
 int process_release(struct process *p);

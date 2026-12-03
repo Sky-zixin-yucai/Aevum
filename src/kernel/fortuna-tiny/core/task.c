@@ -363,7 +363,7 @@ task_t *task_get_mut(task_id_t id)
     return &g_tasks[id];
 }
 
-int task_set_pid(task_id_t id, uint8_t pid)
+int task_set_pid(task_id_t id, uint32_t pid)
 {
     task_t *task = task_get_mut(id);
 

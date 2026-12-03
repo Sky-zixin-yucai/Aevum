@@ -56,7 +56,7 @@ static void panic_code(const char *message, u32 scause, u32 sepc,
     uart_puts(" satp=");
     uart_put_u32(satp);
     uart_puts(" pid=");
-    uart_put_u32(p != 0 ? p->pid : 0);
+    uart_put_u32(p != 0 ? p->desc.pid : 0);
     uart_puts(" tid=");
     uart_put_u32(sched_current_index());
     uart_puts(" orig_sp=");
@@ -148,7 +148,7 @@ static void terminate_process(struct process *p, u32 sig)
 
     if (p == 0)
         return;
-    parent = p->parent;
+    parent = process_parent(p);
     (void)process_set_exit_code(p, 0x80000000u | sig);
     (void)process_reparent_orphans(p);
     fd_table_close_all(&p->fds);
@@ -163,17 +163,17 @@ static void deliver_signals(struct trap_frame *frame)
 {
     struct process *p = process_current();
 
-    if (p == 0 || p->state == PROCESS_ZOMBIE)
+    if (p == 0 || p->desc.state == PROCESS_ZOMBIE)
         return;
     for (;;) {
         u32 handler;
         u32 pending = process_signal_pending(p);
-        u32 sig = ((pending & (1u << (FORTUNA_SIGKILL - 1u))) != 0) ?
+        u32 sig = ((pending & (PROC_SIG_BIT(FORTUNA_SIGKILL))) != 0) ?
                   FORTUNA_SIGKILL : process_signal_peek_unblocked(p);
 
         if (sig == 0)
             return;
-        if (p->in_handler && sig != FORTUNA_SIGKILL)
+        if (p->sig.in_handler && sig != FORTUNA_SIGKILL)
             return;
         handler = process_signal_handler(p, sig);
         if (sig == FORTUNA_SIGKILL)
@@ -216,7 +216,7 @@ static void deliver_signals(struct trap_frame *frame)
 static void handle_user_page_fault(struct trap_frame *frame, u32 code, u32 scause)
 {
     struct process *p = process_current();
-    u32 bit = 1u << (FORTUNA_SIGSEGV - 1u);
+    u32 bit = PROC_SIG_BIT(FORTUNA_SIGSEGV);
     u32 stval;
 
     __asm__ volatile("csrr %0, stval" : "=r"(stval));
@@ -230,12 +230,12 @@ static void handle_user_page_fault(struct trap_frame *frame, u32 code, u32 scaus
     uart_puts(" sepc=");
     uart_put_u32(frame->sepc);
     uart_puts(" pid=");
-    uart_put_u32(p != 0 ? p->pid : 0);
+    uart_put_u32(p != 0 ? p->desc.pid : 0);
     uart_puts(" tid=");
     uart_put_u32(sched_current_index());
     uart_puts("\n");
 
-    if (p == 0 || p->state == PROCESS_ZOMBIE) {
+    if (p == 0 || p->desc.state == PROCESS_ZOMBIE) {
         panic_code("user page fault without process", scause, frame->sepc,
                    frame);
     }
@@ -287,7 +287,7 @@ struct trap_frame *trap_handler(struct trap_frame *frame)
              * 信号会输给退出码。进入 ecall 时先处理待决 SIGKILL。
              */
             if ((process_signal_pending(process_current()) &
-                 (1u << (FORTUNA_SIGKILL - 1u))) != 0) {
+                 (PROC_SIG_BIT(FORTUNA_SIGKILL))) != 0) {
                 deliver_signals(frame);
                 return sched_on_trap(frame);
             }

@@ -528,7 +528,7 @@ static void sys_getpid(struct trap_frame *frame)
 {
     struct process *p = process_current();
 
-    frame->regs[9] = p != 0 ? p->pid : (u32)-1;
+    frame->regs[9] = p != 0 ? p->desc.pid : (u32)-1;
 }
 
 static void sys_thread_pid(struct trap_frame *frame)
@@ -556,19 +556,19 @@ static struct process *child_find(struct process *parent, u32 pid, u32 options)
     for (i = 0; i < process_capacity(); i++) {
         struct process *p = process_at(i);
 
-        if (p == 0 || p->state == PROCESS_UNUSED || p->parent != parent)
+        if (p == 0 || p->desc.state == PROCESS_UNUSED || process_parent(p) != parent)
             continue;
-        if (pid != 0 && p->pid != pid)
+        if (pid != 0 && p->desc.pid != pid)
             continue;
-        if (p->state == PROCESS_ZOMBIE)
+        if (p->desc.state == PROCESS_ZOMBIE)
             return p;
         if (first == 0)
             first = p;
-        if (continued == 0 && p->continued != 0 &&
+        if (continued == 0 && p->desc.continued != 0 &&
             (options & FORTUNA_WAIT_WCONTINUED) != 0)
             continued = p;
-        if (stopped == 0 && p->state == PROCESS_STOPPED &&
-            p->stop_sig != 0 &&
+        if (stopped == 0 && p->desc.state == PROCESS_STOPPED &&
+            p->desc.stop_sig != 0 &&
             (options & FORTUNA_WAIT_WUNTRACED) != 0)
             stopped = p;
     }
@@ -585,11 +585,11 @@ static struct process *child_find(struct process *parent, u32 pid, u32 options)
 
 static int child_reap(struct process *child, u32 *pid, u32 *code)
 {
-    if (child == 0 || child->state != PROCESS_ZOMBIE)
+    if (child == 0 || child->desc.state != PROCESS_ZOMBIE)
         return -1;
 
-    *pid = child->pid;
-    *code = child->exit_code;
+    *pid = child->desc.pid;
+    *code = child->desc.exit_code;
 
     if (child->thread != 0) {
         if (sched_release_thread(child->thread) != 0)
@@ -604,10 +604,10 @@ static int child_reap(struct process *child, u32 *pid, u32 *code)
 
 static void notify_parent(struct process *p)
 {
-    struct process *parent = p->parent;
+    struct process *parent = process_parent(p);
 
-    if (parent == 0 || parent->state == PROCESS_UNUSED ||
-        parent->state == PROCESS_ZOMBIE)
+    if (parent == 0 || parent->desc.state == PROCESS_UNUSED ||
+        parent->desc.state == PROCESS_ZOMBIE)
         return;
     (void)process_signal_send(parent, FORTUNA_SIGCHLD);
     if (parent->waiting_child)
@@ -632,12 +632,12 @@ static void sys_fork(struct trap_frame *frame)
     }
 
     /* F003.15：fork 继承父进程的进程组和会话，不另开会话。 */
-    child->pgid = parent->pgid;
-    child->sid = parent->sid;
+    child->desc.pgid = parent->desc.pgid;
+    child->desc.sid = parent->desc.sid;
 
     if (process_set_parent(child, parent) != 0 ||
         process_signal_inherit(child, parent) != 0 ||
-        vm_space_clone(&child->vm, &parent->vm, child->slot) != 0 ||
+        vm_space_clone(&child->vm, &parent->vm, child->desc.slot) != 0 ||
         process_set_state(child, PROCESS_READY) != 0) {
         vm_space_free(&child->vm);
         (void)process_release(child);
@@ -655,7 +655,7 @@ static void sys_fork(struct trap_frame *frame)
         return;
     }
 
-    frame->regs[9] = child->pid;
+    frame->regs[9] = child->desc.pid;
 }
 
 static void sys_wait(struct trap_frame *frame)
@@ -681,7 +681,7 @@ static void sys_wait(struct trap_frame *frame)
             frame->regs[9] = (u32)-1;
             return;
         }
-        if (child->state == PROCESS_ZOMBIE) {
+        if (child->desc.state == PROCESS_ZOMBIE) {
             parent->waiting_child = 0;
             if (child_reap(child, &child_pid, &code) != 0) {
                 frame->regs[9] = (u32)-1;
@@ -692,27 +692,27 @@ static void sys_wait(struct trap_frame *frame)
             frame->regs[9] = child_pid;
             return;
         }
-        if (child->continued != 0 &&
+        if (child->desc.continued != 0 &&
             (options & FORTUNA_WAIT_WCONTINUED) != 0) {
             parent->waiting_child = 0;
-            child->continued = 0;
+            child->desc.continued = 0;
             *(volatile u32 *)code_ptr = FORTUNA_WAIT_CONTINUED_CODE;
-            frame->regs[9] = child->pid;
+            frame->regs[9] = child->desc.pid;
             return;
         }
-        if (child->state == PROCESS_STOPPED && child->stop_sig != 0 &&
+        if (child->desc.state == PROCESS_STOPPED && child->desc.stop_sig != 0 &&
             (options & FORTUNA_WAIT_WUNTRACED) != 0) {
-            u32 sig = child->stop_sig;
+            u32 sig = child->desc.stop_sig;
 
             parent->waiting_child = 0;
-            child->stop_sig = 0;
+            child->desc.stop_sig = 0;
             *(volatile u32 *)code_ptr = FORTUNA_WAIT_STOP_CODE(sig);
-            frame->regs[9] = child->pid;
+            frame->regs[9] = child->desc.pid;
             return;
         }
 
         parent->waiting_child = 1;
-        if (child->state == PROCESS_ZOMBIE) {
+        if (child->desc.state == PROCESS_ZOMBIE) {
             parent->waiting_child = 0;
             continue;
         }
@@ -735,7 +735,7 @@ static int kill_deliver(struct process *target, u32 sig, u32 self)
     if (process_signal_send(target, sig) != 0)
         return 0;
     handler = process_signal_handler(target, sig);
-    if (target->pid != self)
+    if (target->desc.pid != self)
         (void)sched_wake_process(target);
 
     /*
@@ -772,7 +772,7 @@ static void sys_kill(struct trap_frame *frame)
         frame->regs[9] = (u32)-1;
         return;
     }
-    self = sender->pid;
+    self = sender->desc.pid;
 
     /*
      * F003.15：pid>0 单进程；pid==0 当前进程组；pid<0 指定进程组。
@@ -789,14 +789,14 @@ static void sys_kill(struct trap_frame *frame)
         return;
     }
 
-    pgid = pid == 0 ? sender->pgid : (u32)(-pid);
+    pgid = pid == 0 ? sender->desc.pgid : (u32)(-pid);
     if (pgid == 0) {
         frame->regs[9] = (u32)-1;
         return;
     }
     for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
         target = process_at(i);
-        if (target == 0 || target->pgid != pgid)
+        if (target == 0 || target->desc.pgid != pgid)
             continue;
         if (!process_signal_can_send_group(sender, target))
             continue;
@@ -873,7 +873,7 @@ static void sys_getpgid(struct trap_frame *frame)
 
     p = frame->regs[9] == 0 ? process_current() :
                               process_find(frame->regs[9]);
-    if (p == 0 || (p != process_current() && p->parent != process_current()))
+    if (p == 0 || (p != process_current() && process_parent(p) != process_current()))
         frame->regs[9] = (u32)-1;
     else
         frame->regs[9] = process_getpgid(p);
@@ -886,11 +886,11 @@ static void sys_setpgid(struct trap_frame *frame)
     u32 pgid;
 
     p = frame->regs[9] == 0 ? self : process_find(frame->regs[9]);
-    if (self == 0 || p == 0 || (p != self && p->parent != self)) {
+    if (self == 0 || p == 0 || (p != self && process_parent(p) != self)) {
         frame->regs[9] = (u32)-1;
         return;
     }
-    pgid = frame->regs[10] != 0 ? frame->regs[10] : p->pid;
+    pgid = frame->regs[10] != 0 ? frame->regs[10] : p->desc.pid;
     frame->regs[9] = (u32)process_setpgid(p, pgid);
 }
 
@@ -900,7 +900,7 @@ static void sys_getsid(struct trap_frame *frame)
 
     p = frame->regs[9] == 0 ? process_current() :
                               process_find(frame->regs[9]);
-    if (p == 0 || (p != process_current() && p->parent != process_current()))
+    if (p == 0 || (p != process_current() && process_parent(p) != process_current()))
         frame->regs[9] = (u32)-1;
     else
         frame->regs[9] = process_getsid(p);
@@ -910,7 +910,7 @@ static void sys_setsid(struct trap_frame *frame)
 {
     struct process *p = process_current();
 
-    frame->regs[9] = p != 0 && process_setsid(p) == 0 ? p->sid : (u32)-1;
+    frame->regs[9] = p != 0 && process_setsid(p) == 0 ? p->desc.sid : (u32)-1;
 }
 
 static void sys_tcgetpgrp(struct trap_frame *frame)
@@ -922,7 +922,7 @@ static void sys_tcgetpgrp(struct trap_frame *frame)
         frame->regs[9] = (u32)-1;
         return;
     }
-    fg = tty_foreground_pgrp(p->sid);
+    fg = tty_foreground_pgrp(p->desc.sid);
     frame->regs[9] = fg != 0 ? fg : (u32)-1;
 }
 
@@ -937,8 +937,8 @@ static void sys_tcsetpgrp(struct trap_frame *frame)
         frame->regs[9] = (u32)-1;
         return;
     }
-    fg = tty_foreground_pgrp(p->sid);
-    if (fg == 0 || pgid == 0 || !process_group_in_session(pgid, p->sid)) {
+    fg = tty_foreground_pgrp(p->desc.sid);
+    if (fg == 0 || pgid == 0 || !process_group_in_session(pgid, p->desc.sid)) {
         frame->regs[9] = (u32)-1;
         return;
     }
@@ -949,8 +949,8 @@ static void sys_tcsetpgrp(struct trap_frame *frame)
      * shell 在启动时把 SIGTTOU 设为 SIG_IGN，才能在前台作业结束后收回
      * 控制终端。
      */
-    ttou_bit = 1u << (FORTUNA_SIGTTOU - 1u);
-    if (p->pgid != fg &&
+    ttou_bit = PROC_SIG_BIT(FORTUNA_SIGTTOU);
+    if (p->desc.pgid != fg &&
         process_signal_handler(p, FORTUNA_SIGTTOU) != FORTUNA_SIG_IGN &&
         (process_signal_mask(p) & ttou_bit) == 0) {
         (void)process_signal_send(p, FORTUNA_SIGTTOU);
@@ -958,7 +958,7 @@ static void sys_tcsetpgrp(struct trap_frame *frame)
         return;
     }
 
-    frame->regs[9] = tty_set_foreground(p->sid, pgid) == 0 ? 0u : (u32)-1;
+    frame->regs[9] = tty_set_foreground(p->desc.sid, pgid) == 0 ? 0u : (u32)-1;
 }
 
 static void sys_sigreturn(struct trap_frame *frame)
@@ -984,7 +984,7 @@ static void sys_sigreturn(struct trap_frame *frame)
         return;
     }
 
-    active_sig = p->active_sig;
+    active_sig = p->sig.active_sig;
     if (process_signal_leave(p) != 0) {
         frame->regs[9] = (u32)-1;
         return;
@@ -1059,7 +1059,7 @@ static int signal_wakeup_pending(struct process *p)
     int wake = 0;
 
     for (sig = 1; sig <= FORTUNA_SIG_MAX; sig++) {
-        u32 bit = 1u << (sig - 1u);
+        u32 bit = PROC_SIG_BIT(sig);
         u32 handler;
 
         if ((pending & bit) == 0)

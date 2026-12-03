@@ -13,6 +13,8 @@
 
 表中的 App 与 x86 墙钟列不是同一台宿主、也不是同一工作量：App 的控制工作是共享几何 `path_step()`（约 0.38–0.40 ms），x86 用 `RT_WORK_US=350` 的固定忙等；两者的 `exec` 接近，但 App 的绝对延迟包含 QEMU virt 定时器和 TCG 路径。只能据此判断“是否掉 deadline”，不能据此给 CPU 性能排名。
 
+共享进程层 `common/proc` 接入 App 与 Tiny 后回归：App 0 后台单轮 `max=757 / p50=56 / p99=123 / jitter=662 / exec=426`（us），`miss=0`、`overrun=0`、`span=1000 ticks`；与接入前的 593–702 us 区间同一量级，说明进程身份/信号/进程表下沉没有动到控制环路径。
+
 ## 复现
 
 App：

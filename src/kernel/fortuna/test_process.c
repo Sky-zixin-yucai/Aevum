@@ -27,14 +27,14 @@ static void test_alloc_and_lookup(void)
 
     a = process_alloc();
     CHECK(a != 0);
-    CHECK(a->pid == 1);
-    CHECK(a->state == PROCESS_NEW);
+    CHECK(a->desc.pid == 1);
+    CHECK(a->desc.state == PROCESS_NEW);
     CHECK(a->blocks == 0);
-    CHECK(a->exit_code == 0);
-    CHECK(a->parent == 0);
+    CHECK(a->desc.exit_code == 0);
+    CHECK(a->desc.parent == 0);
     CHECK(a->waiting_child == 0);
     CHECK(a->vm.used == 0);
-    CHECK(a->slot == 0);
+    CHECK(a->desc.slot == 0);
     CHECK(a->thread == 0);
     CHECK(a->fds.entries[0].used && a->fds.entries[0].readable);
     CHECK(a->fds.entries[1].used && a->fds.entries[1].writable);
@@ -43,9 +43,9 @@ static void test_alloc_and_lookup(void)
 
     b = process_alloc();
     CHECK(b != 0);
-    CHECK(b->pid == 2);
-    CHECK(b->state == PROCESS_NEW);
-    CHECK(b->slot == 1);
+    CHECK(b->desc.pid == 2);
+    CHECK(b->desc.state == PROCESS_NEW);
+    CHECK(b->desc.slot == 1);
 
     CHECK(process_find(1) == a);
     CHECK(process_find(2) == b);
@@ -69,13 +69,13 @@ static void test_state_machine(void)
     CHECK(process_current() == 0);
 
     CHECK(process_set_state(p, PROCESS_READY) == 0);
-    CHECK(p->state == PROCESS_READY);
+    CHECK(p->desc.state == PROCESS_READY);
     CHECK(p->blocks == 0);
     CHECK(process_set_state(p, PROCESS_STOPPED) == 0);
-    CHECK(p->state == PROCESS_STOPPED);
+    CHECK(p->desc.state == PROCESS_STOPPED);
     CHECK(process_set_state(p, PROCESS_RUNNING) == -1);
     CHECK(process_set_state(p, PROCESS_READY) == 0);
-    CHECK(p->state == PROCESS_READY);
+    CHECK(p->desc.state == PROCESS_READY);
     CHECK(process_set_state(p, PROCESS_BLOCKED) == -1);
     CHECK(p->blocks == 0);
     CHECK(process_set_state(p, PROCESS_ZOMBIE) == 0);
@@ -89,23 +89,23 @@ static void test_state_machine(void)
     CHECK(process_set_current(p) == 0);
     CHECK(process_current() == p);
     CHECK(process_current_set_state(PROCESS_RUNNING) == 0);
-    CHECK(p->state == PROCESS_RUNNING);
+    CHECK(p->desc.state == PROCESS_RUNNING);
     CHECK(process_current_set_state(PROCESS_READY) == 0);
-    CHECK(p->state == PROCESS_READY);
+    CHECK(p->desc.state == PROCESS_READY);
     CHECK(process_set_current(p) == 0);
     CHECK(process_current_set_state(PROCESS_RUNNING) == 0);
     CHECK(process_current_set_state(PROCESS_BLOCKED) == 0);
-    CHECK(p->state == PROCESS_BLOCKED);
+    CHECK(p->desc.state == PROCESS_BLOCKED);
     CHECK(p->blocks == 1);
     CHECK(process_current_set_state(PROCESS_READY) == 0);
-    CHECK(p->state == PROCESS_READY);
+    CHECK(p->desc.state == PROCESS_READY);
     CHECK(p->blocks == 1);
     CHECK(process_current_set_state(PROCESS_RUNNING) == 0);
     CHECK(process_current_set_state(PROCESS_BLOCKED) == 0);
     CHECK(p->blocks == 2);
     CHECK(process_current_set_state(PROCESS_READY) == 0);
     CHECK(process_current_set_state(PROCESS_ZOMBIE) == 0);
-    CHECK(p->state == PROCESS_ZOMBIE);
+    CHECK(p->desc.state == PROCESS_ZOMBIE);
     CHECK(process_set_current(p) == -1);
     CHECK(process_current() == p);
     CHECK(process_release(p) == -1);
@@ -114,8 +114,8 @@ static void test_state_machine(void)
     CHECK(process_current() == 0);
     CHECK(process_current_set_state(PROCESS_READY) == -1);
     CHECK(process_release(p) == 0);
-    CHECK(p->state == PROCESS_UNUSED);
-    CHECK(process_find(p->pid) == 0);
+    CHECK(p->desc.state == PROCESS_UNUSED);
+    CHECK(process_find(p->desc.pid) == 0);
     CHECK(process_count() == 0);
 }
 
@@ -138,8 +138,8 @@ static void test_release_and_reuse(void)
     CHECK(process_set_state(b, PROCESS_READY) == 0);
     CHECK(process_set_current(b) == 0);
     CHECK(process_release(a) == 0);
-    CHECK(a->state == PROCESS_UNUSED);
-    CHECK(process_find(a->pid) == 0);
+    CHECK(a->desc.state == PROCESS_UNUSED);
+    CHECK(process_find(a->desc.pid) == 0);
     CHECK(process_count() == 1);
 
     CHECK(process_release(b) == -1);
@@ -149,9 +149,9 @@ static void test_release_and_reuse(void)
 
     a = process_alloc();
     CHECK(a != 0);
-    CHECK(a->slot == 0);
-    CHECK(a->pid == 3);
-    CHECK(a->state == PROCESS_NEW);
+    CHECK(a->desc.slot == 0);
+    CHECK(a->desc.pid == 3);
+    CHECK(a->desc.state == PROCESS_NEW);
 }
 
 static void test_full_table(void)
@@ -163,8 +163,8 @@ static void test_full_table(void)
     for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
         p = process_alloc();
         CHECK(p != 0);
-        CHECK(p->state == PROCESS_NEW);
-        CHECK(p->slot == i);
+        CHECK(p->desc.state == PROCESS_NEW);
+        CHECK(p->desc.slot == i);
     }
 
     CHECK(process_count() == FORTUNA_MAX_PROCESSES);
@@ -173,7 +173,7 @@ static void test_full_table(void)
     for (i = 0; i < FORTUNA_MAX_PROCESSES; i++) {
         p = process_at(i);
         CHECK(p != 0);
-        CHECK(p->state != PROCESS_UNUSED);
+        CHECK(p->desc.state != PROCESS_UNUSED);
         CHECK(process_release(p) == 0);
     }
 
@@ -213,10 +213,10 @@ static void test_lineage_and_exit(void)
     CHECK(parent != 0 && child != 0);
 
     CHECK(process_set_parent(child, parent) == 0);
-    CHECK(child->parent == parent);
+    CHECK(child->desc.parent == &parent->desc);
     CHECK(process_set_parent(child, 0) == -1);
     CHECK(process_set_exit_code(child, 7) == 0);
-    CHECK(child->exit_code == 7);
+    CHECK(child->desc.exit_code == 7);
     CHECK(process_set_exit_code(0, 7) == -1);
 
     CHECK(process_set_state(parent, PROCESS_READY) == 0);
@@ -254,8 +254,8 @@ static void test_signal_state(void)
     other = process_alloc();
     CHECK(parent != 0 && child != 0 && other != 0);
     CHECK(process_set_parent(child, parent) == 0);
-    CHECK(parent->pending == 0);
-    CHECK(parent->last_sig == 0);
+    CHECK(parent->sig.pending == 0);
+    CHECK(parent->sig.last == 0);
 
     CHECK(process_signal_can_send(parent, parent) == 1);
     CHECK(process_signal_can_send(parent, child) == 1);
@@ -290,14 +290,14 @@ static void test_signal_state(void)
     CHECK(process_signal_send(child, FORTUNA_SIGTERM) == 0);
     CHECK(process_signal_send(child, FORTUNA_SIGINT) == 0);
     CHECK(process_signal_take(child,
-                              (1u << (FORTUNA_SIGINT - 1u)) |
-                              (1u << (FORTUNA_SIGCHLD - 1u))) ==
+                              (PROC_SIG_BIT(FORTUNA_SIGINT)) |
+                              (PROC_SIG_BIT(FORTUNA_SIGCHLD))) ==
           FORTUNA_SIGINT);
-    CHECK(process_signal_pending(child) == (1u << (FORTUNA_SIGTERM - 1u)));
-    CHECK(process_signal_take(child, 1u << (FORTUNA_SIGINT - 1u)) == 0);
+    CHECK(process_signal_pending(child) == (PROC_SIG_BIT(FORTUNA_SIGTERM)));
+    CHECK(process_signal_take(child, PROC_SIG_BIT(FORTUNA_SIGINT)) == 0);
     CHECK(process_signal_take(child, 0) == 0);
-    CHECK(process_signal_take(0, 1u << (FORTUNA_SIGTERM - 1u)) == 0);
-    CHECK(process_signal_take(child, 1u << (FORTUNA_SIGTERM - 1u)) ==
+    CHECK(process_signal_take(0, PROC_SIG_BIT(FORTUNA_SIGTERM)) == 0);
+    CHECK(process_signal_take(child, PROC_SIG_BIT(FORTUNA_SIGTERM)) ==
           FORTUNA_SIGTERM);
     CHECK(process_signal_pending(child) == 0);
 
@@ -313,7 +313,7 @@ static void test_signal_state(void)
     CHECK(process_set_state(child, PROCESS_ZOMBIE) == 0);
     CHECK(process_signal_can_send(parent, child) == 0);
     CHECK(process_signal_send(child, FORTUNA_SIGTERM) == -1);
-    CHECK(process_signal_take(child, 1u << (FORTUNA_SIGTERM - 1u)) == 0);
+    CHECK(process_signal_take(child, PROC_SIG_BIT(FORTUNA_SIGTERM)) == 0);
 }
 
 static void test_signal_handler_state(void)
@@ -365,7 +365,7 @@ static void test_signal_handler_state(void)
     CHECK(process_sigaction(child, FORTUNA_SIGCHLD, 0x81000400u) == 0);
     CHECK(process_signal_interrupt_pending(child) == FORTUNA_SIGCHLD);
     CHECK(process_signal_mask_set(child, FORTUNA_SIG_BLOCK,
-                                  1u << (FORTUNA_SIGCHLD - 1u)) == 0);
+                                  PROC_SIG_BIT(FORTUNA_SIGCHLD)) == 0);
     CHECK(process_signal_interrupt_pending(child) == 0);
     CHECK(process_signal_mask_set(child, FORTUNA_SIG_SETMASK, 0) == 0);
     CHECK(process_signal_interrupt_pending(child) == FORTUNA_SIGCHLD);
@@ -473,11 +473,11 @@ static void test_signal_mask_state(void)
     CHECK(process_sigaction(parent, FORTUNA_SIGSEGV, FORTUNA_SIG_DFL) == 0);
 
     CHECK(process_signal_mask_set(parent, FORTUNA_SIG_BLOCK,
-                                 (1u << (FORTUNA_SIGINT - 1u)) |
-                                 (1u << (FORTUNA_SIGKILL - 1u))) == 0);
-    CHECK(process_signal_mask(parent) == (1u << (FORTUNA_SIGINT - 1u)));
+                                 (PROC_SIG_BIT(FORTUNA_SIGINT)) |
+                                 (PROC_SIG_BIT(FORTUNA_SIGKILL))) == 0);
+    CHECK(process_signal_mask(parent) == (PROC_SIG_BIT(FORTUNA_SIGINT)));
     CHECK(process_signal_mask_set(child, FORTUNA_SIG_BLOCK,
-                                 (1u << (FORTUNA_SIGINT - 1u))) == 0);
+                                 (PROC_SIG_BIT(FORTUNA_SIGINT))) == 0);
     CHECK(process_signal_send(child, FORTUNA_SIGINT) == 0);
     CHECK(process_signal_send(child, FORTUNA_SIGTERM) == 0);
     CHECK(process_signal_peek(child) == FORTUNA_SIGINT);
@@ -492,18 +492,18 @@ static void test_signal_mask_state(void)
     CHECK(process_signal_clear(child, FORTUNA_SIGKILL) == 0);
 
     CHECK(process_signal_mask_set(parent, FORTUNA_SIG_SETMASK,
-                                 (1u << (FORTUNA_SIGSTOP - 1u))) == 0);
+                                 (PROC_SIG_BIT(FORTUNA_SIGSTOP))) == 0);
     CHECK(process_signal_mask(parent) == 0);
     CHECK(process_signal_mask_set(parent, FORTUNA_SIG_BLOCK,
-                                 (1u << (FORTUNA_SIGINT - 1u))) == 0);
+                                 (PROC_SIG_BIT(FORTUNA_SIGINT))) == 0);
     CHECK(process_signal_inherit(child, parent) == 0);
-    CHECK(process_signal_mask(child) == (1u << (FORTUNA_SIGINT - 1u)));
+    CHECK(process_signal_mask(child) == (PROC_SIG_BIT(FORTUNA_SIGINT)));
     CHECK(process_signal_handler(child, FORTUNA_SIGINT) == FORTUNA_SIG_IGN);
     CHECK(process_signal_reset(child) == 0);
     CHECK(process_signal_handler(child, FORTUNA_SIGINT) == FORTUNA_SIG_DFL);
-    CHECK(process_signal_mask(child) == (1u << (FORTUNA_SIGINT - 1u)));
+    CHECK(process_signal_mask(child) == (PROC_SIG_BIT(FORTUNA_SIGINT)));
     CHECK(process_signal_mask_set(child, FORTUNA_SIG_UNBLOCK,
-                                 (1u << (FORTUNA_SIGINT - 1u))) == 0);
+                                 (PROC_SIG_BIT(FORTUNA_SIGINT))) == 0);
     CHECK(process_signal_mask(child) == 0);
     CHECK(process_signal_mask_set(child, 3u, 0) == -1);
     CHECK(process_signal_mask_set(0, FORTUNA_SIG_BLOCK, 0) == -1);
@@ -522,31 +522,31 @@ static void test_reparent(void)
     child = process_alloc();
     grand = process_alloc();
     CHECK(init != 0 && parent != 0 && child != 0 && grand != 0);
-    CHECK(init->pid == FORTUNA_INIT_PID);
+    CHECK(init->desc.pid == FORTUNA_INIT_PID);
     CHECK(process_set_parent(child, parent) == 0);
     CHECK(process_set_parent(grand, child) == 0);
-    CHECK(process_parent_pid(child) == parent->pid);
-    CHECK(process_parent_pid(grand) == child->pid);
+    CHECK(process_parent_pid(child) == parent->desc.pid);
+    CHECK(process_parent_pid(grand) == child->desc.pid);
     CHECK(process_parent_pid(parent) == FORTUNA_PID_NONE);
     CHECK(process_parent_pid(0) == FORTUNA_PID_NONE);
 
     CHECK(process_reparent_children(parent, init) == 1);
-    CHECK(child->parent == init);
-    CHECK(process_parent_pid(child) == init->pid);
-    CHECK(grand->parent == child);
+    CHECK(child->desc.parent == &init->desc);
+    CHECK(process_parent_pid(child) == init->desc.pid);
+    CHECK(grand->desc.parent == &child->desc);
     CHECK(process_reparent_children(parent, init) == 0);
 
     CHECK(process_reparent_orphans(child) == 1);
-    CHECK(grand->parent == init);
-    CHECK(process_parent_pid(grand) == init->pid);
+    CHECK(grand->desc.parent == &init->desc);
+    CHECK(process_parent_pid(grand) == init->desc.pid);
 
     CHECK(process_reparent_children(parent, parent) == -1);
     CHECK(process_reparent_children(0, init) == -1);
     CHECK(process_reparent_children(parent, 0) == 0);
 
     CHECK(process_reparent_orphans(init) == 2);
-    CHECK(child->parent == 0);
-    CHECK(grand->parent == 0);
+    CHECK(child->desc.parent == 0);
+    CHECK(grand->desc.parent == 0);
     CHECK(process_parent_pid(child) == FORTUNA_PID_NONE);
     CHECK(process_parent_pid(grand) == FORTUNA_PID_NONE);
 }
@@ -568,15 +568,15 @@ static void test_process_groups(void)
     CHECK(init != 0 && parent != 0 && a != 0 && b != 0 && c != 0);
 
     /* fork 后的子进程继承父组和会话，而不是 process_alloc 的自开组。 */
-    CHECK(init->pgid == FORTUNA_INIT_PID && init->sid == FORTUNA_INIT_PID);
-    parent->pgid = init->pgid;
-    parent->sid = init->sid;
-    a->pgid = init->pgid;
-    a->sid = init->sid;
-    b->pgid = init->pgid;
-    b->sid = init->sid;
-    c->pgid = init->pgid;
-    c->sid = init->sid;
+    CHECK(init->desc.pgid == FORTUNA_INIT_PID && init->desc.sid == FORTUNA_INIT_PID);
+    parent->desc.pgid = init->desc.pgid;
+    parent->desc.sid = init->desc.sid;
+    a->desc.pgid = init->desc.pgid;
+    a->desc.sid = init->desc.sid;
+    b->desc.pgid = init->desc.pgid;
+    b->desc.sid = init->desc.sid;
+    c->desc.pgid = init->desc.pgid;
+    c->desc.sid = init->desc.sid;
     CHECK(process_set_parent(a, parent) == 0);
     CHECK(process_set_parent(b, parent) == 0);
     CHECK(process_set_parent(c, parent) == 0);
@@ -587,28 +587,28 @@ static void test_process_groups(void)
 
     CHECK(process_getpgid(a) == FORTUNA_INIT_PID);
     CHECK(process_getsid(a) == FORTUNA_INIT_PID);
-    CHECK(process_group_exists(init->pgid) == 1);
-    CHECK(process_session_exists(init->sid) == 1);
+    CHECK(process_group_exists(init->desc.pgid) == 1);
+    CHECK(process_session_exists(init->desc.sid) == 1);
 
-    CHECK(process_setpgid(a, a->pid) == 0);
-    CHECK(process_getpgid(a) == a->pid);
-    CHECK(process_setpgid(b, a->pid) == 0);
-    CHECK(process_getpgid(b) == a->pid);
-    CHECK(process_group_exists(a->pid) == 1);
+    CHECK(process_setpgid(a, a->desc.pid) == 0);
+    CHECK(process_getpgid(a) == a->desc.pid);
+    CHECK(process_setpgid(b, a->desc.pid) == 0);
+    CHECK(process_getpgid(b) == a->desc.pid);
+    CHECK(process_group_exists(a->desc.pid) == 1);
     CHECK(process_setpgid(b, 999u) == -1);
-    CHECK(process_setpgid(init, init->pid) == -1);
+    CHECK(process_setpgid(init, init->desc.pid) == -1);
 
     CHECK(process_setsid(c) == 0);
-    CHECK(process_getsid(c) == c->pid);
-    CHECK(process_getpgid(c) == c->pid);
-    CHECK(process_group_in_session(init->pgid, init->sid) == 1);
-    CHECK(process_group_in_session(a->pid, init->sid) == 1);
-    CHECK(process_group_in_session(c->pid, c->sid) == 1);
-    CHECK(process_group_in_session(a->pid, c->sid) == 0);
-    CHECK(process_group_in_session(c->pid, init->sid) == 0);
-    CHECK(process_group_in_session(999u, init->sid) == 0);
-    CHECK(process_setpgid(c, init->pgid) == -1);
-    CHECK(process_setpgid(b, c->pid) == -1);
+    CHECK(process_getsid(c) == c->desc.pid);
+    CHECK(process_getpgid(c) == c->desc.pid);
+    CHECK(process_group_in_session(init->desc.pgid, init->desc.sid) == 1);
+    CHECK(process_group_in_session(a->desc.pid, init->desc.sid) == 1);
+    CHECK(process_group_in_session(c->desc.pid, c->desc.sid) == 1);
+    CHECK(process_group_in_session(a->desc.pid, c->desc.sid) == 0);
+    CHECK(process_group_in_session(c->desc.pid, init->desc.sid) == 0);
+    CHECK(process_group_in_session(999u, init->desc.sid) == 0);
+    CHECK(process_setpgid(c, init->desc.pgid) == -1);
+    CHECK(process_setpgid(b, c->desc.pid) == -1);
 
     CHECK(process_signal_can_send_group(parent, a) == 1);
     CHECK(process_signal_can_send_group(a, b) == 1);
@@ -624,9 +624,9 @@ static void test_process_groups(void)
 
     /* 组长退出后组仍由成员 B 存在，父进程可加入该组。 */
     CHECK(process_set_state(a, PROCESS_ZOMBIE) == 0);
-    CHECK(process_group_exists(a->pid) == 1);
-    CHECK(process_setpgid(parent, a->pid) == 0);
-    CHECK(process_getpgid(parent) == a->pid);
+    CHECK(process_group_exists(a->desc.pid) == 1);
+    CHECK(process_setpgid(parent, a->desc.pid) == 0);
+    CHECK(process_getpgid(parent) == a->desc.pid);
 }
 
 int main(void)

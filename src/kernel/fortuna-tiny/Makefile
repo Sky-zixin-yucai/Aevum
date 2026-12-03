@@ -18,6 +18,7 @@ CFLAGS   := --target=riscv32-unknown-elf \
             -O2 -g -Wall -Wextra -Werror \
             -Iinclude -Icore -Iarch/rv32m -Iboard/c3_luatos_core \
             -I../common/geometry -I../common/sched -I../common/rt \
+            -I../common/proc \
             -DRT_BG_TASKS=$(RT_BG_TASKS) \
             -DCONFIG_BOARD_C3_LUATOS_CORE=1
 LINKER   := arch/rv32m/linker.ld
@@ -43,15 +44,18 @@ GEOM_OBJS := build/geom/fixed.o \
              build/geom/arc.o \
              build/geom/path.o
 SCHED_POLICY_OBJ := build/sched_policy.o
+SIGNAL_OBJ       := build/proc/signal.o
+TABLE_OBJ        := build/proc/table.o
 RT_LOOP_OBJ      := build/rt/rt_loop.o
 OBJS     := $(addprefix build/,$(SRCS:=.o)) $(GEOM_OBJS) $(SCHED_POLICY_OBJ) \
-            $(RT_LOOP_OBJ)
+            $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ)
 
 HOST_CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror \
                -Iinclude -Icore -Iarch/rv32m -Iboard/c3_luatos_core \
-               -I../common/geometry -I../common/sched
+               -I../common/geometry -I../common/sched -I../common/proc
 HOST_TEST   := build/host/test_task
 PROC_TEST   := build/host/test_process
+PROC_CORE_TEST := build/host/test_proc_core
 GEOM_TEST   := build/host/test_geometry
 
 .PHONY: all test size clean
@@ -70,6 +74,16 @@ $(SCHED_POLICY_OBJ): ../common/sched/sched_policy.c ../common/sched/sched_policy
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c ../common/sched/sched_policy.c -o $@
 
+$(SIGNAL_OBJ): ../common/proc/signal.c ../common/proc/signal.h \
+               ../common/proc/proc_types.h
+	@mkdir -p build/proc
+	$(CC) $(CFLAGS) -c ../common/proc/signal.c -o $@
+
+$(TABLE_OBJ): ../common/proc/table.c ../common/proc/table.h \
+              ../common/proc/proc_types.h
+	@mkdir -p build/proc
+	$(CC) $(CFLAGS) -c ../common/proc/table.c -o $@
+
 $(RT_LOOP_OBJ): ../common/rt/rt_loop.c ../common/rt/rt_loop.h
 	@mkdir -p build/rt
 	$(CC) $(CFLAGS) -c ../common/rt/rt_loop.c -o $@
@@ -86,7 +100,8 @@ $(HOST_TEST): tests/host/test_task.c core/task.c ../common/sched/sched_policy.c
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@
 
 $(PROC_TEST): tests/host/test_process.c core/process.c core/task.c \
-              ../common/sched/sched_policy.c
+              ../common/sched/sched_policy.c ../common/proc/signal.c \
+              ../common/proc/table.c
 	@mkdir -p build/host
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@
 
@@ -102,9 +117,17 @@ $(GEOM_TEST): ../common/geometry/fixed.c ../common/geometry/trig.c \
 		../common/geometry/tests/host/test_geometry.c \
 		-o $@
 
-test: $(HOST_TEST) $(PROC_TEST) $(GEOM_TEST)
+$(PROC_CORE_TEST): ../common/proc/signal.c ../common/proc/table.c \
+                   ../common/proc/tests/host/test_proc_core.c
+	@mkdir -p build/host
+	$(HOST_CC) $(HOST_CFLAGS) ../common/proc/signal.c \
+		../common/proc/table.c ../common/proc/tests/host/test_proc_core.c \
+		-o $@
+
+test: $(HOST_TEST) $(PROC_TEST) $(PROC_CORE_TEST) $(GEOM_TEST)
 	./$(HOST_TEST)
 	./$(PROC_TEST)
+	./$(PROC_CORE_TEST)
 	./$(GEOM_TEST)
 
 size: build/fortuna-tiny.elf

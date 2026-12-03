@@ -27,7 +27,7 @@ typedef struct {
     const char *name;
     task_entry_t entry;
     void *arg;
-    uint8_t pid;
+    uint32_t pid;
 
     void *stack;
     size_t stack_size;
@@ -63,7 +63,7 @@ void task_exit_current(void);
 
 const task_t *task_get(task_id_t id);
 task_t *task_get_mut(task_id_t id);
-int task_set_pid(task_id_t id, uint8_t pid);
+int task_set_pid(task_id_t id, uint32_t pid);
 uint8_t task_count(void);
 const char *task_state_name(task_state_t state);
 
