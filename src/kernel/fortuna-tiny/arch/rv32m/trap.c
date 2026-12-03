@@ -1,5 +1,6 @@
 #include "trap.h"
 #include "board.h"
+#include "process.h"
 #include "rt_platform.h"
 #include "task.h"
 #include "timebase.h"
@@ -32,8 +33,10 @@ trap_frame_t *trap_handler(trap_frame_t *frame)
             rt_platform_tick_stamp();
             timebase_ack_tick();
             next = sched_tick_frame();
-            if (next != NULL)
+            if (next != NULL) {
+                (void)process_check_signals(next);
                 return next;
+            }
             uart_puts("\n[fortuna-tiny] tick with no runnable task\n");
             for (;;)
                 __asm__ volatile("wfi");
@@ -47,15 +50,50 @@ trap_frame_t *trap_handler(trap_frame_t *frame)
     }
 
     /*
-     * M-mode ecall is the cooperative yield.  The epilogue in trap.S uses
-     * the returned frame pointer as the next task's stack.
+     * M-mode ecall carries the syscall number in a7.  YIELD keeps the
+     * cooperative semantics; FORK/EXIT/SIGRETURN are the process ABI.
      */
     if (frame->mcause == 11u) {
-        trap_frame_t *next = sched_yield_frame();
+        trap_frame_t *next;
 
-        if (next != NULL) {
+        switch (frame->x17) {
+        case TINY_SYS_FORK:
+            next = process_fork_frame(frame);
+            (void)process_check_signals(next);
+            return next;
+        case TINY_SYS_EXIT:
+            (void)process_mark_exit(frame->x10);
+            next = sched_yield_frame();
+            if (next != NULL)
+                return next;
+            break;
+        case TINY_SYS_SIGRETURN:
+            next = process_sigreturn_frame(frame);
+            (void)process_check_signals(next);
+            return next;
+        case TINY_SYS_EXEC: {
+            uint32_t entry = frame->x10;
+            uint32_t arg = frame->x11;
+
+            next = process_exec_frame(frame, (void (*)(void *))(uintptr_t)entry,
+                                      (void *)(uintptr_t)arg);
             return next;
         }
+        case TINY_SYS_GETPID:
+            frame->x10 = process_current_pid();
+            frame->mepc += 4u;
+            (void)process_check_signals(frame);
+            return frame;
+        case TINY_SYS_YIELD:
+        default:
+            next = sched_yield_frame();
+            if (next != NULL) {
+                (void)process_check_signals(next);
+                return next;
+            }
+            break;
+        }
+
         uart_puts("\n[fortuna-tiny] yield with no runnable task\n");
         for (;;) {
             __asm__ volatile("wfi");

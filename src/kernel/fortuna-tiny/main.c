@@ -3,6 +3,7 @@
 #include "error.h"
 #include "fixed.h"
 #include "path.h"
+#include "process.h"
 #include "task.h"
 #include "timebase.h"
 #include "trap.h"
@@ -92,16 +93,12 @@ static void idle_task(void *arg)
     }
 }
 
-static bool task_create_and_start(const char *name, task_entry_t entry,
-                                  void *arg, task_priority_t priority,
-                                  void *stack, size_t stack_size)
+static bool process_create_and_start(const char *name, task_entry_t entry,
+                                     void *arg, task_priority_t priority,
+                                     void *stack, size_t stack_size)
 {
-    int id = task_create(name, entry, arg, priority, stack, stack_size);
-
-    if (id < 0) {
-        return false;
-    }
-    return task_start((task_id_t)id) == ERR_OK;
+    return process_create(name, entry, arg, priority, stack, stack_size,
+                          0u) >= 0;
 }
 
 /*
@@ -165,6 +162,7 @@ int main(void)
     timebase_init();
     board_init();
     task_init();
+    process_system_init();
 
     uart_puts("\n");
     uart_puts("Fortuna Tiny / ");
@@ -203,14 +201,14 @@ int main(void)
      * round-robin actually visits every task.  Higher-priority tasks would
      * starve the others until they blocked.
      */
-    if (!task_create_and_start("control", control_task, NULL, 1,
-                               g_control_stack, sizeof(g_control_stack)) ||
-        !task_create_and_start("telemetry", telemetry_task, NULL, 1,
-                               g_telemetry_stack, sizeof(g_telemetry_stack)) ||
-        !task_create_and_start("idle", idle_task, NULL, 1,
-                               g_idle_stack, sizeof(g_idle_stack)) ||
-        !task_create_and_start("rt", rt_control_task, NULL, RT_PRIORITY,
-                               g_rt_stack, sizeof(g_rt_stack))) {
+    if (!process_create_and_start("control", control_task, NULL, 1,
+                                  g_control_stack, sizeof(g_control_stack)) ||
+        !process_create_and_start("telemetry", telemetry_task, NULL, 1,
+                                  g_telemetry_stack, sizeof(g_telemetry_stack)) ||
+        !process_create_and_start("idle", idle_task, NULL, 1,
+                                  g_idle_stack, sizeof(g_idle_stack)) ||
+        !process_create_and_start("rt", rt_control_task, NULL, RT_PRIORITY,
+                                  g_rt_stack, sizeof(g_rt_stack))) {
         uart_puts("[fortuna-tiny] task setup failed\n");
         for (;;) {
             __asm__ volatile("wfi");

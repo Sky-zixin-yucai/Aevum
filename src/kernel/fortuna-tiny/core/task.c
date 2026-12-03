@@ -1,6 +1,7 @@
 #include "task.h"
 #include "config.h"
 #include "error.h"
+#include "process.h"
 
 extern void task_bootstrap(void);
 
@@ -114,6 +115,7 @@ int task_create(const char *name, task_entry_t entry, void *arg,
     task->name = name;
     task->entry = entry;
     task->arg = arg;
+    task->pid = 0;
     task->stack = stack;
     task->stack_size = stack_size;
     task->stack_top = (uint8_t *)stack + stack_size;
@@ -283,7 +285,9 @@ int sched_start(void)
 int task_yield(void)
 {
 #ifdef __riscv
-    __asm__ volatile("ecall" ::: "memory");
+    register uint32_t a7 asm("a7") = TINY_SYS_YIELD;
+
+    __asm__ volatile("ecall" : : "r"(a7) : "memory");
     return ERR_OK;
 #else
     /* Host tests exercise the scheduler, not the trap path. */
@@ -349,6 +353,25 @@ const task_t *task_get(task_id_t id)
         return NULL;
     }
     return &g_tasks[id];
+}
+
+task_t *task_get_mut(task_id_t id)
+{
+    if (id >= g_next_id) {
+        return NULL;
+    }
+    return &g_tasks[id];
+}
+
+int task_set_pid(task_id_t id, uint8_t pid)
+{
+    task_t *task = task_get_mut(id);
+
+    if (task == NULL) {
+        return ERR_INVAL;
+    }
+    task->pid = pid;
+    return ERR_OK;
 }
 
 uint8_t task_count(void)

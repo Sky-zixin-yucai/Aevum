@@ -26,6 +26,7 @@ LDFLAGS  := -nostdlib -fuse-ld=lld \
 
 SRCS     := main.c \
             core/task.c \
+            core/process.c \
             core/rt_platform.c \
             arch/rv32m/start.S \
             arch/rv32m/context.S \
@@ -45,9 +46,10 @@ OBJS     := $(addprefix build/,$(SRCS:=.o)) $(GEOM_OBJS) $(SCHED_POLICY_OBJ) \
             $(RT_LOOP_OBJ)
 
 HOST_CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror \
-               -Iinclude -Icore -Iarch/rv32m -I../common/geometry \
-               -I../common/sched
+               -Iinclude -Icore -Iarch/rv32m -Iboard/c3_luatos_core \
+               -I../common/geometry -I../common/sched
 HOST_TEST   := build/host/test_task
+PROC_TEST   := build/host/test_process
 GEOM_TEST   := build/host/test_geometry
 
 .PHONY: all test size clean
@@ -81,6 +83,11 @@ $(HOST_TEST): tests/host/test_task.c core/task.c ../common/sched/sched_policy.c
 	@mkdir -p build/host
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@
 
+$(PROC_TEST): tests/host/test_process.c core/process.c core/task.c \
+              ../common/sched/sched_policy.c
+	@mkdir -p build/host
+	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@
+
 $(GEOM_TEST): ../common/geometry/fixed.c ../common/geometry/trig.c \
               ../common/geometry/line.c ../common/geometry/arc.c \
               ../common/geometry/path.c \
@@ -93,8 +100,9 @@ $(GEOM_TEST): ../common/geometry/fixed.c ../common/geometry/trig.c \
 		../common/geometry/tests/host/test_geometry.c \
 		-o $@
 
-test: $(HOST_TEST) $(GEOM_TEST)
+test: $(HOST_TEST) $(PROC_TEST) $(GEOM_TEST)
 	./$(HOST_TEST)
+	./$(PROC_TEST)
 	./$(GEOM_TEST)
 
 size: build/fortuna-tiny.elf

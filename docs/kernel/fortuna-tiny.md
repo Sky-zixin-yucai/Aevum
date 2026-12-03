@@ -26,10 +26,10 @@
 | 地址空间 | Sv32 页表、每进程地址空间 | 无 MMU，物理地址 + PMP 区域隔离 |
 | 启动 | OpenSBI → S-mode | 板级启动链 → M-mode |
 | 内存 | 600 KB 以上 | 64–128 KB 内核预算；C3 400 KB 够用 |
-| 进程模型 | 进程、fork/exec、VFS、pipe、信号 | 静态任务、IPC、设备、安全、日志 |
+| 进程模型 | 进程、fork/exec、VFS、pipe、信号 | 静态进程表、fork/wait、信号、fd、每进程栈 |
 | 适用 | QEMU、后续 RV64 S-mode 板 | ESP32-C3 / CH32V307 级 MCU |
 
-Tiny 第一版不做 VFS、多进程 fork/exec、按需分页和完整信号系统。它不是“缩水版 Linux”，是更小的实时微内核。
+Tiny 第一版不做 VFS、按需分页和完整 POSIX 信号语义；进程层用静态描述符与静态栈，fork 只克隆当前任务栈，exec 只切换到新的静态入口函数。它不是“缩水版 Linux”，是更小的实时微内核。
 
 ## 三、硬件基线
 
@@ -149,23 +149,25 @@ ESP32-C3（LuatOS Core / SuperMini，Tiny，100 元）
 
 ## 九、代码落地状态
 
-代码目录已创建为 `src/kernel/fortuna-tiny/`，和 `src/kernel/fortuna/` 平级。当前完成 P0-1、P0-2 和 P0-3 的协作式上下文切换：
+代码目录已创建为 `src/kernel/fortuna-tiny/`，和 `src/kernel/fortuna/` 平级。当前完成 P0-1、P0-2、P0-3 的 100 Hz 抢占切换与静态进程层：
 
 - `arch/rv32m/start.S`：C3 M-mode 启动、`.data` 搬运、`.bss` 清零。
-- `arch/rv32m/trap.S`、`trap.c`：144 B trap 帧，保存 `mstatus` 和原始 `sp`；`ecall` 被当作协作让出，`trap_handler()` 先把最新帧记回当前任务的 `sp`，再返回下一个任务帧，公共出口切换 `sp` 后 `mret`。
+- `arch/rv32m/trap.S`、`trap.c`：144 B trap 帧，保存 `mstatus` 和原始 `sp`；中断走 `sched_tick_frame()`，`ecall` 按 `a7` 分发 YIELD/FORK/EXIT/SIGRETURN/EXEC/GETPID。
 - `arch/rv32m/context.S`：`task_bootstrap` 从 `a0/a1` 进入任务入口，入口返回后落到 `task_return` 并退出当前任务。
-- `arch/rv32m/timebase.c`：C3 SYSTIMER UNIT0 轮询时基，CNT_CLK 平均 16 MHz；`timebase_delay_ms()` 供演示任务使用。
+- `arch/rv32m/timebase.c`：SYSTIMER UNIT0 轮询时基 + TARGET0 比较器 100 Hz 中断，中断矩阵路由到 CPU 中断 1；`timebase_delay_ms()` 供演示任务使用。
 - `board/c3_luatos_core/uart.c`：UART0 115200 8N1，LuatOS C3 核心板板载 USB-UART。
 - `board/c3_luatos_core/board.c`：板载 LED GPIO12/13 高电平点亮。
-- `core/task.c`：静态任务表、固定优先级选择、同优先级轮转、按 tick 睡眠/唤醒；新增每任务初始 trap 帧、`sched_start()`、`task_yield()`、`sched_yield_frame()` 和任务退出路径；host 单测覆盖帧布局与让出帧选择。
-- `main.c`：创建 control/telemetry/idle 三个演示任务，验证协作切换和每任务栈；启动时跑共享几何层的 LINE 0.30 m / ARC 90° 自检。
-- `../common/geometry`：Q16.16 定点、`LINE`/`ARC`、100 Hz `path_step()` 的共用实现；App 和 Tiny 都已接入，x86 仍是参考实现。
-- `Makefile`：`-march=rv32imc -mabi=ilp32` 的 C3 ELF 构建，加入 `context.S` 和共享几何对象。
+- `core/task.c`：静态任务表、共享 RT/fair/idle 双队列、同优先级 FIFO、按 tick 睡眠/唤醒；中断返回帧统一开 `mstatus.MIE`；host 单测覆盖帧布局、RT 选序与睡眠唤醒。
+- `core/process.c`：8 个静态进程槽、PID/PPID/PGID/SID、fork（克隆当前任务栈与 trap 帧）、wait、exec（切换静态入口）、pending/mask/handler 信号、每进程 fd 表、退出码与 ZOMBIE 回收。
+- `main.c`：创建 control/telemetry/idle/rt 四个任务，全部经 `process_create` 绑定 PID；启动时跑共享几何层的 LINE 0.30 m / ARC 90° 自检，再跑 1000 周期 RT 控制环。
+- `../common/sched`、`../common/rt`：与 App 共用 RT/fair 策略和 100 Hz 控制环夹具。
+- `../common/geometry`：Q16.16 定点、`LINE`/`ARC`、100 Hz `path_step()` 的共用实现。
+- `Makefile`：`-march=rv32imc -mabi=ilp32` 的 C3 ELF 构建，加入 `process.c`、`context.S` 和共享对象。
 - `tools/make-image.ps1`：调用 esptool `elf2image` 生成 C3 烧录映像；`tools/flash.ps1 -Port COMx` 构建、转映像并烧到 `0x0`。
 
-当前 ELF 仍是 RAM 链接（IRAM `0x40380000` / DRAM `0x3FC80000`）。已生成 `build/fortuna-tiny-image.bin`：8,608 B、两个 RAM 段、入口 `0x40380000`、checksum `0x66` 有效；烧录偏移 `0x0`，由 C3 ROM 直接加载，暂不使用分区表。这个映像还没有上板验证，第一次烧录结果就是验收。当前 LuatOS 核心板是板载 USB-UART（CH343/CH340 一类），USB-C 同时用于烧录和控制台；如果是 USB-direct 版本，UART0 需要外接 USB-TTL。
+当前 ELF 仍是 RAM 链接（IRAM `0x40380000` / DRAM `0x3FC80000`）。加入进程层后 `text=18,588`、`data=4`、`bss=34,624`，`build/fortuna-tiny.bin` 18,592 B；尚未重新生成 `build/fortuna-tiny-image.bin`，也没有上板验证，第一次烧录结果就是验收。当前 LuatOS 核心板是板载 USB-UART（CH343/CH340 一类），USB-C 同时用于烧录和控制台；如果是 USB-direct 版本，UART0 需要外接 USB-TTL。
 
-注意：当前切换是 **协作式**，任务必须调用 `task_yield()`（内部 `ecall`）才会让出；100 Hz 仍是 `sched_tick()` 的软件簿记，SYSTIMER 比较器中断和抢占尚未接入。下一步是“比较器中断 + 中断驱动的 tick + 抢占切换”，然后再接 TB6612 和急停。
+注意：当前切换已是 **SYSTIMER 100 Hz 抢占式**，`task_yield()` 仍保留协作让出；RT 控制环与 App 使用同一套 1000 周期/10 ms 口径，但 Tiny 的定时器与中断矩阵行为仅按 ESP-IDF 头文件静态推断，未上板前不能宣称与 App 同水平。
 
 ## 十、文档关系
 
