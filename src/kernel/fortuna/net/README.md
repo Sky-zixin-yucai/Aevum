@@ -167,6 +167,38 @@ usbipd detach --busid=1-14
 usbipd unbind --busid=1-14
 ```
 
+### HFP 与内核事件通知
+
+真实耳机连上后，内核继续在 ACL 上跑 HFP AG：SSP Just Works 认证、加密、
+L2CAP 信令、RFCOMM `SABM0/PN/SABM6/MSC`，进入 SLC 后按耳机发来的
+`AT+BRSF`、`AT+CIND=?`、`AT+CIND?`、`AT+CMER` 逐条回 `OK`。
+
+实测这副耳机（EDIFIER W820NB）不接受带外 `RING`：SLC 建立、`+CIEV: 3,1`
+和 `RING` 都发出去了，耳机仍只放自己的开关机提示音。带内铃声要走 SCO
+音频，内核还没实现，所以通知改为走宿主：
+
+```text
+notify kernel up
+```
+
+内核把 `FORTUNA <text>` 打到网关 UDP `5558`，宿主脚本收到后弹 Windows
+桌面通知：
+
+```bash
+python3 tools/notify_listen.py          # 只弹窗
+python3 tools/notify_listen.py --sound  # 弹窗 + 系统提示音
+```
+
+`bt connected`、`hfp ready`、`bt disconnected` 三个内核事件会自动触发。
+QEMU 需要带上一块网卡：
+
+```bash
+qemu-system-riscv32 -machine virt -m 128M -display none -monitor none \
+  -kernel build/rv32/kernel.elf -serial stdio \
+  -device qemu-xhci,id=xhci -device usb-host,hostbus=1,hostaddr=4,bus=xhci.0 \
+  -device virtio-net-device,netdev=n0 -netdev user,id=n0
+```
+
 ### 虚拟控制器演示
 
 这条路径没有射频、配对或真实芯片。内核仍跑真实的 HCI 命令/事件状态机，
@@ -261,7 +293,11 @@ python3 scripts/kernel/test_bt_connect.py
 - 真实 LAN 需要改静态地址或补 DHCP。
 - 旧 goal 和新 intent 目前是两个外部入口；后续应把 5556 适配到 intent
   或直接废弃。
-- 蓝牙有真实 USB HCI 和虚拟演示两条传输。真实路径目前只做 HCI Reset、
-  Read BD_ADDR、LE 扫描和经典 ACL Create Connection/Disconnect，没有
-  配对、加密、SCO、L2CAP、SDP、A2DP/HFP，也不支持 USB 热插拔或多适配器；
-  virtio-console 仍只适合本地演示和 CI。
+- 蓝牙有真实 USB HCI 和虚拟演示两条传输。真实路径做到 HCI Reset、
+  Read BD_ADDR、LE 扫描、经典 ACL 连接、SSP Just Works 认证与加密、
+  L2CAP 信令、RFCOMM 和 HFP SLC；没有 SDP（服务通道写死 channel 3）、
+  SCO、A2DP，也没有 USB 热插拔或多适配器，virtio-console 仍只适合本地
+  演示和 CI。
+- HFP 只发带外通知，耳机不会因此出声；要真正响铃得补 SCO 等时音频。
+  宿主通知依赖 `virtio-net` 和 `tools/notify_listen.py`，没有网卡时
+  `notify` 返回 `no host link`。
