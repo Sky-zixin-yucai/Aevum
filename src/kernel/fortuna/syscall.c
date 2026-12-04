@@ -5,6 +5,7 @@
 #include "fd.h"
 #include "fortunafs.h"
 #include "net/bt.h"
+#include "net/net.h"
 #include "process.h"
 #include "sched.h"
 #include "tty.h"
@@ -1177,6 +1178,25 @@ static void sys_bt_state(struct trap_frame *frame)
     frame->regs[9] = bt_state();
 }
 
+static void sys_notify(struct trap_frame *frame)
+{
+    u32 ptr = frame->regs[9];
+    u32 len = frame->regs[10];
+    u8 buf[64];
+
+    if (len > sizeof(buf))
+        len = sizeof(buf);
+    if (ptr != 0) {
+        if (!user_range_ok(ptr, len)) {
+            frame->regs[9] = (u32)-1;
+            return;
+        }
+        for (u32 i = 0; i < len; i++)
+            buf[i] = ((volatile u8 *)ptr)[i];
+    }
+    frame->regs[9] = (u32)net_notify((const char *)buf, len);
+}
+
 void syscall_dispatch(struct trap_frame *frame)
 {
     u32 number = frame->regs[16]; /* a7 = x17 */
@@ -1292,6 +1312,9 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_BT_STATE:
         sys_bt_state(frame);
+        break;
+    case SYS_NOTIFY:
+        sys_notify(frame);
         break;
     case SYS_SIGRETURN:
         sys_sigreturn(frame);

@@ -181,6 +181,7 @@ static int wait_foreground(long pid, u32 *code, struct shell_job *jobs);
 static void cmd_help(void)
 {
     write_str("help    show this list\n");
+    write_str("notify  send a kernel event notice to host\n");
     write_str("echo    print arguments\n");
     write_str("uptime  print scheduler ticks\n");
     write_str("stty    show termios flags and window size\n");
@@ -1175,6 +1176,20 @@ static void cmd_bt(char *arg)
     write_str("bt: usage: bt connect <mac> | disconnect | status\n");
 }
 
+static void cmd_notify(char *arg)
+{
+    u32 len = 0;
+
+    arg = skip_spaces(arg);
+    while (arg[len] != '\0' && len < 61u)
+        len++;
+    if (user_notify(arg, len) == 0) {
+        write_str("notify: sent\n");
+        return;
+    }
+    write_str("notify: no host link\n");
+}
+
 static void cmd_stty(char *arg)
 {
     struct termios term;
@@ -1397,6 +1412,8 @@ static void run_command(char *cmd, char *arg, struct shell_job *jobs)
         cmd_uptime();
     } else if (streq(cmd, "bt")) {
         cmd_bt(arg);
+    } else if (streq(cmd, "notify")) {
+        cmd_notify(arg);
     } else if (streq(cmd, "stty")) {
         cmd_stty(arg);
     } else if (streq(cmd, "ps")) {

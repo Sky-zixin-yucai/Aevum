@@ -29,6 +29,7 @@ static u32 local_ip = AEVUM_NET_IP;
 static u32 gateway_ip = AEVUM_NET_GATEWAY;
 static u32 netmask = AEVUM_NET_MASK;
 static u8 local_mac[6];
+static u8 net_up;
 
 static struct arp_entry arp_table[ARP_ENTRIES];
 static struct udp_slot udp_queue[UDP_QUEUE];
@@ -308,7 +309,13 @@ int net_init(void)
     ip_ident = 1;
 
     arp_request(gateway_ip);
+    net_up = 1;
     return 0;
+}
+
+int net_ready(void)
+{
+    return net_up;
 }
 
 void net_poll(void)

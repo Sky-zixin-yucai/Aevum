@@ -60,6 +60,7 @@
 #define SYS_BT_CONNECT 54u
 #define SYS_BT_DISCONNECT 55u
 #define SYS_BT_STATE 56u
+#define SYS_NOTIFY 57u
 
 #define SIGINT 2u
 #define SIGQUIT 3u
@@ -299,6 +300,11 @@ static inline long user_bt_disconnect(void)
 static inline long user_bt_state(void)
 {
     return syscall3(SYS_BT_STATE, 0, 0, 0);
+}
+
+static inline long user_notify(const char *text, unsigned long len)
+{
+    return syscall3(SYS_NOTIFY, (long)text, (long)len, 0);
 }
 
 static inline long user_fork(void)
