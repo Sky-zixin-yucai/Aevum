@@ -4,14 +4,14 @@ CC := clang
 LD := ld.lld
 HOSTCC ?= cc
 CFLAGS ?= --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
-          -ffreestanding -fno-builtin -nostdlib -O2 -Wall -Wextra -Werror \
-          -I. -I../common/geometry -I../common/sched -I../common/rt -I../common/proc \
-          -I../common/control -I../common/motion \
-          -I../common/libc -I../common/libc/include \
-          -DRT_BG_TASKS=$(RT_BG_TASKS)
+               -ffreestanding -fno-builtin -nostdlib -O2 -Wall -Wextra -Werror \
+               -I. -I../common/geometry -I../common/sched -I../common/rt -I../common/proc \
+               -I../common/control -I../common/motion \
+               -I../common/libc -I../common/libc/include \
+               -DRT_BG_TASKS=$(RT_BG_TASKS)
 HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I. -I../common/geometry \
-              -I../common/sched -I../common/proc -I../common/control \
-              -I../common/motion -I../common/libc -I../common/libc/include
+                     -I../common/sched -I../common/proc -I../common/control \
+                     -I../common/motion -I../common/libc -I../common/libc/include
 HOSTTOOL_CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror
 LDFLAGS ?= -m elf32lriscv
 ifeq ($(RENODE),1)
@@ -39,6 +39,10 @@ VIRTIO_BT_OBJ := $(BUILD)/virtio_bt.o
 BT_OBJ := $(BUILD)/bt.o
 HFP_OBJ := $(BUILD)/hfp.o
 NOTIFY_OBJ := $(BUILD)/notify.o
+A2DP_OBJ := $(BUILD)/a2dp.o
+A2DP_CLIP_BIN := tools/notify_sbc.bin
+A2DP_CLIP_BLOB_C := $(BUILD)/a2dp_clip_blob.c
+A2DP_CLIP_BLOB_OBJ := $(BUILD)/a2dp_clip_blob.o
 CONTROL_GOAL_OBJ := $(BUILD)/goal.o
 CONTROL_INTENT_OBJ := $(BUILD)/intent.o
 CONTROL_JOINT_OBJ := $(BUILD)/joint.o
@@ -156,7 +160,7 @@ GEOM_LINE_OBJ := $(BUILD)/geom_line.o
 GEOM_ARC_OBJ := $(BUILD)/geom_arc.o
 GEOM_PATH_OBJ := $(BUILD)/geom_path.o
 GEOM_OBJS := $(GEOM_FIXED_OBJ) $(GEOM_TRIG_OBJ) $(GEOM_LINE_OBJ) \
-             $(GEOM_ARC_OBJ) $(GEOM_PATH_OBJ)
+                   $(GEOM_ARC_OBJ) $(GEOM_PATH_OBJ)
 MAIN_OBJ := $(BUILD)/main.o
 KERNEL := $(BUILD)/kernel.elf
 
@@ -241,6 +245,16 @@ $(HFP_OBJ): net/hfp.c net/hfp.h drivers/usb_hci.h drivers/uart.h types.h | $(BUI
 $(NOTIFY_OBJ): net/notify.c net/net.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c net/notify.c -o $(NOTIFY_OBJ)
 
+$(A2DP_OBJ): net/a2dp.c net/a2dp.h drivers/usb_hci.h drivers/uart.h sched.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c net/a2dp.c -o $(A2DP_OBJ)
+
+# A2DP 的 SBC 载荷：宿主 tools/make_sbc.py 用 libsbc 编好，内嵌进内核
+$(A2DP_CLIP_BLOB_C): $(A2DP_CLIP_BIN) | $(BUILD)
+	xxd -i -n a2dp_clip_bin $(A2DP_CLIP_BIN) > $(A2DP_CLIP_BLOB_C)
+
+$(A2DP_CLIP_BLOB_OBJ): $(A2DP_CLIP_BLOB_C)
+	$(CC) $(CFLAGS) -c $(A2DP_CLIP_BLOB_C) -o $(A2DP_CLIP_BLOB_OBJ)
+
 $(CONTROL_GOAL_OBJ): ../common/control/goal.c ../common/control/goal.h ../common/geometry/geom_types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c ../common/control/goal.c -o $(CONTROL_GOAL_OBJ)
 
@@ -260,7 +274,7 @@ $(MOTION_OBJ): ../common/motion/motion.c ../common/motion/motion.h ../common/con
 	$(CC) $(CFLAGS) -c ../common/motion/motion.c -o $(MOTION_OBJ)
 
 $(LIBC_OBJ): ../common/libc/libc.c ../common/libc/libc.h \
-             $(LIBC_HEADERS) | $(BUILD)
+                   $(LIBC_HEADERS) | $(BUILD)
 	$(CC) $(CFLAGS) -c ../common/libc/libc.c -o $(LIBC_OBJ)
 
 $(BLOCK_CACHE_OBJ): block_cache.c block_cache.h drivers/virtio_blk.h types.h | $(BUILD)
@@ -597,16 +611,16 @@ $(BUILD)/geom_%.o: ../common/geometry/%.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
-           $(PCI_OBJ) $(XHCI_OBJ) $(USB_HCI_OBJ) \
-           $(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(VIRTIO_BT_OBJ) $(BT_OBJ) $(HFP_OBJ) $(NOTIFY_OBJ) $(BLOCK_CACHE_OBJ) \
-           $(CONTROL_GOAL_OBJ) $(CONTROL_INTENT_OBJ) $(CONTROL_JOINT_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) $(LIBC_OBJ) \
-           $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
-           $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-           $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) arch/riscv/linker.ld
+                $(PCI_OBJ) $(XHCI_OBJ) $(USB_HCI_OBJ) \
+                $(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(VIRTIO_BT_OBJ) $(BT_OBJ) $(HFP_OBJ) $(A2DP_OBJ) $(A2DP_CLIP_BLOB_OBJ) $(NOTIFY_OBJ) $(BLOCK_CACHE_OBJ) \
+                $(CONTROL_GOAL_OBJ) $(CONTROL_INTENT_OBJ) $(CONTROL_JOINT_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) $(LIBC_OBJ) \
+                $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
+                $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
+                $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(PCI_OBJ) $(XHCI_OBJ) $(USB_HCI_OBJ) \
-		$(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(VIRTIO_BT_OBJ) $(BT_OBJ) $(HFP_OBJ) $(NOTIFY_OBJ) $(BLOCK_CACHE_OBJ) \
+		$(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(VIRTIO_BT_OBJ) $(BT_OBJ) $(HFP_OBJ) $(A2DP_OBJ) $(A2DP_CLIP_BLOB_OBJ) $(NOTIFY_OBJ) $(BLOCK_CACHE_OBJ) \
 		$(CONTROL_GOAL_OBJ) $(CONTROL_INTENT_OBJ) $(CONTROL_JOINT_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) $(LIBC_OBJ) \
 		$(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
@@ -662,9 +676,9 @@ $(VFS_TEST): vfs.c vfs.h test_vfs.c types.h | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) vfs.c test_vfs.c -o $(VFS_TEST)
 
 $(GEOM_TEST): ../common/geometry/fixed.c ../common/geometry/trig.c \
-              ../common/geometry/line.c ../common/geometry/arc.c \
-              ../common/geometry/path.c \
-              ../common/geometry/tests/host/test_geometry.c | $(HOST_BUILD)
+                     ../common/geometry/line.c ../common/geometry/arc.c \
+                     ../common/geometry/path.c \
+                     ../common/geometry/tests/host/test_geometry.c | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) \
 		../common/geometry/fixed.c ../common/geometry/trig.c \
 		../common/geometry/line.c ../common/geometry/arc.c \
@@ -673,26 +687,26 @@ $(GEOM_TEST): ../common/geometry/fixed.c ../common/geometry/trig.c \
 		-o $(GEOM_TEST)
 
 $(GOAL_TEST): ../common/control/goal.c ../common/control/goal.h \
-              ../common/control/tests/host/test_goal.c | $(HOST_BUILD)
+                     ../common/control/tests/host/test_goal.c | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) \
 		../common/control/goal.c \
 		../common/control/tests/host/test_goal.c \
 		-o $(GOAL_TEST)
 
 $(INTENT_TEST): ../common/control/intent.c ../common/control/intent.h \
-                ../common/control/joint.c ../common/control/joint.h \
-                ../common/control/tests/host/test_intent.c | $(HOST_BUILD)
+                        ../common/control/joint.c ../common/control/joint.h \
+                        ../common/control/tests/host/test_intent.c | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) \
 		../common/control/intent.c ../common/control/joint.c \
 		../common/control/tests/host/test_intent.c \
 		-o $(INTENT_TEST)
 
 $(MOTION_TEST): ../common/motion/motion.c ../common/motion/motion.h \
-                ../common/control/goal.c ../common/control/goal.h \
-                ../common/geometry/fixed.c ../common/geometry/trig.c \
-                ../common/geometry/line.c ../common/geometry/arc.c \
-                ../common/geometry/path.c \
-                ../common/motion/tests/host/test_motion.c | $(HOST_BUILD)
+                        ../common/control/goal.c ../common/control/goal.h \
+                        ../common/geometry/fixed.c ../common/geometry/trig.c \
+                        ../common/geometry/line.c ../common/geometry/arc.c \
+                        ../common/geometry/path.c \
+                        ../common/motion/tests/host/test_motion.c | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) \
 		../common/motion/motion.c ../common/control/goal.c \
 		../common/geometry/fixed.c ../common/geometry/trig.c \
@@ -702,15 +716,15 @@ $(MOTION_TEST): ../common/motion/motion.c ../common/motion/motion.h \
 		-o $(MOTION_TEST)
 
 $(LIBC_TEST): ../common/libc/libc.c ../common/libc/libc.h \
-              ../common/libc/tests/host/test_libc.c $(LIBC_HEADERS) | $(HOST_BUILD)
+                     ../common/libc/tests/host/test_libc.c $(LIBC_HEADERS) | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) -fno-builtin \
 		../common/libc/libc.c \
 		../common/libc/tests/host/test_libc.c \
 		-o $(LIBC_TEST)
 
 $(SCHED_POLICY_TEST): ../common/sched/sched_policy.c \
-                      ../common/sched/sched_policy.h \
-                      ../common/sched/tests/host/test_sched_policy.c | $(HOST_BUILD)
+                                 ../common/sched/sched_policy.h \
+                                 ../common/sched/tests/host/test_sched_policy.c | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) \
 		../common/sched/sched_policy.c \
 		../common/sched/tests/host/test_sched_policy.c \

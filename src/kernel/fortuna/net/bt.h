@@ -30,4 +30,11 @@ unsigned int bt_state(void);
 int bt_hfp_ready(void);
 int bt_notify(const char *text);
 
+/*
+ * A2DP 媒体模式：打开后重连耳机走 A2DP 而不是 HFP，
+ * bt_audio_state() 返回 0=放音中 1=协商中 2=没流 -1=未启用。
+ */
+int bt_audio_mode(int on);
+int bt_audio_state(void);
+
 #endif

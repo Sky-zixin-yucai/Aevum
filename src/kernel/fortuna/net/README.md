@@ -199,6 +199,36 @@ qemu-system-riscv32 -machine virt -m 128M -display none -monitor none \
   -device virtio-net-device,netdev=n0 -netdev user,id=n0
 ```
 
+### A2DP 放音（耳机播放内核的人声）
+
+`audio on` 把蓝牙切到 A2DP 媒体模式：`bt.c` 在经典链路建立后不再进 HFP，
+而是交给 `a2dp.c` 跑 AVDTP 状态机——L2CAP 信令（PSM `0x19`）→ Discover →
+GetCapabilities → SetConfiguration（44.1kHz / Joint Stereo / 16 blocks /
+8 subbands / Loudness / bitpool 53）→ Open → 媒体通道 → Start → 每 14.51ms
+发一个 RTP 包（`1 字节帧数 + 5 个 119 字节 SBC 帧`）。
+
+**编码器不在内核里**：宿主 `tools/make_sbc.py` 用 libsbc 把 WAV 编成定长记录
+（`tools/notify_sbc.bin`），内核构建时用 `xxd -i` 内嵌。这样内核负责的是
+蓝牙音频链路本身（AVDTP + RTP + 发送节奏），不背 SBC 编码器的风险；也不用
+在运行时额外跑一个喂包进程。
+
+```bash
+# 1. 换 WAV 就重新编一次（可选，仓库里已带现成的 bin）
+python3 tools/make_sbc.py tools/notify_voice.wav tools/notify_sbc.bin
+
+# 2. 编译并一条命令试听
+make all
+python3 tools/play_a2dp.py            # 默认 C8:24:78:9A:C0:27
+python3 tools/play_a2dp.py <MAC>      # 换副耳机
+```
+
+`play_a2dp.py` 会启 QEMU、`audio on`、`bt connect <MAC>`，等 `a2dp: done`
+后退出；串口上能看到 `streaming packets=660` → `done packets=660`，660 包
+正好 9.58 秒音频，实测 9.7 秒放完，约 68 包/秒（实时）。
+
+试听前同样要把适配器让给 QEMU（`sudo service bluetooth stop` +
+`sudo rmmod btusb` + `usbipd attach`），否则 `usb-host` 抢不到设备。
+
 ### 虚拟控制器演示
 
 这条路径没有射频、配对或真实芯片。内核仍跑真实的 HCI 命令/事件状态机，
@@ -295,9 +325,12 @@ python3 scripts/kernel/test_bt_connect.py
   或直接废弃。
 - 蓝牙有真实 USB HCI 和虚拟演示两条传输。真实路径做到 HCI Reset、
   Read BD_ADDR、LE 扫描、经典 ACL 连接、SSP Just Works 认证与加密、
-  L2CAP 信令、RFCOMM 和 HFP SLC；没有 SDP（服务通道写死 channel 3）、
-  SCO、A2DP，也没有 USB 热插拔或多适配器，virtio-console 仍只适合本地
-  演示和 CI。
+  L2CAP 信令、RFCOMM、HFP SLC 和 A2DP 出声；没有 SDP（服务通道和 PSM
+  都写死），也没有 SCO、USB 热插拔或多适配器，virtio-console 仍只适合
+  本地演示和 CI。
 - HFP 只发带外通知，耳机不会因此出声；要真正响铃得补 SCO 等时音频。
   宿主通知依赖 `virtio-net` 和 `tools/notify_listen.py`，没有网卡时
   `notify` 返回 `no host link`。
+- A2DP 目前是「单段音频、固定参数」的源端：SBC 载荷编译期内嵌，只支持
+  44.1kHz / Joint Stereo / bitpool 53 这一组配置，播完就停在 STREAM 状态，
+  没有 SUSPEND/ABORT、没有音量控制，也不接受耳机侧的 START 请求。

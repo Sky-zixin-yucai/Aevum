@@ -181,6 +181,7 @@ static int wait_foreground(long pid, u32 *code, struct shell_job *jobs);
 static void cmd_help(void)
 {
     write_str("help    show this list\n");
+    write_str("audio   a2dp media mode: audio on | off | status\n");
     write_str("notify  send a kernel event notice to host\n");
     write_str("echo    print arguments\n");
     write_str("uptime  print scheduler ticks\n");
@@ -1136,6 +1137,37 @@ static const char *bt_state_name(long state)
     return "idle";
 }
 
+static void cmd_audio(char *arg)
+{
+    long st;
+
+    arg = skip_spaces(arg);
+    if (*arg == '\0' || streq(arg, "status")) {
+        st = user_bt_audio_state();
+        write_str("audio: ");
+        if (st == 0)
+            write_str("streaming\n");
+        else if (st == 1)
+            write_str("negotiating\n");
+        else if (st == 2)
+            write_str("no stream\n");
+        else
+            write_str("off\n");
+        return;
+    }
+    if (streq(arg, "on")) {
+        (void)user_bt_audio(1);
+        write_str("audio: a2dp mode on, reconnect the headset\n");
+        return;
+    }
+    if (streq(arg, "off")) {
+        (void)user_bt_audio(0);
+        write_str("audio: a2dp mode off\n");
+        return;
+    }
+    write_str("audio: usage: audio on | off | status\n");
+}
+
 static void cmd_bt(char *arg)
 {
     u8 addr[6];
@@ -1412,6 +1444,8 @@ static void run_command(char *cmd, char *arg, struct shell_job *jobs)
         cmd_uptime();
     } else if (streq(cmd, "bt")) {
         cmd_bt(arg);
+    } else if (streq(cmd, "audio")) {
+        cmd_audio(arg);
     } else if (streq(cmd, "notify")) {
         cmd_notify(arg);
     } else if (streq(cmd, "stty")) {

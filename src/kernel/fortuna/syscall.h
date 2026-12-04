@@ -60,6 +60,8 @@
 #define SYS_BT_DISCONNECT 55u
 #define SYS_BT_STATE 56u
 #define SYS_NOTIFY 57u
+#define SYS_BT_AUDIO 58u
+#define SYS_BT_AUDIO_STATE 59u
 
 /* 无读端 pipe 写的公开错误码，与 Linux EPIPE 对齐。 */
 #define FORTUNA_EPIPE (-32)

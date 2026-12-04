@@ -1,6 +1,7 @@
 #include "bt.h"
 
 #include "hfp.h"
+#include "a2dp.h"
 #include "net.h"
 #include "drivers/uart.h"
 #include "drivers/usb_hci.h"
@@ -257,8 +258,12 @@ static void bt_handle_event(const u8 *p, u16 len)
         uart_puts("bt: encryption ");
         uart_put_hex(p[5]);
         uart_puts("\n");
-        if (p[2] == 0u && p[5] == 0x01u)
-            hfp_on_connected(conn_handle);
+        if (p[2] == 0u && p[5] == 0x01u) {
+            if (a2dp_enabled())
+                a2dp_on_connected(conn_handle);
+            else
+                hfp_on_connected(conn_handle);
+        }
         return;
     }
 
@@ -304,6 +309,14 @@ static void bt_handle_event(const u8 *p, u16 len)
         for (u8 i = 0; i < BT_ADDR_LEN; i++)
             conn_peer[i] = p[5u + i];
         conn_state = BT_STATE_CONNECTED;
+        /* 经典链路建起来就别再扫 LE 了：广播报告会把串口刷爆，拖慢音频发送 */
+        {
+            static const u8 scan_off[2] = { 0, 0 };
+
+            (void)hci_cmd(HCI_OP_LE_SET_SCAN_ENABLE, scan_off,
+                          sizeof(scan_off));
+            scan_on = 0;
+        }
         uart_puts("bt: connected ");
         bt_print_addr(conn_peer);
         uart_puts(" handle=");
@@ -327,6 +340,7 @@ static void bt_handle_event(const u8 *p, u16 len)
         if (status == 0 && handle == conn_handle)
             conn_state = BT_STATE_IDLE;
         hfp_on_disconnected();
+        a2dp_on_disconnected();
         (void)net_notify("bt disconnected", 15);
         uart_puts("bt: disconnected reason=");
         uart_put_hex(p[5]);
@@ -381,13 +395,7 @@ static void bt_handle_event(const u8 *p, u16 len)
 
     if (event == HCI_LE_META && len >= 3u)
         bt_le_report(&p[2], (u16)(len - 2u));
-    else if (event != HCI_LE_META) {
-        uart_puts("bt: event ");
-        uart_put_hex(event);
-        uart_puts(" len=");
-        uart_put_u32(len);
-        uart_puts("\n");
-    }
+    /* 别的厂商/完成事件在放音时会一秒钟来几十个，别刷屏 */
 }
 
 void bt_init(void)
@@ -467,7 +475,21 @@ void bt_poll(void)
         rx_len = (u16)(rx_len - total);
     }
 
-    hfp_poll();
+    if (a2dp_enabled())
+        a2dp_poll();
+    else
+        hfp_poll();
+}
+
+int bt_audio_mode(int on)
+{
+    a2dp_enable(on);
+    return 0;
+}
+
+int bt_audio_state(void)
+{
+    return a2dp_state();
 }
 
 int bt_hfp_ready(void)

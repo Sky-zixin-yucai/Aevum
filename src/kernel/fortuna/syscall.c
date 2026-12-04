@@ -1178,6 +1178,16 @@ static void sys_bt_state(struct trap_frame *frame)
     frame->regs[9] = bt_state();
 }
 
+static void sys_bt_audio(struct trap_frame *frame)
+{
+    frame->regs[9] = (u32)bt_audio_mode((int)frame->regs[9]);
+}
+
+static void sys_bt_audio_state(struct trap_frame *frame)
+{
+    frame->regs[9] = (u32)bt_audio_state();
+}
+
 static void sys_notify(struct trap_frame *frame)
 {
     u32 ptr = frame->regs[9];
@@ -1315,6 +1325,12 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_NOTIFY:
         sys_notify(frame);
+        break;
+    case SYS_BT_AUDIO:
+        sys_bt_audio(frame);
+        break;
+    case SYS_BT_AUDIO_STATE:
+        sys_bt_audio_state(frame);
         break;
     case SYS_SIGRETURN:
         sys_sigreturn(frame);
