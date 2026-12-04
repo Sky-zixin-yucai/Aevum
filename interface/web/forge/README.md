@@ -110,7 +110,7 @@ QEMU COM1 (TCP 5555)
   └─ 'J' + u8 n + n×int16 LE (0.001 rad)   # ← Forge {type:"joint", q}
 ```
 
-启动顺序见 [`scripts/kernel/README.md`](../../../scripts/kernel/README.md)。页面默认连接 `ws://127.0.0.1:8765`，也可在 Inspector 的 `Kernel bridge` 里改 URL。
+启动顺序见 [`ops/scripts/kernel/README.md`](../../../ops/scripts/kernel/README.md)。页面默认连接 `ws://127.0.0.1:8765`，也可在 Inspector 的 `Kernel bridge` 里改 URL。
 
 当前内核只接受平面串联链：2–8 个语义关节、单杆 ≤ 2 m、总 reach ≤ 16 m。`arm3` 通过 `aevum.body.links` 得到 3 关节 / 1.38 m reach，可以接内核；`toy_offroad` 的 6 个车轮关节不进入 body descriptor，页面固定用 3R 的 3 个 q 推导整车位姿，不再给车辆单独路径按钮。
 

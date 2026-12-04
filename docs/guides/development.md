@@ -12,7 +12,7 @@ src/architecture/
   memoria            C++ 训练/生成核心；include 为公共头文件
 engine/              数学、PMX/VMD、VRM、Live2D、WebGL2
 control/             控制平面：contract / registry / supervisor
-control/relay        纯内存中继
+control/relay-service        纯内存中继
 interface/web        展示页与 3D 桌面
 interface/desktop    Electron 壳与安装包
 ops/                 部署、构建、脚本、工具
@@ -60,7 +60,7 @@ export MEMORIA_ROOT=/opt/Aevum
 export MEMORIA_BUILD_ROOT=/opt/Aevum/build/linux
 export MEMORIA_DATA_ROOT=/opt/Aevum/data
 export MEMORIA_TORCH_LIB="$(python -c 'import pathlib, torch; print(pathlib.Path(torch.__file__).resolve().parent / "lib")')"
-export PYTHONPATH=/opt/Aevum/control/relay
+export PYTHONPATH=/opt/Aevum/control/relay-service
 
 nohup python -m relay --port 8790 > build/relay.log 2>&1 &
 ```
@@ -77,7 +77,7 @@ curl -fsS http://127.0.0.1:8790/v1/health
 ssh -L 8790:127.0.0.1:8790 user@your-server
 ```
 
-公开站点和 `/v1/` 走 nginx 时，用 `control/relay/deploy/install.sh`，不要把 relay 和手工启动的重复起一份。
+公开站点和 `/v1/` 走 nginx 时，用 `control/relay-service/deploy/install.sh`，不要把 relay 和手工启动的重复起一份。
 
 ## 编译 Memoria
 

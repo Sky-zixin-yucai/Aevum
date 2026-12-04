@@ -13,7 +13,7 @@
 | 顶层文档 | 根目录 | 已更新 | README / PROGRESS / start_here / CONTRIBUTING / CHANGELOG |
 | 展示页 | `interface/web/index.html` | 可打开 | 左侧 rail 灵体 + 连续内容；P0–P8 为原节点，P2 / P3 / P6–P8 已按当前状态补充，另加 11-17 账号与桌面节点 |
 | 看板 | `interface/web/desktop.html` | 可打开 | 多窗口、启动台、展示页窗口保留 |
-| 纯内存中继 | `control/relay/` | 已实现 | 会话、上下文、分片、在线计数；无落盘 |
+| 纯内存中继 | `control/relay-service/` | 已实现 | 会话、上下文、分片、在线计数；无落盘 |
 | 监控服务 | 已删除 | 不再保留 | 旧 Python 业务后端 `archive/backend-python/monitor` 已整体删除 |
 | 串口桥接 | `src/kernel/host/bridge/serial_bridge.py` | 已实现 | VGA 差量帧 + `0x02` / `0x03` 状态帧转 WebSocket；页面 `joint` / `full_refresh` 写回内核 |
 | 内核 | `src/kernel/host/console/robot/` | 维护中 | 唯一引导扇区（208 扇区两段读）、任务/进程、结构化错误、80×25 单元格、手动关节模式；P8 动态内核线程、P9 未 join kthread 的 grace 兜底、P10 PCB 清零 + exit ring、P11.1 定时阻塞 `sleep/wait_timeout`、P11.2 `setpriority/getpriority` 与 fork/clone 继承、P11.3 对象等待队列与 `read_block/write_block` 阻塞 I/O、P11.4 idle 停机与 `IDLE hlt` 探针、P11.5 4 tick 显式时间片与 `QUANTUM/EXP`、P11.6 等待队列 ticket FIFO 与 `WQ blk/one/all/dep`、P11.7 可中断阻塞 EINTR（阻塞返回 -3、`EINTR 7`、image3 五段 SIGCHLD 验收）、P11.8 `kill`/`sigaction_flags` 与返回用户态前的异步投递（最小 `SA_RESTART`、image3 四段 kill 验收）；P12.1 内核内嵌 120B 只读 ramdisk、单层 `open(path,flags=0)` 与 image4 文件 ABI 验收（`REAP1 img3 a0 e0`、`kernel.bin=89,064B`）均已验收 |
@@ -47,7 +47,7 @@ $all = Get-ChildItem -Recurse -File -Force | Where-Object {
 - 展示页改成连续工作台结构：左侧 rail 常驻灵体、状态与锚点，右侧用 `.chain` 和行式清单代替卡片展台。
 - 看板与展示页共用 `styles/presence.css`，灵体在 rail 和 dock 各有位置。
 - 配色回到纸黄系（展示页与看板 token 已替换），保留深色终端块作为局部面板。
-- 中继、串口桥接、内核入口分别收在 `control/relay/`、`src/kernel/host/bridge/`、`src/kernel/host/console/robot/`。
+- 中继、串口桥接、内核入口分别收在 `control/relay-service/`、`src/kernel/host/bridge/`、`src/kernel/host/console/robot/`。
 - 内核 COM1 先加只读 q 帧，再扩到手动关节模式与 `0x03` 完整状态帧；QEMU 串口用 TCP 5555，Forge 可下发 `J` 关节目标并显示误差/可操作度/sigma/null share/limit margin，5 秒无命令回 AUTO。
 - Forge 从固定 3R 观测页扩成通用建模台：`aevum.body/1`、glTF/GLB importer、任意三角网格渲染、自动 link/joint 树、Inspector 关节轴/原点编辑、导入自动取景；只有 3R 兼容链接内核。
 - Memoria C++ 内核迁入 `src/architecture/memoria/`，公共头文件在 `src/architecture/memoria/include/`；统一入口为 `src/architecture/memoria/include/aevum_core.h`，源码用 `#include <include/aevum_core.h>`，构建提供 `-I src/architecture/memoria`。

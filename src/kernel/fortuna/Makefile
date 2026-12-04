@@ -6,11 +6,11 @@ HOSTCC ?= cc
 CFLAGS ?= --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
                -ffreestanding -fno-builtin -nostdlib -O2 -Wall -Wextra -Werror \
                -I. -I../common/geometry -I../common/sched -I../common/rt -I../common/proc \
-               -I../common/control -I../common/motion \
+               -I../common/control_proto -I../common/motion \
                -I../common/libc -I../common/libc/include \
                -DRT_BG_TASKS=$(RT_BG_TASKS)
 HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I. -I../common/geometry \
-                     -I../common/sched -I../common/proc -I../common/control \
+                     -I../common/sched -I../common/proc -I../common/control_proto \
                      -I../common/motion -I../common/libc -I../common/libc/include
 HOSTTOOL_CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror
 LDFLAGS ?= -m elf32lriscv
@@ -209,7 +209,7 @@ $(START_OBJ): arch/riscv/start.S | $(BUILD)
 $(TRAP_OBJ): arch/riscv/trap.S | $(BUILD)
 	$(CC) $(CFLAGS) -c arch/riscv/trap.S -o $(TRAP_OBJ)
 
-$(UART_OBJ): drivers/uart.c drivers/uart.h ../common/control/status.h tty.h types.h | $(BUILD)
+$(UART_OBJ): drivers/uart.c drivers/uart.h ../common/control_proto/status.h tty.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c drivers/uart.c -o $(UART_OBJ)
 
 $(PLIC_OBJ): drivers/plic.c drivers/plic.h drivers/uart.h types.h | $(BUILD)
@@ -255,22 +255,22 @@ $(A2DP_CLIP_BLOB_C): $(A2DP_CLIP_BIN) | $(BUILD)
 $(A2DP_CLIP_BLOB_OBJ): $(A2DP_CLIP_BLOB_C)
 	$(CC) $(CFLAGS) -c $(A2DP_CLIP_BLOB_C) -o $(A2DP_CLIP_BLOB_OBJ)
 
-$(CONTROL_GOAL_OBJ): ../common/control/goal.c ../common/control/goal.h ../common/geometry/geom_types.h | $(BUILD)
-	$(CC) $(CFLAGS) -c ../common/control/goal.c -o $(CONTROL_GOAL_OBJ)
+$(CONTROL_GOAL_OBJ): ../common/control_proto/goal.c ../common/control_proto/goal.h ../common/geometry/geom_types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c ../common/control_proto/goal.c -o $(CONTROL_GOAL_OBJ)
 
-$(CONTROL_INTENT_OBJ): ../common/control/intent.c ../common/control/intent.h ../common/geometry/geom_types.h | $(BUILD)
-	$(CC) $(CFLAGS) -c ../common/control/intent.c -o $(CONTROL_INTENT_OBJ)
+$(CONTROL_INTENT_OBJ): ../common/control_proto/intent.c ../common/control_proto/intent.h ../common/geometry/geom_types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c ../common/control_proto/intent.c -o $(CONTROL_INTENT_OBJ)
 
-$(CONTROL_JOINT_OBJ): ../common/control/joint.c ../common/control/joint.h ../common/geometry/geom_types.h | $(BUILD)
-	$(CC) $(CFLAGS) -c ../common/control/joint.c -o $(CONTROL_JOINT_OBJ)
+$(CONTROL_JOINT_OBJ): ../common/control_proto/joint.c ../common/control_proto/joint.h ../common/geometry/geom_types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c ../common/control_proto/joint.c -o $(CONTROL_JOINT_OBJ)
 
-$(WAN_OBJ): net/wan.c net/wan.h net/net.h drivers/uart.h ../common/control/intent.h ../common/control/joint.h ../common/motion/motion.h sched.h types.h | $(BUILD)
+$(WAN_OBJ): net/wan.c net/wan.h net/net.h drivers/uart.h ../common/control_proto/intent.h ../common/control_proto/joint.h ../common/motion/motion.h sched.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c net/wan.c -o $(WAN_OBJ)
 
-$(CONTROL_STATUS_OBJ): ../common/control/status.c ../common/control/status.h ../common/geometry/geom_types.h | $(BUILD)
-	$(CC) $(CFLAGS) -c ../common/control/status.c -o $(CONTROL_STATUS_OBJ)
+$(CONTROL_STATUS_OBJ): ../common/control_proto/status.c ../common/control_proto/status.h ../common/geometry/geom_types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c ../common/control_proto/status.c -o $(CONTROL_STATUS_OBJ)
 
-$(MOTION_OBJ): ../common/motion/motion.c ../common/motion/motion.h ../common/control/goal.h ../common/geometry/path.h | $(BUILD)
+$(MOTION_OBJ): ../common/motion/motion.c ../common/motion/motion.h ../common/control_proto/goal.h ../common/geometry/path.h | $(BUILD)
 	$(CC) $(CFLAGS) -c ../common/motion/motion.c -o $(MOTION_OBJ)
 
 $(LIBC_OBJ): ../common/libc/libc.c ../common/libc/libc.h \
@@ -289,7 +289,7 @@ $(SCHED_POLICY_OBJ): ../common/sched/sched_policy.c ../common/sched/sched_policy
 $(RT_LOOP_OBJ): ../common/rt/rt_loop.c ../common/rt/rt_loop.h | $(BUILD)
 	$(CC) $(CFLAGS) -c ../common/rt/rt_loop.c -o $(RT_LOOP_OBJ)
 
-$(RT_PLATFORM_OBJ): rt_platform.c rt_platform.h sched.h ../common/geometry/path.h ../common/motion/motion.h net/net.h ../common/control/goal.h ../common/control/status.h | $(BUILD)
+$(RT_PLATFORM_OBJ): rt_platform.c rt_platform.h sched.h ../common/geometry/path.h ../common/motion/motion.h net/net.h ../common/control_proto/goal.h ../common/control_proto/status.h | $(BUILD)
 	$(CC) $(CFLAGS) -c rt_platform.c -o $(RT_PLATFORM_OBJ)
 
 $(SIGNAL_OBJ): ../common/proc/signal.c ../common/proc/signal.h ../common/proc/proc_types.h | $(BUILD)
@@ -663,8 +663,8 @@ run-disk: $(KERNEL) disk
 $(HOST_TEST): process.c process.h fd.h pipe.c pipe.h types.h test_process.c ../common/proc/signal.c ../common/proc/table.c | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) process.c pipe.c ../common/proc/signal.c ../common/proc/table.c test_process.c -o $(HOST_TEST)
 
-$(PROC_CORE_TEST): ../common/proc/signal.c ../common/proc/table.c ../common/proc/tests/host/test_proc_core.c | $(HOST_BUILD)
-	$(HOSTCC) $(HOSTCFLAGS) ../common/proc/signal.c ../common/proc/table.c ../common/proc/tests/host/test_proc_core.c -o $(PROC_CORE_TEST)
+$(PROC_CORE_TEST): ../common/proc/signal.c ../common/proc/table.c ../common/tests/proc/test_proc_core.c | $(HOST_BUILD)
+	$(HOSTCC) $(HOSTCFLAGS) ../common/proc/signal.c ../common/proc/table.c ../common/tests/proc/test_proc_core.c -o $(PROC_CORE_TEST)
 
 $(FD_TEST): fd.c fd.h pipe.c pipe.h test_fd.c tty.h vfs.h drivers/uart.h types.h | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) fd.c pipe.c test_fd.c -o $(FD_TEST)
@@ -678,56 +678,56 @@ $(VFS_TEST): vfs.c vfs.h test_vfs.c types.h | $(HOST_BUILD)
 $(GEOM_TEST): ../common/geometry/fixed.c ../common/geometry/trig.c \
                      ../common/geometry/line.c ../common/geometry/arc.c \
                      ../common/geometry/path.c \
-                     ../common/geometry/tests/host/test_geometry.c | $(HOST_BUILD)
+                     ../common/tests/geometry/test_geometry.c | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) \
 		../common/geometry/fixed.c ../common/geometry/trig.c \
 		../common/geometry/line.c ../common/geometry/arc.c \
 		../common/geometry/path.c \
-		../common/geometry/tests/host/test_geometry.c \
+		../common/tests/geometry/test_geometry.c \
 		-o $(GEOM_TEST)
 
-$(GOAL_TEST): ../common/control/goal.c ../common/control/goal.h \
-                     ../common/control/tests/host/test_goal.c | $(HOST_BUILD)
+$(GOAL_TEST): ../common/control_proto/goal.c ../common/control_proto/goal.h \
+                     ../common/tests/control/test_goal.c | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) \
-		../common/control/goal.c \
-		../common/control/tests/host/test_goal.c \
+		../common/control_proto/goal.c \
+		../common/tests/control/test_goal.c \
 		-o $(GOAL_TEST)
 
-$(INTENT_TEST): ../common/control/intent.c ../common/control/intent.h \
-                        ../common/control/joint.c ../common/control/joint.h \
-                        ../common/control/tests/host/test_intent.c | $(HOST_BUILD)
+$(INTENT_TEST): ../common/control_proto/intent.c ../common/control_proto/intent.h \
+                        ../common/control_proto/joint.c ../common/control_proto/joint.h \
+                        ../common/tests/control/test_intent.c | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) \
-		../common/control/intent.c ../common/control/joint.c \
-		../common/control/tests/host/test_intent.c \
+		../common/control_proto/intent.c ../common/control_proto/joint.c \
+		../common/tests/control/test_intent.c \
 		-o $(INTENT_TEST)
 
 $(MOTION_TEST): ../common/motion/motion.c ../common/motion/motion.h \
-                        ../common/control/goal.c ../common/control/goal.h \
+                        ../common/control_proto/goal.c ../common/control_proto/goal.h \
                         ../common/geometry/fixed.c ../common/geometry/trig.c \
                         ../common/geometry/line.c ../common/geometry/arc.c \
                         ../common/geometry/path.c \
-                        ../common/motion/tests/host/test_motion.c | $(HOST_BUILD)
+                        ../common/tests/motion/test_motion.c | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) \
-		../common/motion/motion.c ../common/control/goal.c \
+		../common/motion/motion.c ../common/control_proto/goal.c \
 		../common/geometry/fixed.c ../common/geometry/trig.c \
 		../common/geometry/line.c ../common/geometry/arc.c \
 		../common/geometry/path.c \
-		../common/motion/tests/host/test_motion.c \
+		../common/tests/motion/test_motion.c \
 		-o $(MOTION_TEST)
 
 $(LIBC_TEST): ../common/libc/libc.c ../common/libc/libc.h \
-                     ../common/libc/tests/host/test_libc.c $(LIBC_HEADERS) | $(HOST_BUILD)
+                     ../common/tests/libc/test_libc.c $(LIBC_HEADERS) | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) -fno-builtin \
 		../common/libc/libc.c \
-		../common/libc/tests/host/test_libc.c \
+		../common/tests/libc/test_libc.c \
 		-o $(LIBC_TEST)
 
 $(SCHED_POLICY_TEST): ../common/sched/sched_policy.c \
                                  ../common/sched/sched_policy.h \
-                                 ../common/sched/tests/host/test_sched_policy.c | $(HOST_BUILD)
+                                 ../common/tests/sched/test_sched_policy.c | $(HOST_BUILD)
 	$(HOSTCC) $(HOSTCFLAGS) \
 		../common/sched/sched_policy.c \
-		../common/sched/tests/host/test_sched_policy.c \
+		../common/tests/sched/test_sched_policy.c \
 		-o $(SCHED_POLICY_TEST)
 
 test: $(HOST_TEST) $(FD_TEST) $(TTY_TEST) $(VFS_TEST) $(GEOM_TEST) $(GOAL_TEST) $(INTENT_TEST) $(MOTION_TEST) $(LIBC_TEST) $(SCHED_POLICY_TEST) $(PROC_CORE_TEST)

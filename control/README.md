@@ -16,6 +16,6 @@
 ## 启动中继
 
 ```bash
-cd control/relay
+cd control/relay-service
 python -m relay --port 8790
 ```

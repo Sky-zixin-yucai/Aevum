@@ -6,13 +6,13 @@
 
 ```powershell
 # 1) 在默认 WSL 发行版里 clean build；可选 -Distro Ubuntu
-.\scripts\kernel\build-kernel.ps1
+.\ops\scripts\kernel\build-kernel.ps1
 
 # 2) 启动 QEMU；脚本固定使用 TCP 串口 5555
-.\scripts\kernel\run-qemu.ps1
+.\ops\scripts\kernel\run-qemu.ps1
 
 # 3) 启动 WebSocket 桥接；默认 5555 -> 8765
-.\scripts\kernel\run-bridge.ps1
+.\ops\scripts\kernel\run-bridge.ps1
 ```
 
 Forge 页面从站点现有的静态入口打开，仓库不绑定本机端口或绝对目录。
@@ -20,17 +20,17 @@ Forge 页面从站点现有的静态入口打开，仓库不绑定本机端口�
 三个脚本都支持 `-Check`，只解析路径、检查依赖并打印将要执行的命令，不启动进程：
 
 ```powershell
-.\scripts\kernel\build-kernel.ps1 -Check
-.\scripts\kernel\run-qemu.ps1 -Check
-.\scripts\kernel\run-bridge.ps1 -Check
+.\ops\scripts\kernel\build-kernel.ps1 -Check
+.\ops\scripts\kernel\run-qemu.ps1 -Check
+.\ops\scripts\kernel\run-bridge.ps1 -Check
 ```
 
 ## Linux / WSL
 
 ```bash
-./scripts/kernel/build-kernel.sh
-./scripts/kernel/run-qemu.sh
-./scripts/kernel/run-bridge.sh
+./ops/scripts/kernel/build-kernel.sh
+./ops/scripts/kernel/run-qemu.sh
+./ops/scripts/kernel/run-bridge.sh
 ```
 
 Forge 页面从站点现有的静态入口打开，仓库不绑定本机端口或绝对目录。

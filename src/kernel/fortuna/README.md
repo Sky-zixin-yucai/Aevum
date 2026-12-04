@@ -82,7 +82,7 @@ TIOCOUTQ/TIOCSTI/TIOCGWINSZ/TIOCSWINSZ`；canonical/raw 双模式、`VMIN/VTIME`
   `SIGSEGV` 投递，S-mode 页错误仍然 panic。
 - `sched.c` 提供 8 个线程槽、32 级优先级、10 ms 定时抢占、定时阻塞和 idle。
 - `../common/geometry` 提供 Q16.16 定点 `LINE`/`ARC` 与 100 Hz
-  `path_step()`；`../common/motion` 把目标转成路径，`../common/control`
+  `path_step()`；`../common/motion` 把目标转成路径，`../common/control_proto`
   负责 goal/status 编解码。App 启动后由 100 Hz 控制线程推进路径，串口只输出
   日志。`drivers/virtio_net.c` + `net/net.c` 提供最小 ARP/IPv4/UDP，
   控制端口 `5556`，静态 `10.0.2.15/24`。
@@ -259,7 +259,7 @@ qemu-system-riscv32 -machine virt -m 128M -nographic -monitor none -bios default
 -device virtio-blk-device,drive=hd0
 ```
 
-网络控制用 `scripts/kernel/run-qemu-app.ps1 -SerialPort 5555 -UdpPort 5556`
+网络控制用 `ops/scripts/kernel/run-qemu-app.ps1 -SerialPort 5555 -UdpPort 5556`
 （或 WSL 的 `run-qemu-app.sh`）。它额外加：
 
 ```bash
@@ -268,7 +268,7 @@ qemu-system-riscv32 -machine virt -m 128M -nographic -monitor none -bios default
 ```
 
 guest 固定 `10.0.2.15/24`、网关 `10.0.2.2`，UDP 控制端口 `5556`；宿主用
-`scripts/kernel/udp_goal_smoke.py` 发 goal。串口只输出日志，不再接受控制命令。
+`ops/scripts/kernel/udp_goal_smoke.py` 发 goal。串口只输出日志，不再接受控制命令。
 
 预期输出开头：
 

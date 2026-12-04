@@ -16,7 +16,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 KERNEL = os.path.join(ROOT, "src/kernel/fortuna/build/rv32/kernel.elf")
-CONTROLLER = os.path.join(ROOT, "scripts/kernel/bt_hci_demo.py")
+CONTROLLER = os.path.join(ROOT, "ops/scripts/kernel/bt_hci_demo.py")
 PEER = "c8:24:78:9a:c0:27"
 
 

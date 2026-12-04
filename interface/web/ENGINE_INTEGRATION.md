@@ -49,14 +49,14 @@
 | --- | --- | --- | --- |
 | `engine/render/pmx/webgl-renderer.js` 的 toon ramp / 描边 | PMX 已用，VRM 没接 | 把 VRM 也做成 MMD 式色阶 + 反向外扩描边 | 它的 vertex/skin 和 PMX 材质槽绑定，不能直接套到 VRM；需要把色阶采样和描边 pass 移植到 `VRMRenderer` |
 | `engine/character/skin/skin-system.js` | 已接 `SkinMaterial` | 皮肤 SSS、sheen、clearcoat、fresnel | `world-runtime.js` `initCharacterSkin()` 创建材质，`VRMRenderer` 读取 `getUniforms()` 并注入片元着色器；其余 skin 版本仍待按唯一 owner 清理 |
-| `engine/graphics/core/gl-core/pbr.js` | 未接 | PBR、多光源、高光、Fresnel | 是另一套 WebGL 核心，和现有 `VRMRenderer` 的资源/循环重复；整包接会和场景两套渲染循环冲突 |
+| `engine/graphics/gl/pbr.js` | 未接 | PBR、多光源、高光、Fresnel | 是另一套 WebGL 核心，和现有 `VRMRenderer` 的资源/循环重复；整包接会和场景两套渲染循环冲突 |
 | `engine/world/pipeline/world-pipeline.js` 光照/阴影/后处理 | 只用了 `CameraController` | 真实方向光阴影、昼夜、后处理 | 需要完整 render graph 和 shadow map，当前角色是每个角色一个透明 canvas，不是同一 G-Buffer |
 | `engine/render/vmd/vmd-pose.js` + `vmd-player.js` | 未接 | VMD 动作 | 仓库没有 `.vmd` 资产；PMX 仍用程序化步态 |
 | `engine/render/action/action-state.js` + `pose-blend.js` | 未接 | idle/walk/run 状态机、上下半身叠加 | 当前由 `moving / running` 直接选片段，没有状态机和上下半身混合 |
 | `engine/render/retarget/animation-retarget.js` | 已接 | Mixamo/glTF 动作迁移到 VRM Humanoid | 只接 `walk` / `run`；`standing_greeting` 效果不好，不加载 |
 | `engine/animation/ik/action-joint-ik.js` | 未接 | 手部/脚部 IK、关节限制 | 需要骨骼链、约束参数和落地检测，改动量大于状态机 |
 
-结论：本轮已经在 `VRMRenderer` 内补光照，并把 `all_animations.glb` 的 `walk` / `run` 接进 VRM；下一步收益最高的是 toon ramp/描边移植与 `action-state + pose-blend`，而不是把 `character/skin` 或 `graphics/core/gl-core` 整包接进来。
+结论：本轮已经在 `VRMRenderer` 内补光照，并把 `all_animations.glb` 的 `walk` / `run` 接进 VRM；下一步收益最高的是 toon ramp/描边移植与 `action-state + pose-blend`，而不是把 `character/skin` 或 `graphics/gl` 整包接进来。
 
 ## 可以近期接入
 
@@ -77,12 +77,12 @@
 | `engine/world/pipeline/world-pipeline.js` 的光照/阴影/昼夜/后处理 | `WorldEngine` 已提供这些系统；其中 `PostProcessing` 作为运行时 backend 的容器。角色渲染器仍使用各自的轻量光照，不共享该 G-Buffer |
 | `engine/character/deferred/*`（GI、头发/布料、粒子、延迟队列、材质扩展） | 依赖完整 `SpiritRenderer` 渲染图和 G-Buffer；不是当前每个角色一个透明 canvas 的结构 |
 | `engine/character/skin/*`（皮肤材质、湿度、物理妆容、皮肤物理） | 面向 SSS/皮肤材质管线，当前 PMX/VRM 渲染器没有对应的材质插槽 |
-| `engine/graphics/core/gl-core/*`、`engine/graphics/post/*` | 另一套 WebGL 核心/PBR/后处理栈，和现有 `WebGLRenderer`/`VRMRenderer` 重复；同时加载会出现两个资源与渲染循环 |
+| `engine/graphics/gl/*`、`engine/graphics/post/*` | 另一套 WebGL 核心/PBR/后处理栈，和现有 `WebGLRenderer`/`VRMRenderer` 重复；同时加载会出现两个资源与渲染循环 |
 | `engine/legacy/orb/*` | 旧 Orb 命名空间，里面已有 PMX/VMD/数学/相机实现，和现行模块重复；不要当新功能接 |
 
 ## 重复入口
 
-- Live2D 有两个入口：`engine/character/live2d/live2d-bridge.js`（`OrbLive2DRenderer`）和 `engine/render/live2d/live2d-renderer.js`（`Live2DRenderer`）。当前场景使用后者，前者是旧命名，不要同时加载。
+- Live2D 有两个入口：`engine/character/avatar-bridge/live2d-bridge.js`（`OrbLive2DRenderer`）和 `engine/render/live2d/live2d-renderer.js`（`Live2DRenderer`）。当前场景使用后者，前者是旧命名，不要同时加载。
 - 程序化动作有两个入口：`engine/render/procedural/procedural-animation.js`（当前已接入，输出姿态增量）和 `engine/animation/procedural/procedural-animator.js`（更完整的独立 animator）。二选一，当前不要叠加。
 - `engine/animation/core`、`chain`、`ik`、`matcher` 有功能重叠，按具体能力单独取用，不要整包加载。
 

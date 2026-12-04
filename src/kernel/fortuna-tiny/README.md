@@ -48,13 +48,13 @@ external USB-TTL adapter for UART0.
 ```
 fortuna-tiny/
   include/        shared types, config, error codes
-  core/           scheduler and kernel services (no board registers)
+  kernel-core/           scheduler and kernel services (no board registers)
   arch/rv32m/     startup, trap entry, context switch, linker script
   ../common/geometry/  shared Q16.16 LINE/ARC and 100 Hz path executor
   board/c3_luatos_core/  pin map, clock, UART, LEDs, later PWM/ADC/I2C
   drivers/        TB6612, N20 encoder, MPU6050, OLED, ESP-01S
   tasks/          control, telemetry, safety
-  tests/host/     host-side unit tests
+  tests/     host-side unit tests
   tools/          build/flash/serial helpers
 ```
 

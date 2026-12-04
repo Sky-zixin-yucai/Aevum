@@ -48,7 +48,7 @@ mrhua/
 `boot.js` 先读取 `partials/manifest.json`，把壳层和全部窗口拼进 `#mrhua-root`，然后读取 `js/scripts.json` 依次装载：
 
 1. `dialog.js`
-2. `/engine/legacy/orb/core/orb-index.js`
+2. `/engine/legacy/orb/orb-core/orb-index.js`
 3. `/interface/console/shell/app-shell.js`
 4. `/interface/console/orb/orb-ui.js`
 5. `/interface/console/skin/skin-app.js`

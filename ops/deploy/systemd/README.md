@@ -31,7 +31,7 @@ sudo env DOMAIN=www.mrhua.cn EMAIL=admin@mrhua.cn bash ops/deploy/systemd/instal
 
 - `engine/assets/models/furina/f芙宁娜.vrm`
 - `engine/assets/models/ganyu/甘雨.pmx`，贴图在同目录的 `tex/`
-- `engine/assets/models/live2d/xiaoyue/xiaoyue.model3.json`、`xiaoyue.moc3` 等
+- `engine/assets/models/live2d-avatars/xiaoyue/xiaoyue.model3.json`、`xiaoyue.moc3` 等
 - 动作库：`engine/assets/all_animations.glb`
 
 浏览器访问时由 nginx 的 `/engine/` 路由映射到服务器上的 `$APP_ROOT/engine/...`。这些文件被 `.gitignore` 排除，`git pull` 不会带下来，必须在服务器上单独同步：
@@ -78,7 +78,7 @@ curl -fsS https://www.mrhua.cn/ | grep -q 'data-page="showcase"'
 curl -fsS https://www.mrhua.cn/v1/health
 curl -fsS https://www.mrhua.cn/desktop.html -o /dev/null
 curl -fsS https://www.mrhua.cn/mrhua/index.html -o /dev/null
-curl -fsS https://www.mrhua.cn/engine/assets/models/live2d/xiaoyue/xiaoyue.model3.json -o /dev/null
+curl -fsS https://www.mrhua.cn/engine/assets/models/live2d-avatars/xiaoyue/xiaoyue.model3.json -o /dev/null
 ```
 
 如果返回的是首页内容，说明 `/engine/` 路由没有生效，检查：

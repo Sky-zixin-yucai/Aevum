@@ -11,7 +11,7 @@
 | 渲染引擎（Render Engine） | 负责数学、模型解析、动画和 WebGL2 渲染的核心运行时 | `engine/` |
 | 控制平面（Control Plane） | 负责登记核心运行时、启动和停止进程、汇总状态的独立层 | `control/` |
 | 呈现层（Presentation） | 展示页、3D 桌面、桌面壳和旧界面 | `interface/` |
-| 中继（Relay） | 只存在于内存中的会话、上下文和分片传输服务 | `control/relay/` |
+| 中继（Relay） | 只存在于内存中的会话、上下文和分片传输服务 | `control/relay-service/` |
 
 ## 项目专有名称
 

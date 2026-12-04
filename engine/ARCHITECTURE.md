@@ -96,12 +96,12 @@ interface/console/
 4. `formats/pmx/pmx.js`
 5. `formats/texture/tga.js`
 6. `vendor/live2dcubismcore.min.js`
-7. `formats/live2d/live2d-motion.js`
+7. `formats/live2d-motion/live2d-motion.js`
 8. `render/vrm/vrm-renderer.js`
 9. `render/pmx/webgl-renderer.js`
 10. `render/live2d/live2d-renderer.js`
 11. `render/retarget/animation-retarget.js`
-12. `animation/core/action-core.js`
+12. `animation/action/action-core.js`
 13. `animation/capture/action-capture.js`
 14. `animation/chain/action-chain.js`
 15. `animation/capture/action-capture-stream.js`
@@ -228,7 +228,7 @@ world 源码中已无 `gl.createBuffer()`、`gl.createFramebuffer()`、`gl.creat
 
 ### 5.8 `character/` 与 `world/`
 
-- `character/live2d/`：Live2D 模型与渲染桥接。
+- `character/avatar-bridge/`：Live2D 模型与渲染桥接。
 - `character/skin/`：皮肤材质、纹理、物理、妆容、湿度。
 - `character/deferred/`：延迟渲染队列、GI、头发/布料、粒子、材质扩展。
 - `world/terrain/`：地形、LOD、天气、水体、植被、大气。
@@ -245,7 +245,7 @@ world 源码中已无 `gl.createBuffer()`、`gl.createFramebuffer()`、`gl.creat
 
 | 原文件 | 拆分目录 | 文件数 |
 | --- | --- | ---: |
-| `graphics/core/gl-core.js` | `graphics/core/gl-core/` | 10 |
+| `graphics/gl.js` | `graphics/gl/` | 10 |
 | `math/orb-constants.js` | `math/constants/` | 15 |
 | `animation/orb-animation.js` | `animation/modules/` | 12 |
 | `utils/orb-utils.js` | `utils/modules/` | 7 |
@@ -253,7 +253,7 @@ world 源码中已无 `gl.createBuffer()`、`gl.createFramebuffer()`、`gl.creat
 
 拆分文件按原文件顺序拼接后与原文逐字符一致，全部通过 `node --check`。旧合集文件已移除，避免同一实现出现两份。
 
-`legacy/orb/core/orb-index.js` 是旧模块加载器，按分层顺序加载拆分后的文件；`BASE` 由脚本自身 URL 推导到 `legacy/orb/` 根目录，不再依赖页面路径。它只服务旧 Orb 链，不是 `validate.html` 的入口。
+`legacy/orb/orb-core/orb-index.js` 是旧模块加载器，按分层顺序加载拆分后的文件；`BASE` 由脚本自身 URL 推导到 `legacy/orb/` 根目录，不再依赖页面路径。它只服务旧 Orb 链，不是 `validate.html` 的入口。
 
 ### 5.10 `interface/console/`：非引擎 UI
 

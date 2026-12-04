@@ -9,7 +9,7 @@
  * The device always initiates: HELLO -> HELLO_ACK, then periodic HEARTBEAT
  * and STATUS.  The server replies to the observed UDP source address, so the
  * same code works through NAT without an inbound port mapping.  INTENT
- * payloads are the common/control/intent frame; the kernel executes them
+ * payloads are the common/control_proto/intent frame; the kernel executes them
  * directly.
  *
  *   W | version | type | flags | device_id u32 | session u32 | seq u32 |

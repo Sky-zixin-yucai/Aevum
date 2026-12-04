@@ -2,7 +2,7 @@
 # Local Fortuna demo: WAN intent control plus HCI-over-virtio-console.
 #
 # Run from WSL:
-#   bash scripts/kernel/demo_bt_wan.sh
+#   bash ops/scripts/kernel/demo_bt_wan.sh
 #
 # This is a deterministic host-side acceptance test.  It starts the WAN
 # server, the virtual Bluetooth controller, and one QEMU guest, then asserts
@@ -27,12 +27,12 @@ trap cleanup EXIT
 
 make -C "$ROOT/src/kernel/fortuna" all >/tmp/fortuna-demo-build.log
 
-python3 "$ROOT/scripts/kernel/bt_hci_demo.py" --listen 127.0.0.1:5558 \
+python3 "$ROOT/ops/scripts/kernel/bt_hci_demo.py" --listen 127.0.0.1:5558 \
     >"$BT_LOG" 2>&1 &
 BT_PID=$!
 sleep 0.5
 
-python3 "$ROOT/scripts/kernel/wan_server.py" --listen 0.0.0.0:5557 \
+python3 "$ROOT/ops/scripts/kernel/wan_server.py" --listen 0.0.0.0:5557 \
     --demo --timeout 20 >"$WAN_LOG" 2>&1 &
 WAN_PID=$!
 sleep 0.5

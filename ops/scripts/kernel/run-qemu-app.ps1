@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = "Stop"
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $kernel = Join-Path $repo "src\kernel\fortuna\build\rv32\kernel.elf"
-$script = Join-Path $repo "scripts\kernel\run-qemu-app.sh"
+$script = Join-Path $repo "ops\scripts\kernel\run-qemu-app.sh"
 
 if (-not (Test-Path $kernel)) {
   throw "kernel.elf not found: $kernel. Build first: cd src/kernel/fortuna; make all"
@@ -26,5 +26,5 @@ if ($Check) {
   exit 0
 }
 
-& wsl -e bash -lc "cd '$wslRepo' && AEVUM_SERIAL_PORT=$SerialPort AEVUM_UDP_PORT=$UdpPort exec ./scripts/kernel/run-qemu-app.sh"
+& wsl -e bash -lc "cd '$wslRepo' && AEVUM_SERIAL_PORT=$SerialPort AEVUM_UDP_PORT=$UdpPort exec ./ops/scripts/kernel/run-qemu-app.sh"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

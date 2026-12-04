@@ -39,7 +39,7 @@ URL 参数：
 
 - `../forge/js/core/namespace.js`、`math.js`
 - `../forge/js/render/gl/shaders.js`、`meshes.js`、`context.js`、`buffers.js`
-- `../cad/js/cad/namespace.js`、`palette.js`、`render/studio-shaders.js`、`model/parts.js`、`render/studio-renderer.js`
+- `../cad/js/namespace.js`、`palette.js`、`render/studio-shaders.js`、`model/parts.js`、`render/studio-renderer.js`
 
 ## 验收
 

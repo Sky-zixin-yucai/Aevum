@@ -9,7 +9,7 @@
 | `control/contract.py` | 核心类型、规格、状态契约 | 具体核心实现 |
 | `control/registry.py` | 登记 kernel / architecture / engine | 业务逻辑 |
 | `control/supervisor.py` | 多进程启动、停止、轮询 | import libertas / fortuna / memoria |
-| `control/relay/` | 纯内存中继 | 持久化业务状态 |
+| `control/relay-service/` | 纯内存中继 | 持久化业务状态 |
 
 ## 内核模块
 

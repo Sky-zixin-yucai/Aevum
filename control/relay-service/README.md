@@ -1,6 +1,6 @@
 # 纯内存中继
 
-`control/relay` 提供不落盘的会话、上下文和流式分片中继，默认监听 `127.0.0.1:8790`。
+`control/relay-service` 提供不落盘的会话、上下文和流式分片中继，默认监听 `127.0.0.1:8790`。
 
 - `relay/engine.py`：HTTP 装配与启动。
 - `relay/memory.py`：短期会话与上下文，TTL、轮次和会话上限。

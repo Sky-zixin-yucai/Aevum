@@ -12,7 +12,7 @@ ops\scripts\desktop.ps1
 
 端口：
 
-- `8790` 中继 API（`control/relay`）
+- `8790` 中继 API（`control/relay-service`）
 - `8765` 内核串口桥接 WebSocket
 - `5555` QEMU 串口
 

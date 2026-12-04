@@ -265,8 +265,8 @@ App 的控制入口现在是 UDP goal，不再是串口 `P`：
 App 的联调入口：
 
 1. `cd src/kernel/fortuna && make all` 生成 `build/rv32/kernel.elf`。
-2. `.\scripts\kernel\run-qemu-app.ps1 -SerialPort 5555 -UdpPort 5556`（WSL 里执行 `scripts/kernel/run-qemu-app.sh` 等价），QEMU 同时暴露 TCP 串口日志和 UDP 控制端口。
-3. 等 App 跑完 1000 周期 RT 跑分（约 10 s），然后运行 `python3 scripts/kernel/udp_goal_smoke.py --wait-boot 0 --script move --distance 1.0`。
+2. `.\ops\scripts\kernel\run-qemu-app.ps1 -SerialPort 5555 -UdpPort 5556`（WSL 里执行 `ops/scripts/kernel/run-qemu-app.sh` 等价），QEMU 同时暴露 TCP 串口日志和 UDP 控制端口。
+3. 等 App 跑完 1000 周期 RT 跑分（约 10 s），然后运行 `python3 ops/scripts/kernel/udp_goal_smoke.py --wait-boot 0 --script move --distance 1.0`。
 4. 换目标验证：`--script replace` 先发 1.0 m，0.6 s 后发 0.5 m；`--script turn --id 3 --angle 90`；`--script drive-stop`。
 
 App 启动后先跑 1000 周期 RT 跑分（约 10 s），随后进入常驻 100 Hz 控制循环；跑分期间 UDP 包会留在 virtio-net 接收环里，控制线程启动后再处理。网络地址目前是 QEMU 静态配置，真实 LAN 用编译宏 `AEVUM_NET_IP/AEVUM_NET_GATEWAY/AEVUM_NET_MASK` 覆盖，DHCP 尚未实现。

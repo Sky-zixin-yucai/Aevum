@@ -10,7 +10,7 @@ $robot = Join-Path $repo "src\kernel\host\console\robot"
 $disk = Join-Path $robot "disk.img"
 
 if (-not (Test-Path $disk)) {
-  throw "disk.img not found: $disk. Build the kernel first: .\scripts\kernel\build-kernel.ps1"
+  throw "disk.img not found: $disk. Build the kernel first: .\ops\scripts\kernel\build-kernel.ps1"
 }
 
 $candidates = @()

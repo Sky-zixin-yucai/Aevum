@@ -33,7 +33,7 @@
         "to": "web"
       },
       {
-        "from": "../../control/relay/dist/memoria-relay.exe",
+        "from": "../../control/relay-service/dist/memoria-relay.exe",
         "to": "relay/memoria-relay.exe"
       },
       {
@@ -57,7 +57,7 @@
         "to": "kernel/robot/disk.img"
       },
       {
-        "from": "../../control/relay/contracts/errors.json",
+        "from": "../../control/relay-service/contracts/errors.json",
         "to": "contracts/errors.json"
       },
       {

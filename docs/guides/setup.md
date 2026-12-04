@@ -20,7 +20,7 @@ python -m http.server 8799
 起中继：
 
 ```powershell
-cd control\relay
+cd control\relay-service
 python -m relay --port 8790
 ```
 

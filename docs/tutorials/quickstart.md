@@ -13,7 +13,7 @@ wsl -d kali-linux -- bash -lc 'cd /mnt/d/Aevum/src/kernel/fortuna && make test &
 ## 中继
 
 ```powershell
-cd control\relay
+cd control\relay-service
 python -m relay --port 8790
 ```
 

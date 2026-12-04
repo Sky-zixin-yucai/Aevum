@@ -65,7 +65,7 @@ A1 CFS-lite 实测（P11.9，3 次一致，500 tick）：
 Windows 本地可直接用仓库脚本：
 
 ```powershell
-.\scripts\kernel\run-qemu.ps1
+.\ops\scripts\kernel\run-qemu.ps1
 ```
 
 更接近测试矩阵的启动方式：

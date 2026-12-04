@@ -8,7 +8,7 @@ qemu="${AEVUM_QEMU:-qemu-system-i386}"
 port="${AEVUM_SERIAL_PORT:-5555}"
 
 if [[ ! -f "$disk" ]]; then
-  echo "disk.img not found: $disk. Build first: ./scripts/kernel/build-kernel.sh" >&2
+  echo "disk.img not found: $disk. Build first: ./ops/scripts/kernel/build-kernel.sh" >&2
   exit 1
 fi
 if ! command -v "$qemu" >/dev/null 2>&1; then

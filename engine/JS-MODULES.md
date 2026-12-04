@@ -186,11 +186,11 @@ world 源码已无 `gl.createBuffer()`、`gl.createFramebuffer()`、`gl.createPr
 
 | 原合集 | 拆分目录 | 文件数 |
 |---|---|---:|
-| `gl-core.js` | `graphics/core/gl-core/` | 10（含 index） |
-| `orb-constants.js` | `legacy/orb/math/constants/` | 15 |
-| `orb-animation.js` | `legacy/orb/animation/modules/` | 12 |
-| `orb-utils.js` | `legacy/orb/utils/modules/` | 7 |
-| `orb-systems.js` | `legacy/orb/render/systems/` | 6 |
+| `gl-core.js` | `graphics/gl/` | 10（含 index） |
+| `orb-constants.js` | `legacy/orb/orb-math/constants/` | 15 |
+| `orb-animation.js` | `legacy/orb/orb-animation/modules/` | 12 |
+| `orb-utils.js` | `legacy/orb/orb-utils/modules/` | 7 |
+| `orb-systems.js` | `legacy/orb/orb-render/systems/` | 6 |
 
 拆分文件按原顺序拼接后与原文逐字符一致；全部通过 `node --check`。原合集已移除，避免双份实现。
 
@@ -230,12 +230,12 @@ formats/vrm/vrm.js
 formats/pmx/pmx.js
 formats/texture/tga.js
 vendor/live2dcubismcore.min.js
-formats/live2d/live2d-motion.js
+formats/live2d-motion/live2d-motion.js
 render/vrm/vrm-renderer.js
 render/pmx/webgl-renderer.js
 render/live2d/live2d-renderer.js
 render/retarget/animation-retarget.js
-animation/core/action-core.js
+animation/action/action-core.js
 animation/capture/action-capture.js
 animation/chain/action-chain.js
 animation/capture/action-capture-stream.js
@@ -249,7 +249,7 @@ app/validate/validate.js
 
 这些是经典脚本，通过 `window.AEVUM` 组装；没有打包器。新增脚本必须同时更新 `validate.html` 顺序与 `animation/index.js` 的 `require` 路径。
 
-`legacy/orb/core/orb-index.js` 是旧 Orb 加载器，按 `FILES` / `LAYERS` 顺序加载 `../math`、`../model`、`../animation`、`../render`、`../utils` 下的拆分文件；它不参与 `validate.html`。
+`legacy/orb/orb-core/orb-index.js` 是旧 Orb 加载器，按 `FILES` / `LAYERS` 顺序加载 `../math`、`../model`、`../animation`、`../render`、`../utils` 下的拆分文件；它不参与 `validate.html`。
 
 ## 5. 分类结论
 

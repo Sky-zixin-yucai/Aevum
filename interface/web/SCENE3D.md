@@ -171,7 +171,7 @@ renderer.render(time, pose, transforms, {
 
 Live2D 是 2D 渲染器，不能直接塞进 3D 网格，所以用一个屏幕空间画布按角色位投影定位：
 
-- 模型：`engine/assets/models/live2d/xiaoyue/xiaoyue.model3.json`。
+- 模型：`engine/assets/models/live2d-avatars/xiaoyue/xiaoyue.model3.json`。
 - 渲染：`engine/render/live2d/live2d-renderer.js`，依赖 `engine/vendor/live2dcubismcore.min.js`。
 - 定位：`scene-live2d.js` 每帧用 `scene.project(slotWorld("guide"))` 把画布底部对到角色位；画布只做缩放，不旋转，保持 2D 正面。
 - z 序：Live2D 与 PMX/VRM 一样挂到 `characterMount`（桌面页为 `#scene-characters`），不再默认塞回 `.scene3d`；三者共享角色置顶层。
@@ -187,7 +187,7 @@ Live2D 是 2D 渲染器，不能直接塞进 3D 网格，所以用一个屏幕�
 - PMX：`engine/formats/pmx/pmx.js` 解析，`engine/render/pmx/webgl-renderer.js` 负责 WebGL 绘制、骨骼姿态与 morph。
 - Live2D：`engine/render/live2d/live2d-renderer.js`，依赖官方 `engine/vendor/live2dcubismcore.min.js`。
 - 角色位配置保持 `id / title / meta / grid` 不变，把 `onSlot` 从“打开模型对话”换成“加载 / 切换角色”，不要在页面里另造一套坐标。
-- `engine/character/live2d/live2d-bridge.js` 与 `engine/render/live2d/live2d-renderer.js` 内容高度重复，接 Live2D 前先确定唯一入口，避免两套渲染器同时存在。
+- `engine/character/avatar-bridge/live2d-bridge.js` 与 `engine/render/live2d/live2d-renderer.js` 内容高度重复，接 Live2D 前先确定唯一入口，避免两套渲染器同时存在。
 
 不要用 `interface/console/world/world-app.js` 的 Three.js 全屏场景替换这套链路。它适合参考资源加载和骨骼动画，但它的运行方式会盖住现有 DOM 桌面，和现在的“3D 导航层 + DOM 内容层”不是同一条链。
 

@@ -41,7 +41,7 @@ function Invoke-PyInstaller([string]$name, [string]$entry, [string]$dist, [strin
     return $exe
 }
 
-$relayDir = Join-Path $repo "control\relay"
+$relayDir = Join-Path $repo "control\relay-service"
 $relayDist = Join-Path $relayDir "dist"
 $relayWork = Join-Path $repo "build\pyinstaller\relay"
 $relayExe = Join-Path $relayDist "memoria-relay.exe"

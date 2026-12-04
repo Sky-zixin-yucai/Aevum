@@ -1,4 +1,4 @@
-# common/control
+# common/control_proto
 
 外部控制面的共享协议层。它只描述“去哪里”，不描述“怎么动”。
 

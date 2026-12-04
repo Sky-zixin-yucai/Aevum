@@ -49,6 +49,7 @@
 
 ### Changed
 
+- 目录命名收口：同名目录只留一处，路径上不再出现两个相同的名字。测试统一为 `src/kernel/common/tests/<模块>/`、`src/kernel/fortuna-tiny/tests/`，`host` 不再作为测试层；`control/relay` → `control/relay-service`，`common/control` → `common/control_proto`，`libertas/identity/identity` → `identity/profile`，`interface/web/cad/js/cad` 拍平到 `cad/js`，根 `scripts/{kernel,attic}` 并入 `ops/scripts/`；`engine` 内 `graphics/core/gl-core` → `graphics/gl`、`animation/core` → `animation/action`、`character/live2d` → `character/avatar-bridge`、`formats/live2d` → `formats/live2d-motion`、`assets/models/live2d` → `assets/models/live2d-avatars`、`legacy/orb` 七个子目录加 `orb-` 前缀；`fortuna-tiny/core` → `fortuna-tiny/kernel-core`。规则与完整对照表写进 `STRUCTURE.md` 第 6 条，冻结的 `src/kernel/host/` 不参与改名。
 - 内核 `process_wait()` 的 `pid` 语义收口：`pid > 0` 必须是当前进程的直接子进程，否则立即返回 -1；`pid <= 0` 等任意直接子进程，`waitpid(0)` 不再误等 PID 0。
 - 内核 G 页 reparent 面板从最多 3 个子进程扩到 4 个，`reaper` 下移；超过 4 个显示 `+N more`。
 - 内核 V 页 TREE 节点上限收到第 19 行，为第 20/21 行 orphan 事件让位；第 22 行统计和第 23/24 行公共底栏不变。

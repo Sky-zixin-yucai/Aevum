@@ -7,7 +7,7 @@ a radio: it is a deterministic controller emulator for local demos and CI.
 
 Start this before QEMU:
 
-    python3 scripts/kernel/bt_hci_demo.py --listen 127.0.0.1:5558
+    python3 ops/scripts/kernel/bt_hci_demo.py --listen 127.0.0.1:5558
 """
 
 import argparse

@@ -55,8 +55,8 @@ W | ver | type | flags | device_id u32 | session u32 | seq u32 | ttl_ms u16 | pa
 服务器：
 
 ```bash
-python3 scripts/kernel/wan_server.py --listen 0.0.0.0:5557
-python3 scripts/kernel/wan_server.py --demo --timeout 10
+python3 ops/scripts/kernel/wan_server.py --listen 0.0.0.0:5557
+python3 ops/scripts/kernel/wan_server.py --demo --timeout 10
 ```
 
 `--demo` 等第一台设备注册，声明两个关节，下发 `MOVE 1.0`，再打印回传的
@@ -81,7 +81,7 @@ virtio-net RX → net_poll() → UDP 队列
 ```
 
 ```bash
-python3 scripts/kernel/udp_goal_smoke.py --script move --distance 1.0
+python3 ops/scripts/kernel/udp_goal_smoke.py --script move --distance 1.0
 ```
 
 ## 蓝牙 HCI
@@ -241,7 +241,7 @@ HCI 命令/事件 → virtio-console → QEMU chardev(TCP) → bt_hci_demo.py
 QEMU 侧：
 
 ```bash
-python3 scripts/kernel/bt_hci_demo.py --listen 127.0.0.1:5558
+python3 ops/scripts/kernel/bt_hci_demo.py --listen 127.0.0.1:5558
 qemu-system-riscv32 ... \
   -chardev socket,id=bt,host=127.0.0.1,port=5558 \
   -device virtio-serial-device \
@@ -297,7 +297,7 @@ bt: adv 11:22:33:44:55:66 name=Fortuna-BLE rssi=-42
 一条命令同时验收 WAN 和 HCI：
 
 ```bash
-bash scripts/kernel/demo_bt_wan.sh
+bash ops/scripts/kernel/demo_bt_wan.sh
 ```
 
 脚本会构建内核、启动 WAN 服务器和虚拟控制器、跑一个 QEMU guest，并断言
@@ -306,7 +306,7 @@ WAN 关节移动、HCI Reset、本地地址和 LE 广播都出现。
 连接状态机单独验收：
 
 ```bash
-python3 scripts/kernel/test_bt_connect.py
+python3 ops/scripts/kernel/test_bt_connect.py
 ```
 
 脚本通过串口输入 `bt connect c8:24:78:9a:c0:27`，断言内核收到

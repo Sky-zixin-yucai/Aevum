@@ -5,8 +5,8 @@
 #   1. 非回环无令牌：main() 必须拒绝启动（exit 4），不能只打 warning；
 #   2. 前缀令牌：authorized() 必须拒绝（防时序泄露的常数时间比较）；
 #   3. 正确令牌：authorized() 必须放行。
-# 运行：python -m unittest discover -s control/relay/tests -v
-#       或 cd control/relay && python -m unittest discover -s tests -v
+# 运行：python -m unittest discover -s control/relay-service/tests -v
+#       或 cd control/relay-service && python -m unittest discover -s tests -v
 # ============================================================
 import os
 import sys

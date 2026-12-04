@@ -5,7 +5,7 @@
    │  静态页面
    ▼
 interface/web        展示页、看板（静态文件，可 nginx 托管）
-control/relay        纯内存中继：会话、上下文、分片
+control/relay-service        纯内存中继：会话、上下文、分片
 src/kernel/host/bridge       串口帧 -> WebSocket
 src/kernel/host/console/robot  引导、状态机、结构化错误、80×25 单元格
    │

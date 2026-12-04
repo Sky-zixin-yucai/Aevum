@@ -5,7 +5,7 @@ The device initiates registration, so this server works through NAT: it replies
 to the UDP source address it observed, never to a configured device address.
 
 Run:
-    python3 scripts/kernel/wan_server.py --listen 0.0.0.0:5557
+    python3 ops/scripts/kernel/wan_server.py --listen 0.0.0.0:5557
 
 Commands:
     list

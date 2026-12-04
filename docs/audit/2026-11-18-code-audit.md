@@ -16,7 +16,7 @@
 | 模块 docstring | 85.7% | 85.7% | `src/architecture/libertas` 有模块 docstring 的文件比例 |
 | 符号 docstring | 53.2% | 53.2% | 函数/类中有 docstring 的比例 |
 | 文档综合分 | 52.5% | 79.6% | 页面/模块/符号三项等权 |
-| 拆分规范性 | 99.3% 文件 ≤500 行 | 99.6% 文件 ≤500 行 | `src/architecture/libertas` + `archive/backend-python/monitor` + `control/relay` |
+| 拆分规范性 | 99.3% 文件 ≤500 行 | 99.6% 文件 ≤500 行 | `src/architecture/libertas` + `archive/backend-python/monitor` + `control/relay-service` |
 | 超 500 行文件 | 7 个 | 4 个 | 同上 |
 | 最大文件 | 2793 行 | 2793 行 | `legacy_models/model_engine/generation_stream.py` |
 

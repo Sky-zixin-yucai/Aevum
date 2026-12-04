@@ -16,7 +16,7 @@ CFLAGS   := --target=riscv32-unknown-elf \
             -march=rv32imc -mabi=ilp32 -mcmodel=medany \
             -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
             -O2 -g -Wall -Wextra -Werror \
-            -Iinclude -Icore -Iarch/rv32m -Iboard/c3_luatos_core \
+            -Iinclude -Ikernel-core -Iarch/rv32m -Iboard/c3_luatos_core \
             -I../common/geometry -I../common/sched -I../common/rt \
             -I../common/proc \
             -DRT_BG_TASKS=$(RT_BG_TASKS) \
@@ -28,9 +28,9 @@ LDFLAGS  := -nostdlib -fuse-ld=lld \
             -Wl,-Map=build/fortuna-tiny.map
 
 SRCS     := main.c \
-            core/task.c \
-            core/process.c \
-            core/rt_platform.c \
+            kernel-core/task.c \
+            kernel-core/process.c \
+            kernel-core/rt_platform.c \
             arch/rv32m/start.S \
             arch/rv32m/context.S \
             arch/rv32m/trap.S \
@@ -51,7 +51,7 @@ OBJS     := $(addprefix build/,$(SRCS:=.o)) $(GEOM_OBJS) $(SCHED_POLICY_OBJ) \
             $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ)
 
 HOST_CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror \
-               -Iinclude -Icore -Iarch/rv32m -Iboard/c3_luatos_core \
+               -Iinclude -Ikernel-core -Iarch/rv32m -Iboard/c3_luatos_core \
                -I../common/geometry -I../common/sched -I../common/proc
 HOST_TEST   := build/host/test_task
 PROC_TEST   := build/host/test_process
@@ -95,11 +95,11 @@ build/fortuna-tiny.elf: $(OBJS) $(LINKER)
 build/fortuna-tiny.bin: build/fortuna-tiny.elf
 	llvm-objcopy -O binary $< $@
 
-$(HOST_TEST): tests/host/test_task.c core/task.c ../common/sched/sched_policy.c
+$(HOST_TEST): tests/test_task.c kernel-core/task.c ../common/sched/sched_policy.c
 	@mkdir -p build/host
 	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@
 
-$(PROC_TEST): tests/host/test_process.c core/process.c core/task.c \
+$(PROC_TEST): tests/test_process.c kernel-core/process.c kernel-core/task.c \
               ../common/sched/sched_policy.c ../common/proc/signal.c \
               ../common/proc/table.c
 	@mkdir -p build/host
@@ -108,20 +108,20 @@ $(PROC_TEST): tests/host/test_process.c core/process.c core/task.c \
 $(GEOM_TEST): ../common/geometry/fixed.c ../common/geometry/trig.c \
               ../common/geometry/line.c ../common/geometry/arc.c \
               ../common/geometry/path.c \
-              ../common/geometry/tests/host/test_geometry.c
+              ../common/tests/geometry/test_geometry.c
 	@mkdir -p build/host
 	$(HOST_CC) $(HOST_CFLAGS) \
 		../common/geometry/fixed.c ../common/geometry/trig.c \
 		../common/geometry/line.c ../common/geometry/arc.c \
 		../common/geometry/path.c \
-		../common/geometry/tests/host/test_geometry.c \
+		../common/tests/geometry/test_geometry.c \
 		-o $@
 
 $(PROC_CORE_TEST): ../common/proc/signal.c ../common/proc/table.c \
-                   ../common/proc/tests/host/test_proc_core.c
+                   ../common/tests/proc/test_proc_core.c
 	@mkdir -p build/host
 	$(HOST_CC) $(HOST_CFLAGS) ../common/proc/signal.c \
-		../common/proc/table.c ../common/proc/tests/host/test_proc_core.c \
+		../common/proc/table.c ../common/tests/proc/test_proc_core.c \
 		-o $@
 
 test: $(HOST_TEST) $(PROC_TEST) $(PROC_CORE_TEST) $(GEOM_TEST)

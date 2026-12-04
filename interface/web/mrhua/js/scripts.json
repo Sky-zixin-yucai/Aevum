@@ -1,6 +1,6 @@
 [
   "./js/dialog.js",
-  "/engine/legacy/orb/core/orb-index.js",
+  "/engine/legacy/orb/orb-core/orb-index.js",
   "/interface/console/shell/app-shell.js",
   "/interface/console/orb/orb-ui.js",
   "/interface/console/skin/skin-app.js",

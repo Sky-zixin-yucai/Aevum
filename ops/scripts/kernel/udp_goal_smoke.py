@@ -3,8 +3,8 @@
 
 This is the host-side smoke test for the App network control path:
 
-    python3 scripts/kernel/udp_goal_smoke.py --wait-boot 12
-    python3 scripts/kernel/udp_goal_smoke.py --script replace --wait-boot 12
+    python3 ops/scripts/kernel/udp_goal_smoke.py --wait-boot 12
+    python3 ops/scripts/kernel/udp_goal_smoke.py --script replace --wait-boot 12
 
 The kernel listens on 10.0.2.15:5556 inside QEMU user networking.  QEMU maps
 host 127.0.0.1:5556 to that guest port.
