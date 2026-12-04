@@ -1,5 +1,7 @@
 #include "bt.h"
 
+#include "hfp.h"
+#include "net.h"
 #include "drivers/uart.h"
 #include "drivers/usb_hci.h"
 #include "drivers/virtio_bt.h"
@@ -10,12 +12,26 @@
 #define HCI_CMD_STATUS 0x0Fu
 #define HCI_CONN_COMPLETE 0x03u
 #define HCI_DISCONN_COMPLETE 0x05u
+#define HCI_AUTH_COMPLETE 0x06u
+#define HCI_ENCRYPT_CHANGE 0x08u
+#define HCI_LINK_KEY_REQ 0x17u
+#define HCI_LINK_KEY_NOTIFY 0x18u
+#define HCI_IO_CAP_REQ 0x31u
+#define HCI_IO_CAP_RSP 0x32u
+#define HCI_USER_CONFIRM_REQ 0x33u
+#define HCI_SSP_COMPLETE 0x36u
 #define HCI_LE_META 0x3Eu
 
 #define HCI_OP_CREATE_CONN 0x0405u
 #define HCI_OP_DISCONNECT 0x0406u
+#define HCI_OP_LINK_KEY_REQ_NEG 0x040Cu
+#define HCI_OP_AUTH_REQUESTED 0x0411u
+#define HCI_OP_SET_CONN_ENCRYPT 0x0413u
+#define HCI_OP_IO_CAP_REPLY 0x042Bu
+#define HCI_OP_USER_CONFIRM_REPLY 0x042Cu
 #define HCI_OP_RESET 0x0C03u
 #define HCI_OP_SET_EVENT_MASK 0x0C01u
+#define HCI_OP_WRITE_SSP_MODE 0x0C56u
 #define HCI_OP_READ_BD_ADDR 0x1009u
 #define HCI_OP_LE_SET_SCAN_PARAMS 0x200Bu
 #define HCI_OP_LE_SET_SCAN_ENABLE 0x200Cu
@@ -199,6 +215,80 @@ static void bt_handle_event(const u8 *p, u16 len)
 {
     u8 event = p[0];
 
+    if (event == HCI_LINK_KEY_REQ && len >= 8u) {
+        u8 params[6];
+
+        for (u8 i = 0; i < 6u; i++)
+            params[i] = p[2u + i];
+        uart_puts("bt: no link key\n");
+        (void)hci_cmd(HCI_OP_LINK_KEY_REQ_NEG, params, 6);
+        return;
+    }
+
+    if (event == HCI_IO_CAP_REQ && len >= 8u) {
+        u8 params[9];
+
+        for (u8 i = 0; i < 6u; i++)
+            params[i] = p[2u + i];
+        params[6] = 0x03; /* NoInputNoOutput */
+        params[7] = 0x00; /* no OOB data */
+        params[8] = 0x00; /* no bonding, MITM not required */
+        uart_puts("bt: io cap\n");
+        (void)hci_cmd(HCI_OP_IO_CAP_REPLY, params, 9);
+        return;
+    }
+
+    if (event == HCI_AUTH_COMPLETE && len >= 5u) {
+        u8 params[3];
+
+        uart_puts("bt: auth complete status=");
+        uart_put_hex(p[2]);
+        uart_puts("\n");
+        if (p[2] != 0u)
+            return;
+        params[0] = p[3];
+        params[1] = p[4];
+        params[2] = 0x01; /* enable encryption */
+        (void)hci_cmd(HCI_OP_SET_CONN_ENCRYPT, params, 3);
+        return;
+    }
+
+    if (event == HCI_ENCRYPT_CHANGE && len >= 6u) {
+        uart_puts("bt: encryption ");
+        uart_put_hex(p[5]);
+        uart_puts("\n");
+        if (p[2] == 0u && p[5] == 0x01u)
+            hfp_on_connected(conn_handle);
+        return;
+    }
+
+    if (event == HCI_USER_CONFIRM_REQ && len >= 12u) {
+        u8 params[6];
+
+        for (u8 i = 0; i < 6u; i++)
+            params[i] = p[2u + i];
+        uart_puts("bt: user confirm\n");
+        (void)hci_cmd(HCI_OP_USER_CONFIRM_REPLY, params, 6);
+        return;
+    }
+
+    if (event == HCI_SSP_COMPLETE && len >= 9u) {
+        uart_puts("bt: ssp complete status=");
+        uart_put_hex(p[2]);
+        uart_puts("\n");
+        return;
+    }
+
+    if (event == HCI_IO_CAP_RSP && len >= 11u) {
+        uart_puts("bt: io cap rsp\n");
+        return;
+    }
+
+    if (event == HCI_LINK_KEY_NOTIFY && len >= 25u) {
+        uart_puts("bt: link key stored\n");
+        return;
+    }
+
     if (event == HCI_CONN_COMPLETE && len >= 13u) {
         u8 status = p[2];
         u16 handle = (u16)p[3] | ((u16)p[4] << 8);
@@ -219,6 +309,14 @@ static void bt_handle_event(const u8 *p, u16 len)
         uart_puts(" handle=");
         uart_put_hex(conn_handle);
         uart_puts("\n");
+        (void)net_notify("bt connected", 12);
+        {
+            u8 auth[2];
+            auth[0] = (u8)(conn_handle & 0xffu);
+            auth[1] = (u8)(conn_handle >> 8);
+            uart_puts("bt: authenticating\n");
+            (void)hci_cmd(HCI_OP_AUTH_REQUESTED, auth, 2);
+        }
         return;
     }
 
@@ -228,6 +326,8 @@ static void bt_handle_event(const u8 *p, u16 len)
 
         if (status == 0 && handle == conn_handle)
             conn_state = BT_STATE_IDLE;
+        hfp_on_disconnected();
+        (void)net_notify("bt disconnected", 15);
         uart_puts("bt: disconnected reason=");
         uart_put_hex(p[5]);
         uart_puts("\n");
@@ -245,7 +345,10 @@ static void bt_handle_event(const u8 *p, u16 len)
             return;
         }
         if (opcode == HCI_OP_RESET) {
+            u8 ssp = 1;
+
             uart_puts("bt: reset ok\n");
+            (void)hci_cmd(HCI_OP_WRITE_SSP_MODE, &ssp, 1);
             (void)hci_cmd(HCI_OP_READ_BD_ADDR, 0, 0);
             bt_start_scan();
         } else if (opcode == HCI_OP_READ_BD_ADDR && len >= 12u) {
@@ -278,6 +381,13 @@ static void bt_handle_event(const u8 *p, u16 len)
 
     if (event == HCI_LE_META && len >= 3u)
         bt_le_report(&p[2], (u16)(len - 2u));
+    else if (event != HCI_LE_META) {
+        uart_puts("bt: event ");
+        uart_put_hex(event);
+        uart_puts(" len=");
+        uart_put_u32(len);
+        uart_puts("\n");
+    }
 }
 
 void bt_init(void)
@@ -290,6 +400,7 @@ void bt_init(void)
     bt_usb = 0;
     conn_state = BT_STATE_IDLE;
     conn_handle = 0;
+    hfp_reset();
 
     /*
      * 真机路径优先：QEMU 带 xHCI + usb-host 时，HCI 由内核的 xHCI
@@ -355,4 +466,16 @@ void bt_poll(void)
             rx_buf[i - total] = rx_buf[i];
         rx_len = (u16)(rx_len - total);
     }
+
+    hfp_poll();
+}
+
+int bt_hfp_ready(void)
+{
+    return hfp_ready();
+}
+
+int bt_notify(const char *text)
+{
+    return hfp_notify(text);
 }

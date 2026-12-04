@@ -37,6 +37,8 @@ VIRTIO_NET_OBJ := $(BUILD)/virtio_net.o
 NET_OBJ := $(BUILD)/net.o
 VIRTIO_BT_OBJ := $(BUILD)/virtio_bt.o
 BT_OBJ := $(BUILD)/bt.o
+HFP_OBJ := $(BUILD)/hfp.o
+NOTIFY_OBJ := $(BUILD)/notify.o
 CONTROL_GOAL_OBJ := $(BUILD)/goal.o
 CONTROL_INTENT_OBJ := $(BUILD)/intent.o
 CONTROL_JOINT_OBJ := $(BUILD)/joint.o
@@ -230,8 +232,14 @@ $(NET_OBJ): net/net.c net/net.h drivers/virtio_net.h types.h | $(BUILD)
 $(VIRTIO_BT_OBJ): drivers/virtio_bt.c drivers/virtio_bt.h sbi.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c drivers/virtio_bt.c -o $(VIRTIO_BT_OBJ)
 
-$(BT_OBJ): net/bt.c net/bt.h drivers/uart.h drivers/usb_hci.h drivers/virtio_bt.h types.h | $(BUILD)
+$(BT_OBJ): net/bt.c net/bt.h net/hfp.h drivers/uart.h drivers/usb_hci.h drivers/virtio_bt.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c net/bt.c -o $(BT_OBJ)
+
+$(HFP_OBJ): net/hfp.c net/hfp.h drivers/usb_hci.h drivers/uart.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c net/hfp.c -o $(HFP_OBJ)
+
+$(NOTIFY_OBJ): net/notify.c net/net.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c net/notify.c -o $(NOTIFY_OBJ)
 
 $(CONTROL_GOAL_OBJ): ../common/control/goal.c ../common/control/goal.h ../common/geometry/geom_types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c ../common/control/goal.c -o $(CONTROL_GOAL_OBJ)
@@ -590,7 +598,7 @@ $(BUILD)/geom_%.o: ../common/geometry/%.c | $(BUILD)
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
            $(PCI_OBJ) $(XHCI_OBJ) $(USB_HCI_OBJ) \
-           $(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(VIRTIO_BT_OBJ) $(BT_OBJ) $(BLOCK_CACHE_OBJ) \
+           $(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(VIRTIO_BT_OBJ) $(BT_OBJ) $(HFP_OBJ) $(NOTIFY_OBJ) $(BLOCK_CACHE_OBJ) \
            $(CONTROL_GOAL_OBJ) $(CONTROL_INTENT_OBJ) $(CONTROL_JOINT_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) $(LIBC_OBJ) \
            $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
            $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
@@ -598,7 +606,7 @@ $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(PCI_OBJ) $(XHCI_OBJ) $(USB_HCI_OBJ) \
-		$(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(VIRTIO_BT_OBJ) $(BT_OBJ) $(BLOCK_CACHE_OBJ) \
+		$(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(VIRTIO_BT_OBJ) $(BT_OBJ) $(HFP_OBJ) $(NOTIFY_OBJ) $(BLOCK_CACHE_OBJ) \
 		$(CONTROL_GOAL_OBJ) $(CONTROL_INTENT_OBJ) $(CONTROL_JOINT_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) $(LIBC_OBJ) \
 		$(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \

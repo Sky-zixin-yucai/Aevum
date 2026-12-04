@@ -45,6 +45,8 @@
 #define XHCI_EVT_RING_TRBS 256u
 #define XHCI_EP0_RING_TRBS 64u
 #define XHCI_INTR_RING_TRBS 64u
+#define XHCI_BULK_RING_TRBS 64u
+#define XHCI_SAVED_TRBS 16u
 #define XHCI_MAX_SLOTS 32u
 #define XHCI_MAX_PORTS 32u
 
@@ -94,9 +96,15 @@ static struct xhci_trb ep0_ring[XHCI_EP0_RING_TRBS]
     __attribute__((aligned(64)));
 static struct xhci_trb intr_ring[XHCI_INTR_RING_TRBS]
     __attribute__((aligned(64)));
+static struct xhci_trb bulk_out_ring[XHCI_BULK_RING_TRBS]
+    __attribute__((aligned(64)));
+static struct xhci_trb bulk_in_ring[XHCI_BULK_RING_TRBS]
+    __attribute__((aligned(64)));
 static struct xhci_erst_entry erst[1] __attribute__((aligned(64)));
 static u64 dcbaa[256] __attribute__((aligned(64)));
 static u8 input_ctx[33u * 32u] __attribute__((aligned(64)));
+static struct xhci_trb saved_evt[XHCI_SAVED_TRBS];
+static u8 saved_count;
 
 static u32 cmd_enq;
 static u8 cmd_cycle;
@@ -107,6 +115,11 @@ static u8 ep0_cycle;
 static u32 intr_enq;
 static u8 intr_cycle;
 static u8 intr_pending;
+static u32 bulk_out_enq;
+static u8 bulk_out_cycle;
+static u32 bulk_in_enq;
+static u8 bulk_in_cycle;
+static u8 bulk_in_pending;
 
 static u8 slot_id;
 static u8 root_port;
@@ -114,9 +127,16 @@ static u8 port_speed;
 static u8 intr_endpoint;
 static u8 intr_dci;
 static u8 intr_interval = 1u;
+static u8 bulk_out_endpoint;
+static u8 bulk_out_dci;
+static u16 bulk_out_max_packet;
+static u8 bulk_in_endpoint;
+static u8 bulk_in_dci;
+static u16 bulk_in_max_packet;
 static u8 dev_config;
 static u8 ep0_max_packet;
 static u8 intr_buffer[260] __attribute__((aligned(64)));
+static u8 bulk_buffer[2048] __attribute__((aligned(64)));
 
 static inline u32 mmio_read(u32 offset)
 {
@@ -204,28 +224,69 @@ static int event_pop(struct xhci_trb *out)
     return 1;
 }
 
-static int event_wait(u32 type, u32 *slot, u32 *endpoint, u32 *code,
-                      u32 *residual, u32 timeout)
+static void event_save(const struct xhci_trb *ev)
+{
+    if (saved_count == XHCI_SAVED_TRBS) {
+        for (u8 i = 1; i < XHCI_SAVED_TRBS; i++)
+            saved_evt[i - 1u] = saved_evt[i];
+        saved_count--;
+    }
+    saved_evt[saved_count++] = *ev;
+}
+
+static int event_take_saved(u32 type, u32 ep_filter, struct xhci_trb *out)
+{
+    for (u8 i = 0; i < saved_count; i++) {
+        u32 ev_type = (saved_evt[i].control >> 10) & 0x3fu;
+        u32 ep = (saved_evt[i].control >> 16) & 0x1fu;
+
+        if (ev_type != type)
+            continue;
+        if (ep_filter != 0u && ep != ep_filter)
+            continue;
+        *out = saved_evt[i];
+        for (u8 j = i; j + 1u < saved_count; j++)
+            saved_evt[j] = saved_evt[j + 1u];
+        saved_count--;
+        return 1;
+    }
+    return 0;
+}
+
+static void event_fields(const struct xhci_trb *ev, u32 *slot, u32 *endpoint,
+                         u32 *code, u32 *residual)
+{
+    if (slot != 0)
+        *slot = (ev->control >> 24) & 0xffu;
+    if (endpoint != 0)
+        *endpoint = (ev->control >> 16) & 0x1fu;
+    if (code != 0)
+        *code = (ev->status >> 24) & 0xffu;
+    if (residual != 0)
+        *residual = ev->status & 0xffffffu;
+}
+
+static int event_wait(u32 type, u32 ep_filter, u32 *slot, u32 *endpoint,
+                      u32 *code, u32 *residual, u32 timeout)
 {
     u64 deadline = rdtime() + timeout;
+    struct xhci_trb ev;
+
+    if (event_take_saved(type, ep_filter, &ev)) {
+        event_fields(&ev, slot, endpoint, code, residual);
+        return 0;
+    }
 
     for (;;) {
-        struct xhci_trb ev;
-
         while (event_pop(&ev)) {
             u32 ev_type = (ev.control >> 10) & 0x3fu;
+            u32 ep = (ev.control >> 16) & 0x1fu;
 
-            if (ev_type != type)
-                continue;
-            if (slot != 0)
-                *slot = (ev.control >> 24) & 0xffu;
-            if (endpoint != 0)
-                *endpoint = (ev.control >> 16) & 0x1fu;
-            if (code != 0)
-                *code = (ev.status >> 24) & 0xffu;
-            if (residual != 0)
-                *residual = ev.status & 0xffffffu;
-            return 0;
+            if (ev_type == type && (ep_filter == 0u || ep == ep_filter)) {
+                event_fields(&ev, slot, endpoint, code, residual);
+                return 0;
+            }
+            event_save(&ev);
         }
         if ((s32)(rdtime() - deadline) >= 0)
             return -1;
@@ -253,7 +314,7 @@ static int command_submit(u32 p0, u32 p1, u32 status, u32 type,
     cmd_enq++;
     ring_doorbell(0, 0);
 
-    if (event_wait(XHCI_TRB_COMMAND_COMPLETE, &slot, 0, &code, 0,
+    if (event_wait(XHCI_TRB_COMMAND_COMPLETE, 0u, &slot, 0, &code, 0,
                    XHCI_TIMEOUT) != 0) {
         uart_puts("xhci: command timeout type ");
         uart_put_u32(type);
@@ -425,15 +486,32 @@ static int address_device(void)
     return 0;
 }
 
-static int configure_interrupt_endpoint(u8 dci)
+static int configure_endpoints(void)
 {
     u32 *ctrl = ctx_dword(input_ctx, 0);
     u32 slot = 0;
+    u8 entries = intr_dci;
+
+    if (bulk_out_dci > entries)
+        entries = bulk_out_dci;
+    if (bulk_in_dci > entries)
+        entries = bulk_in_dci;
 
     zero_bytes(input_ctx, sizeof(input_ctx));
-    ctrl[1] = (1u << 0) | (1u << dci);
-    fill_slot_context(dci);
-    fill_ep_context(dci, 7u, 64u, intr_ring, 64u, intr_interval);
+    ctrl[1] = (1u << 0) | (1u << intr_dci);
+    if (bulk_out_dci != 0u)
+        ctrl[1] |= 1u << bulk_out_dci;
+    if (bulk_in_dci != 0u)
+        ctrl[1] |= 1u << bulk_in_dci;
+    fill_slot_context(entries);
+    fill_ep_context(1u, 4u, ep0_max_packet, ep0_ring, 8u, 0u);
+    fill_ep_context(intr_dci, 7u, 64u, intr_ring, 64u, intr_interval);
+    if (bulk_out_dci != 0u)
+        fill_ep_context(bulk_out_dci, 2u, bulk_out_max_packet,
+                        bulk_out_ring, 1024u, 0u);
+    if (bulk_in_dci != 0u)
+        fill_ep_context(bulk_in_dci, 6u, bulk_in_max_packet,
+                        bulk_in_ring, 1024u, 0u);
     if (command_submit((u32)input_ctx, 0, 0,
                        XHCI_TRB_CONFIGURE_ENDPOINT, slot_id, &slot) != 0)
         return -1;
@@ -505,7 +583,7 @@ int xhci_control_msg(u8 request_type, u8 request, u16 value, u16 index,
         u32 ep = 0;
         u32 residual = 0;
 
-        if (event_wait(XHCI_TRB_TRANSFER_EVENT, &slot, &ep, &code,
+        if (event_wait(XHCI_TRB_TRANSFER_EVENT, 1u, &slot, &ep, &code,
                        &residual, XHCI_TIMEOUT) != 0)
             return -2;
         if (ep != 1u)
@@ -540,18 +618,35 @@ static int parse_config(const u8 *buf, u16 length)
         } else if (dtype == 5u && dlen >= 7u && in_interface != 0u) {
             u8 addr = buf[offset + 2u];
             u8 attr = buf[offset + 3u] & 0x03u;
+            u16 max_packet = (u16)((buf[offset + 4u] |
+                                    ((u16)buf[offset + 5u] << 8)) & 0x7ffu);
 
+            if (max_packet == 0u)
+                max_packet = 64u;
             if (attr == 3u && (addr & 0x80u) != 0u && intr_endpoint == 0u) {
                 intr_endpoint = addr;
                 intr_dci = (u8)(((addr & 0x0fu) << 1) | 1u);
                 intr_interval = buf[offset + 6u];
                 if (intr_interval == 0u)
                     intr_interval = 1u;
+            } else if (attr == 2u && (addr & 0x80u) == 0u &&
+                       bulk_out_endpoint == 0u) {
+                bulk_out_endpoint = addr;
+                bulk_out_dci = (u8)((addr & 0x0fu) << 1);
+                bulk_out_max_packet = max_packet;
+            } else if (attr == 2u && (addr & 0x80u) != 0u &&
+                       bulk_in_endpoint == 0u) {
+                bulk_in_endpoint = addr;
+                bulk_in_dci = (u8)(((addr & 0x0fu) << 1) | 1u);
+                bulk_in_max_packet = max_packet;
             }
         }
         offset = (u16)(offset + dlen);
     }
-    return intr_endpoint != 0u ? 0 : -1;
+    if (intr_endpoint == 0u || bulk_out_endpoint == 0u ||
+        bulk_in_endpoint == 0u)
+        return -1;
+    return 0;
 }
 
 int xhci_probe_device(u16 vendor, u16 product)
@@ -642,13 +737,21 @@ int xhci_probe_device(u16 vendor, u16 product)
         total = sizeof(desc);
     dev_config = desc[5];
     if (parse_config(desc, total) != 0) {
-        uart_puts("xhci: no interrupt IN endpoint\n");
+        uart_puts("xhci: missing HCI endpoints\n");
         return -1;
     }
     uart_puts("usb: config ");
     uart_put_u32(dev_config);
-    uart_puts(" intr ep 0x");
+    uart_puts(" intr 0x");
     uart_put_hex(intr_endpoint);
+    uart_puts(" acl-out 0x");
+    uart_put_hex(bulk_out_endpoint);
+    uart_puts(" acl-in 0x");
+    uart_put_hex(bulk_in_endpoint);
+    uart_puts(" max ");
+    uart_put_u32(bulk_out_max_packet);
+    uart_putc('/');
+    uart_put_u32(bulk_in_max_packet);
     uart_puts("\n");
 
     if (xhci_control_msg(0x00u, 9u, dev_config, 0, 0, 0) != 0) {
@@ -659,8 +762,8 @@ int xhci_probe_device(u16 vendor, u16 product)
         uart_puts("xhci: set interface failed\n");
         return -1;
     }
-    if (configure_interrupt_endpoint(intr_dci) != 0) {
-        uart_puts("xhci: configure interrupt ep failed\n");
+    if (configure_endpoints() != 0) {
+        uart_puts("xhci: configure endpoints failed\n");
         return -1;
     }
     return 0;
@@ -672,11 +775,15 @@ static void reset_rings(void)
     zero_bytes(evt_ring, sizeof(evt_ring));
     zero_bytes(ep0_ring, sizeof(ep0_ring));
     zero_bytes(intr_ring, sizeof(intr_ring));
+    zero_bytes(bulk_out_ring, sizeof(bulk_out_ring));
+    zero_bytes(bulk_in_ring, sizeof(bulk_in_ring));
     zero_bytes(dcbaa, sizeof(dcbaa));
     zero_bytes(&erst[0], sizeof(erst[0]));
     init_link(cmd_ring, XHCI_CMD_RING_TRBS);
     init_link(ep0_ring, XHCI_EP0_RING_TRBS);
     init_link(intr_ring, XHCI_INTR_RING_TRBS);
+    init_link(bulk_out_ring, XHCI_BULK_RING_TRBS);
+    init_link(bulk_in_ring, XHCI_BULK_RING_TRBS);
 
     cmd_enq = 0;
     cmd_cycle = 1;
@@ -687,9 +794,21 @@ static void reset_rings(void)
     intr_enq = 0;
     intr_cycle = 1;
     intr_pending = 0;
+    bulk_out_enq = 0;
+    bulk_out_cycle = 1;
+    bulk_in_enq = 0;
+    bulk_in_cycle = 1;
+    bulk_in_pending = 0;
+    saved_count = 0;
     slot_id = 0;
     intr_endpoint = 0;
     intr_dci = 0;
+    bulk_out_endpoint = 0;
+    bulk_out_dci = 0;
+    bulk_out_max_packet = 0;
+    bulk_in_endpoint = 0;
+    bulk_in_dci = 0;
+    bulk_in_max_packet = 0;
 }
 
 int xhci_init(void)
@@ -809,6 +928,99 @@ int xhci_init(void)
     return 0;
 }
 
+int xhci_bulk_ready(void)
+{
+    return bulk_out_dci != 0u && bulk_in_dci != 0u;
+}
+
+int xhci_bulk_out(const void *data, u16 length)
+{
+    const u8 *p = (const u8 *)data;
+    struct xhci_trb *trb;
+    u32 code = 0;
+    u32 slot = 0;
+    u32 ep = 0;
+    u32 residual = 0;
+
+    if (!xhci_up || slot_id == 0 || bulk_out_dci == 0u)
+        return -1;
+    if (p == 0 || length == 0u || length > sizeof(bulk_buffer))
+        return -1;
+    for (u16 i = 0; i < length; i++)
+        bulk_buffer[i] = p[i];
+
+    if (bulk_out_enq == XHCI_BULK_RING_TRBS - 1u) {
+        struct xhci_trb *link = &bulk_out_ring[XHCI_BULK_RING_TRBS - 1u];
+
+        link->control = (link->control & ~1u) | bulk_out_cycle;
+        bulk_out_enq = 0;
+        bulk_out_cycle ^= 1u;
+    }
+    trb = &bulk_out_ring[bulk_out_enq];
+    trb_set(trb, (u32)bulk_buffer, 0, length,
+            (XHCI_TRB_NORMAL << 10) | (1u << 5) | bulk_out_cycle);
+    __asm__ volatile("fence" : : : "memory");
+    bulk_out_enq++;
+    ring_doorbell(slot_id, bulk_out_dci);
+
+    if (event_wait(XHCI_TRB_TRANSFER_EVENT, bulk_out_dci, &slot, &ep,
+                   &code, &residual, XHCI_TIMEOUT) != 0)
+        return -2;
+    if (code != XHCI_CC_SUCCESS && code != XHCI_CC_SHORT_PACKET)
+        return -3;
+    return 0;
+}
+
+int xhci_bulk_in(void *data, u16 length, u16 *actual)
+{
+    u8 *p = (u8 *)data;
+    struct xhci_trb *trb;
+    u32 code = 0;
+    u32 slot = 0;
+    u32 ep = 0;
+    u32 residual = 0;
+    u16 got;
+
+    if (!xhci_up || slot_id == 0 || bulk_in_dci == 0u)
+        return -1;
+    if (p == 0 || length == 0u || length > sizeof(bulk_buffer))
+        return -1;
+
+    if (!bulk_in_pending) {
+        if (bulk_in_enq == XHCI_BULK_RING_TRBS - 1u) {
+            struct xhci_trb *link = &bulk_in_ring[XHCI_BULK_RING_TRBS - 1u];
+
+            link->control = (link->control & ~1u) | bulk_in_cycle;
+            bulk_in_enq = 0;
+            bulk_in_cycle ^= 1u;
+        }
+        trb = &bulk_in_ring[bulk_in_enq];
+        trb_set(trb, (u32)bulk_buffer, 0, length,
+                (XHCI_TRB_NORMAL << 10) | (1u << 5) | bulk_in_cycle);
+        __asm__ volatile("fence" : : : "memory");
+        bulk_in_enq++;
+        ring_doorbell(slot_id, bulk_in_dci);
+        bulk_in_pending = 1;
+    }
+
+    if (event_wait(XHCI_TRB_TRANSFER_EVENT, bulk_in_dci, &slot, &ep,
+                   &code, &residual, 0) != 0)
+        return 0;
+    if (code != XHCI_CC_SUCCESS && code != XHCI_CC_SHORT_PACKET) {
+        bulk_in_pending = 0;
+        return -1;
+    }
+    got = (residual > length) ? 0u : (u16)(length - residual);
+    if (got > length)
+        got = length;
+    for (u16 i = 0; i < got; i++)
+        p[i] = bulk_buffer[i];
+    if (actual != 0)
+        *actual = got;
+    bulk_in_pending = 0;
+    return 1;
+}
+
 int xhci_interrupt_in(void *data, u16 length, u16 *actual)
 {
     u32 code = 0;
@@ -843,8 +1055,8 @@ int xhci_interrupt_in(void *data, u16 length, u16 *actual)
         intr_pending = 1;
     }
 
-    if (event_wait(XHCI_TRB_TRANSFER_EVENT, &slot, &ep, &code, &residual,
-                   0) != 0)
+    if (event_wait(XHCI_TRB_TRANSFER_EVENT, intr_dci, &slot, &ep, &code,
+                   &residual, 0) != 0)
         return 0;
     if (ep != intr_dci)
         return 0;

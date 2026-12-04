@@ -77,3 +77,32 @@ int usb_hci_recv(void *buffer, u32 capacity, u32 *length)
         *length = got;
     return 1;
 }
+
+int usb_hci_send_acl(const void *packet, u32 length)
+{
+    const u8 *p = (const u8 *)packet;
+
+    if (!usb_up || p == 0 || length < 4u || length > 2048u)
+        return -1;
+    /*
+     * USB 传输的 ACL 包不带 0x02 指示字节；handle/PB/BC、dlen 和
+     * L2CAP 负载原样交给 bulk OUT。
+     */
+    return xhci_bulk_out(p, (u16)length);
+}
+
+int usb_hci_recv_acl(void *buffer, u32 capacity, u32 *length)
+{
+    u8 *p = (u8 *)buffer;
+    u16 got = 0;
+
+    if (!usb_up || p == 0 || capacity == 0u)
+        return -1;
+    if (capacity > 2048u)
+        capacity = 2048u;
+    if (xhci_bulk_in(p, (u16)capacity, &got) != 1)
+        return 0;
+    if (length != 0)
+        *length = got;
+    return got != 0u ? 1 : 0;
+}

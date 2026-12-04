@@ -26,4 +26,8 @@ int bt_connect(const unsigned char addr[BT_ADDR_LEN]);
 int bt_disconnect(void);
 unsigned int bt_state(void);
 
+/* Hands-Free 通知：已连上耳机且 HFP SLC 完成后返回 0。 */
+int bt_hfp_ready(void);
+int bt_notify(const char *text);
+
 #endif

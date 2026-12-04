@@ -11,5 +11,7 @@ int usb_hci_init(void);
 int usb_hci_ready(void);
 int usb_hci_send(const void *packet, u32 length);
 int usb_hci_recv(void *buffer, u32 capacity, u32 *length);
+int usb_hci_send_acl(const void *packet, u32 length);
+int usb_hci_recv_acl(void *buffer, u32 capacity, u32 *length);
 
 #endif
