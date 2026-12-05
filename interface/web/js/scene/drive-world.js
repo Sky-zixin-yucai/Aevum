@@ -81,17 +81,26 @@
     }
     ws.onopen = function () {
       dot.classList.add('on');
-      linkText.textContent = 'live';
+      linkText.textContent = 'wait · core';
     };
     ws.onclose = function () {
-      dot.classList.remove('on');
-      linkText.textContent = 'lost · retry';
+      coreDown(global.AEVUM_WORLD_RENDERER, 'lost · retry');
       setTimeout(connect, 900);
     };
     ws.onmessage = function (ev) {
       var msg;
       try { msg = JSON.parse(ev.data); } catch (err) { return; }
       var renderer = global.AEVUM_WORLD_RENDERER;
+      if (msg.type === 'core') {
+        if (msg.state === 'running') {
+          coreLive = true;
+          dot.classList.add('on');
+          linkText.textContent = 'live';
+        } else {
+          coreDown(renderer, msg.state === 'exited' ? 'core gone' : 'no core');
+        }
+        return;
+      }
       if (msg.type === 'world') {
         pendingWorld = msg.obs || [];
         if (renderer && renderer.setObstacles) { renderer.setObstacles(pendingWorld); pendingWorld = null; }
@@ -102,7 +111,29 @@
     };
   }
 
+  /* 核不在跑的时候，画面上不该有车。core 状态说了算：
+     running 才接受位姿，其它一律把车撤掉。 */
+  var coreLive = false;
+
+  function coreDown(renderer, text) {
+    coreLive = false;
+    pose = null;
+    global.__pose = null;
+    hasLast = false;
+    dot.classList.remove('on');
+    linkText.textContent = text;
+    if (renderer && renderer.hideVehicle) renderer.hideVehicle();
+    moodEl.textContent = '无核';
+    verbEl.textContent = 'no core';
+    moodEl.style.color = '#7a7f88';
+    spdEl.textContent = '—';
+    odoEl.textContent = '—';
+    hitsEl.textContent = '—';
+    odometer = 0;
+  }
+
   function apply(renderer, msg) {
+    if (!coreLive) return;
     var mood = MOOD_EN.indexOf(msg.mood);
     if (mood >= 0) {
       moodEl.textContent = MOOD_CN[mood];

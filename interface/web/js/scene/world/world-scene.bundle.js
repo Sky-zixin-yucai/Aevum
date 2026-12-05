@@ -3143,18 +3143,31 @@
     vehicleAgent = {
       shadow: null,
       parts: [],
+      mounted: false,
       solid: 0
     };
     vehicleAgent.shadow = makeAgent(mesh.shadow, [0.19, 0.25, 0.17], 0, VEHICLE_SCALE);
-    world.addObject(vehicleAgent.shadow);
     /* 没有真模型时的替身，模型一到就被替换掉。 */
     [mesh.wheels, mesh.cabin, mesh.body].forEach(function (m, i) {
       var colors = [[0.06, 0.07, 0.08], [0.17, 0.20, 0.22], [0.74, 0.30, 0.10]];
-      var agent = makeAgent(m, colors[i], 0, VEHICLE_SCALE);
-      vehicleAgent.parts.push(agent);
-      world.addObject(agent);
+      vehicleAgent.parts.push(makeAgent(m, colors[i], 0, VEHICLE_SCALE));
     });
     return vehicleAgent;
+  }
+
+  /* 车只有收到活位姿才进场景：核没在跑的时候，旷野上不该有车。 */
+  function mountVehicle(v) {
+    if (v.mounted || !world) return;
+    world.addObject(v.shadow);
+    v.parts.forEach(function (part) { world.addObject(part); });
+    v.mounted = true;
+  }
+
+  function unmountVehicle(v) {
+    if (!v.mounted || !world) return;
+    world.removeObject(v.shadow);
+    v.parts.forEach(function (part) { world.removeObject(part); });
+    v.mounted = false;
   }
 
   /* 页面把用 glTF 烘好的部件交进来，替换掉替身。
@@ -3163,7 +3176,8 @@
     if (!world || !parts || !parts.length) return;
     var v = ensureVehicle();
     if (!v) return;
-    v.parts.forEach(function (agent) { world.removeObject(agent); });
+    var wasMounted = v.mounted;
+    if (wasMounted) unmountVehicle(v);
     v.parts = [];
     parts.forEach(function (part) {
       var mesh = withObjectProgram(function () {
@@ -3174,9 +3188,9 @@
       agent.yawOffset = -Math.PI / 2;
       agent.glowBase = glow;
       v.parts.push(agent);
-      world.addObject(agent);
     });
     v.solid = 1;
+    if (wasMounted) mountVehicle(v);
   }
 
   function setVehiclePose(x, z, yaw, speed) {
@@ -3185,6 +3199,7 @@
     if (!v) return;
     var y = world.terrain.getHeight(x, z) + 0.02;
     var lit = Math.min(0.18, Math.abs(speed || 0) * 0.08);
+    mountVehicle(v);
     v.shadow.position[0] = x;
     v.shadow.position[1] = y + 0.005;
     v.shadow.position[2] = z;
@@ -3197,6 +3212,12 @@
       part.boundingCenter = [x, y + 0.4, z];
       part.glow = (part.glowBase || 0) + lit;
     });
+  }
+
+  /* 核停了就把车撤走：画面上不留任何"最后位置"。 */
+  function hideVehicle() {
+    if (!vehicleAgent) return;
+    unmountVehicle(vehicleAgent);
   }
 
   /* 石头也由页面给：它和核用来做避障的圆形完全同一批，画面里看得见的
@@ -3751,6 +3772,7 @@
         heightAt: function (x, z) { return world.terrain.getHeight(x, z); },
         setVehicle: setVehiclePose,
         setVehicleParts: setVehicleParts,
+        hideVehicle: hideVehicle,
         setObstacles: setObstacles,
         resize: function (w, h) {
           w = Math.max(1, Math.round(w));

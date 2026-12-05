@@ -3,8 +3,9 @@
  *
  * 这里不做任何决策：把 driver --serve 的标准输出原样转给浏览器，顺手把
  * interface/web 当作静态根。没有依赖，ws 握手与帧都是手写的，够用就好。
+ * 核不在跑的时候，这里没有任何东西可发——不缓存、不回放、不代跑。
  *
- *   node tools/drive/server.js [port]
+ *   node tools/drive/server.js [port] [--driver]
  *   打开 http://127.0.0.1:8090/drive.html
  */
 const http = require('http');
@@ -33,8 +34,10 @@ const MIME = {
 };
 
 const clients = new Set();
-const last = [];   // 新客户端先补最后两条，免得开场空白
 let worldMsg = null;   // 场地只报一次，晚连的人也要拿到
+let driver = null;
+
+/* 位姿一律现取现发：没有缓存回放，核不在就没有车。 */
 
 function frame(text) {
   const body = Buffer.from(text);
@@ -57,8 +60,6 @@ function frame(text) {
 
 function broadcast(line) {
   if (!worldMsg && line.indexOf('"world"') >= 0) worldMsg = line;
-  last.push(line);
-  if (last.length > 2) last.shift();
   const buf = frame(line);
   for (const ws of clients) {
     try { ws.write(buf); } catch (e) { clients.delete(ws); }
@@ -95,7 +96,8 @@ server.on('upgrade', (req, socket) => {
   socket.setNoDelay(true);
   clients.add(socket);
   if (worldMsg) socket.write(frame(worldMsg));
-  for (const line of last) socket.write(frame(line));
+  /* 当前核的状态先报一次，页面据此决定画不画车。 */
+  socket.write(frame(JSON.stringify({ type: 'core', state: driver ? 'running' : 'idle' })));
 
   const drop = () => clients.delete(socket);
   socket.on('error', drop);
@@ -106,14 +108,29 @@ server.on('upgrade', (req, socket) => {
   });
 });
 
-const driver = spawn(DRIVER, ['--serve'], { stdio: ['ignore', 'pipe', 'pipe'] });
-readline.createInterface({ input: driver.stdout }).on('line', broadcast);
-driver.stderr.on('data', (d) => process.stderr.write('[driver] ' + d));
-driver.on('exit', (code) => {
-  console.error('driver exited', code);
-  process.exit(1);
-});
+/*
+ * 核不由页面代拉。默认只做静态根与转发，谁在跑 driver 谁说了算：
+ *
+ *   node tools/drive/server.js 8090            只有画面，等一个核把位姿送进来
+ *   node tools/drive/server.js 8090 --driver   顺手把 build/driver.exe --serve 拉起来
+ *
+ * 核退出时向所有页面广播 core/exited，页面把车撤掉，不留最后一帧当活体。
+ */
+function startDriver() {
+  if (driver) return;
+  driver = spawn(DRIVER, ['--serve'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  readline.createInterface({ input: driver.stdout }).on('line', broadcast);
+  driver.stderr.on('data', (d) => process.stderr.write('[driver] ' + d));
+  driver.on('exit', (code) => {
+    console.error('driver exited', code);
+    driver = null;
+    broadcast(JSON.stringify({ type: 'core', state: 'exited', code: code }));
+  });
+}
+
+if (process.argv.indexOf('--driver') > 0) startDriver();
 
 server.listen(PORT, '127.0.0.1', () => {
   console.log('http://127.0.0.1:' + PORT + '/drive.html');
+  console.log(driver ? 'driver started' : 'no driver: pass --driver to start build/driver.exe');
 });

@@ -104,9 +104,14 @@ and terrain/vegetation helpers must exist before the draw loop starts.
 `-π/2` 的朝向偏移，所以页面的 `yaw` 不必为模型改动。模型读不进来时留着手搭
 的替身，页面不报错。
 
-启动：`node tools/drive/server.js 8090`，打开 `http://127.0.0.1:8090/drive.html`。
+启动：`node tools/drive/server.js 8090 --driver`，打开 `http://127.0.0.1:8090/drive.html`。
 服务把 `/engine/` 映射到仓库的 `engine/` 目录，并把 driver 的场地消息留给每个
 后来连上的页面（它只在 driver 启动时发一次）。
+
+画面不缓存位姿：核没在跑的时候，这里没有东西可发，页面上也就不该有车。
+`core` 消息说明核的状态——`running` 才接受位姿，`exited`/`idle` 时页面把车
+从场景里摘掉并把读数清空，不留最后一帧当活体。不带 `--driver` 启动服务时它
+只做静态根与转发，核由谁启动由谁负责。
 
 ## Desktop render-only mode
 
