@@ -91,31 +91,73 @@ mem_u32 mem_hid_max(void);
 int mem_widen_hidden(void);  /* new hidden width, or -1 at the ceiling */
 
 /*
- * Checkpoints carry the weights, not the living concentrations: a snapshot is
- * a point in weight space a caller can return to after a bad lesson.  The
- * blob is self describing (magic, version, size, crc) so a stale or torn copy
- * is rejected instead of silently loaded.  Version 2 includes the unit count
- * and the grown units, so a snapshot taken before a growth is rejected by the
- * byte check rather than being half loaded; carry priors forward across growth
- * by growing first and restoring a v2 snapshot afterwards.  Version 4 adds the
- * prediction head, so what the head learned from experience travels with the
- * weights it was learned against.
+ * Checkpoints carry what the core has become, not where it happens to be
+ * thinking: weights, the adapters that made repetition cheap, the oscillator
+ * phase, the slot stamps and the plasticity ledger all travel together, so a
+ * restarted core resumes a behaviour instead of a blank prior.  Working
+ * memory (q/k/v of the last few beats) is deliberately left behind — it is
+ * rebuilt from the next few inputs.
+ *
+ * The blob is self describing (magic, version, size, per-section id and crc),
+ * so a torn copy is refused instead of half loaded.  Versions older than the
+ * current one are migrated, not refused: a new build reads the previous
+ * layout and lifts it forward, which is how an upgrade keeps what the old
+ * core learned.  Version 4 -> 5 is the first migration in the chain; it adds
+ * the status and plasticity sections that v4 kept only in RAM.
  */
 #define MEM_CKPT_MAGIC 0x4B50434Du   /* "MCPK" */
-#define MEM_CKPT_VERSION 4u
+#define MEM_CKPT_VERSION 5u
+
+/* Section ids inside a v5 payload. */
+#define MEM_CKPT_SECTION_WEIGHTS 1u
+#define MEM_CKPT_SECTION_STATUS  2u
+#define MEM_CKPT_SECTION_PLASTIC 3u
 
 struct mem_ckpt_head {
     mem_u32 magic;
     mem_u32 version;
-    mem_u32 bytes;      /* sizeof(struct mem_weights) at save time */
+    mem_u32 bytes;      /* payload bytes that follow the header */
     mem_u32 dim;
     mem_u32 steps;      /* core step count when saved */
-    mem_u32 crc;        /* over the weight bytes that follow */
+    mem_u32 crc;        /* over the payload bytes */
+    mem_u32 sections;   /* section records in the payload (v5+) */
+    mem_u32 flags;      /* bit 0: working memory left out of the blob (0 now) */
 };
 
-/* Whole blob size: header + weights. */
-#define MEM_CKPT_BYTES ((mem_u32)(sizeof(struct mem_ckpt_head) + \
-                                  sizeof(struct mem_weights)))
+struct mem_ckpt_section {
+    mem_u32 id;
+    mem_u32 bytes;
+};
+
+/* What a checkpoint has to carry so the core wakes up where it stopped.  Fixed
+ * layout: every field is a fixed-width core number, so the record is portable
+ * between builds that share MEM_DIM.
+ *
+ * Working memory is in here on purpose.  energy and stamp say which slots hold
+ * something; q/k/v are what they hold.  Carrying the index without the contents
+ * would tell the core it remembers things it cannot read. */
+struct mem_persist {
+    mem_u32 steps;
+    mem_fx osc_x;
+    mem_fx osc_y;
+    mem_fx q[MEM_DEPTHS][MEM_SLOTS][MEM_DIM];
+    mem_fx k[MEM_DEPTHS][MEM_SLOTS][MEM_DIM];
+    mem_fx v[MEM_DEPTHS][MEM_SLOTS][3][MEM_DIM];
+    mem_fx energy[MEM_DEPTHS][MEM_SLOTS];
+    mem_u32 stamp[MEM_DEPTHS][MEM_SLOTS];
+    mem_fx adapt[MEM_DIM];
+    mem_fx drives[MEM_DRIVES];
+};
+
+/* What a restore did: which version it read, how many migrations ran, and
+ * whether the behaviour carried over or only the weights did. */
+struct mem_restore_info {
+    mem_u32 version_in;
+    mem_u32 version_out;
+    mem_u32 migrations;
+    mem_u32 sections;
+    mem_u32 carried_status;    /* 1: adapters and phase came back */
+};
 
 mem_u32 mem_checkpoint_bytes(void);
 
@@ -123,8 +165,12 @@ mem_u32 mem_checkpoint_bytes(void);
  * size written, or 0 if the buffer is too small. */
 mem_u32 mem_checkpoint(void *dst, mem_u32 cap);
 
-/* Load a checkpoint; returns 0, or -1 on size/magic/version/crc mismatch. */
+/* Load a checkpoint; returns 0, or -1 on size/magic/crc mismatch.  Older
+ * versions are migrated forward instead of refused. */
 int mem_restore(const void *src, mem_u32 len);
+
+/* What the last successful restore read and did. */
+const struct mem_restore_info *mem_restore_last(void);
 
 mem_u32 mem_crc32(const void *buf, mem_u32 len);
 

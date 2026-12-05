@@ -1038,70 +1038,221 @@ mem_u32 mem_crc32(const void *buf, mem_u32 len)
     return ~crc;
 }
 
-mem_u32 mem_checkpoint_bytes(void)
+static void blob_put(unsigned char *dst, const void *src, mem_u32 n)
 {
-    return MEM_CKPT_BYTES;
+    const unsigned char *s = (const unsigned char *)src;
+    mem_u32 i;
+
+    for (i = 0; i < n; i++)
+        dst[i] = s[i];
 }
 
+static void blob_get(void *dst, const unsigned char *src, mem_u32 n)
+{
+    unsigned char *d = (unsigned char *)dst;
+    mem_u32 i;
+
+    for (i = 0; i < n; i++)
+        d[i] = src[i];
+}
+
+mem_u32 mem_checkpoint_bytes(void)
+{
+    return (mem_u32)(sizeof(struct mem_ckpt_head) +
+                     3u * sizeof(struct mem_ckpt_section) +
+                     sizeof(struct mem_weights) +
+                     sizeof(struct mem_persist) +
+                     sizeof(struct mem_plasticity));
+}
+
+/*
+ * Payload: [sec weights][weights][sec status][persist][sec plastic][plastic].
+ * Each section carries an id and a length, so a later build can add one
+ * without rewriting the reader; unknown ids are skipped on load.
+ */
 mem_u32 mem_checkpoint(void *dst, mem_u32 cap)
 {
     struct mem_ckpt_head head;
+    struct mem_ckpt_section sec;
+    struct mem_persist keep;
     unsigned char *p = (unsigned char *)dst;
-    mem_u32 bytes = (mem_u32)sizeof(struct mem_weights);
+    mem_u32 total = mem_checkpoint_bytes();
+    mem_u32 off;
 
-    if (dst == 0 || cap < mem_checkpoint_bytes())
+    if (dst == 0 || cap < total)
         return 0;
+
+    keep.steps = mem_st.steps;
+    keep.osc_x = mem_st.osc_x;
+    keep.osc_y = mem_st.osc_y;
+    blob_put((unsigned char *)keep.q, mem_st.q, (mem_u32)sizeof(keep.q));
+    blob_put((unsigned char *)keep.k, mem_st.k, (mem_u32)sizeof(keep.k));
+    blob_put((unsigned char *)keep.v, mem_st.v, (mem_u32)sizeof(keep.v));
+    blob_put((unsigned char *)keep.energy, mem_st.energy, (mem_u32)sizeof(keep.energy));
+    blob_put((unsigned char *)keep.stamp, mem_st.stamp, (mem_u32)sizeof(keep.stamp));
+    blob_put((unsigned char *)keep.adapt, mem_st.adapt, (mem_u32)sizeof(keep.adapt));
+    blob_put((unsigned char *)keep.drives, mem_st.drives, (mem_u32)sizeof(keep.drives));
+
+    off = (mem_u32)sizeof(head);
+
+    sec.id = MEM_CKPT_SECTION_WEIGHTS;
+    sec.bytes = (mem_u32)sizeof(struct mem_weights);
+    blob_put(p + off, &sec, (mem_u32)sizeof(sec));
+    off += (mem_u32)sizeof(sec);
+    blob_put(p + off, &mem_w, sec.bytes);
+    off += sec.bytes;
+
+    sec.id = MEM_CKPT_SECTION_STATUS;
+    sec.bytes = (mem_u32)sizeof(keep);
+    blob_put(p + off, &sec, (mem_u32)sizeof(sec));
+    off += (mem_u32)sizeof(sec);
+    blob_put(p + off, &keep, sec.bytes);
+    off += sec.bytes;
+
+    sec.id = MEM_CKPT_SECTION_PLASTIC;
+    sec.bytes = (mem_u32)sizeof(struct mem_plasticity);
+    blob_put(p + off, &sec, (mem_u32)sizeof(sec));
+    off += (mem_u32)sizeof(sec);
+    blob_put(p + off, &mem_pl, sec.bytes);
+    off += sec.bytes;
 
     head.magic = MEM_CKPT_MAGIC;
     head.version = MEM_CKPT_VERSION;
-    head.bytes = bytes;
-    head.dim = MEM_DIM;
+    head.bytes = off - (mem_u32)sizeof(head);
+    head.dim = (mem_u32)MEM_DIM;
     head.steps = mem_st.steps;
-    head.crc = mem_crc32(&mem_w, bytes);
+    head.sections = 3u;
+    head.flags = 0u;   /* nothing left behind: weights, working memory, adapt */
+    head.crc = mem_crc32(p + sizeof(head), head.bytes);
+    blob_put(p, &head, (mem_u32)sizeof(head));
 
-    {
-        const unsigned char *src = (const unsigned char *)&head;
-        mem_u32 i;
+    return off;
+}
 
-        for (i = 0; i < (mem_u32)sizeof(head); i++)
-            p[i] = src[i];
-    }
-    {
-        const unsigned char *src = (const unsigned char *)&mem_w;
-        mem_u32 i;
+/* The v4 header, kept so a new build can still read a file written before it. */
+struct mem_ckpt_head_v4 {
+    mem_u32 magic;
+    mem_u32 version;
+    mem_u32 bytes;
+    mem_u32 dim;
+    mem_u32 steps;
+    mem_u32 crc;
+};
 
-        for (i = 0; i < bytes; i++)
-            p[sizeof(head) + i] = src[i];
-    }
-    return mem_checkpoint_bytes();
+static struct mem_restore_info mem_rinfo;
+
+const struct mem_restore_info *mem_restore_last(void)
+{
+    return &mem_rinfo;
+}
+
+/*
+ * v4 recorded only the weights; adapters, oscillator phase and the plasticity
+ * ledger lived in RAM and died with the process.  Lifting it forward starts
+ * from the prior and lays the learned weights on top: whatever came from
+ * repetition is gone because it was never written down.
+ */
+static int restore_v4(const unsigned char *p, mem_u32 len)
+{
+    struct mem_ckpt_head_v4 old;
+    mem_u32 bytes = (mem_u32)sizeof(struct mem_weights);
+
+    if (len < (mem_u32)sizeof(old) + bytes)
+        return -1;
+    blob_get(&old, p, (mem_u32)sizeof(old));
+    if (old.magic != MEM_CKPT_MAGIC || old.dim != (mem_u32)MEM_DIM ||
+        old.bytes != bytes)
+        return -1;
+    if (mem_crc32(p + sizeof(old), old.bytes) != old.crc)
+        return -1;
+
+    mem_init();
+    blob_get(&mem_w, p + sizeof(old), bytes);
+    mem_st.steps = old.steps;
+
+    mem_rinfo.version_in = 4u;
+    mem_rinfo.version_out = MEM_CKPT_VERSION;
+    mem_rinfo.migrations = 1u;
+    mem_rinfo.sections = 1u;
+    mem_rinfo.carried_status = 0u;
+    drift_measure();
+    return 0;
 }
 
 int mem_restore(const void *src, mem_u32 len)
 {
     struct mem_ckpt_head head;
     const unsigned char *p = (const unsigned char *)src;
-    unsigned char *w = (unsigned char *)&mem_w;
-    unsigned char *h = (unsigned char *)&head;
-    mem_u32 i;
+    mem_u32 off;
+    mem_u32 end;
+    mem_u32 sections = 0;
+    mem_u32 got_weights = 0;
+    mem_u32 got_status = 0;
+    mem_u32 got_plastic = 0;
 
-    if (src == 0 || len < mem_checkpoint_bytes())
+    if (src == 0 || len < (mem_u32)sizeof(head))
         return -1;
-    for (i = 0; i < (mem_u32)sizeof(head); i++)
-        h[i] = p[i];
-    if (head.magic != MEM_CKPT_MAGIC || head.version != MEM_CKPT_VERSION ||
-        head.bytes != (mem_u32)sizeof(struct mem_weights) || head.dim != MEM_DIM)
+    blob_get(&head, p, (mem_u32)sizeof(head));
+    if (head.magic != MEM_CKPT_MAGIC || head.dim != (mem_u32)MEM_DIM)
+        return -1;
+    if (head.version == 4u)
+        return restore_v4(p, len);
+    if (head.version != MEM_CKPT_VERSION)
+        return -1;
+    if (len < (mem_u32)sizeof(head) + head.bytes)
         return -1;
     if (mem_crc32(p + sizeof(head), head.bytes) != head.crc)
         return -1;
 
-    for (i = 0; i < head.bytes; i++)
-        w[i] = p[sizeof(head) + i];
+    if (!mem_ready)
+        mem_init();
 
-    /* A restored point in weight space starts with clean adapters: the next
-     * stimulus should be judged on its own, not through a stale habit. */
-    for (i = 0; i < MEM_DIM; i++)
-        mem_st.adapt[i] = 0;
-    mem_pl.habituation = 0;
+    off = (mem_u32)sizeof(head);
+    end = off + head.bytes;
+    while (off + (mem_u32)sizeof(struct mem_ckpt_section) <= end) {
+        struct mem_ckpt_section sec;
+
+        blob_get(&sec, p + off, (mem_u32)sizeof(sec));
+        off += (mem_u32)sizeof(sec);
+        if (sec.bytes > end - off)
+            return -1;
+        if (sec.id == MEM_CKPT_SECTION_WEIGHTS &&
+            sec.bytes == (mem_u32)sizeof(struct mem_weights)) {
+            blob_get(&mem_w, p + off, sec.bytes);
+            got_weights = 1u;
+        } else if (sec.id == MEM_CKPT_SECTION_STATUS &&
+                   sec.bytes == (mem_u32)sizeof(struct mem_persist)) {
+            struct mem_persist keep;
+
+            blob_get(&keep, p + off, sec.bytes);
+            mem_st.steps = keep.steps;
+            mem_st.osc_x = keep.osc_x;
+            mem_st.osc_y = keep.osc_y;
+            blob_get(mem_st.q, (const unsigned char *)keep.q, (mem_u32)sizeof(keep.q));
+            blob_get(mem_st.k, (const unsigned char *)keep.k, (mem_u32)sizeof(keep.k));
+            blob_get(mem_st.v, (const unsigned char *)keep.v, (mem_u32)sizeof(keep.v));
+            blob_get(mem_st.energy, (const unsigned char *)keep.energy, (mem_u32)sizeof(keep.energy));
+            blob_get(mem_st.stamp, (const unsigned char *)keep.stamp, (mem_u32)sizeof(keep.stamp));
+            blob_get(mem_st.adapt, (const unsigned char *)keep.adapt, (mem_u32)sizeof(keep.adapt));
+            blob_get(mem_st.drives, (const unsigned char *)keep.drives, (mem_u32)sizeof(keep.drives));
+            got_status = 1u;
+        } else if (sec.id == MEM_CKPT_SECTION_PLASTIC &&
+                   sec.bytes == (mem_u32)sizeof(struct mem_plasticity)) {
+            blob_get(&mem_pl, p + off, sec.bytes);
+            got_plastic = 1u;
+        }
+        /* Unknown sections are skipped: a newer build may write more. */
+        off += sec.bytes;
+        sections++;
+    }
+    if (!got_weights)
+        return -1;
+
+    mem_rinfo.version_in = MEM_CKPT_VERSION;
+    mem_rinfo.version_out = MEM_CKPT_VERSION;
+    mem_rinfo.migrations = 0u;
+    mem_rinfo.sections = sections;
+    mem_rinfo.carried_status = (got_status && got_plastic) ? 1u : 0u;
     drift_measure();
     return 0;
 }

@@ -16,7 +16,9 @@
  * 运动学用 double：它属于宿主物理，不是核。核与技能层仍然是 Q16.16。
  */
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -88,6 +90,132 @@ struct rig {
     mem_u32 steps;
 };
 
+static char g_state[512];
+static volatile sig_atomic_t g_stop;
+static unsigned char *g_blob;
+static size_t g_blob_cap;
+
+static void on_stop(int sig)
+{
+    (void)sig;
+    g_stop = 1;
+}
+
+/*
+ * 快照只装核。车站在哪里是这个世界的事，不是核的事，所以它单独一行落在
+ * 快照旁边，换二进制时两边一起读，画面不会跳回原点。
+ */
+static void state_save(const struct rig *g)
+{
+    char side[600];
+    FILE *f;
+    mem_u32 need;
+    mem_u32 n;
+
+    if (g_state[0] == 0)
+        return;
+    need = mem_checkpoint_bytes();
+    /* 读进来的旧文件按旧布局分配，写回去得按现在的布局要地方。 */
+    if (!g_blob || g_blob_cap < (size_t)need) {
+        free(g_blob);
+        g_blob = (unsigned char *)malloc(need);
+        g_blob_cap = g_blob ? (size_t)need : 0u;
+    }
+    if (!g_blob)
+        return;
+    n = mem_checkpoint(g_blob, need);
+    if (n == 0)
+        return;
+    f = fopen(g_state, "wb");
+    if (!f)
+        return;
+    fwrite(g_blob, 1u, n, f);
+    fclose(f);
+
+    snprintf(side, sizeof side, "%s.rig", g_state);
+    f = fopen(side, "w");
+    if (!f)
+        return;
+    /* 走到哪、朝哪、还有多远的一段：这些都是"被打断的地方"，一起落下来，
+       换二进制时接得上，不用从头再挑一次方向。 */
+    fprintf(f, "%.6f %.6f %.6f %.6f %u %u %u %.0f %.0f %u %u %u %u\n", g->x,
+            g->z, g->head, g->speed, g->steps, g->hits, g->outs,
+            (double)g->roam.tx, (double)g->roam.tz, g->roam.have, g->roam.leg,
+            g->roam.taps, g->roam.turns);
+    fclose(f);
+}
+
+static void state_load(struct rig *g)
+{
+    char side[600];
+    const struct mem_restore_info *ri;
+    FILE *f;
+    long sz;
+    double tx;
+    double tz;
+    size_t got;
+
+    if (g_state[0] == 0)
+        return;
+    f = fopen(g_state, "rb");
+    if (!f) {
+        fprintf(stderr, "state: %s not there, starting from nothing\n", g_state);
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 4L * 1024 * 1024) {
+        fclose(f);
+        fprintf(stderr, "state: %s has no sane size, ignored\n", g_state);
+        return;
+    }
+    g_blob = (unsigned char *)malloc((size_t)sz);
+    if (!g_blob) {
+        fclose(f);
+        return;
+    }
+    g_blob_cap = (size_t)sz;
+    got = fread(g_blob, 1u, (size_t)sz, f);
+    fclose(f);
+    if (got != (size_t)sz || mem_restore(g_blob, (mem_u32)sz) != 0) {
+        fprintf(stderr, "state: %s did not restore, starting from nothing\n",
+                g_state);
+        return;
+    }
+    ri = mem_restore_last();
+    fprintf(stderr, "state: restored %ld B, v%u -> v%u, %u migration(s), "
+                    "carried status %u\n",
+            sz, ri->version_in, ri->version_out, ri->migrations,
+            ri->carried_status);
+    fprintf(stderr, "state: %u units, %u wide, %u steps that moved weights, "
+                    "habituation %.3f\n",
+            mem_units(), mem_hid(), mem_plasticity_get()->hebb_steps,
+            (double)mem_plasticity_get()->habituation / 65536.0);
+
+    snprintf(side, sizeof side, "%s.rig", g_state);
+    f = fopen(side, "r");
+    if (!f)
+        return;
+    if (fscanf(f, "%lf %lf %lf %lf %u %u %u", &g->x, &g->z, &g->head,
+               &g->speed, &g->steps, &g->hits, &g->outs) != 7) {
+        fprintf(stderr, "state: %s unreadable, pose left at the origin\n", side);
+        fclose(f);
+        return;
+    }
+    /* 老的一行只有七项：那时还没存目标，读不到就让它自己重新挑一段。 */
+    if (fscanf(f, "%lf %lf %u %u %u %u", &tx, &tz, &g->roam.have, &g->roam.leg,
+               &g->roam.taps, &g->roam.turns) == 6) {
+        g->roam.tx = (mem_fx)tx;
+        g->roam.tz = (mem_fx)tz;
+    }
+    fclose(f);
+    g->pose.fx = (mem_fx)(cos(g->head) * 65536.0);
+    g->pose.fz = (mem_fx)(sin(g->head) * 65536.0);
+    g->pose.x = (mem_fx)(g->x * 65536.0);
+    g->pose.z = (mem_fx)(g->z * 65536.0);
+}
+
 static void rig_init(struct rig *g)
 {
     memset(g, 0, sizeof *g);
@@ -98,6 +226,7 @@ static void rig_init(struct rig *g)
     g->pose.fz = 0;
     g->pose.x = 0;
     g->pose.z = 0;
+    state_load(g);
 }
 
 /* 一拍。位姿与动作留在 g 里。 */
@@ -225,6 +354,8 @@ static int run_serve(void)
 
     place_rocks();
     rig_init(&g);
+    signal(SIGINT, on_stop);
+    signal(SIGTERM, on_stop);
 
     /* 第一行把场地交出去：页面据此摆石头，不必自己再写一份。 */
     printf("{\"type\":\"world\",\"half\":%.1f,\"obs\":[", WORLD);
@@ -246,14 +377,33 @@ static int run_serve(void)
                g.out.arrived, (double)g.roam.tx / 65536.0,
                (double)g.roam.tz / 65536.0, g.hits);
         fflush(stdout);
+        /* 每五秒落一次：杀进程不带商量，不能只指望退出那一拍。 */
+        if (g.steps % 50u == 0u)
+            state_save(&g);
+        if (g_stop)
+            break;
         SLEEP_MS(100);
     }
+    state_save(&g);
+    fprintf(stderr, "state: saved on the way out\n");
     return 0;
 }
 
 int main(int argc, char **argv)
 {
-    if (argc > 1 && strcmp(argv[1], "--serve") == 0)
+    int serve = 0;
+    int i;
+
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--serve") == 0) {
+            serve = 1;
+        } else if (strcmp(argv[i], "--state") == 0 && i + 1 < argc) {
+            snprintf(g_state, sizeof g_state, "%s", argv[++i]);
+        }
+    }
+    /* 哪个二进制在跑，日志里要认得出，不然"换了没有"没法核对。 */
+    fprintf(stderr, "build: %s %s\n", __DATE__, __TIME__);
+    if (serve)
         return run_serve();
     return run_csv();
 }

@@ -692,7 +692,7 @@ static void test_predict(void)
     pred_before = mem_predict_value(0);
     mem_init();
     check(mem_predict_get()->trained == 0u, "init hands the head back blank");
-    check(mem_restore(ckpt_a, n) == 0, "a v4 snapshot restores");
+    check(mem_restore(ckpt_a, n) == 0, "a checkpoint restores");
     check((mem_fx)mem_predict_get()->trained == trained_before,
           "the head travels with the weights it was learned against");
     check(mem_predict_value(0) == pred_before,
@@ -767,9 +767,8 @@ static void test_habituation(void)
 
 static void test_hebbian_and_restore(void)
 {
-    static unsigned char saved[sizeof(struct mem_ckpt_head) +
-                               sizeof(struct mem_weights)];
-    static unsigned char again[sizeof(saved)];
+    static unsigned char saved[512 * 1024];
+    static unsigned char again[512 * 1024];
     struct mem_input in;
     struct mem_report r;
     const struct mem_plasticity *p;
@@ -778,9 +777,9 @@ static void test_hebbian_and_restore(void)
     int bad_crc_rejected;
     int round_trip;
 
-    check(mem_checkpoint_bytes() == (mem_u32)sizeof(saved),
+    check(mem_checkpoint_bytes() <= (mem_u32)sizeof(saved),
           "checkpoint blob size matches the buffer");
-    check(mem_checkpoint(saved, sizeof(saved) - 1u) == 0u,
+    check(mem_checkpoint(saved, mem_checkpoint_bytes() - 1u) == 0u,
           "checkpoint refuses a short buffer");
 
     mem_init();
@@ -811,12 +810,79 @@ static void test_hebbian_and_restore(void)
     round_trip = len == mem_checkpoint_bytes() &&
                  memcmp(saved + sizeof(struct mem_ckpt_head),
                         again + sizeof(struct mem_ckpt_head),
-                        sizeof(struct mem_weights)) == 0;
+                        len - sizeof(struct mem_ckpt_head)) == 0;
     check(round_trip, "restore round-trips the weights bit exactly");
 
     saved[sizeof(struct mem_ckpt_head) + 100u] ^= 0xFFu;
     bad_crc_rejected = mem_restore(saved, len) != 0;
     check(bad_crc_rejected, "a torn checkpoint is rejected, not loaded");
+}
+
+/*
+ * Migration.  A build that only had v4 wrote a 24-byte header plus the weights;
+ * this build has to lift that file forward instead of refusing it, and it has
+ * to say plainly that the adapters did not travel, because v4 never recorded
+ * them.
+ */
+static void test_v4_migration(void)
+{
+    static unsigned char blob[512 * 1024];
+    static unsigned char v4[512 * 1024];
+    static unsigned char after[512 * 1024];
+    struct mem_input in;
+    struct mem_report r;
+    const struct mem_restore_info *info;
+    const struct mem_ckpt_head *head;
+    const unsigned char *wp;
+    mem_u32 wlen = (mem_u32)sizeof(struct mem_weights);
+    mem_u32 n;
+    int step;
+
+    mem_init();
+    mem_plasticity_set(1);
+    for (step = 0; step < 400; step++) {
+        double rate = (step % 30 < 15) ? 0.9 : 0.15;
+
+        mk_input(&in, (step / 60) % 2, (step / 90) % 2, rate,
+                 (step % 7 == 0) ? 0.7 : 0.05, 0.2, (double)(step % 50) / 50.0);
+        mem_step(&in, &r);
+    }
+
+    n = mem_checkpoint(blob, sizeof(blob));
+    check(n > 0, "v5 checkpoint written before the migration test");
+    head = (const struct mem_ckpt_head *)(const void *)blob;
+    wp = blob + sizeof(struct mem_ckpt_head) + sizeof(struct mem_ckpt_section);
+
+    /* The file the previous build would have left behind: six words, weights. */
+    {
+        mem_u32 *h = (mem_u32 *)(void *)v4;
+
+        h[0] = MEM_CKPT_MAGIC;
+        h[1] = 4u;
+        h[2] = wlen;
+        h[3] = (mem_u32)MEM_DIM;
+        h[4] = head->steps;
+        h[5] = mem_crc32(wp, wlen);
+    }
+    memcpy(v4 + 24u, wp, wlen);
+
+    mem_init();
+    check(mem_restore(v4, 24u + wlen) == 0, "a v4 file is migrated, not refused");
+    info = mem_restore_last();
+    check(info->version_in == 4u && info->version_out == MEM_CKPT_VERSION,
+          "the restore reports the version it came from");
+    check(info->migrations == 1u, "and counts the migration it ran");
+    check(info->carried_status == 0u,
+          "v4 had no adapters to carry, and the restore says so");
+
+    n = mem_checkpoint(after, sizeof(after));
+    check(n > 0 &&
+          memcmp(after + sizeof(struct mem_ckpt_head) + sizeof(struct mem_ckpt_section),
+                 wp, wlen) == 0,
+          "the weights come through the migration bit exactly");
+
+    mem_plasticity_set(0);
+    mem_init();
 }
 
 /*
@@ -902,9 +968,8 @@ static void test_growth_preserves(void)
 
     /* A grown core still learns, and its snapshot round-trips. */
     {
-        static unsigned char blob[sizeof(struct mem_ckpt_head) +
-                                  sizeof(struct mem_weights)];
-        static unsigned char again[sizeof(blob)];
+        static unsigned char blob[512 * 1024];
+        static unsigned char again[512 * 1024];
         struct mem_input in;
         mem_u32 len;
 
@@ -924,7 +989,7 @@ static void test_growth_preserves(void)
         check(mem_checkpoint(again, sizeof(again)) == len &&
                   memcmp(blob + sizeof(struct mem_ckpt_head),
                          again + sizeof(struct mem_ckpt_head),
-                         sizeof(struct mem_weights)) == 0,
+                         len - sizeof(struct mem_ckpt_head)) == 0,
               "grown snapshot round-trips bit exactly");
     }
 }
@@ -960,8 +1025,7 @@ static void test_widen_preserves(void)
 
     /* A widened core still learns and still snapshots both ways. */
     {
-        static unsigned char blob[sizeof(struct mem_ckpt_head) +
-                                  sizeof(struct mem_weights)];
+        static unsigned char blob[512 * 1024];
         struct mem_input w_in;
         mem_u32 len;
 
@@ -1606,6 +1670,7 @@ int main(void)
     test_frozen_by_default();
     test_habituation();
     test_hebbian_and_restore();
+    test_v4_migration();
     test_growth_preserves();
     test_widen_preserves();
     test_npc_selector();

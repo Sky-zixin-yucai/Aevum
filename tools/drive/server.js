@@ -113,12 +113,19 @@ server.on('upgrade', (req, socket) => {
  *
  *   node tools/drive/server.js 8090            只有画面，等一个核把位姿送进来
  *   node tools/drive/server.js 8090 --driver   顺手把 build/driver.exe --serve 拉起来
+ *   node tools/drive/server.js 8090 --driver --state build/s.bin
+ *                                              带着上次的行当起核，换二进制也用这一行
  *
  * 核退出时向所有页面广播 core/exited，页面把车撤掉，不留最后一帧当活体。
  */
 function startDriver() {
   if (driver) return;
-  driver = spawn(DRIVER, ['--serve'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const args = ['--serve'];
+  const si = process.argv.indexOf('--state');
+
+  /* 快照路径原样交给 driver：换二进制时两边指着同一个文件，行为接着走。 */
+  if (si > 0 && process.argv[si + 1]) args.push('--state', process.argv[si + 1]);
+  driver = spawn(DRIVER, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   readline.createInterface({ input: driver.stdout }).on('line', broadcast);
   driver.stderr.on('data', (d) => process.stderr.write('[driver] ' + d));
   driver.on('exit', (code) => {
