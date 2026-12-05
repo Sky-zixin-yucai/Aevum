@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "mem_body.h"
 #include "mem_health.h"
 #include "mem_math.h"
 #include "mem_npc.h"
@@ -346,6 +347,152 @@ static void test_health(void)
     health_buf[sizeof(struct mem_health_head) + 3] ^= 0xFFu;
     check(mem_health_load(health_buf, mem_health_bytes(), &back) == -1,
           "a torn health snapshot is rejected");
+}
+
+/*
+ * 身体。它是行为核之外唯一会长疤的地方，所以四条都要验：耗得掉、回得来、
+ * 见底锁住、撞了留疤且疤不会自己好。
+ */
+static unsigned char body_buf[128];
+
+/* 测试专用：对象本身不是 const，写它合法，只是违反 API 语义。 */
+static void body_force_damage(mem_fx v)
+{
+    struct mem_body *b = (struct mem_body *)mem_body_get();
+
+    b->damage = v;
+}
+
+static void test_body(void)
+{
+    const struct mem_body *b;
+    mem_fx low_damage;
+    mem_fx high_damage;
+    mem_fx at_collapse;
+    int step;
+    int woke = -1;
+
+    mem_body_init();
+    b = mem_body_get();
+    check(b->energy == MEM_FX_ONE && b->damage == 0 && b->collapsed == 0u,
+          "a newborn body starts full and undamaged");
+
+    /* 全速工作会掉，停着会回，且都不会越过满格。 */
+    for (step = 0; step < 200; step++)
+        mem_body_step(MEM_FX_ONE, 0);
+    b = mem_body_get();
+    check(b->energy < MEM_FX_ONE, "working drains the body");
+    check(b->energy > MEM_FX_ONE / 2, "two hundred steps do not empty it");
+
+    for (step = 0; step < 400; step++)
+        mem_body_step(0, 0);
+    b = mem_body_get();
+    check(b->energy == MEM_FX_ONE, "rest restores to the cap and stops there");
+
+    /* 见底：锁住，且锁住期间喂 effort 也推不动。 */
+    for (step = 0; step < 4000 && !b->collapsed; step++) {
+        b = mem_body_step(MEM_FX_ONE, 0);
+    }
+    check(b->collapsed == 1u, "running out of energy collapses the body");
+    check(b->collapses == 1u, "the collapse is counted once");
+    at_collapse = b->energy;
+    b = mem_body_step(MEM_FX_ONE, 0);
+    check(b->energy >= at_collapse,
+          "a collapsed body refuses work even when effort is fed");
+
+    /* 缓过来才解锁，且解锁前必须真的歇够。 */
+    for (step = 0; step < 4000; step++) {
+        b = mem_body_step(0, 0);
+        if (!b->collapsed) {
+            woke = step;
+            break;
+        }
+    }
+    check(woke >= 0, "rest eventually wakes the body");
+    check(b->energy >= MEM_BODY_WAKE, "it wakes with real energy, not a sliver");
+
+    /* 碰撞：立刻扣，留下不可逆的疤。 */
+    mem_body_init();
+    b = mem_body_step(0, MEM_FX_ONE);
+    check(b->energy == mem_sub(MEM_FX_ONE, MEM_BODY_HIT_COST),
+          "an impact costs energy at once");
+    check(b->damage == MEM_BODY_HIT_DAMAGE, "an impact leaves damage");
+    check(b->hits == 1u, "the hit is counted");
+    for (step = 0; step < 2000; step++)
+        mem_body_step(0, 0);
+    check(b->energy == b->cap && b->cap < MEM_FX_ONE,
+          "resting never heals the damage, only the energy under the cap");
+
+    /* 疤让同样的事更贵。 */
+    mem_body_init();
+    body_force_damage(0);
+    for (step = 0; step < 200; step++)
+        mem_body_step(MEM_FX_ONE, 0);
+    low_damage = mem_body_get()->energy;
+
+    mem_body_init();
+    body_force_damage(32768);   /* 0.5 */
+    for (step = 0; step < 200; step++)
+        mem_body_step(MEM_FX_ONE, 0);
+    high_damage = mem_body_get()->energy;
+    check(high_damage < low_damage, "damage makes the same work cost more");
+
+    /* 疤压低上限：坏透的身体回不满。 */
+    mem_body_init();
+    body_force_damage(MEM_FX_ONE);
+    for (step = 0; step < 3000; step++)
+        mem_body_step(0, 0);
+    b = mem_body_get();
+    check(b->cap == MEM_FX_ONE / 2, "a fully damaged body caps at half");
+    check(b->energy == b->cap, "and it cannot rest above that cap");
+
+    /* 六态到做功强度：停着不该费劲，专注该最费劲。 */
+    check(mem_body_effort_for_mood(MEM_NPC_REST) == 0,
+          "rest costs nothing");
+    check(mem_body_effort_for_mood(MEM_NPC_IDLE) <
+              mem_body_effort_for_mood(MEM_NPC_SCAN),
+          "scanning costs more than idling");
+    check(mem_body_effort_for_mood(MEM_NPC_SEEK) <
+              mem_body_effort_for_mood(MEM_NPC_WORK),
+          "working costs more than seeking");
+    check(mem_body_effort_for_mood(MEM_NPC_AVOID) > 0,
+          "withdrawing is not free either");
+
+    /*
+     * 闭环：身体对意图有否决权。干到倒下，同一个 work 意图必须被降成休息；
+     * 缓过来之后才放行。这是"可损伤"能改行为的最小证明。
+     */
+    mem_body_init();
+    for (step = 0; step < 4000 && !mem_body_get()->collapsed; step++)
+        mem_body_step(mem_body_effort_for_mood(MEM_NPC_WORK), 0);
+    check(mem_body_get()->collapsed == 1u, "a work loop eventually collapses");
+    check(mem_body_gate(MEM_NPC_WORK) == MEM_NPC_REST,
+          "a collapsed body overrides a work intent");
+    check(mem_body_gate(MEM_NPC_SEEK) == MEM_NPC_REST,
+          "and it overrides every other intent too");
+    for (step = 0; step < 4000; step++) {
+        mem_body_step(mem_body_effort_for_mood(mem_body_gate(MEM_NPC_WORK)), 0);
+        if (!mem_body_get()->collapsed)
+            break;
+    }
+    check(mem_body_gate(MEM_NPC_WORK) == MEM_NPC_WORK,
+          "once recovered, the same intent is allowed again");
+
+    /* 快照。 */
+    mem_body_init();
+    mem_body_step(0, 32768);
+    check(mem_body_save(body_buf, (mem_u32)sizeof(body_buf)) ==
+              mem_body_bytes(),
+          "body snapshot written");
+    at_collapse = mem_body_get()->energy;
+    mem_body_init();
+    check(mem_body_restore(body_buf, mem_body_bytes()) == 0,
+          "body snapshot read back");
+    check(mem_body_get()->energy == at_collapse,
+          "restore brings the body back");
+    body_buf[sizeof(struct mem_body_head) + 2] ^= 0xFFu;
+    check(mem_body_restore(body_buf, mem_body_bytes()) == -1,
+          "a torn body snapshot is rejected");
 }
 
 /*
@@ -875,6 +1022,7 @@ int main(void)
     test_stability();
     test_footprint();
     test_health();
+    test_body();
     test_frozen_by_default();
     test_habituation();
     test_hebbian_and_restore();
