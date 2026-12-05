@@ -1532,10 +1532,10 @@ static void test_skill(void)
     check(a.blocked == 0, "nothing in the way");
     check(a.arrived == 0, "and not there yet");
 
-    /* 目标在左（-x）：方向向左，steer 为负。 */
+    /* 目标在左（-x）：方向向左，steer 为负，油门要收，但不是停。 */
     skill_drive(&p, 1, 0, 0, -MEM_FX_ONE, 0, SKILL_WORK, &a);
     check(a.steer < -q(0.5), "a target on the left steers left");
-    check(a.throttle < q(0.5), "and eases off while turning");
+    check(a.throttle > 0 && a.throttle < q(0.75), "and eases off while turning");
 
     /* 目标在右：反过来。 */
     skill_drive(&p, 1, 0, 0, MEM_FX_ONE, 0, SKILL_WORK, &a);
@@ -1544,7 +1544,7 @@ static void test_skill(void)
     /* 背后：分不出左右，但必须打满方向并收油。 */
     skill_drive(&p, 1, 0, 0, 0, -MEM_FX_ONE, SKILL_WORK, &a);
     check(a.steer > q(0.9) || a.steer < -q(0.9), "a target behind turns hard");
-    check(a.throttle < q(0.4), "and does not floor it");
+    check(a.throttle > 0 && a.throttle < q(0.75), "and does not floor it");
 
     /* 到点：停。 */
     skill_drive(&p, 1, 0, 0, 0, q(0.05), SKILL_WORK, &a);

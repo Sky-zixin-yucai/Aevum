@@ -8,10 +8,10 @@
 #define SKILL_BLOCK ((mem_fx)19661)
 /* cos 35°，正前扇形的一半宽。 */
 #define SKILL_CONE ((mem_fx)53740)
-/* 到点判定，0.12。 */
-#define SKILL_ARRIVE ((mem_fx)7864)
-/* 转向增益 2.0：偏 30° 就打满一半方向。 */
-#define SKILL_TURN_GAIN ((mem_fx)131072)
+/* 到点判定 0.35：车长 0.3，再严就变成掠过。 */
+#define SKILL_ARRIVE ((mem_fx)22938)
+/* 转向增益 0.9：再高就在目标附近过冲成锯齿。 */
+#define SKILL_TURN_GAIN ((mem_fx)58982)
 /* 偏得超过约 60°，先把车头转过来再给油。 */
 #define SKILL_ALIGN ((mem_fx)32768)
 
@@ -124,7 +124,7 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
     if (thr > 0) {
         /* 朝得不够正在先转过来；被挡住就停，不硬顶。 */
         if (coserr < SKILL_ALIGN)
-            thr = mem_mul(thr, (mem_fx)19661); /* 0.30 */
+            thr = mem_mul(thr, (mem_fx)36045); /* 0.55 */
         if (out->blocked) {
             if (front < (mem_fx)19661) /* 0.30 以内直接停 */
                 thr = 0;
