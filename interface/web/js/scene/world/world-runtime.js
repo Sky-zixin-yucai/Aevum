@@ -1593,6 +1593,7 @@
      位置、朝向、速度全部来自页面（页面从核那里收），这里只负责画。
      场景里没有第二份运动学，也没有第二份状态机。 */
   var vehicleAgent = null;
+  var VEHICLE_SCALE = 10.0;
   var obstacleAgents = [];
 
   function makeVehicleMesh() {
@@ -1641,20 +1642,46 @@
     if (vehicleAgent || !world) return vehicleAgent;
     var mesh = withObjectProgram(function () {
       var m = makeVehicleMesh();
-      m.shadow = buildAvatarMesh([[0, 0.006, 0, 0.30, 0.006, 0.42]]);
+      m.shadow = buildAvatarMesh([[0, 0.006, 0, 0.088, 0.006, 0.150]]);
       return m;
     });
     vehicleAgent = {
-      shadow: makeAgent(mesh.shadow, [0.19, 0.25, 0.17], 0, 3.0),
-      wheels: makeAgent(mesh.wheels, [0.06, 0.07, 0.08], 0, 3.0),
-      cabin: makeAgent(mesh.cabin, [0.17, 0.20, 0.22], 0, 3.0),
-      body: makeAgent(mesh.body, [0.74, 0.30, 0.10], 0, 3.0)
+      shadow: null,
+      parts: [],
+      solid: 0
     };
+    vehicleAgent.shadow = makeAgent(mesh.shadow, [0.19, 0.25, 0.17], 0, VEHICLE_SCALE);
     world.addObject(vehicleAgent.shadow);
-    world.addObject(vehicleAgent.wheels);
-    world.addObject(vehicleAgent.cabin);
-    world.addObject(vehicleAgent.body);
+    /* 没有真模型时的替身，模型一到就被替换掉。 */
+    [mesh.wheels, mesh.cabin, mesh.body].forEach(function (m, i) {
+      var colors = [[0.06, 0.07, 0.08], [0.17, 0.20, 0.22], [0.74, 0.30, 0.10]];
+      var agent = makeAgent(m, colors[i], 0, VEHICLE_SCALE);
+      vehicleAgent.parts.push(agent);
+      world.addObject(agent);
+    });
     return vehicleAgent;
+  }
+
+  /* 页面把用 glTF 烘好的部件交进来，替换掉替身。
+     部件坐标仍是模型自己的（x 向前），所以给它 -90° 的朝向补偿。 */
+  function setVehicleParts(parts) {
+    if (!world || !parts || !parts.length) return;
+    var v = ensureVehicle();
+    if (!v) return;
+    v.parts.forEach(function (agent) { world.removeObject(agent); });
+    v.parts = [];
+    parts.forEach(function (part) {
+      var mesh = withObjectProgram(function () {
+        return createMesh(part.positions, part.normals, null, part.indices);
+      });
+      var glow = /headlight/i.test(part.name) ? 0.26 : (/taillight/i.test(part.name) ? 0.22 : 0);
+      var agent = makeAgent(mesh, part.color, glow, VEHICLE_SCALE);
+      agent.yawOffset = -Math.PI / 2;
+      agent.glowBase = glow;
+      v.parts.push(agent);
+      world.addObject(agent);
+    });
+    v.solid = 1;
   }
 
   function setVehiclePose(x, z, yaw, speed) {
@@ -1662,14 +1689,19 @@
     var v = ensureVehicle();
     if (!v) return;
     var y = world.terrain.getHeight(x, z) + 0.02;
-    [v.shadow, v.wheels, v.cabin, v.body].forEach(function (part) {
+    var lit = Math.min(0.18, Math.abs(speed || 0) * 0.08);
+    v.shadow.position[0] = x;
+    v.shadow.position[1] = y + 0.005;
+    v.shadow.position[2] = z;
+    v.shadow.yaw = yaw;
+    v.parts.forEach(function (part) {
       part.position[0] = x;
-      part.position[1] = part === v.shadow ? y + 0.005 : y;
+      part.position[1] = y;
       part.position[2] = z;
-      part.yaw = yaw;
+      part.yaw = yaw + (part.yawOffset || 0);
       part.boundingCenter = [x, y + 0.4, z];
+      part.glow = (part.glowBase || 0) + lit;
     });
-    v.body.glow = Math.min(0.22, Math.abs(speed || 0) * 0.10);
   }
 
   /* 石头也由页面给：它和核用来做避障的圆形完全同一批，画面里看得见的
@@ -2223,6 +2255,7 @@
       window.AEVUM_WORLD_RENDERER = {
         heightAt: function (x, z) { return world.terrain.getHeight(x, z); },
         setVehicle: setVehiclePose,
+        setVehicleParts: setVehicleParts,
         setObstacles: setObstacles,
         resize: function (w, h) {
           w = Math.max(1, Math.round(w));

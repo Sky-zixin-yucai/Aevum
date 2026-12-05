@@ -154,5 +154,13 @@
       if (renderer.setObstacles) renderer.setObstacles(pendingWorld);
       pendingWorld = null;
     }
+    /* 车用仓库里那台 toy_offroad，替身只在它加载失败时留着。 */
+    if (global.AEVUM_GLTF && renderer.setVehicleParts) {
+      global.AEVUM_GLTF.load('models/vehicle/toy_offroad.gltf').then(function (parts) {
+        renderer.setVehicleParts(parts);
+      }).catch(function (err) {
+        global.console.warn('[drive] 车辆模型没读进来，先用替身', err);
+      });
+    }
   }, 80);
 })(window);

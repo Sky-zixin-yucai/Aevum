@@ -91,11 +91,18 @@ and terrain/vegetation helpers must exist before the draw loop starts.
 | Global | Meaning |
 | --- | --- |
 | `AEVUM_WORLD_RENDERER.setVehicle(x, z, yaw, speed)` | 车的位姿，唯一来源是 `/stream` |
+| `AEVUM_WORLD_RENDERER.setVehicleParts(parts)` | 用车模替换替身，`parts` 来自 `gltf-mesh.js` |
 | `AEVUM_WORLD_RENDERER.setObstacles([[x,z,r], ...])` | 石头，和核用来避障的圆形是同一批 |
 
 `setVehicle` 只改位置与朝向，不积分、不预测、不改速度；世界里的车没有自己的
 运动学。核的 `head` 从 `+x` 轴起算，模型车头朝 `+z`，页面里换算成
 `yaw = π/2 - head`。render-only 时世界不自己换天，也不画本地占位小人。
+
+车用 `models/vehicle/toy_offroad.gltf`。`js/scene/gltf-mesh.js` 在页面侧把它
+烘成顶点数组：读 accessor、累积节点 TRS、用逆转置变换法线，按 primitive 输出
+位置/法线/索引与 `baseColorFactor`。模型自身车头朝 `+x`，交给世界时补
+`-π/2` 的朝向偏移，所以页面的 `yaw` 不必为模型改动。模型读不进来时留着手搭
+的替身，页面不报错。
 
 启动：`node tools/drive/server.js 8090`，打开 `http://127.0.0.1:8090/drive.html`。
 服务把 `/engine/` 映射到仓库的 `engine/` 目录，并把 driver 的场地消息留给每个
