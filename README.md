@@ -4,7 +4,7 @@
   <p><b>A runtime for 3D characters and worlds.</b></p>
   <p><sub>MPL-2.0 · WebGL2 engine · 32-bit x86 kernel · RV32 Fortuna kernel · hand-written RISC-V machine</sub></p>
   <p><b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
-  <p><a href="https://origintech.live/products/aevum?o=00dc650"><img src="image/origintech-badge.svg" width="200" height="44" alt="Featured on Origin Tech"></a></p>
+  <p><a href="https://origintech.live/products/aevum?o=00dc650"><img src="https://origintech.live/badge.svg" width="200" height="44" alt="Featured on Origin Tech"></a></p>
 </div>
 
 <br>

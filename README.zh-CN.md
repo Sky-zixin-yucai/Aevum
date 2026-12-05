@@ -4,7 +4,7 @@
   <p><b>3D 角色与世界运行时</b></p>
   <p><sub>MPL-2.0 · WebGL2 引擎 · 32 位 x86 内核 · RV32 Fortuna 内核 · 自造 RISC-V 机器</sub></p>
   <p><a href="README.md">English</a> · <b>简体中文</b></p>
-  <p><a href="https://origintech.live/products/aevum?o=00dc650"><img src="image/origintech-badge.svg" width="200" height="44" alt="Featured on Origin Tech"></a></p>
+  <p><a href="https://origintech.live/products/aevum?o=00dc650"><img src="https://origintech.live/badge.svg" width="200" height="44" alt="Featured on Origin Tech"></a></p>
 </div>
 
 <br>
