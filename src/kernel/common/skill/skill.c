@@ -39,6 +39,7 @@
 #define AVOID_GIVEUP 20u               /* 20 拍仍危情：满舵后退 */
 #define AVOID_CALM 10u                 /* 安全 10 拍才开始恢复 */
 #define AVOID_BACK ((mem_fx)-32768)    /* -0.50 */
+#define AVOID_BACK_TICKS 8u            /* 贴到刹车线以内，连着退这么多拍 */
 #define AVOID_NEAR_OK ((mem_fx)1311)   /* 0.02 m，判"有没有变好" */
 
 static mem_fx clamp1(mem_fx v)
@@ -64,6 +65,8 @@ void skill_avoid_init(struct skill_avoid *a)
     a->stuck = 0;
     a->hard = 0;
     a->calm = 0;
+    a->back = 0;
+    a->spin = 0;
     a->side = 0;
     a->gain = MEM_FX_ONE;
     a->last = SKILL_NONE;
@@ -194,10 +197,27 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
      * 往右打，等它转到侧面再按符号走。 */
     dot = mem_add(mem_mul(pose->fx, dx), mem_mul(pose->fz, dz));
     cross = mem_sub(mem_mul(pose->fx, dz), mem_mul(pose->fz, dx));
-    if (dot < 0)
-        out->steer = MEM_FX_ONE;
-    else
-        out->steer = clamp1(-mem_mul(mem_div(cross, dist), SKILL_TURN_GAIN));
+    /*
+     * 目标偏到侧后方时，cross 在 180° 附近每拍都可能换号，直接按它打舵
+     * 会让车头在 ±满舵之间来回抖，走成一条直线、最后冲出场地。所以偏角
+     * 大到一定程度就把方向锁住，等它回到前方 60° 以内再放开，中间这段
+     * 沿用上一拍的锁定值，不留抖的缝。
+     */
+    {
+        mem_fx coserr_lock = mem_div(dot, dist);
+        mem_fx steer_aim = clamp1(mem_mul(mem_div(cross, dist), SKILL_TURN_GAIN));
+
+        if (coserr_lock < (mem_fx)9830) { /* 偏角大于约 81° */
+            if (av->spin == 0)
+                av->spin = cross > 0 ? MEM_FX_ONE : -MEM_FX_ONE;
+            out->steer = av->spin;
+        } else if (coserr_lock > (mem_fx)32768) { /* 回到前方 60° 以内 */
+            av->spin = 0;
+            out->steer = steer_aim;
+        } else {
+            out->steer = av->spin != 0 ? av->spin : steer_aim;
+        }
+    }
 
     coserr = mem_div(dot, dist);
 
@@ -335,6 +355,20 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
                 av->gain = mem_add(av->gain, AVOID_GAIN_UP);
         }
         out->throttle = thr;
+        out->gain = av->gain;
+    }
+
+    /*
+     * 倒退锁。贴到刹车线以内就退，而且要连着退几拍：单拍一退一进会在树前
+     * 变成原地磨——油门一给又顶上，撞一下速度掉到零，掉到零就转不了弯，
+     * 下一拍再顶上，车就一直贴在那里。退出接触范围再重新看这一步。
+     */
+    if (nearest <= AVOID_STOP)
+        av->back = AVOID_BACK_TICKS;
+    if (av->back > 0) {
+        av->back--;
+        out->steer = clamp1((mem_fx)(av->side >= 0 ? 1 : -1) * AVOID_GAIN);
+        out->throttle = AVOID_BACK;
         out->gain = av->gain;
     }
 }

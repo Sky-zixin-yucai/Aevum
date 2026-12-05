@@ -25,7 +25,7 @@ enum skill_mood {
     SKILL_AVOID = 5
 };
 
-#define SKILL_OBS 8
+#define SKILL_OBS 64
 
 struct skill_obs {
     mem_fx x;
@@ -49,6 +49,8 @@ struct skill_avoid {
     mem_u32 stuck; /* 危险度连续没有缓解的拍数 */
     mem_u32 hard;  /* 连续处于危情的总拍数，够了就脱困 */
     mem_u32 calm;  /* 连续安全的拍数，用来恢复 gain */
+    mem_u32 back;  /* 倒退锁剩余拍：贴到刹车线以内就连着退几拍 */
+    mem_fx spin;   /* 目标落到正后方时锁定的打舵方向，0 表示还没选 */
     int side;      /* -1 往左，+1 往右，0 未定 */
     mem_fx gain;   /* 对这一侧的习惯化增益，0.35..1.0 */
     mem_fx last;   /* 上一拍最近表面距离 */
