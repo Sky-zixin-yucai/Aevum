@@ -5,6 +5,7 @@
 #include "mem_body.h"
 #include "mem_habit.h"
 #include "mem_health.h"
+#include "mem_lex.h"
 #include "mem_predict.h"
 #include "mem_math.h"
 #include "mem_npc.h"
@@ -1129,6 +1130,188 @@ static int voice_run(unsigned int mood, unsigned int reflex, int steps,
     return first;
 }
 
+static struct mem_report lex_rep(mem_fx energy, mem_fx fatigue)
+{
+    struct mem_report r;
+    unsigned int i;
+
+    memset(&r, 0, sizeof(r));
+    for (i = 0; i < MEM_DRIVES; i++)
+        r.drives[i] = MEM_FX_ONE / 2;
+    r.drives[MEM_DRIVE_ENERGY] = energy;
+    r.drives[MEM_DRIVE_FATIGUE] = fatigue;
+    return r;
+}
+
+/* 跑若干步，返回这期间出现过的第一个词元；没有就是 -1。 */
+static int lex_run(const struct mem_report *rep, const struct mem_body *bod,
+                   const struct mem_lex_world *w, int steps)
+{
+    int i;
+    int got = -1;
+
+    for (i = 0; i < steps; i++) {
+        int c = mem_lex_step_at(rep, bod, w);
+        if (c >= 0 && got < 0)
+            got = c;
+    }
+    return got;
+}
+
+static void test_lex(void)
+{
+    struct mem_report full;
+    struct mem_report hungry;
+    struct mem_report hungrier;
+    struct mem_report tired;
+    struct mem_lex_world w;
+
+    full = lex_rep(MEM_FX_ONE, 0);
+    hungry = lex_rep(16384 /* 0.25 */, 0);
+    hungrier = lex_rep(9830 /* 0.15 */, 0);
+    tired = lex_rep(MEM_FX_ONE, 49152 /* 0.75 */);
+    memset(&w, 0, sizeof(w));
+
+    /* 一个什么都不知道的核没有词。 */
+    mem_lex_init();
+    check(lex_run(&full, 0, &w, 200) < 0,
+          "a fresh core has no word for its state");
+
+    /* 饿要成立够久才准说，说出来的就是"饿"。 */
+    mem_lex_init();
+    check(lex_run(&hungry, 0, &w, (int)MEM_LEX_HOLD - 1) < 0,
+          "hunger has to hold before it is named");
+    check(lex_run(&hungry, 0, &w, 4) == MEM_LEX_HUNGRY,
+          "a held hunger gets its word");
+
+    /* 同一档只说一次：一直饿不等于一直说话。 */
+    mem_lex_confirm(MEM_LEX_HUNGRY);
+    check(lex_run(&hungry, 0, &w, 200) < 0,
+          "the same hunger is not repeated at the same level");
+
+    /* 更深一档才值得再说一次。 */
+    check(lex_run(&hungrier, 0, &w, 60) == MEM_LEX_HUNGRY,
+          "a deeper hunger earns a second word");
+
+    /* 负样本：energy 不低，饿过的核也不许说饿。 */
+    mem_lex_init();
+    check(lex_run(&full, 0, &w, 200) < 0,
+          "a fed core never says it is hungry");
+
+    /* 累由 fatigue 触发，与饿互不代劳。 */
+    mem_lex_init();
+    check(lex_run(&tired, 0, &w, 60) == MEM_LEX_TIRED,
+          "high fatigue gets the tired word");
+
+    /* 挡：外部说撞了，还得身体自己认账。 */
+    {
+        struct mem_body fake;
+        memset(&fake, 0, sizeof(fake));
+        fake.cap = MEM_FX_ONE;
+        fake.energy = MEM_FX_ONE;
+        w.hit = 1;
+        mem_lex_init();
+        check(lex_run(&full, &fake, &w, 10) < 0,
+              "a hit the body has no record of is not a word");
+
+        mem_body_init();
+        (void)mem_body_step(MEM_FX_ONE, MEM_BODY_HIT_COST);
+        memset(&w, 0, sizeof(w));
+        w.hit = 1;
+        mem_lex_init();
+        check(lex_run(&full, mem_body_get(), &w, 1) == MEM_LEX_BLOCKED,
+              "a real hit speaks on the step it lands");
+    }
+
+    /* 走：没有位姿，速度是别人的说法，不说。 */
+    mem_lex_init();
+    memset(&w, 0, sizeof(w));
+    w.speed = 39322 /* 0.60 */;
+    check(lex_run(&full, 0, &w, 60) < 0,
+          "speed without a pose is not movement");
+    w.posed = 1;
+    check(lex_run(&full, 0, &w, 60) == MEM_LEX_MOVING,
+          "a posed, moving body gets the moving word");
+
+    /* 到：同样要有位姿，且一步就说，不必等够时间。 */
+    mem_lex_init();
+    memset(&w, 0, sizeof(w));
+    w.arrived = 1;
+    check(lex_run(&full, 0, &w, 10) < 0,
+          "an arrival without a pose is not believed");
+    mem_lex_init();
+    memset(&w, 0, sizeof(w));
+    w.posed = 1;
+    w.arrived = 1;
+    check(lex_run(&full, 0, &w, 1) == MEM_LEX_ARRIVED,
+          "a posed arrival speaks on the first step");
+
+    /* 事件没被消费就一直算数：设备忙过去之后还得补上。 */
+    memset(&w, 0, sizeof(w));
+    w.posed = 1;
+    w.arrived = 1;
+    (void)mem_lex_step_at(&full, 0, &w);
+    w.arrived = 0;
+    check(mem_lex_step_at(&full, 0, &w) == MEM_LEX_ARRIVED,
+          "an arrival stays pending until it is spoken");
+    mem_lex_confirm(MEM_LEX_ARRIVED);
+    check(mem_lex_step_at(&full, 0, &w) < 0,
+          "and is not said twice");
+
+    /* 事件压过状态：又饿又撞，先说撞。 */
+    {
+        mem_lex_init();
+        (void)lex_run(&hungrier, 0, &w, (int)MEM_LEX_HOLD);
+        mem_body_init();
+        (void)mem_body_step(MEM_FX_ONE, MEM_BODY_HIT_COST);
+        memset(&w, 0, sizeof(w));
+        w.hit = 1;
+        check(mem_lex_step_at(&hungrier, mem_body_get(), &w) == MEM_LEX_BLOCKED,
+              "a hit outranks hunger");
+    }
+
+    /*
+     * 护栏，不是验证："饿"在真实核上说不出来。
+     *
+     * 把抖动、负载、错误、积压全推到极限，energy 驱动最低也只到 0.48，
+     * 而"饿"的线在 0.30。所以不是阈值设高了，是核里没有这个量：它的
+     * energy 是一个稳态偏置，不是会耗尽的赤字。机制是通的（上面合成报告
+     * 已经验过），缺的是可绑定的真值。
+     *
+     * 这条断言留给未来：哪天核能把 energy 真的压下去，它会失败，那时候
+     * 再来定线。现在把线挪到 0.48 让它"能说"，只是把一个空词装成有内容。
+     */
+    {
+        struct mem_input in;
+        struct mem_report r;
+        int i;
+        int said_hungry = 0;
+
+        mem_init();
+        mem_plasticity_set(0);
+        mem_lex_init();
+        memset(&w, 0, sizeof(w));
+        for (i = 0; i < 1500; i++) {
+            memset(&in, 0, sizeof(in));
+            in.ch[1] = (i & 1) ? MEM_FX_ONE : -MEM_FX_ONE;
+            in.ch[2] = MEM_FX_ONE;
+            in.ch[3] = MEM_FX_ONE;
+            in.ch[4] = 19661;
+            in.ch[5] = MEM_FX_ONE;
+            in.ch[6] = MEM_FX_ONE;
+            in.ch[7] = MEM_FX_ONE;
+            in.ch[8] = 13107;
+            in.ch[9] = MEM_FX_ONE;
+            in.ch[11] = MEM_FX_ONE;
+            mem_step(&in, &r);
+            if (mem_lex_step_at(&r, 0, &w) == MEM_LEX_HUNGRY)
+                said_hungry = 1;
+        }
+        check(!said_hungry,
+              "the core has no energy deficit yet, so it never says hungry");
+    }
+}
+
 static void test_voice_policy(void)
 {
     int lines;
@@ -1236,6 +1419,7 @@ int main(void)
     test_npc_selector();
     test_npc_no_flap();
     test_voice_policy();
+    test_lex();
 
     if (failures) {
         printf("%d failure(s)\n", failures);
