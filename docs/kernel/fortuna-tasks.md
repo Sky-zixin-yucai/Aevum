@@ -3081,10 +3081,64 @@ overcommit 从 8 倍降到 4 倍。
 
 提交：`feat(memoria): 行为核转为后台进程，权重体住进分片机`。
 
-## 后续
+## 空白清单
 
-- 终端行规程 Ctrl-Z、完整 POSIX 作业控制、孤儿组规则和 `tcsetpgrp` 自动回收。
-- 多段管道、引号/转义和并发命令组；shell 先要减体积。
-- COW 与用户堆增长（按需分页已由 F003.28 落地，swap 仍未做）。
-- ELF 加载、argv/envp。
-- FortunaFS 的块位图、fsck 和根目录 inode 回收可以独立推进。
+这份清单记的是「看着有、其实空」的位置：代码里有路径，跑起来不生效，或者能力在
+`common/` 里完整、内核里没有接线柱。每一条都给了能查证的符号，不写印象。
+
+### 一、曾经验收过、现在断线的
+
+`cognition.c` 是 M1–M5 的内核侧载体，`671d21a8` 换成 `memoria_task.c` 之后没有搬过来。
+common 里的实现都还在，内核里一次调用都没有。历史提交：`4527ba33`（内置）、
+`704902a5`（可塑与快照）、`eec2add1`（unit 生长）、`665f2165`（hidden 加宽）、
+`03e3b682`（NPC）、`1d7ecf09`（语音）。
+
+1. **权重快照与回滚**。`mem_checkpoint()` / `mem_restore()` 在
+   `common/memoria/memoria.c` 里完整，内核里只调了 `mem_checkpoint_bytes()`
+   打印一个 465260B，从没落过盘，也没有回滚入口。M2.5 说的「快照与异常留痕」
+   在内核侧是空的。
+2. **unit 生长**。`mem_grow_unit()` 零调用，`syscall.h` 里连编号都撤了。
+   `units` 永远停在 1/3。
+3. **hidden 加宽**。`mem_widen_hidden()` 同上，`hid` 永远 32/64。
+4. **NPC 行为层**。`mem_npc.c` / `mem_npc.h` 完整，内核零调用。
+5. **语音**。`mem_voice.c` 完整，内核零调用。`a2dp.c` 的出声路径还在，
+   但没有人往里送句子——M5 的耳机逐句说话现在只有代码，没有触发点。
+
+### 二、行为核自己的语义空洞
+
+6. `kill 2` 能把信号挂进 pending，但行为核跑 S 模式，永不回 U 模式，
+   `deliver_signals` 只在 U 模式返回路径上被调用，所以这条信号永远收不到。
+7. 不可 `fork`、无 argv/envp、不会 `exit`。常驻是设计，不是缺实现。
+8. `SIGSTOP` 能把线程置 STOPPED，但停住之后没有恢复入口，也没有作业控制
+   能看到它。
+
+### 三、分片机与存储的边界
+
+9. **片在僵尸期仍然占着**。进程 `exit` 后变 ZOMBIE，它的分片机要等父进程
+   `wait` 走 `child_reap()` 才整台还回位图；`child_reap()` 先 `vm_space_free()`
+   再 `process_release()`，顺序是对的。没人 `wait` 的僵尸一直占着片——这是
+   fork/wait 语义，不算漏，但排查存储不够时先看 `ps` 里的 ZOMBIE。
+10. **无 swap、无 COW、无 `mmap`/`munmap`**。存满就是满，`frame_alloc` 返回
+    非零，缺页路径 panic 或投 SIGSEGV。
+11. **每台分片机最多 4 段 `vm_area`**（`VM_AREA_MAX`），只认 `VM_PROT_WRITE`；
+    `VM_PROT_READ` 不参与判断，新兑现的页一律 `PTE_U_RW`，所以没有只读页、
+    没有可执行位，W^X 不成立。
+12. **4 倍 overcommit 是承诺，不是限额**。`VM_HEAP_END` 到 15.9 MiB，存储
+    4 MiB，谁都能吃光，没有按进程或按分片机的配额。做限额要一块每分片机的
+    计数位图，现在没有。
+13. **存储不按分片机配额**。`frame_pool` 是全局位图，先到先得。
+14. `vm_space_free()` 会遍历 L1 把片还回位图，幂等，已核。
+
+### 四、内核其余未做项
+
+15. 终端行规程 Ctrl-Z、完整 POSIX 作业控制、孤儿组规则、`tcsetpgrp` 自动回收。
+16. 多段管道、引号/转义、并发命令组；shell 先要减体积。
+17. ELF 加载 argv/envp（`exec` 现在只接受内嵌 blob 加固定参数）。
+18. FortunaFS 的块位图、fsck、根目录 inode 回收。
+19. **`RT_BG_TASKS` 默认 0**，`rt_platform.c` 里那个制造 CPU 负载的
+    `rt_bg_thread` 从未启用。RT 跑分测的是空载抖动，不是满载。
+
+### 五、机器侧（`tools/machine`，不是内核）
+
+20. 窗口固定 110×30，不支持缩放重排；改尺寸要重算 `g_cw`/`g_lh` 和字符网格。
+21. 不提供 virtio-blk 与 virtio-net，内核驱动干净失败。想看块设备要另一条路。
