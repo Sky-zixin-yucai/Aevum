@@ -1,6 +1,7 @@
 #include "memoria.h"
 
 #include "mem_math.h"
+#include "mem_predict.h"
 
 /*
  * One chain unit, three subnets, three processors each -- the shape memora
@@ -247,6 +248,22 @@ void mem_weights_init(struct mem_weights *w)
                 w->out_w[d][ch] = weight;
         }
     }
+
+    /* 预测头从"什么都不预测"起步：偏置 0.5，权重全零。第一步就有误差可
+     * 学，不需要等 kernal 自己飘起来。 */
+    for (i = 0; i < MEM_PRED_TARGETS; i++) {
+        for (j = 0; j < MEM_PRED_IN; j++)
+            w->predict.w[i][j] = 0;
+        w->predict.w[i][MEM_PRED_IN - 1] = MEM_FX_ONE / 2;
+        w->predict.pred[i] = MEM_FX_ONE / 2;
+        w->predict.err[i] = 0;
+        w->predict.gain[i] = 0;
+    }
+    for (i = 0; i < MEM_PRED_IN; i++)
+        w->predict.x_prev[i] = 0;
+    w->predict.steps = 0;
+    w->predict.trained = 0;
+    w->predict.primed = 0;
 }
 
 static void mat_vec(mem_fx *out, const mem_fx *w, const mem_fx *b,
@@ -1254,6 +1271,15 @@ void mem_step(const struct mem_input *in, struct mem_report *out)
         mem_st.report.drives[i] = mem_st.drives[i];
     mem_st.report.steps = mem_st.steps;
 
+    /* 10. 预测头。它读报告、不改报告，所以放在最后，任何一步的输出都不受
+     * 它的影响。冻结时只预测不学。 */
+    mem_predict_step(&mem_w.predict, in->ch, mem_st.drives, mem_pl.on);
+
     if (out != 0)
         *out = mem_st.report;
+}
+
+const struct mem_predict *mem_predict_get(void)
+{
+    return &mem_w.predict;
 }

@@ -71,6 +71,32 @@ struct mem_unit_w {
     mem_u8 pad[3];
 };
 
+/*
+ * 预测头。它预测下一步的两个驱动：energy 与 caution。两个都是"身体与世界
+ * 会不会有事"的量，也是最该被提前知道的量。
+ *
+ * 线性、定点、一步前瞻：这一步先拿真值结算上一步的预测，用误差改权重，再
+ * 用这一步的输入生成下一个预测。所以它是延迟一步学的，与真实生物的预测
+ * 误差同一个形状。
+ *
+ * 放在权重里而不是另开一块，是为了让检查点天然成为"能回来的全部"——预测头
+ * 长出来的东西和经验一样属于这一个体。它只读驱动、不改驱动。
+ */
+#define MEM_PRED_TARGETS 2
+#define MEM_PRED_IN (MEM_DRIVES + MEM_IN_EXT + 1)   /* 驱动 + 输入 + 偏置 */
+
+struct mem_predict {
+    mem_fx w[MEM_PRED_TARGETS][MEM_PRED_IN];
+    mem_fx pred[MEM_PRED_TARGETS];   /* 上一步给出的下一步预测 */
+    mem_fx err[MEM_PRED_TARGETS];    /* 这一步结算出来的误差，带符号 */
+    mem_fx gain[MEM_PRED_TARGETS];   /* 误差绝对值的滑动均值，即评价信号 */
+    mem_fx x_prev[MEM_PRED_IN];
+    mem_u32 steps;
+    mem_u32 trained;                 /* 真正改动过权重的步数 */
+    mem_u8 primed;                   /* 0 表示还没有上一步可结算 */
+    mem_u8 pad[3];
+};
+
 struct mem_weights {
     /* input projection: [external channels | oscillator] -> dim */
     mem_fx in_w[MEM_DIM][MEM_IN_WIDTH];
@@ -104,6 +130,9 @@ struct mem_weights {
     /* output projection to the drive vector */
     mem_fx out_w[MEM_DRIVES][MEM_DIM];
     mem_fx out_b[MEM_DRIVES];
+
+    /* 预测头：长出来的部分，跟着权重走 */
+    struct mem_predict predict;
 };
 
 /* Structural prior: deterministic, seed-fixed, no dataset involved. */

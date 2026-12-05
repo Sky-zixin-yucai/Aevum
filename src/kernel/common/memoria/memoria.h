@@ -97,10 +97,12 @@ int mem_widen_hidden(void);  /* new hidden width, or -1 at the ceiling */
  * is rejected instead of silently loaded.  Version 2 includes the unit count
  * and the grown units, so a snapshot taken before a growth is rejected by the
  * byte check rather than being half loaded; carry priors forward across growth
- * by growing first and restoring a v2 snapshot afterwards.
+ * by growing first and restoring a v2 snapshot afterwards.  Version 4 adds the
+ * prediction head, so what the head learned from experience travels with the
+ * weights it was learned against.
  */
 #define MEM_CKPT_MAGIC 0x4B50434Du   /* "MCPK" */
-#define MEM_CKPT_VERSION 3u
+#define MEM_CKPT_VERSION 4u
 
 struct mem_ckpt_head {
     mem_u32 magic;

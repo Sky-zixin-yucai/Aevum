@@ -5,6 +5,7 @@
 #include "mem_body.h"
 #include "mem_habit.h"
 #include "mem_health.h"
+#include "mem_predict.h"
 #include "mem_math.h"
 #include "mem_npc.h"
 #include "mem_voice.h"
@@ -628,10 +629,80 @@ static void test_body(void)
 }
 
 /*
- * Plasticity tests.  The core boots frozen, so every test above stays bit
- * exact; these turn learning on and check the two mechanisms plus the
- * checkpoint that makes a bad lesson recoverable.
+ * 预测头。三件事：新生时报中间值、冻结时不学、打开可塑性后误差真的降下来。
+ * 最后一条是这一阶段唯一的验收标准——落不下去的预测头只是多了一堆参数。
  */
+static void test_predict(void)
+{
+    struct mem_input in;
+    struct mem_report r;
+    mem_fx early = 0;
+    mem_fx late;
+    mem_u32 n;
+    mem_fx trained_before;
+    mem_fx pred_before;
+    int step;
+
+    mem_init();
+    check(mem_predict_value(0) == MEM_FX_ONE / 2 &&
+              mem_predict_value(1) == MEM_FX_ONE / 2,
+          "a newborn head predicts the middle of the range");
+    check(mem_predict_get()->trained == 0u, "and nothing has been trained");
+    check(mem_predict_error(0) == 0, "and there is no error to settle yet");
+
+    for (step = 0; step < 300; step++) {
+        mk_input(&in, 1, 1, (step % 3) ? 0.2 : 0.9, 0.1, 0.2,
+                 (double)(step % 60) / 60.0);
+        mem_step(&in, &r);
+    }
+    check(mem_predict_get()->trained == 0u,
+          "a frozen core does not train the head");
+    check(mem_predict_value(1) == MEM_FX_ONE / 2,
+          "and the prediction stays at the prior");
+
+    /*
+     * 学习只在世界可预测时能被干净地量出来。恒定输入下，一步前瞻的误差
+     * 在三千步里降掉三分之一；带噪声的那组只降一成多，因为随机的那部分
+     * 本来就不可预测。两个数都记在这里，免得把上限当成能力。
+     */
+    mem_init();
+    mem_plasticity_set(1);
+    for (step = 0; step < 3000; step++) {
+        if (step == 300)
+            early = mem_predict_gain(1);
+        mk_input(&in, 1, 1, 0.3, 0.05, 0.1, 0.5);
+        mem_step(&in, &r);
+    }
+    late = mem_predict_gain(1);
+    check(mem_predict_get()->trained > 2500u,
+          "the head trains on almost every step once plasticity is on");
+    check(early > 0, "there is an error signal to learn from");
+    check(late < early * 9 / 10,
+          "three thousand steps cut the prediction error by more than a tenth");
+    check(late > 0, "and the head keeps a live residual rather than collapsing");
+    check(mem_predict_gain(0) < 3277,
+          "the energy residual stays under five percent");
+
+    /* 预测头是权重的一部分，所以它必须跟着检查点走。 */
+    n = mem_checkpoint(ckpt_a, sizeof(ckpt_a));
+    trained_before = (mem_fx)mem_predict_get()->trained;
+    pred_before = mem_predict_value(0);
+    mem_init();
+    check(mem_predict_get()->trained == 0u, "init hands the head back blank");
+    check(mem_restore(ckpt_a, n) == 0, "a v4 snapshot restores");
+    check((mem_fx)mem_predict_get()->trained == trained_before,
+          "the head travels with the weights it was learned against");
+    check(mem_predict_value(0) == pred_before,
+          "and its last prediction comes back with it");
+
+    /* 版本边界：v3 的快照不该被当 v4 读进来。 */
+    n = mem_checkpoint(ckpt_a, sizeof(ckpt_a));
+    ((struct mem_ckpt_head *)ckpt_a)->version = 3u;
+    check(mem_restore(ckpt_a, n) == -1, "a v3 snapshot is refused");
+
+    mem_plasticity_set(0);
+    mem_init();
+}
 static void test_frozen_by_default(void)
 {
     struct mem_input in;
@@ -1156,6 +1227,7 @@ int main(void)
     test_health();
     test_habit();
     test_body();
+    test_predict();
     test_frozen_by_default();
     test_habituation();
     test_hebbian_and_restore();
