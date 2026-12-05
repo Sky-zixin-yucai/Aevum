@@ -36,16 +36,19 @@
 #include "skill.h"
 
 #define DT 0.1
-#define VMAX 1.6
-#define VREV 0.5
-#define ACC 2.2
+#define VMAX 3.0
+#define VREV 0.8
+#define ACC 9.0
 #define WHEELBASE 0.572
 #define STEER_MAX 0.45
 #define CAR_R 0.42
-#define WORLD 24.0
+#define WORLD 14.0
+#define GOAL_NEAR 2.0   /* 目标最近放在几米外：太近一步就到，奖励没意义 */
+#define GOAL_FAR 6.5
+#define GOAL_SPREAD 2.2 /* 目标只落在车头正前方这个半角内，不必原地掉头 */
 #define STEPS 1800
 #define PI 3.14159265358979323846
-#define BOUND ((mem_fx)1376256) /* 21 m */
+#define BOUND ((mem_fx)327680) /* 5 m */
 
 static struct skill_obs obs[SKILL_OBS];
 static mem_u32 nobs;
@@ -60,15 +63,51 @@ static void put_obs(double x, double z, double r)
     nobs++;
 }
 
-/* 几块石头。位置固定，谁能绕过去由核与技能决定，不由这里决定。 */
-static void place_rocks(void)
+/* 一片松林。同一颗种子撒出来的位置每次都一样，谁能绕过去由核与技能决定，
+   不由这里决定。树与树之间留的缝比车宽一倍多，林子穿得过去。 */
+static mem_u32 g_seed;
+
+static mem_u32 forest_rand(void)
 {
+    g_seed = g_seed * 1103515245u + 12345u;
+    return (g_seed >> 16) & 0x7fffu;
+}
+
+static void place_forest(void)
+{
+    unsigned int tries;
+    unsigned int i;
+
     nobs = 0;
-    put_obs(6.0, 4.0, 0.9);
-    put_obs(-8.0, 2.0, 0.72);
-    put_obs(2.0, -7.0, 1.08);
-    put_obs(-3.0, -3.0, 0.54);
-    put_obs(10.0, -1.0, 0.72);
+
+    /* 外围一圈松林：林子的边界，也是画面里最像森林的那一层。 */
+    g_seed = 20261205u;
+    for (tries = 0; tries < 8000u && nobs < SKILL_OBS; tries++) {
+        double ang = (double)(forest_rand() % 1000u) / 1000.0 * 2.0 * 3.14159265358979;
+        /* 两道林带夹着跑道：内带贴里圈，外带往外退，中间给车留出一米多的净空。 */
+        double rad = (forest_rand() & 1u)
+                      ? 2.4 + (double)(forest_rand() % 1000u) / 1000.0 * 0.7
+                      : 7.8 + (double)(forest_rand() % 1000u) / 1000.0 * 1.5;
+        double x = cos(ang) * rad;
+        double z = sin(ang) * rad;
+        double r = 0.52 + (double)(forest_rand() % 40u) / 100.0;
+        int ok = 1;
+
+        for (i = 0; i < nobs; i++) {
+            double ox = (double)obs[i].x / 65536.0;
+            double oz = (double)obs[i].z / 65536.0;
+            double orr = (double)obs[i].r / 65536.0;
+            double dx = x - ox;
+            double dz = z - oz;
+            if (sqrt(dx * dx + dz * dz) < r + orr + 2.6) {
+                ok = 0;
+                break;
+            }
+        }
+        if (ok)
+            put_obs(x, z, r);
+    }
+    fprintf(stderr, "forest: %u trees in %.0f m square\n", nobs, WORLD * 2.0);
 }
 
 static double clampd(double v, double lo, double hi)
@@ -86,11 +125,52 @@ struct rig {
     double speed;
     double x;
     double z;
+    double load;
     mem_u32 mood;
     mem_u32 hits;
     mem_u32 outs;
     mem_u32 steps;
+    mem_u32 rewards;
+    mem_u32 was_arrived;
+    mem_u32 was_rest;
 };
+
+/* 挑一个车此刻够得着的目标：落在车头前半个扇面里、空地、还不贴边。
+   挑不出来就交给 roam 自己的随机点，反正核会照着走。 */
+static int pick_goal(struct rig *g, double *gx, double *gz)
+{
+    unsigned int k;
+    unsigned int i;
+    double lim = WORLD - 1.2;
+
+    for (k = 0; k < 32u; k++) {
+        double a = g->head + ((double)(forest_rand() % 1000u) / 1000.0 * 2.0 - 1.0) * GOAL_SPREAD;
+        double r = GOAL_NEAR + (double)(forest_rand() % 1000u) / 1000.0 * (GOAL_FAR - GOAL_NEAR);
+        double x = g->x + cos(a) * r;
+        double z = g->z + sin(a) * r;
+        int ok = 1;
+
+        if (x < -lim || x > lim || z < -lim || z > lim)
+            continue;
+        for (i = 0; i < nobs; i++) {
+            double ox = (double)obs[i].x / 65536.0;
+            double oz = (double)obs[i].z / 65536.0;
+            double orr = (double)obs[i].r / 65536.0;
+            double dx = x - ox;
+            double dz = z - oz;
+            if (sqrt(dx * dx + dz * dz) < orr + CAR_R + 0.40) {
+                ok = 0;
+                break;
+            }
+        }
+        if (ok) {
+            *gx = x;
+            *gz = z;
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static char g_state[512];
 static volatile sig_atomic_t g_stop;
@@ -140,10 +220,10 @@ static void state_save(const struct rig *g)
         return;
     /* 走到哪、朝哪、还有多远的一段：这些都是"被打断的地方"，一起落下来，
        换二进制时接得上，不用从头再挑一次方向。 */
-    fprintf(f, "%.6f %.6f %.6f %.6f %u %u %u %.0f %.0f %u %u %u %u\n", g->x,
+    fprintf(f, "%.6f %.6f %.6f %.6f %u %u %u %.0f %.0f %u %u %u %u %u\n", g->x,
             g->z, g->head, g->speed, g->steps, g->hits, g->outs,
             (double)g->roam.tx, (double)g->roam.tz, g->roam.have, g->roam.leg,
-            g->roam.taps, g->roam.turns);
+            g->roam.taps, g->roam.turns, g->rewards);
     fclose(f);
 }
 
@@ -210,10 +290,55 @@ static void state_load(struct rig *g)
                &g->roam.taps, &g->roam.turns) == 6) {
         g->roam.tx = (mem_fx)tx;
         g->roam.tz = (mem_fx)tz;
+        /* 再往后一项是够到过几次：奖励是攒下来的东西，跟着人走。 */
+        if (fscanf(f, "%u", &g->rewards) != 1)
+            g->rewards = 0;
     }
     fclose(f);
+    /* 蹭树次数是这一场的读数，不是遗产：每次开机从 0 开始数。 */
+    g->hits = 0;
     g->pose.fx = (mem_fx)(cos(g->head) * 65536.0);
     g->pose.fz = (mem_fx)(sin(g->head) * 65536.0);
+    g->pose.x = (mem_fx)(g->x * 65536.0);
+    g->pose.z = (mem_fx)(g->z * 65536.0);
+}
+
+/* 快照里存下来的位置可能正好压在树上：先把车挪出重叠，别一开机就顶着走。
+   推的是车，不是树：树林是这个世界的地基，树不该为了接住一台车让位。 */
+static void settle(struct rig *g)
+{
+    unsigned int i;
+    unsigned int guard;
+
+    for (guard = 0; guard < 8u; guard++) {
+        int moved = 0;
+
+        for (i = 0; i < nobs; i++) {
+            double ox = (double)obs[i].x / 65536.0;
+            double oz = (double)obs[i].z / 65536.0;
+            double orr = (double)obs[i].r / 65536.0;
+            double dx = g->x - ox;
+            double dz = g->z - oz;
+            double d = sqrt(dx * dx + dz * dz);
+            double need = orr + CAR_R + 0.30;
+
+            if (d < need) {
+                if (d < 1e-6) {
+                    dx = 1.0;
+                    dz = 0.0;
+                    d = 1.0;
+                }
+                g->x = ox + dx / d * need;
+                g->z = oz + dz / d * need;
+                moved = 1;
+            }
+        }
+        if (!moved)
+            break;
+    }
+
+    g->x = clampd(g->x, -WORLD + 0.6, WORLD - 0.6);
+    g->z = clampd(g->z, -WORLD + 0.6, WORLD - 0.6);
     g->pose.x = (mem_fx)(g->x * 65536.0);
     g->pose.z = (mem_fx)(g->z * 65536.0);
 }
@@ -230,6 +355,12 @@ static void rig_init(struct rig *g)
     g->pose.x = 0;
     g->pose.z = 0;
     state_load(g);
+    settle(g);
+    /* 存档里那个目标早就没意义了，开机踩第一步就重挑，别让它按旧目标顶上去。 */
+    g->roam.have = 0;
+    g->speed = 0;
+    g->load = 0.18;
+    g->was_rest = 0;
 }
 
 /* 一拍。位姿与动作留在 g 里。 */
@@ -246,7 +377,19 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     in.ch[2] = MEM_FX_ONE;
     in.ch[3] = MEM_FX_ONE;
     in.ch[4] = (mem_fx)45875;
-    in.ch[6] = (mem_fx)26214;
+    /*
+     * 负荷按真实状态给，不再写死。跑起来这个核就是在出力，跑得越猛负荷
+     * 越高、疲劳跟着涨；停下来了它就轻了，疲劳自己回落。休息因此不是
+     * 装出来的动作，是负荷真的掉了。
+     */
+    {
+        double want = 0.18 + 0.62 * (fabs(g->speed) / VMAX);
+        double rate = want > g->load ? 0.06 : 0.012;
+
+        /* 累得快，缓得慢：停下来那会儿身上的账还没走完。 */
+        g->load += (want - g->load) * rate;
+    }
+    in.ch[6] = (mem_fx)(g->load * 65536.0);
     in.ch[9] = (mem_fx)6554;
     in.ch[11] = MEM_FX_ONE;
 
@@ -261,17 +404,46 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     before = g->roam.turns;
     skill_drive(&g->pose, 1, obs, nobs, g->roam.tx, g->roam.tz, g->mood, &g->avoid, &g->out);
     roam_step(&g->roam, &g->pose, 1, g->mood, 0, g->out.arrived, BOUND);
+
+    /*
+     * 不设跑道：车爱怎么走怎么走，只在 roam 换目标那一刻，把这个随机目标
+     * 挪到车够得着的地方。够到就有奖励，够不到也没人罚它。
+     */
+    if (g->roam.turns != before) {
+        double nx;
+        double nz;
+        if (pick_goal(g, &nx, &nz)) {
+            g->roam.tx = (mem_fx)(nx * 65536.0);
+            g->roam.tz = (mem_fx)(nz * 65536.0);
+        }
+    }
+    if (g->out.arrived && !g->was_arrived)
+        g->rewards++;
+    g->was_arrived = g->out.arrived;
+
+    /* 歇一次也算一分：进休息的那一拍记上，和够到目标同一个计数器。 */
+    if (g->mood == MEM_NPC_REST && !g->was_rest)
+        g->rewards++;
+    g->was_rest = (g->mood == MEM_NPC_REST);
+
     if (g->roam.turns != before)
         skill_drive(&g->pose, 1, obs, nobs, g->roam.tx, g->roam.tz, g->mood, &g->avoid, &g->out);
 
-    g->speed += (double)g->out.throttle * ACC * DT;
+    g->speed += (double)g->out.throttle / 65536.0 * ACC * DT;
     g->speed = clampd(g->speed, -VREV, VMAX);
     if (g->out.arrived)
         g->speed *= 0.5;
     if (g->out.blocked && g->speed > 0)
         g->speed *= 0.5;
 
-    g->head += g->speed / WHEELBASE * tan((double)g->out.steer * STEER_MAX) * DT;
+    {
+        double dh = g->speed / WHEELBASE *
+                    tan((double)g->out.steer / 65536.0 * STEER_MAX) * DT;
+        if (g->steps < 60)
+            fprintf(stderr, "dh %u dh=%.5f steer=%.3f v=%.3f head=%.2f\n",
+                    g->steps, dh, (double)g->out.steer / 65536.0, g->speed, g->head);
+        g->head += dh;
+    }
     if (g->head > PI)
         g->head -= 2 * PI;
     if (g->head < -PI)
@@ -301,7 +473,7 @@ static void rig_step(struct rig *g, struct mem_report *rep)
                 g->x += dx / d * push;
                 g->z += dz / d * push;
             }
-            g->speed *= -0.3;
+            g->speed *= 0.1; /* 蹭上就掉速，别往回弹：镜头里倒退看着像坏了 */
             hit = 1;
             g->hits++;
         }
@@ -332,7 +504,7 @@ static int run_csv(void)
     double pz = 0;
 
     memset(count, 0, sizeof count);
-    place_rocks();
+    place_forest();
     rig_init(&g);
 
     printf("step,t,x,z,head,v,mood,thr,steer,blocked,arrived\n");
@@ -349,8 +521,8 @@ static int run_csv(void)
                    g.out.arrived);
     }
     fprintf(stderr, "\n--- %u steps, %.0f s ---\n", STEPS, STEPS * DT);
-    fprintf(stderr, "path %.1f m, hits %u, out of bounds %u, target turns %u\n",
-            dist, g.hits, g.outs, g.roam.turns);
+    fprintf(stderr, "path %.1f m, hits %u, out of bounds %u, target turns %u, rewards %u\n",
+            dist, g.hits, g.outs, g.roam.turns, g.rewards);
     for (i = 0; i < MEM_NPC_COUNT; i++)
         fprintf(stderr, "  %-6s %5.1f%%\n", mem_npc_mood_name(i),
                 100.0 * count[i] / STEPS);
@@ -363,7 +535,7 @@ static int run_serve(void)
     struct mem_report rep;
     unsigned int i;
 
-    place_rocks();
+    place_forest();
     rig_init(&g);
     signal(SIGINT, on_stop);
     signal(SIGTERM, on_stop);
@@ -382,11 +554,11 @@ static int run_serve(void)
         printf("{\"type\":\"pose\",\"t\":%.1f,\"x\":%.3f,\"z\":%.3f,\"h\":%.4f,"
                "\"v\":%.3f,\"mood\":\"%s\",\"thr\":%.3f,\"steer\":%.3f,"
                "\"blocked\":%u,\"arrived\":%u,\"tx\":%.2f,\"tz\":%.2f,"
-               "\"hits\":%u}\n",
+               "\"hits\":%u,\"rw\":%u}\n",
                g.steps * DT, g.x, g.z, g.head, g.speed, mem_npc_mood_name(g.mood),
                (double)g.out.throttle, (double)g.out.steer, g.out.blocked,
                g.out.arrived, (double)g.roam.tx / 65536.0,
-               (double)g.roam.tz / 65536.0, g.hits);
+               (double)g.roam.tz / 65536.0, g.hits, g.rewards);
         fflush(stdout);
         /* 每五秒落一次：杀进程不带商量，不能只指望退出那一拍。 */
         if (g.steps % 50u == 0u)
