@@ -9,6 +9,7 @@
 #include "mem_predict.h"
 #include "mem_math.h"
 #include "mem_npc.h"
+#include "mem_tick.h"
 #include "mem_voice.h"
 #include "memoria.h"
 #include "ref_float.h"
@@ -1312,6 +1313,108 @@ static void test_lex(void)
     }
 }
 
+static mem_u32 lcg_next(mem_u32 *s)
+{
+    *s = *s * 1664525u + 1013904223u;
+    return *s;
+}
+
+static void test_tick(void)
+{
+    struct mem_tick t;
+    mem_u64 now;
+    mem_u64 total;
+    mem_u32 i;
+
+    /* 完美等距：一拍一步，不丢时间，落后小于一个周期。 */
+    mem_tick_init(&t, 10, 3);
+    now = 1000000;
+    check(mem_tick_sync(&t, now) == 0, "the first sync only sets the base");
+    for (i = 0; i < 1000; i++) {
+        now += 100000;
+        check(mem_tick_sync(&t, now) == 1,
+              "an even 10 Hz clock asks for one step each time");
+    }
+    check(t.steps == 1000, "and settles exactly a thousand steps");
+    check(t.skipped_us == 0, "with nothing dropped");
+    check(mem_tick_lag_us(&t, now) < t.period_us,
+          "and lags by less than one period");
+
+    /* 60 Hz 帧率驱动同一个 10 Hz 核：步数只能由时间决定，不能由帧数决定。 */
+    mem_tick_init(&t, 10, 3);
+    now = 0;
+    (void)mem_tick_sync(&t, now);
+    for (i = 0; i < 6000; i++) {
+        now += 16667;
+        (void)mem_tick_sync(&t, now);
+    }
+    check(t.steps >= 999 && t.steps <= 1001,
+          "six thousand frames at 60 Hz is a thousand core steps");
+    check(t.skipped_us == 0, "a fast frame rate drops nothing");
+
+    /* 抖动 ±5 ms：步数仍然守在时间上。 */
+    {
+        mem_u32 seed = 12345u;
+        mem_u32 max_due = 0;
+
+        mem_tick_init(&t, 10, 3);
+        now = 0;
+        (void)mem_tick_sync(&t, now);
+        for (i = 0; i < 6000; i++) {
+            mem_u32 d;
+            mem_u32 j = lcg_next(&seed) % 10001u;
+
+            now += 16667u + (mem_u64)j - 5000u;
+            d = mem_tick_sync(&t, now);
+            if (d > max_due)
+                max_due = d;
+        }
+        check(t.steps >= 997 && t.steps <= 1003,
+              "jittered frames still land a thousand steps");
+        check(max_due <= 2, "and never need a burst bigger than two");
+        check(t.skipped_us == 0, "jitter alone drops nothing");
+    }
+
+    /* 一次半秒的卡顿：补到上限就停，剩下的记账丢掉，不雪崩。 */
+    mem_tick_init(&t, 10, 3);
+    now = 0;
+    (void)mem_tick_sync(&t, now);
+    for (i = 0; i < 60; i++) {
+        now += 16667;
+        (void)mem_tick_sync(&t, now);
+    }
+    total = t.steps;
+    now += 500000;
+    check(mem_tick_sync(&t, now) == 3, "a half second stall is capped at three");
+    check(t.overruns == 1, "and counted as one overrun");
+    check(t.skipped_us >= 150000 && t.skipped_us <= 250000,
+          "the rest of the stall is dropped, not hidden");
+    check(t.steps == total + 3, "the core does not run the whole backlog");
+
+    /* 丢掉的时间永久退出，下一拍不会又被要求补回来。 */
+    now += 16667;
+    check(mem_tick_sync(&t, now) <= 1, "the dropped time does not come back");
+
+    /* 时钟回退不崩，也不算步。 */
+    mem_tick_init(&t, 10, 3);
+    (void)mem_tick_sync(&t, 5000000);
+    now = 4000000;
+    check(mem_tick_sync(&t, now) == 0, "a clock that goes backwards is ignored");
+    check(t.regress == 1, "and noted");
+
+    /* 一小时：步数与真实时间只差一个周期的量化，没有累积漂移。 */
+    mem_tick_init(&t, 10, 3);
+    now = 0;
+    (void)mem_tick_sync(&t, now);
+    for (i = 0; i < 36000; i++) {
+        now += 100000;
+        (void)mem_tick_sync(&t, now);
+    }
+    check(t.steps == 36000, "an hour is thirty-six thousand steps");
+    check(now - t.steps * t.period_us < t.period_us,
+          "and there is no drift left over");
+}
+
 static void test_voice_policy(void)
 {
     int lines;
@@ -1420,6 +1523,7 @@ int main(void)
     test_npc_no_flap();
     test_voice_policy();
     test_lex();
+    test_tick();
 
     if (failures) {
         printf("%d failure(s)\n", failures);

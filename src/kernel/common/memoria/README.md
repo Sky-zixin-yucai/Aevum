@@ -115,6 +115,24 @@ gcc -std=c99 -Wall -Wextra -O2 -I. -Itests/host tests/host/bench.c \
 
 这张表里没有任何一项是画面上的东西，全是核自己的量。
 
+## 时钟
+
+`mem_tick.c` 把核的固定步长与外面的可变帧率分开。核要等距的 10 Hz，外面的时间从不等距：浏览器一帧 16.7 ms，渲染忙时一帧 300 ms；内核里一次中断风暴也能让 10 ms 的任务睡过去。
+
+做法是从单调时间戳推，而不是从相邻两次调用的间隔累加：真实过了多少时间就该跑多少步，差值就是这一拍要补的。补步数有上限，一次卡顿三秒不该让核在下一帧连跑三十步。超出上限的时间记进 `skipped`，永久退出计算，不假装自己跑过。
+
+为什么必须换掉累加器：`interface/web/car/sim.js` 现在的写法是 `dt = Math.min(now - last, 0.05)` 再累加。截断那一下把卡顿吃掉了，而且没人记账。模拟十分钟浏览器时钟（60 Hz、±5 ms 抖动、每 30 秒一次 300 ms 卡顿）的结果：
+
+| 口径 | 步数 | 与真实时间差 |
+|---|---|---|
+| 理想 | 6058 | — |
+| 截断累加（旧） | 6005 | 少 53 步，慢 5.3 秒 |
+| 时间戳推导（新） | 6053 | 少 5 步，正是主动丢掉的 500 ms |
+
+0.87% 看着不大，但它是单向的：截断只会让核变慢，永远不会变快。跑一昼夜就是慢十二分钟。新写法的"少 5 步"不是误差，是记账——那半秒确实不存在了，不补也不假装补过，`overruns` 是 5 次，每次丢一步。
+
+这一层只在宿主上验过。真机的单调时钟与 QEMU 的节拍调度还没接，接的时候要重新量一次：宿主上的 16 ms 抖动与真机上的中断风暴不是一回事。
+
 ## 定点约束
 
 全部 Q16.16（`mem_fx`），中间量用 64 位，饱和处理，没有一处浮点，也没有 `malloc`。模块状态全部静态，只有一个实例、一个调用方，不可重入。
@@ -123,7 +141,7 @@ gcc -std=c99 -Wall -Wextra -O2 -I. -Itests/host tests/host/bench.c \
 
 尚未接入 `fortuna` 的 Makefile，`make test` 里没有这个模块的目标。宿主对拍在 `tests/host/`：`test_memoria.c` 是判定用例，`ref_float.c` 是用双精度重写同一套公式的参考实现，两者逐步比对。
 
-编译单元是 `memoria.c`、`mem_math.c`、`mem_predict.c`、`mem_npc.c`、`mem_voice.c`、`mem_lex.c`、`mem_health.c`、`mem_body.c`、`mem_habit.c` 加 `tests/host/test_memoria.c` 与 `ref_float.c`；对照实验台另编 `tests/host/bench.c`，不进测试套件。内核侧另外需要 `main.c` 里按 10 Hz 调用 `mem_step()` 的适配，这段适配当前不在仓库里。
+编译单元是 `memoria.c`、`mem_math.c`、`mem_predict.c`、`mem_npc.c`、`mem_voice.c`、`mem_lex.c`、`mem_health.c`、`mem_body.c`、`mem_habit.c`、`mem_tick.c` 加 `tests/host/test_memoria.c` 与 `ref_float.c`；对照实验台另编 `tests/host/bench.c`，不进测试套件。内核侧另外需要 `main.c` 里按 10 Hz 调用 `mem_step()` 的适配，这段适配当前不在仓库里。
 
 ## 与 `src/memoria` 的区别
 
