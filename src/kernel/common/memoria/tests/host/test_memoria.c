@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "mem_health.h"
 #include "mem_math.h"
 #include "mem_npc.h"
 #include "mem_voice.h"
@@ -256,6 +257,95 @@ static void test_footprint(void)
            mem_hid_max());
     check(mem_weights_bytes() < 512u * 1024u,
           "weights with units and width room under 512 KiB");
+}
+
+/*
+ * 体检。它只读，所以第一件事是证明它真的没碰核心：跑 probe 前后的检查点
+ * 必须逐字节相同。之后才是两条验收——同一序列两跑快照一致；把读出层人为
+ * 拉饱和，体检必须报出来。
+ */
+static unsigned char ckpt_a[512 * 1024];
+static unsigned char ckpt_b[512 * 1024];
+static unsigned char health_buf[256];
+
+static void run_sequence(int steps)
+{
+    struct mem_input in;
+    struct mem_report r;
+    int step;
+
+    for (step = 0; step < steps; step++) {
+        mk_input(&in, 1, 1, (step % 3) ? 0.2 : 0.9, 0.1, 0.2,
+                 (double)(step % 60) / 60.0);
+        mem_step(&in, &r);
+    }
+}
+
+static void test_health(void)
+{
+    struct mem_health h;
+    struct mem_health back;
+    struct mem_weights *w;
+    mem_u32 n;
+    int i;
+
+    mem_init();
+    run_sequence(120);
+    n = mem_checkpoint(ckpt_b, sizeof(ckpt_b));
+    check(n == mem_checkpoint_bytes(), "checkpoint fits the snapshot buffer");
+
+    mem_health_probe(&h);
+    check(mem_checkpoint(ckpt_a, sizeof(ckpt_a)) == n &&
+              memcmp(ckpt_a, ckpt_b, n) == 0,
+          "health probe leaves the core bit identical");
+
+    check(h.flags == 0u, "a clean core reports no health flag");
+    check(h.w_sat_cnt == 0u, "a clean readout has no saturated weight");
+    check(h.units == MEM_UNITS && h.hid == MEM_HID,
+          "health sees the boot shape");
+    check(h.w_cnt == 1259u, "health counted every weight in the three groups");
+    check(h.row_l1_min > 0, "readout rows carry weight from the prior");
+
+    /* 同一序列，两次独立启动，快照必须逐字节一致。 */
+    mem_init();
+    run_sequence(120);
+    check(mem_checkpoint(ckpt_a, sizeof(ckpt_a)) == n &&
+              memcmp(ckpt_a, ckpt_b, n) == 0,
+          "same sequence, same checkpoint bytes");
+
+    /*
+     * 破坏性检查：把读出层每一行顶到 2.0。对象本身不是 const，写它是合法
+     * 的，只是违反 API 语义，仅测试这么做；下面 mem_init 会复位。
+     */
+    w = (struct mem_weights *)mem_weights_get();
+    for (i = 0; i < MEM_DRIVES; i++) {
+        int j;
+
+        for (j = 0; j < MEM_DIM; j++)
+            w->out_w[i][j] = (mem_fx)(MEM_FX_ONE * 2);
+    }
+    mem_health_probe(&h);
+    check((h.flags & MEM_HEALTH_F_SAT) != 0u,
+          "a saturated readout is reported");
+    check((h.flags & MEM_HEALTH_F_ROW_HOT) != 0u,
+          "a saturated readout shows up as a hot row");
+    check(h.row_l1_max >= (mem_fx)(MEM_FX_ONE * MEM_DIM),
+          "row L1 matches the saturation we wrote");
+
+    /* 快照往返，以及撕裂的块要被拒绝。 */
+    mem_init();
+    mem_health_probe(&h);
+    check(mem_health_bytes() <= (mem_u32)sizeof(health_buf),
+          "health blob fits its buffer");
+    check(mem_health_save(&h, health_buf, (mem_u32)sizeof(health_buf)) ==
+              mem_health_bytes(),
+          "health snapshot written");
+    check(mem_health_load(health_buf, mem_health_bytes(), &back) == 0,
+          "health snapshot read back");
+    check(memcmp(&h, &back, sizeof(h)) == 0, "health snapshot round trips");
+    health_buf[sizeof(struct mem_health_head) + 3] ^= 0xFFu;
+    check(mem_health_load(health_buf, mem_health_bytes(), &back) == -1,
+          "a torn health snapshot is rejected");
 }
 
 /*
@@ -784,6 +874,7 @@ int main(void)
     test_link_response();
     test_stability();
     test_footprint();
+    test_health();
     test_frozen_by_default();
     test_habituation();
     test_hebbian_and_restore();
