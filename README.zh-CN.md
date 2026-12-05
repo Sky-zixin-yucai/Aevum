@@ -361,7 +361,7 @@ make run-disk
 
 ## 许可
 
-代码是 **MPL-2.0**，见 [LICENSE](LICENSE)。行为准则见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)，参与开发见 [CONTRIBUTING.md](CONTRIBUTING.md)。仓库地址：`https://gitcode.com/AevumArk/Aevum`，维护邮箱：`open@mrhua.cn`。
+代码是 **MPL-2.0**，见 [LICENSE](LICENSE)。行为准则见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)，参与开发见 [CONTRIBUTING.md](CONTRIBUTING.md)。仓库地址：`https://github.com/Sky-zixin-yucai/Aevum`，维护邮箱：`open@mrhua.cn`。
 
 角色模型、贴图和动作素材各自遵循原授权。代码许可证不覆盖这些资产。
 

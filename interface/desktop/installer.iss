@@ -6,7 +6,7 @@
 #define MyAppVersion "0.1.0"
 #define MyAppPublisher "Aevum"
 #define MyAppExeName "Memoria Control Desk.exe"
-#define MyAppURL "https://gitcode.com/AevumArk/Aevum"
+#define MyAppURL "https://github.com/Sky-zixin-yucai/Aevum"
 
 #ifndef AppStage
   #define AppStage "dist-app\installer-app"

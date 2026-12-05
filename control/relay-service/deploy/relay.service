@@ -1,6 +1,6 @@
 [Unit]
 Description=Aevum in-memory relay
-Documentation=https://gitcode.com/AevumArk/Aevum
+Documentation=https://github.com/Sky-zixin-yucai/Aevum
 After=network-online.target
 Wants=network-online.target
 

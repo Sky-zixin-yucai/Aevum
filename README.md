@@ -361,7 +361,7 @@ Every kernel or Forge test leaves a record in [`TESTING.md`](TESTING.md): object
 
 ## License
 
-Code is **MPL-2.0**; see [LICENSE](LICENSE). Conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md). Repository: `https://gitcode.com/AevumArk/Aevum`, maintainer mail: `open@mrhua.cn`.
+Code is **MPL-2.0**; see [LICENSE](LICENSE). Conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md). Repository: `https://github.com/Sky-zixin-yucai/Aevum`, maintainer mail: `open@mrhua.cn`.
 
 Character models, textures and motions keep their original licenses. The code license does not cover these assets.
 
