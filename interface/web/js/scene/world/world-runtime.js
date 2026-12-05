@@ -545,7 +545,8 @@
     gl.uniform3fv(uniformLocation(objectProgram, 'uSunColor'), new Float32Array(world.lights.directionalLight.color));
     gl.uniform3fv(uniformLocation(objectProgram, 'uAmbient'), new Float32Array(world.lights.ambientLight.color));
     // 本地没有 VRM 时也画占位小人，避免“能走但屏幕里没人”。
-    drawProxyAvatar(charPos[0], charPos[1], charPos[2], charYawCurrent, [0.22, 0.40, 0.62], 0.8);
+    // 嵌入式渲染不画：那里没有角色，也不该凭空多出一个人。
+    if (!renderOnly) drawProxyAvatar(charPos[0], charPos[1], charPos[2], charYawCurrent, [0.22, 0.40, 0.62], 0.8);
     var ids = Object.keys(remotePlayers);
     for (var i = 0; i < ids.length; i++) {
       var r = remotePlayers[ids[i]];
@@ -1588,6 +1589,108 @@
     gl.bindVertexArray(null);
   }
 
+  /* ---------- 车辆代理 ----------
+     位置、朝向、速度全部来自页面（页面从核那里收），这里只负责画。
+     场景里没有第二份运动学，也没有第二份状态机。 */
+  var vehicleAgent = null;
+  var obstacleAgents = [];
+
+  function makeVehicleMesh() {
+    return {
+      body: buildAvatarMesh([
+        [0, 0.20, 0.00, 0.235, 0.085, 0.415],
+        [0, 0.285, 0.30, 0.190, 0.035, 0.085]
+      ]),
+      cabin: buildAvatarMesh([
+        [0, 0.345, -0.075, 0.185, 0.070, 0.225]
+      ]),
+      wheels: buildAvatarMesh([
+        [-0.235, 0.105, 0.255, 0.045, 0.105, 0.105],
+        [0.235, 0.105, 0.255, 0.045, 0.105, 0.105],
+        [-0.235, 0.105, -0.255, 0.045, 0.105, 0.105],
+        [0.235, 0.105, -0.255, 0.045, 0.105, 0.105]
+      ])
+    };
+  }
+
+  function withObjectProgram(fn) {
+    var saved = programRef;
+    programRef = objectProgram;
+    try {
+      return fn();
+    } finally {
+      programRef = saved;
+    }
+  }
+
+  function makeAgent(mesh, color, glow, scale) {
+    return {
+      mesh: mesh,
+      scale: scale,
+      color: color,
+      glow: glow,
+      position: [0, 0, 0],
+      yaw: 0,
+      boundingCenter: [0, 0, 0],
+      boundingRadius: scale * 0.9,
+      update: function () {}
+    };
+  }
+
+  function ensureVehicle() {
+    if (vehicleAgent || !world) return vehicleAgent;
+    var mesh = withObjectProgram(function () {
+      var m = makeVehicleMesh();
+      m.shadow = buildAvatarMesh([[0, 0.006, 0, 0.30, 0.006, 0.42]]);
+      return m;
+    });
+    vehicleAgent = {
+      shadow: makeAgent(mesh.shadow, [0.19, 0.25, 0.17], 0, 3.0),
+      wheels: makeAgent(mesh.wheels, [0.06, 0.07, 0.08], 0, 3.0),
+      cabin: makeAgent(mesh.cabin, [0.17, 0.20, 0.22], 0, 3.0),
+      body: makeAgent(mesh.body, [0.74, 0.30, 0.10], 0, 3.0)
+    };
+    world.addObject(vehicleAgent.shadow);
+    world.addObject(vehicleAgent.wheels);
+    world.addObject(vehicleAgent.cabin);
+    world.addObject(vehicleAgent.body);
+    return vehicleAgent;
+  }
+
+  function setVehiclePose(x, z, yaw, speed) {
+    if (!world || !world.terrain) return;
+    var v = ensureVehicle();
+    if (!v) return;
+    var y = world.terrain.getHeight(x, z) + 0.02;
+    [v.shadow, v.wheels, v.cabin, v.body].forEach(function (part) {
+      part.position[0] = x;
+      part.position[1] = part === v.shadow ? y + 0.005 : y;
+      part.position[2] = z;
+      part.yaw = yaw;
+      part.boundingCenter = [x, y + 0.4, z];
+    });
+    v.body.glow = Math.min(0.22, Math.abs(speed || 0) * 0.10);
+  }
+
+  /* 石头也由页面给：它和核用来做避障的圆形完全同一批，画面里看得见的
+     就是核能撞上的，不放另一份看不见的。 */
+  function setObstacles(list) {
+    if (!world || obstacleAgents.length) return;
+    var rockMesh = withObjectProgram(function () {
+      return buildAvatarMesh([[0, 0.5, 0, 1, 0.46, 1], [0, 0.92, 0, 0.62, 0.30, 0.58]]);
+    });
+    for (var i = 0; i < list.length; i++) {
+      var o = list[i];
+      var agent = makeAgent(rockMesh, [0.30, 0.31, 0.34], 0, o[2] * 1.15);
+      agent.position = [o[0], world.terrain.getHeight(o[0], o[1]) - 0.06, o[1]];
+      agent.yaw = (i * 1.7) % 6.28;
+      agent.boundingCenter = [o[0], agent.position[1] + 0.5, o[1]];
+      agent.boundingRadius = o[2] * 1.6;
+      world.addObject(agent);
+      obstacleAgents.push(agent);
+    }
+  }
+
   function drawObjects() {
     if (!world || !birdMesh) return;
     var visible = world.getVisibleObjects();
@@ -2117,6 +2220,8 @@
       last = start;
       window.AEVUM_WORLD_RENDERER = {
         heightAt: function (x, z) { return world.terrain.getHeight(x, z); },
+        setVehicle: setVehiclePose,
+        setObstacles: setObstacles,
         resize: function (w, h) {
           w = Math.max(1, Math.round(w));
           h = Math.max(1, Math.round(h));
@@ -2252,16 +2357,20 @@
         if (advancedWater) advancedWater.update(dt);
         syncFireflies();
         if (world.weather.getCurrentWeather() === 'clear') world.weather.particles.length = 0;
-        weatherClock += dt;
-        if (weatherClock >= weatherNext) {
-          weatherClock = 0;
-          weatherNext = 180 + Math.random() * 120;
-          var roll = Math.random();
-          var nextWeather = roll < 0.55 ? 'clear'
-            : (roll < 0.74 ? 'cloudy'
-              : (roll < 0.87 ? 'rain'
-                : (roll < 0.94 ? 'storm' : 'snow')));
-          world.weather.setWeather(nextWeather, true);
+        if (renderOnly) {
+          /* 嵌入式渲染不自己换天：外面要的就是一个稳定的场地。 */
+        } else {
+          weatherClock += dt;
+          if (weatherClock >= weatherNext) {
+            weatherClock = 0;
+            weatherNext = 180 + Math.random() * 120;
+            var roll = Math.random();
+            var nextWeather = roll < 0.55 ? 'clear'
+              : (roll < 0.74 ? 'cloudy'
+                : (roll < 0.87 ? 'rain'
+                  : (roll < 0.94 ? 'storm' : 'snow')));
+            world.weather.setWeather(nextWeather, true);
+          }
         }
         world.sky.setTime(world.dayNight.time);
         world.sky.update(0);

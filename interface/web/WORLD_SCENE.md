@@ -78,6 +78,29 @@ $bundle = "(function(){`r`n'use strict';`r`n" + $all + "`r`n})();`r`n"
 Do not reorder the files: the shader programs must exist before runtime boot,
 and terrain/vegetation helpers must exist before the draw loop starts.
 
+## Drive page
+
+| Entry | Purpose |
+| --- | --- |
+| `drive.html` | 旷野俯视页：世界只负责渲染，车的位姿全部来自核 |
+
+`drive.html` 走 render-only 分支，不加载 `world-mqtt.js` 与 `world-controls.js`，
+也不画角色：没有多人房间、没有时间/天气面板、没有捕获页的框线与说明文字。
+页面上只有世界、一个俯视跟随机位和两个小读数。
+
+| Global | Meaning |
+| --- | --- |
+| `AEVUM_WORLD_RENDERER.setVehicle(x, z, yaw, speed)` | 车的位姿，唯一来源是 `/stream` |
+| `AEVUM_WORLD_RENDERER.setObstacles([[x,z,r], ...])` | 石头，和核用来避障的圆形是同一批 |
+
+`setVehicle` 只改位置与朝向，不积分、不预测、不改速度；世界里的车没有自己的
+运动学。核的 `head` 从 `+x` 轴起算，模型车头朝 `+z`，页面里换算成
+`yaw = π/2 - head`。render-only 时世界不自己换天，也不画本地占位小人。
+
+启动：`node tools/drive/server.js 8090`，打开 `http://127.0.0.1:8090/drive.html`。
+服务把 `/engine/` 映射到仓库的 `engine/` 目录，并把 driver 的场地消息留给每个
+后来连上的页面（它只在 driver 启动时发一次）。
+
 ## Desktop render-only mode
 
 `scene-world.js` sets these globals before it loads the bundle:

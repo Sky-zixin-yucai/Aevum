@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aevum · 旷野</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { --ink:#d2dae4; --dim:#7b8899; --mood:#6fd6a8; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; background:#0a0f14; overflow:hidden; }
+  body { font:13px/1.4 "Segoe UI", system-ui, sans-serif; color:var(--ink); }
+  #worldCanvas { position:fixed; inset:0; display:block; width:100%; height:100%; }
+  .hud {
+    position:fixed; padding:11px 13px; border-radius:9px;
+    background:rgba(10,15,20,.62); border:1px solid rgba(255,255,255,.07);
+    backdrop-filter:blur(7px);
+  }
+  #state { left:18px; top:18px; min-width:128px; }
+  #mood { display:block; font-size:26px; font-weight:600; line-height:1.1; color:var(--mood); letter-spacing:.02em; }
+  #verb { display:block; color:var(--dim); font-size:11px; letter-spacing:.08em; margin-top:3px; }
+  #state dl { margin:9px 0 0; display:grid; grid-template-columns:auto auto; gap:3px 14px; font-size:11px; color:var(--dim); }
+  #state dt { margin:0; }
+  #state dd { margin:0; text-align:right; color:var(--ink); font-variant-numeric:tabular-nums; }
+  #core { right:18px; top:18px; display:flex; align-items:center; gap:8px; font-size:11px; color:var(--dim); }
+  #dot { width:7px; height:7px; border-radius:50%; background:#3a4653; transition:background .25s; }
+  #dot.on { background:#6fd6a8; box-shadow:0 0 9px rgba(111,214,168,.75); }
+  #hint { position:fixed; left:50%; bottom:15px; transform:translateX(-50%); color:#4a5866; font-size:11px; }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<canvas id="worldCanvas"></canvas>
+
+<div class="hud" id="state">
+  <b id="mood">未连接</b>
+  <span id="verb">waiting for the core</span>
+  <dl>
+    <dt>speed</dt><dd id="spd">0.00</dd>
+    <dt>odometer</dt><dd id="odo">0.0</dd>
+    <dt>hits</dt><dd id="hits">0</dd>
+  </dl>
+</div>
+
+<div class="hud" id="core"><i id="dot"></i><span id="linkText">connecting</span></div>
+<div id="hint">拖拽 转视角　滚轮 远近</div>
+
+<span id="liveState" class="hidden"></span>
+<span id="metaStat" class="hidden"></span>
+<span id="metaSystems" class="hidden"></span>
+<div id="loading" class="hidden"><div></div></div>
+
+<script>window.AEVUM_WORLD_RENDER_ONLY = true;</script>
+<script src="/engine/math/math.js"></script>
+<script src="/engine/character/skin/skin-system.js"></script>
+<script src="/engine/graphics/gl/math.js"></script>
+<script src="/engine/graphics/gl/skeleton.js"></script>
+<script src="/engine/graphics/gl/animation.js"></script>
+<script src="/engine/graphics/gl/physics.js"></script>
+<script src="/engine/graphics/gl/interaction.js"></script>
+<script src="/engine/graphics/gl/behavior.js"></script>
+<script src="/engine/graphics/gl/pbr.js"></script>
+<script src="/engine/graphics/gl/post.js"></script>
+<script src="/engine/graphics/gl/shader.js"></script>
+<script src="/engine/graphics/gl/index.js"></script>
+<script src="/engine/graphics/extensions/gl-extensions.js"></script>
+<script src="/engine/graphics/shaders/shader-geometry.js"></script>
+<script src="/engine/graphics/textures/texture-buffer-pipeline.js"></script>
+<script src="/engine/graphics/post/gl-compute-post.js"></script>
+<script src="/engine/world/advanced/world-advanced.js"></script>
+<script src="/engine/world/pipeline/world-pipeline.js"></script>
+<script src="js/scene/drive-world.js"></script>
+<script src="js/scene/world/world-scene.bundle.js"></script>
+</body>
+</html>

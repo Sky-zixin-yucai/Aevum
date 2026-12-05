@@ -9,11 +9,23 @@
  *
  * 没有任何一处替核挑路。换向、停、退，都是上面三层的结果。
  *
+ * 两种跑法：
+ *   driver            跑 1800 拍，输出 CSV，给轨迹图与读数用
+ *   driver --serve    常驻，每拍输出一行 JSON，给页面用
+ *
  * 运动学用 double：它属于宿主物理，不是核。核与技能层仍然是 Q16.16。
  */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#define SLEEP_MS(x) Sleep(x)
+#else
+#include <unistd.h>
+#define SLEEP_MS(x) usleep((x) * 1000)
+#endif
 
 #include "mem_npc.h"
 #include "mem_math.h"
@@ -22,26 +34,27 @@
 #include "skill.h"
 
 #define DT 0.1
-#define VMAX 1.2
-#define VREV 0.4
-#define ACC 1.6
-#define WHEELBASE 0.57
+#define VMAX 1.6
+#define VREV 0.5
+#define ACC 2.2
+#define WHEELBASE 0.572
 #define STEER_MAX 0.45
-#define CAR_R 0.16
+#define CAR_R 0.42
 #define WORLD 24.0
 #define STEPS 1800
 #define PI 3.14159265358979323846
+#define BOUND ((mem_fx)1376256) /* 21 m */
 
 static struct skill_obs obs[SKILL_OBS];
 static mem_u32 nobs;
 
-static void put_obs(mem_fx x, mem_fx z, mem_fx r)
+static void put_obs(double x, double z, double r)
 {
     if (nobs >= SKILL_OBS)
         return;
-    obs[nobs].x = x;
-    obs[nobs].z = z;
-    obs[nobs].r = r;
+    obs[nobs].x = (mem_fx)(x * 65536.0);
+    obs[nobs].z = (mem_fx)(z * 65536.0);
+    obs[nobs].r = (mem_fx)(r * 65536.0);
     nobs++;
 }
 
@@ -49,11 +62,11 @@ static void put_obs(mem_fx x, mem_fx z, mem_fx r)
 static void place_rocks(void)
 {
     nobs = 0;
-    put_obs((mem_fx)393216, (mem_fx)262144, (mem_fx)32768);    /*  6.0,  4.0, r .5 */
-    put_obs((mem_fx)-524288, (mem_fx)131072, (mem_fx)26214);   /* -8.0,  2.0, r .4 */
-    put_obs((mem_fx)131072, (mem_fx)-458752, (mem_fx)39322);   /*  2.0, -7.0, r .6 */
-    put_obs((mem_fx)-196608, (mem_fx)-196608, (mem_fx)19661);  /* -3.0, -3.0, r .3 */
-    put_obs((mem_fx)655360, (mem_fx)-65536, (mem_fx)26214);    /* 10.0, -1.0, r .4 */
+    put_obs(6.0, 4.0, 0.9);
+    put_obs(-8.0, 2.0, 0.72);
+    put_obs(2.0, -7.0, 1.08);
+    put_obs(-3.0, -3.0, 0.54);
+    put_obs(10.0, -1.0, 0.72);
 }
 
 static double clampd(double v, double lo, double hi)
@@ -61,144 +74,186 @@ static double clampd(double v, double lo, double hi)
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-int main(void)
-{
+struct rig {
     struct roam_state roam;
     struct skill_pose pose;
     struct skill_out out;
-    struct mem_input in;
-    struct mem_report rep;
-    const struct mem_npc *npc;
-    double head = 0;
-    double speed = 0;
-    double origin_x = 0;
-    double origin_z = 0;
-    double dist = 0;
-    double last_x = 0;
-    double last_z = 0;
-    unsigned int step;
-    unsigned int hits = 0;
-    unsigned int outs = 0;
-    unsigned int mood_count[MEM_NPC_COUNT];
-    unsigned int i;
+    double head;
+    double speed;
+    double x;
+    double z;
+    mem_u32 mood;
+    mem_u32 hits;
+    mem_u32 outs;
+    mem_u32 steps;
+};
 
-    memset(mood_count, 0, sizeof mood_count);
-    place_rocks();
-
+static void rig_init(struct rig *g)
+{
+    memset(g, 0, sizeof *g);
     mem_init();
     mem_plasticity_set(1);
-    roam_init(&roam);
+    roam_init(&g->roam);
+    g->pose.fx = MEM_FX_ONE;
+    g->pose.fz = 0;
+    g->pose.x = 0;
+    g->pose.z = 0;
+}
 
-    pose.x = 0;
-    pose.z = 0;
-    pose.fx = MEM_FX_ONE;
-    pose.fz = 0;
-    memset(&out, 0, sizeof out);
+/* 一拍。位姿与动作留在 g 里。 */
+static void rig_step(struct rig *g, struct mem_report *rep)
+{
+    struct mem_input in;
+    const struct mem_npc *npc;
+    mem_u32 hit = 0;
+    mem_u32 before;
+    unsigned int i;
 
-    printf("step,t,x,z,head,v,mood,thr,steer,blocked,arrived\n");
+    memset(&in, 0, sizeof in);
+    in.ch[0] = (mem_fx)((g->steps % 600) * 65536u / 600u);
+    in.ch[2] = MEM_FX_ONE;
+    in.ch[3] = MEM_FX_ONE;
+    in.ch[4] = (mem_fx)45875;
+    in.ch[6] = (mem_fx)26214;
+    in.ch[9] = (mem_fx)6554;
+    in.ch[11] = MEM_FX_ONE;
 
-    for (step = 0; step < STEPS; step++) {
-        mem_u32 mood;
-        mem_u32 hit = 0;
+    mem_step(&in, rep);
+    npc = mem_npc_step(rep->drives);
+    g->mood = npc->mood;
 
-        /* 眼：现在只有一路"链路在、负载不高"的常数，别的通道没有真实来源，
-         * 就不假装有。相位是唯一真正在变的输入。 */
-        memset(&in, 0, sizeof in);
-        in.ch[0] = (mem_fx)((step % 600) * 65536u / 600u);
-        in.ch[2] = MEM_FX_ONE;
-        in.ch[3] = MEM_FX_ONE;
-        in.ch[4] = (mem_fx)45875;
-        in.ch[6] = (mem_fx)26214;
-        in.ch[9] = (mem_fx)6554;
-        in.ch[11] = MEM_FX_ONE;
+    g->pose.fx = (mem_fx)(cos(g->head) * 65536.0);
+    g->pose.fz = (mem_fx)(sin(g->head) * 65536.0);
 
-        mem_step(&in, &rep);
-        npc = mem_npc_step(rep.drives);
-        mood = npc->mood;
-        mood_count[mood]++;
+    /* 先用当前目标算动作；再看这一步到没到，换了目标就重算。 */
+    before = g->roam.turns;
+    skill_drive(&g->pose, 1, obs, nobs, g->roam.tx, g->roam.tz, g->mood, &g->out);
+    roam_step(&g->roam, &g->pose, 1, g->mood, 0, g->out.arrived, BOUND);
+    if (g->roam.turns != before)
+        skill_drive(&g->pose, 1, obs, nobs, g->roam.tx, g->roam.tz, g->mood, &g->out);
 
-        pose.fx = (mem_fx)(cos(head) * 65536.0);
-        pose.fz = (mem_fx)(sin(head) * 65536.0);
+    g->speed += (double)g->out.throttle * ACC * DT;
+    g->speed = clampd(g->speed, -VREV, VMAX);
+    if (g->out.arrived)
+        g->speed *= 0.5;
+    if (g->out.blocked && g->speed > 0)
+        g->speed *= 0.5;
 
-        /* 先用当前目标算一遍动作；再用这一步的到点/受阻情况决定要不要
-         * 换目标，换了就立刻重算，免得动作落后目标一拍。 */
-        {
-            mem_u32 before = roam.turns;
+    g->head += g->speed / WHEELBASE * tan((double)g->out.steer * STEER_MAX) * DT;
+    if (g->head > PI)
+        g->head -= 2 * PI;
+    if (g->head < -PI)
+        g->head += 2 * PI;
 
-            skill_drive(&pose, 1, obs, nobs, roam.tx, roam.tz, mood, &out);
-            roam_step(&roam, &pose, 1, mood, hit, out.arrived, (mem_fx)1376256);
-            if (roam.turns != before)
-                skill_drive(&pose, 1, obs, nobs, roam.tx, roam.tz, mood, &out);
-        }
+    g->x += g->speed * cos(g->head) * DT;
+    g->z += g->speed * sin(g->head) * DT;
 
-        speed += (double)out.throttle * ACC * DT;
-        speed = clampd(speed, -VREV, VMAX);
-        if (out.arrived)
-            speed *= 0.5;
-        if (out.blocked && speed > 0)
-            speed *= 0.5;
+    if (g->x > WORLD || g->x < -WORLD || g->z > WORLD || g->z < -WORLD) {
+        g->x = clampd(g->x, -WORLD, WORLD);
+        g->z = clampd(g->z, -WORLD, WORLD);
+        g->speed *= -0.3;
+        hit = 1;
+        g->outs++;
+    }
 
-        head += speed / WHEELBASE * tan((double)out.steer * STEER_MAX) * DT;
-        if (head > PI)
-            head -= 2 * PI;
-        if (head < -PI)
-            head += 2 * PI;
-
-        last_x = (double)pose.x / 65536.0;
-        last_z = (double)pose.z / 65536.0;
-
-        origin_x += speed * cos(head) * DT;
-        origin_z += speed * sin(head) * DT;
-
-        /* 出界当作软墙，并被记成一次撞击；roam 会因此换向。 */
-        if (origin_x > WORLD || origin_x < -WORLD || origin_z > WORLD ||
-            origin_z < -WORLD) {
-            origin_x = clampd(origin_x, -WORLD, WORLD);
-            origin_z = clampd(origin_z, -WORLD, WORLD);
-            speed *= -0.3;
-            hit = 1;
-            outs++;
-        }
-
-        /* 撞石头：算表面距离，进不去就弹回来。 */
-        for (i = 0; i < nobs; i++) {
-            double ox = (double)obs[i].x / 65536.0;
-            double oz = (double)obs[i].z / 65536.0;
-            double orr = (double)obs[i].r / 65536.0;
-            double dx = origin_x - ox;
-            double dz = origin_z - oz;
-            double d = sqrt(dx * dx + dz * dz);
-            if (d < orr + CAR_R) {
-                double push = (orr + CAR_R) - d;
-                if (d > 1e-6) {
-                    origin_x += dx / d * push;
-                    origin_z += dz / d * push;
-                }
-                speed *= -0.3;
-                hit = 1;
-                hits++;
+    for (i = 0; i < nobs; i++) {
+        double ox = (double)obs[i].x / 65536.0;
+        double oz = (double)obs[i].z / 65536.0;
+        double orr = (double)obs[i].r / 65536.0;
+        double dx = g->x - ox;
+        double dz = g->z - oz;
+        double d = sqrt(dx * dx + dz * dz);
+        if (d < orr + CAR_R) {
+            double push = (orr + CAR_R) - d;
+            if (d > 1e-6) {
+                g->x += dx / d * push;
+                g->z += dz / d * push;
             }
-        }
-
-        pose.x = (mem_fx)(origin_x * 65536.0);
-        pose.z = (mem_fx)(origin_z * 65536.0);
-
-        dist += sqrt((origin_x - last_x) * (origin_x - last_x) +
-                     (origin_z - last_z) * (origin_z - last_z));
-
-        if (step % 10 == 0) {
-            printf("%u,%.1f,%.2f,%.2f,%.2f,%.2f,%s,%.2f,%.2f,%u,%u\n", step,
-                   step * DT, origin_x, origin_z, head, speed,
-                   mem_npc_mood_name(mood), (double)out.throttle,
-                   (double)out.steer, out.blocked, out.arrived);
+            g->speed *= -0.3;
+            hit = 1;
+            g->hits++;
         }
     }
 
+    g->pose.x = (mem_fx)(g->x * 65536.0);
+    g->pose.z = (mem_fx)(g->z * 65536.0);
+    g->steps++;
+    (void)hit;
+}
+
+static int run_csv(void)
+{
+    struct rig g;
+    struct mem_report rep;
+    unsigned int count[MEM_NPC_COUNT];
+    unsigned int i;
+    double dist = 0;
+    double px = 0;
+    double pz = 0;
+
+    memset(count, 0, sizeof count);
+    place_rocks();
+    rig_init(&g);
+
+    printf("step,t,x,z,head,v,mood,thr,steer,blocked,arrived\n");
+    for (i = 0; i < STEPS; i++) {
+        rig_step(&g, &rep);
+        count[g.mood]++;
+        dist += sqrt((g.x - px) * (g.x - px) + (g.z - pz) * (g.z - pz));
+        px = g.x;
+        pz = g.z;
+        if (i % 10 == 0)
+            printf("%u,%.1f,%.2f,%.2f,%.2f,%.2f,%s,%.2f,%.2f,%u,%u\n", i,
+                   i * DT, g.x, g.z, g.head, g.speed, mem_npc_mood_name(g.mood),
+                   (double)g.out.throttle, (double)g.out.steer, g.out.blocked,
+                   g.out.arrived);
+    }
     fprintf(stderr, "\n--- %u steps, %.0f s ---\n", STEPS, STEPS * DT);
     fprintf(stderr, "path %.1f m, hits %u, out of bounds %u, target turns %u\n",
-            dist, hits, outs, roam.turns);
+            dist, g.hits, g.outs, g.roam.turns);
     for (i = 0; i < MEM_NPC_COUNT; i++)
         fprintf(stderr, "  %-6s %5.1f%%\n", mem_npc_mood_name(i),
-                100.0 * mood_count[i] / STEPS);
+                100.0 * count[i] / STEPS);
     return 0;
+}
+
+static int run_serve(void)
+{
+    struct rig g;
+    struct mem_report rep;
+    unsigned int i;
+
+    place_rocks();
+    rig_init(&g);
+
+    /* 第一行把场地交出去：页面据此摆石头，不必自己再写一份。 */
+    printf("{\"type\":\"world\",\"half\":%.1f,\"obs\":[", WORLD);
+    for (i = 0; i < nobs; i++)
+        printf("%s[%.2f,%.2f,%.2f]", i ? "," : "",
+               (double)obs[i].x / 65536.0, (double)obs[i].z / 65536.0,
+               (double)obs[i].r / 65536.0);
+    printf("]}\n");
+    fflush(stdout);
+
+    for (;;) {
+        rig_step(&g, &rep);
+        printf("{\"type\":\"pose\",\"t\":%.1f,\"x\":%.3f,\"z\":%.3f,\"h\":%.4f,"
+               "\"v\":%.3f,\"mood\":\"%s\",\"thr\":%.3f,\"steer\":%.3f,"
+               "\"blocked\":%u,\"arrived\":%u,\"tx\":%.2f,\"tz\":%.2f,"
+               "\"hits\":%u}\n",
+               g.steps * DT, g.x, g.z, g.head, g.speed, mem_npc_mood_name(g.mood),
+               (double)g.out.throttle, (double)g.out.steer, g.out.blocked,
+               g.out.arrived, (double)g.roam.tx / 65536.0,
+               (double)g.roam.tz / 65536.0, g.hits);
+        fflush(stdout);
+        SLEEP_MS(100);
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "--serve") == 0)
+        return run_serve();
+    return run_csv();
 }
