@@ -173,7 +173,11 @@ static void prior_fill(mem_fx *w, unsigned int n, unsigned int fan)
 
 void mem_weights_init(struct mem_weights *w)
 {
-    static const signed char drive_prior[MEM_DRIVES][12] = {
+    /*
+     * 只把疲劳那一行的负荷权重留原样：它的主通路不走这张表，走下面第 8
+     * 步的直连残差（融合层会把通道顺序混掉，身体信号不能靠它）。
+     */
+    static const signed short drive_prior[MEM_DRIVES][12] = {
         /* channel, weight in 1/100: link, audio, rate, disk, error, churn */
         {  2, 12,  3,  0,  4, 12,  9, 10, 10,  8, 0, 0 }, /* arousal */
         {  6, 12,  7, 10,  9, 10,  4, -4, 0, 0, 0, 0 },   /* fatigue */
@@ -275,6 +279,11 @@ void mem_weights_init(struct mem_weights *w)
                 w->out_w[d][ch] = weight;
         }
     }
+    /*
+     * 疲劳那一路的零点：负荷两成时约 0.45（清醒），满负荷约 0.7（累），
+     * 中间那段才是真累了。这个偏置配合下面的负荷直连一起用。
+     */
+    w->out_b[MEM_DRIVE_FATIGUE] = (mem_fx)18350;   /* 0.28 */
 
     /* 预测头从"什么都不预测"起步：偏置 0.5，权重全零。第一步就有误差可
      * 学，不需要等 kernal 自己飘起来。 */
@@ -1428,6 +1437,15 @@ void mem_step(const struct mem_input *in, struct mem_report *out)
         mem_fx raw[MEM_DRIVES];
 
         mat_vec(raw, &mem_w->out_w[0][0], mem_w->out_b, mem_st.qf, MEM_DRIVES, MEM_DIM);
+        /*
+         * 负荷直连疲劳。融合层把 16 个通道混成一团，投影到疲劳那一路的
+         * 只剩几个千分点，负荷从两成压到满它只动 0.02——"累了"在数值上
+         * 不存在，行为层当然永远不会选休息。这条残差不经过融合，用原始
+         * 负荷直接推：跑起来就累，停下来就缓。
+         */
+        raw[MEM_DRIVE_FATIGUE] = mem_add(
+            raw[MEM_DRIVE_FATIGUE],
+            mem_mul(mem_sub(in->ch[6], 32768), (mem_fx)100271)); /* 1.53 */
         for (i = 0; i < MEM_DRIVES; i++)
             mem_st.drives[i] = mem_sigmoid(raw[i]);
     }

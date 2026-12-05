@@ -25,6 +25,15 @@
 #define MEM_NPC_IDLE_BIAS 1966   /* 0.03, so a calm core idles instead of tying */
 #define MEM_NPC_SEEN_RATE 8192   /* 1/8 per step: ~0.8 s time constant */
 
+/*
+ * 疲劳不是开关。身体在累到崩溃之前会先想歇一会儿，所以休息不该只在
+ * 0.95 的硬反射里才被承认。这一段把"开始累了"直接算成 rest 的分数：
+ * 疲劳过了 TIRED 就线性加分，越累越想歇，还没到崩溃就已经值得停。
+ * 低于 TIRED 时一分不给，所以不累的时候它照旧不会赖着不动。
+ */
+#define MEM_NPC_TIRED 41288      /* 0.63 */
+#define MEM_NPC_TIRED_W 327680   /* 5.0: 累满时压过 seek 也压过 scan */
+
 /* Attention gain per mood: what the mood does to sensing.  Bounded so the
  * loop action -> attention -> drives -> action cannot run away. */
 static const mem_i32 npc_gain[MEM_NPC_COUNT] = {
@@ -41,8 +50,8 @@ static const mem_i32 npc_gain[MEM_NPC_COUNT] = {
 static const signed short npc_w[MEM_NPC_COUNT][MEM_DRIVES] = {
     {   0,  140,  -40,  -30,   10,  -40,  -60,   10 },  /* rest  */
     { -10,   20,  -30,  -20,    0,  -10,   10,   10 },  /* idle  */
-    {  20,  -30,   10,   60,   20,   10,   10,  100 },  /* scan  */
-    {  30,  -50,    0,  120,  -40,   30,   20,   40 },  /* seek  */
+    {  20,  -30,   10,   60,   20,   10,   10,   40 },  /* scan  */
+    {  30,  -20,    0,  120,  -40,   30,   20,   40 },  /* seek  */
     {  10,  -30,  130,    0,    0,  -20,   30,  -60 },  /* work  */
     {  40,  -20,  -10,  -40,  140,  -40,    0,  -20 }   /* avoid */
 };
@@ -73,6 +82,12 @@ static mem_fx score_mood(unsigned int mood, const mem_fx drives[MEM_DRIVES])
     }
     if (mood == MEM_NPC_IDLE)
         acc += MEM_NPC_IDLE_BIAS;
+    if (mood == MEM_NPC_REST) {
+        mem_fx t = mem_sub(drives[MEM_DRIVE_FATIGUE], MEM_NPC_TIRED);
+
+        if (t > 0)
+            acc += mem_mul(t, (mem_fx)MEM_NPC_TIRED_W);
+    }
     return (mem_fx)mem_sat(acc);
 }
 
