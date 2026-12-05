@@ -4,10 +4,17 @@
 
 /* 一米内算近；再远就是"看得见但不碍事"。 */
 #define SKILL_FAR ((mem_fx)65536)
-/* 前方 <0.30 就是被挡：这个距离再往前一步就要蹭上了。 */
+/*
+ * 三段扫描的初值必须是"无穷远"，不能借用 SKILL_FAR：那个只有 1.0 m，
+ * 比避障警戒线还小，会把"没有障碍"读成"1 m 处有障碍"，车会一路躲空气。
+ */
+#define SKILL_NONE ((mem_fx)6553600) /* 100 m */
+/* 最近表面 <0.30 就算被挡：这个距离再往前一步就要蹭上了。 */
 #define SKILL_BLOCK ((mem_fx)19661)
-/* cos 35°，正前扇形的一半宽。 */
-#define SKILL_CONE ((mem_fx)53740)
+/* cos 25°，正前扇区的一半宽。 */
+#define SKILL_CONE_N ((mem_fx)63305)
+/* cos 75°，避障扇区的边界：再侧就不挡这一步。 */
+#define SKILL_CONE_S ((mem_fx)16962)
 /* 到点判定 0.35：车长 0.3，再严就变成掠过。 */
 #define SKILL_ARRIVE ((mem_fx)22938)
 /* 转向增益 0.9：再高就在目标附近过冲成锯齿。 */
@@ -15,29 +22,86 @@
 /* 偏得超过约 60°，先把车头转过来再给油。 */
 #define SKILL_ALIGN ((mem_fx)32768)
 
+/*
+ * 避障阈值。1.20 开始收油，0.35 后退；这两个数是车长、轴距与最高速
+ * 一起定的：全速 1.6 m/s 时一拍走 16 cm，1.20 到 0.35 之间还有五拍刹车。
+ */
+#define AVOID_WARN ((mem_fx)196608)
+#define AVOID_STOP ((mem_fx)36045)
+/* 两侧表面距离差 0.15 以内算等距，不强行侧移，否则正对障碍会抽。 */
+#define AVOID_SIDE ((mem_fx)9830)
+#define AVOID_GAIN ((mem_fx)45875)     /* 0.70：再高转弯半径太小，会绕着石头打转 */
+#define AVOID_GAIN_MIN ((mem_fx)22938) /* 0.35，习惯化的底 */
+#define AVOID_GAIN_UP ((mem_fx)6554)   /* 安全时每拍恢复 0.10 */
+#define AVOID_GAIN_DOWN ((mem_fx)3277) /* 危情时每拍衰减 0.05 */
+#define AVOID_HOLD 3u                  /* 一次侧别决定至少保持 3 拍 */
+#define AVOID_STUCK 5u                 /* 5 拍没变好就换侧 */
+#define AVOID_GIVEUP 20u               /* 20 拍仍危情：满舵后退 */
+#define AVOID_CALM 10u                 /* 安全 10 拍才开始恢复 */
+#define AVOID_BACK ((mem_fx)-32768)    /* -0.50 */
+#define AVOID_NEAR_OK ((mem_fx)1311)   /* 0.02 m，判"有没有变好" */
+
 static mem_fx clamp1(mem_fx v)
 {
     return mem_clamp(v, -MEM_FX_ONE, MEM_FX_ONE);
 }
 
+/* 表面距离越近，危险度越高；WARN 外为 0，STOP 内为 1。 */
+static mem_fx danger_of(mem_fx surf)
+{
+    if (surf >= AVOID_WARN)
+        return 0;
+    if (surf <= AVOID_STOP)
+        return MEM_FX_ONE;
+    return mem_div(mem_sub(AVOID_WARN, surf), mem_sub(AVOID_WARN, AVOID_STOP));
+}
+
+void skill_avoid_init(struct skill_avoid *a)
+{
+    if (a == 0)
+        return;
+    a->hold = 0;
+    a->stuck = 0;
+    a->hard = 0;
+    a->calm = 0;
+    a->side = 0;
+    a->gain = MEM_FX_ONE;
+    a->last = SKILL_NONE;
+}
+
 void skill_drive(const struct skill_pose *pose, mem_u32 posed,
                  const struct skill_obs *obs, mem_u32 nobs,
                  mem_fx tx, mem_fx tz, mem_u32 mood,
-                 struct skill_out *out)
+                 struct skill_avoid *av, struct skill_out *out)
 {
+    struct skill_avoid local;
     mem_fx dx;
     mem_fx dz;
     mem_fx dist;
     mem_fx dot;
     mem_fx cross;
     mem_fx coserr;
-    mem_fx front;
     mem_fx thr;
+    mem_fx nl;
+    mem_fx nf;
+    mem_fx nr;
+    mem_fx nearest;
+    mem_fx ncos;
+    mem_fx nfc;
+    mem_fx nlc;
+    mem_fx nrc;
+    mem_fx danger;
     mem_u32 i;
+
+    if (av == 0) {
+        skill_avoid_init(&local);
+        av = &local;
+    }
 
     out->throttle = 0;
     out->steer = 0;
     out->front = MEM_FX_ONE;
+    out->gain = av->gain;
     out->blocked = 0;
     out->arrived = 0;
 
@@ -46,38 +110,74 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
     if (pose->fx == 0 && pose->fz == 0)
         return;
 
-    dx = mem_sub(tx, pose->x);
-    dz = mem_sub(tz, pose->z);
-    dist = mem_sqrt(mem_add(mem_mul(dx, dx), mem_mul(dz, dz)));
-
-    /* 前方扇区里最近的障碍表面。侧面与背后的不参与：它们不挡这一步。 */
-    front = MEM_FX_ONE;
+    /*
+     * 三段扇区：正前 ±25°，两侧 25°..75°。侧面与背后的障碍不参与这一拍，
+     * 但它们仍然属于世界，由调用方在下一拍把新位姿交进来。
+     */
+    nl = SKILL_NONE;
+    nf = SKILL_NONE;
+    nr = SKILL_NONE;
+    nfc = 0;
+    nlc = 0;
+    nrc = 0;
     for (i = 0; i < nobs && i < (mem_u32)SKILL_OBS; i++) {
         mem_fx ox = mem_sub(obs[i].x, pose->x);
         mem_fx oz = mem_sub(obs[i].z, pose->z);
         mem_fx od = mem_sqrt(mem_add(mem_mul(ox, ox), mem_mul(oz, oz)));
         mem_fx surf;
         mem_fx cos_a;
-        mem_fx norm;
 
         if (od <= 0) {
-            front = 0;
+            nf = 0;
             continue;
         }
         surf = mem_sub(od, obs[i].r);
         if (surf < 0)
             surf = 0;
         cos_a = mem_div(mem_add(mem_mul(pose->fx, ox), mem_mul(pose->fz, oz)), od);
-        if (cos_a < SKILL_CONE)
+        if (cos_a < SKILL_CONE_S)
             continue;
-        norm = mem_div(surf, SKILL_FAR);
-        if (norm > MEM_FX_ONE)
-            norm = MEM_FX_ONE;
-        if (norm < front)
-            front = norm;
+        if (cos_a >= SKILL_CONE_N) {
+            if (surf < nf) {
+                nf = surf;
+                nfc = cos_a;
+            }
+        } else if (mem_sub(mem_mul(pose->fx, oz), mem_mul(pose->fz, ox)) > 0) {
+            if (surf < nl) {
+                nl = surf; /* 障碍在左 */
+                nlc = cos_a;
+            }
+        } else {
+            if (surf < nr) {
+                nr = surf; /* 障碍在右 */
+                nrc = cos_a;
+            }
+        }
     }
-    out->front = front;
-    out->blocked = front < SKILL_BLOCK ? 1u : 0u;
+
+    nearest = nl;
+    ncos = nlc;
+    if (nf < nearest) {
+        nearest = nf;
+        ncos = nfc;
+    }
+    if (nr < nearest) {
+        nearest = nr;
+        ncos = nrc;
+    }
+
+    if (nf >= SKILL_FAR) {
+        out->front = MEM_FX_ONE;
+    } else {
+        out->front = mem_div(nf, SKILL_FAR);
+        if (out->front > MEM_FX_ONE)
+            out->front = MEM_FX_ONE;
+    }
+    out->blocked = nearest < SKILL_BLOCK ? 1u : 0u;
+
+    dx = mem_sub(tx, pose->x);
+    dz = mem_sub(tz, pose->z);
+    dist = mem_sqrt(mem_add(mem_mul(dx, dx), mem_mul(dz, dz)));
 
     if (dist < SKILL_ARRIVE) {
         out->arrived = 1;
@@ -121,17 +221,120 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
         break;
     }
 
-    if (thr > 0) {
-        /* 朝得不够正在先转过来；被挡住就停，不硬顶。 */
-        if (coserr < SKILL_ALIGN)
-            thr = mem_mul(thr, (mem_fx)36045); /* 0.55 */
-        if (out->blocked) {
-            if (front < (mem_fx)19661) /* 0.30 以内直接停 */
-                thr = 0;
-            else
-                thr = mem_mul(thr, front);
-        }
-    }
+    if (thr > 0 && coserr < SKILL_ALIGN)
+        thr = mem_mul(thr, (mem_fx)36045); /* 0.55：先转过来再给油 */
 
-    out->throttle = thr;
+    /*
+     * 本能：避障压过目标。方向由障碍给，油门取两者较小的那个。
+     * 这一段不读核、不读 mood、不看权重——权重清零也照样这么走。
+     */
+    if (nearest < AVOID_WARN) {
+        mem_fx steer;
+        mem_fx keep;
+
+        if (av->hold > 0)
+            av->hold--;
+        /*
+         * 正在穿缝：只要还没退回警戒线以外就一直穿。一侧石头先转出扇区
+         * 会让人误判成"另一边更空、该侧移"，穿到一半去打方向就是抖动。
+         */
+        if (av->side == 0 && av->hold > 0)
+            av->hold = AVOID_CALM;
+
+        /*
+         * 转向要提前：0.70 舵对应转弯半径约 1.9 m，想横向错开一米得先
+         * 前进两米。等到 0.55 m 才给满舵，几何上已经转不过来了。
+         * 所以三米外就开始打方向，一米内给满。
+         */
+        danger = mem_div(mem_sub(AVOID_WARN, nearest),
+                         mem_sub(AVOID_WARN, SKILL_FAR));
+        danger = clamp1(danger);
+
+        /* 同一侧反复危情，增益往下走；安全了再慢慢回来。 */
+        av->calm = 0;
+        if (av->gain > AVOID_GAIN_MIN) {
+            if (av->gain < AVOID_GAIN_MIN + AVOID_GAIN_DOWN)
+                av->gain = AVOID_GAIN_MIN;
+            else
+                av->gain = mem_sub(av->gain, AVOID_GAIN_DOWN);
+        }
+
+        if (av->hold == 0 && av->side == 0) {
+            if (nf >= nl && nf >= nr) {
+                av->side = 0; /* 缝隙在正前：直着穿，不侧移 */
+                av->hold = AVOID_CALM; /* 穿缝期间别每三拍重判一次 */
+            } else if (mem_add(nl, AVOID_SIDE) < nr) {
+                av->side = 1; /* 左边更近，往右躲 */
+            } else if (mem_add(nr, AVOID_SIDE) < nl) {
+                av->side = -1; /* 右边更近，往左躲 */
+            } else if (av->side == 0) {
+                av->side = 1; /* 正对障碍：先选一侧，别停在墙前 */
+            }
+            av->hold = AVOID_HOLD;
+        }
+
+        /*
+         * 侧别一旦选定就不再改，只有连续 20 拍出不来才满舵后退。
+         * 曾经试过"5 拍没变好就换一侧"，在窄口里两侧交替更近，那条规则
+         * 每 5 拍翻一次，车在口上左右抽，越抽越进不去。
+         */
+        av->last = nearest;
+        if (nearest <= AVOID_STOP)
+            av->hard++; /* 真贴到刹车线以内才算卡住 */
+        else
+            av->hard = 0;
+
+        /*
+         * 再乘一个方位权重：障碍正对时 cos 接近 1，满舵；偏到侧前方只剩
+         * 零点几，转向就该收。少了这一项，障碍已经甩到侧面还在满舵拐，
+         * 车会绕着它画圈，越拐越背对目标。
+         */
+        if (av->side == 0) {
+            /* 穿缝：往两侧较空的一边微调，别撒手直冲。 */
+            steer = 0;
+            if (nl < SKILL_NONE && nr < SKILL_NONE) {
+                steer = mem_div(mem_sub(nr, nl), mem_add(nl, nr));
+                steer = mem_mul(mem_mul(steer, (mem_fx)19661), av->gain);
+            }
+        } else {
+            steer = mem_mul((mem_fx)av->side * AVOID_GAIN, danger);
+            steer = mem_mul(steer, av->gain);
+            if (ncos > 0)
+                steer = mem_mul(steer, ncos);
+            else
+                steer = 0;
+        }
+
+        if (nf <= AVOID_STOP) {
+            keep = AVOID_BACK;
+        } else {
+            keep = (mem_fx)36045 +
+                   mem_mul((mem_fx)29491, mem_sub(MEM_FX_ONE, danger_of(nf)));
+        }
+
+        /* 一直出不来：满舵后退，先脱离再谈目标。 */
+        if (av->hard >= AVOID_GIVEUP) {
+            steer = (mem_fx)(av->side >= 0 ? 1 : -1) * (mem_fx)45875;
+            keep = AVOID_BACK;
+        }
+
+        out->steer = clamp1(steer);
+        out->throttle = thr < keep ? thr : keep;
+        out->gain = av->gain;
+    } else {
+        av->hard = 0;
+        av->stuck = 0;
+        if (av->hold > 0)
+            av->hold--;
+        if (av->calm < AVOID_CALM)
+            av->calm++;
+        if (av->calm >= AVOID_CALM && av->gain < MEM_FX_ONE) {
+            if (av->gain > MEM_FX_ONE - AVOID_GAIN_UP)
+                av->gain = MEM_FX_ONE;
+            else
+                av->gain = mem_add(av->gain, AVOID_GAIN_UP);
+        }
+        out->throttle = thr;
+        out->gain = av->gain;
+    }
 }

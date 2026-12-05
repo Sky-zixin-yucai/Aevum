@@ -78,8 +78,10 @@ static double clampd(double v, double lo, double hi)
 
 struct rig {
     struct roam_state roam;
+    struct skill_avoid avoid;
     struct skill_pose pose;
     struct skill_out out;
+    mem_u32 avoid_prints;
     double head;
     double speed;
     double x;
@@ -222,6 +224,7 @@ static void rig_init(struct rig *g)
     mem_init();
     mem_plasticity_set(1);
     roam_init(&g->roam);
+    skill_avoid_init(&g->avoid);
     g->pose.fx = MEM_FX_ONE;
     g->pose.fz = 0;
     g->pose.x = 0;
@@ -256,10 +259,10 @@ static void rig_step(struct rig *g, struct mem_report *rep)
 
     /* 先用当前目标算动作；再看这一步到没到，换了目标就重算。 */
     before = g->roam.turns;
-    skill_drive(&g->pose, 1, obs, nobs, g->roam.tx, g->roam.tz, g->mood, &g->out);
+    skill_drive(&g->pose, 1, obs, nobs, g->roam.tx, g->roam.tz, g->mood, &g->avoid, &g->out);
     roam_step(&g->roam, &g->pose, 1, g->mood, 0, g->out.arrived, BOUND);
     if (g->roam.turns != before)
-        skill_drive(&g->pose, 1, obs, nobs, g->roam.tx, g->roam.tz, g->mood, &g->out);
+        skill_drive(&g->pose, 1, obs, nobs, g->roam.tx, g->roam.tz, g->mood, &g->avoid, &g->out);
 
     g->speed += (double)g->out.throttle * ACC * DT;
     g->speed = clampd(g->speed, -VREV, VMAX);
@@ -307,6 +310,14 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     g->pose.x = (mem_fx)(g->x * 65536.0);
     g->pose.z = (mem_fx)(g->z * 65536.0);
     g->steps++;
+
+    /* 前 20 次避障打一行：石头在哪一侧、打多少方向、增益被压到多少。 */
+    if ((g->out.gain < MEM_FX_ONE || g->out.blocked) && g->avoid_prints < 20u) {
+        g->avoid_prints++;
+        fprintf(stderr, "avoid: front=%.2f thr=%.2f steer=%.2f gain=%.2f\n",
+                (double)g->out.front, (double)g->out.throttle,
+                (double)g->out.steer, (double)g->out.gain);
+    }
     (void)hit;
 }
 

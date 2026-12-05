@@ -1590,28 +1590,28 @@ static void test_skill(void)
     p.fz = MEM_FX_ONE; /* 朝 +z，也就是正前 */
 
     /* 正前方一米、无遮挡：给油、几乎不打方向。 */
-    skill_drive(&p, 1, 0, 0, 0, MEM_FX_ONE, SKILL_WORK, &a);
+    skill_drive(&p, 1, 0, 0, 0, MEM_FX_ONE, SKILL_WORK, 0, &a);
     check(a.throttle > q(0.5), "a clear target ahead gets throttle");
     check(a.steer > -q(0.1) && a.steer < q(0.1), "and almost no steering");
     check(a.blocked == 0, "nothing in the way");
     check(a.arrived == 0, "and not there yet");
 
     /* 目标在左（-x）：方向向左，steer 为负，油门要收，但不是停。 */
-    skill_drive(&p, 1, 0, 0, -MEM_FX_ONE, 0, SKILL_WORK, &a);
+    skill_drive(&p, 1, 0, 0, -MEM_FX_ONE, 0, SKILL_WORK, 0, &a);
     check(a.steer < -q(0.5), "a target on the left steers left");
     check(a.throttle > 0 && a.throttle < q(0.75), "and eases off while turning");
 
     /* 目标在右：反过来。 */
-    skill_drive(&p, 1, 0, 0, MEM_FX_ONE, 0, SKILL_WORK, &a);
+    skill_drive(&p, 1, 0, 0, MEM_FX_ONE, 0, SKILL_WORK, 0, &a);
     check(a.steer > q(0.5), "a target on the right steers right");
 
     /* 背后：分不出左右，但必须打满方向并收油。 */
-    skill_drive(&p, 1, 0, 0, 0, -MEM_FX_ONE, SKILL_WORK, &a);
+    skill_drive(&p, 1, 0, 0, 0, -MEM_FX_ONE, SKILL_WORK, 0, &a);
     check(a.steer > q(0.9) || a.steer < -q(0.9), "a target behind turns hard");
     check(a.throttle > 0 && a.throttle < q(0.75), "and does not floor it");
 
     /* 到点：停。 */
-    skill_drive(&p, 1, 0, 0, 0, q(0.05), SKILL_WORK, &a);
+    skill_drive(&p, 1, 0, 0, 0, q(0.05), SKILL_WORK, 0, &a);
     check(a.arrived == 1, "a target underfoot is arrival");
     check(a.throttle == 0, "and the car stops");
 
@@ -1619,26 +1619,26 @@ static void test_skill(void)
     obs[0].x = 0;
     obs[0].z = q(0.3);
     obs[0].r = q(0.1);
-    skill_drive(&p, 1, obs, 1, 0, MEM_FX_ONE, SKILL_WORK, &a);
+    skill_drive(&p, 1, obs, 1, 0, MEM_FX_ONE, SKILL_WORK, 0, &a);
     check(a.blocked == 1, "a post right ahead blocks");
-    check(a.throttle == 0, "and the car refuses to push into it");
+    check(a.throttle < 0, "and the car backs off instead of pushing");
 
     /* 同样的柱子放到侧方：不挡。 */
     obs[0].x = q(0.4);
     obs[0].z = 0;
-    skill_drive(&p, 1, obs, 1, 0, MEM_FX_ONE, SKILL_WORK, &a);
+    skill_drive(&p, 1, obs, 1, 0, MEM_FX_ONE, SKILL_WORK, 0, &a);
     check(a.blocked == 0, "a post beside the path does not block");
 
     /* 意图：休息不动，退避后退，扫描只转不走。 */
-    skill_drive(&p, 1, 0, 0, 0, MEM_FX_ONE, SKILL_REST, &a);
+    skill_drive(&p, 1, 0, 0, 0, MEM_FX_ONE, SKILL_REST, 0, &a);
     check(a.throttle == 0, "rest does not move");
-    skill_drive(&p, 1, 0, 0, 0, MEM_FX_ONE, SKILL_AVOID, &a);
+    skill_drive(&p, 1, 0, 0, 0, MEM_FX_ONE, SKILL_AVOID, 0, &a);
     check(a.throttle < 0, "avoid backs off");
-    skill_drive(&p, 1, 0, 0, -MEM_FX_ONE, 0, SKILL_SCAN, &a);
+    skill_drive(&p, 1, 0, 0, -MEM_FX_ONE, 0, SKILL_SCAN, 0, &a);
     check(a.throttle == 0 && a.steer < 0, "scan turns in place");
 
     /* 没有位姿：什么都不做。 */
-    skill_drive(&p, 0, 0, 0, 0, MEM_FX_ONE, SKILL_WORK, &a);
+    skill_drive(&p, 0, 0, 0, 0, MEM_FX_ONE, SKILL_WORK, 0, &a);
     check(a.throttle == 0 && a.steer == 0 && a.arrived == 0,
           "no pose, no motion");
 
@@ -1646,8 +1646,8 @@ static void test_skill(void)
     obs[0].x = 0;
     obs[0].z = q(0.6);
     obs[0].r = q(0.1);
-    skill_drive(&p, 1, obs, 1, q(0.4), MEM_FX_ONE, SKILL_WORK, &a);
-    skill_drive(&p, 1, obs, 1, q(0.4), MEM_FX_ONE, SKILL_WORK, &b);
+    skill_drive(&p, 1, obs, 1, q(0.4), MEM_FX_ONE, SKILL_WORK, 0, &a);
+    skill_drive(&p, 1, obs, 1, q(0.4), MEM_FX_ONE, SKILL_WORK, 0, &b);
     check(a.throttle == b.throttle && a.steer == b.steer &&
               a.front == b.front && a.blocked == b.blocked &&
               a.arrived == b.arrived,

@@ -40,10 +40,27 @@ struct skill_pose {
     mem_fx fz;
 };
 
+/*
+ * 避障的本能状态。三个字段是防抖，两个是习惯化：
+ * 没有 hold，车在阈值上会左右抽；没有 gain，同一块石头会越躲越敷衍。
+ */
+struct skill_avoid {
+    mem_u32 hold;  /* 侧别锁定剩余拍，0 表示这一拍可以重新选 */
+    mem_u32 stuck; /* 危险度连续没有缓解的拍数 */
+    mem_u32 hard;  /* 连续处于危情的总拍数，够了就脱困 */
+    mem_u32 calm;  /* 连续安全的拍数，用来恢复 gain */
+    int side;      /* -1 往左，+1 往右，0 未定 */
+    mem_fx gain;   /* 对这一侧的习惯化增益，0.35..1.0 */
+    mem_fx last;   /* 上一拍最近表面距离 */
+};
+
+void skill_avoid_init(struct skill_avoid *a);
+
 struct skill_out {
     mem_fx throttle; /* -1..1，负为后退 */
     mem_fx steer;    /* -1..1，正为右 */
     mem_fx front;    /* 前方扇区最近的表面距离，归一化 0..1；无遮挡给 1.0 */
+    mem_fx gain;     /* 本拍避障实际用的增益，只读，供读数 */
     mem_u8 blocked;
     mem_u8 arrived;
 };
@@ -51,10 +68,11 @@ struct skill_out {
 /*
  * posed 为 0 时一律不动：没有位姿就没有"往哪走"。
  * nobs 超过 SKILL_OBS 的部分忽略，不分配。
+ * av 为 0 时按刚初始化的状态算，等价于"没有记忆的一拍"。
  */
 void skill_drive(const struct skill_pose *pose, mem_u32 posed,
                  const struct skill_obs *obs, mem_u32 nobs,
                  mem_fx tx, mem_fx tz, mem_u32 mood,
-                 struct skill_out *out);
+                 struct skill_avoid *av, struct skill_out *out);
 
 #endif
