@@ -25,7 +25,7 @@
  * 存储空了就是空了，调用方必须处理，不假装还有内存。
  */
 #define VM_FRAME_SIZE 4096u
-#define VM_FRAME_COUNT 512u                     /* 2 MiB 可交付 */
+#define VM_FRAME_COUNT 1024u                    /* 4 MiB 可交付 */
 #define VM_FRAME_BYTES (VM_FRAME_SIZE * VM_FRAME_COUNT)
 
 /*

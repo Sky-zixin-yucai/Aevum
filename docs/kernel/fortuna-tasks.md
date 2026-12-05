@@ -3038,6 +3038,49 @@ host 回归：`test_memoria` 全部通过，`FAIL` 计数 0。
 `docs/kernel/fortuna-tasks.md`），本地提交，不 push。
 
 
+## F003.30 行为核转正：后台进程与自己的分片机
+
+`memoria` 之前是一个内核线程：有自己的栈、自己的睡眠、自己在就绪队列里的位置，
+却没有进程身份。它在 `ps` 里查不到，`fork` 不到，162 KiB 的权重体躺在内核 BSS 里。
+这套待遇是进程才该有的，而它干的是内核的一步计算。位置不对，观感就不对。
+
+改成正经的后台进程，不改调度语义：
+
+- `process_alloc` 给它一个进程位，`vm_space_create_image(&vm, slot, 0, 0)` 建一台
+  空的分片机（没有用户镜像，代码仍在内核里），priority 8 进 fair 列。
+- `process_bind_thread` 之外还要补一句 `t->process = p`：调度器靠 `thread->process`
+  才知道该切哪台分片机。漏这句时进程明明建好了，线程却一直在内核 satp 下跑，
+  462 KiB 写进内核直映的那 4 MiB 窗口，看起来一切正常，实际分片机一个片都没用。
+- 权重体改成指针。编译时给 `MEM_W_DYNAMIC`，`mem_w_store` 不再进 BSS，只剩
+  一个指针，由 `mem_attach((void *)VM_HEAP_BASE, VM_HEAP_SIZE)` 指到自己的堆首。
+  第一次 `mem_init` 的 memset 就地触发缺页，113 片按需领完。
+- `trap.c` 里 `sstatus.SPP = 1` 的缺页不再一律 panic：地址落在当前进程的许诺
+  区里就兑一片、不推进 `sepc`、重执那条指令，落空才 panic。取指错误不兑现。
+
+存储从 `frame_pool[512][4096]`（2 MiB）扩到 `[1024][4096]`（4 MiB）：113 片常驻
+行为核之后，池子只剩 399 片，`/vmtest` 的 400 页连吃测试会正好撞上。
+overcommit 从 8 倍降到 4 倍。
+
+`/vmtest` 的连吃上限从 600 页改到 1400 页，否则吃不穿变大的池子，
+“碰空必须是 SIGSEGV”那条断言会静默失效。
+
+验收：
+
+- `make -j4` 通过，`kernel.elf` 684,904 B，`llvm-size` text 181,630 / data 424,296 /
+  bss 5,380,160（较之前 3,745,120 涨的是存储那 2 MiB，减掉的是搬走的 462 KiB）。
+- 启动行 `vm: 15 MiB promised per shard, storage 1024 x 4 KiB`。
+- `memoria: task 1 pid=2 shard=1`，随后 `vm: shard 1/1024 at 0x81008000 kernel`、
+  `shard 2/1024 at 0x81009000 kernel` —— 内核态缺页真的在兑。
+- `ps` 里 `2 3 8 BLOCKED BLOCKED`，跟 shell 同列，状态和 block 计数都在。
+- `/vmtest` 六项全 PASS（`400 pages ok` 之后 `pool exhausted sig 11 PASS`）。
+- `make test` 全过，`test_sched_policy` 与 `test_memoria` 无回归。
+
+边界：行为核仍然跑 S 模式，不收信号、不可 `fork`、没有 argv；`kill 2` 能把信号
+挂进 pending，但 S 模式线程永远不会回 U 模式收它，这条语义是空的，写在这里
+而不假装它有。它也不会 `exit`——常驻是它的设计，不是没实现。
+
+提交：`feat(memoria): 行为核转为后台进程，权重体住进分片机`。
+
 ## 后续
 
 - 终端行规程 Ctrl-Z、完整 POSIX 作业控制、孤儿组规则和 `tcsetpgrp` 自动回收。

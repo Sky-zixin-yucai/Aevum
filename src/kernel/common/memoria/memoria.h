@@ -62,6 +62,13 @@ struct mem_plasticity {
     mem_fx drift;            /* readout distance from its prior, 0..1 */
 };
 
+/*
+ * 把权重体接到调用方给的地址空间上。内核用它把 462 KiB 记忆体放进
+ * 分片机的堆里，而不是内核 BSS；host 测试和旧链接方式不调用它，
+ * 权重体继续落在静态区。arena 小于权重体时静默退回静态区。
+ */
+void mem_attach(void *arena, mem_u32 bytes);
+
 void mem_init(void);
 void mem_reset(void);
 void mem_step(const struct mem_input *in, struct mem_report *out);

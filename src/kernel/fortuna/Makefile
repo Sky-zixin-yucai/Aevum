@@ -9,7 +9,7 @@ CFLAGS ?= --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
                -I../common/control_proto -I../common/motion \
                -I../common/memoria -I../common/skill \
                -I../common/libc -I../common/libc/include \
-               -DRT_BG_TASKS=$(RT_BG_TASKS)
+               -DRT_BG_TASKS=$(RT_BG_TASKS) -DMEM_W_DYNAMIC
 HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I. -I../common/geometry \
                      -I../common/sched -I../common/proc -I../common/control_proto \
                      -I../common/motion -I../common/libc -I../common/libc/include

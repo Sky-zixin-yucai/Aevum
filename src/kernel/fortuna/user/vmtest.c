@@ -76,8 +76,9 @@ void user_entry(void)
     user_puts("vmtest: fork copy isolated ok\n");
 
     /*
-     * 虚拟内存有 16 MiB，分片机存储只有 2 MiB。一路碰下去，碰空的那页必须变成故障，
-     * 而不是从别处借内存或者假装成功。
+     * 虚拟内存有 16 MiB，分片机存储只有 4 MiB，其中 113 片已经被常驻的
+     * 行为核进程占着。一路碰下去，碰空的那页必须变成故障，而不是从别处
+     * 借内存或者假装成功。
      */
     code = 0;
     pid = user_fork();
@@ -91,7 +92,7 @@ void user_entry(void)
         for (i = 0; i < 400u; i++)
             p[i * 1024u] = i;
         user_puts("vmtest: 400 pages ok\n");
-        for (; i < 600u; i++)
+        for (; i < 1400u; i++)
             p[i * 1024u] = i;
         user_puts("vmtest: oom survived\n");
         user_exit(1);

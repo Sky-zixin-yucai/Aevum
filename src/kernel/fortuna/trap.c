@@ -349,8 +349,35 @@ struct trap_frame *trap_handler(struct trap_frame *frame)
         } else if (code == SCAUSE_INST_PAGE_FAULT ||
                    code == SCAUSE_LOAD_PAGE_FAULT ||
                    code == SCAUSE_STORE_PAGE_FAULT) {
-            if ((frame->sstatus & SSTATUS_SPP) != 0)
+            if ((frame->sstatus & SSTATUS_SPP) != 0) {
+                /*
+                 * 内核态进程也会读自己的分片机：许诺区里的访问先兑一片，
+                 * 落空才算内核故障。取指错误不兑现，那只能是页表本身坏了。
+                 */
+                struct process *kp = process_current();
+                u32 kva;
+
+                __asm__ volatile("csrr %0, stval" : "=r"(kva));
+                if (code != SCAUSE_INST_PAGE_FAULT && kp != 0 &&
+                    kp->vm.used &&
+                    vm_fault(&kp->vm, kva,
+                             code == SCAUSE_STORE_PAGE_FAULT) == 0) {
+                    static u32 kernel_shard_prints;
+
+                    if (kernel_shard_prints < 2u) {
+                        kernel_shard_prints++;
+                        uart_puts("vm: shard ");
+                        uart_put_u32(vm_frame_used());
+                        uart_puts("/");
+                        uart_put_u32(vm_frame_total());
+                        uart_puts(" at 0x");
+                        uart_put_hex(kva);
+                        uart_puts(" kernel\n");
+                    }
+                    return sched_on_trap(frame);
+                }
                 panic_code("kernel page fault", scause, frame->sepc, frame);
+            }
             handle_user_page_fault(frame, code, scause);
         } else {
             panic_code("unexpected exception", scause, frame->sepc, frame);

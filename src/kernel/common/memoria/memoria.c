@@ -78,9 +78,36 @@ struct mem_state {
     mem_fx he[MEM_DIM];        /* embed digested by the adapters */
 };
 
-static struct mem_weights mem_w;
+/*
+ * 权重体是全核最大的一块状态，462 KiB。
+ *
+ * 内核用分片机装它：编译时给 MEM_W_DYNAMIC，这里就只剩一个指针，
+ * 由 mem_attach 指到自己的堆上，访问走缺页按片兑现。host 测试和
+ * 不开这个宏的链接方式仍然落在静态区，行为完全一致。
+ */
+#ifdef MEM_W_DYNAMIC
+static struct mem_weights *mem_w;
+
+void mem_attach(void *arena, mem_u32 bytes)
+{
+    if (arena != 0 && bytes >= (mem_u32)sizeof(struct mem_weights))
+        mem_w = (struct mem_weights *)arena;
+}
+#else
+static struct mem_weights mem_w_store;
+static struct mem_weights *mem_w = &mem_w_store;
+
+void mem_attach(void *arena, mem_u32 bytes)
+{
+    if (arena != 0 && bytes >= (mem_u32)sizeof(struct mem_weights))
+        mem_w = (struct mem_weights *)arena;
+    else
+        mem_w = &mem_w_store;
+}
+#endif
 static struct mem_state mem_st;
 static int mem_ready;
+
 
 /* The readout as the structural prior left it: L1 per row (the sensitivity the
  * Hebbian rule must preserve) plus a copy for the drift reading. */
@@ -301,26 +328,26 @@ static void valve_run(const mem_fx *q, const mem_fx *k, const mem_fx *v,
     unsigned int i;
 
     /* Q: two ReLU layers, then a gated mix with the input copy. */
-    mat_vec(t, &mem_w.q1_w[0][0], mem_w.q1_b, q, MEM_DIM, MEM_DIM);
+    mat_vec(t, &mem_w->q1_w[0][0], mem_w->q1_b, q, MEM_DIM, MEM_DIM);
     for (i = 0; i < MEM_DIM; i++)
         t[i] = mem_relu(t[i]);
-    mat_vec(u, &mem_w.q2_w[0][0], mem_w.q2_b, t, MEM_DIM, MEM_DIM);
-    gated_mix(qo, q, u, mem_w.gate[0]);
+    mat_vec(u, &mem_w->q2_w[0][0], mem_w->q2_b, t, MEM_DIM, MEM_DIM);
+    gated_mix(qo, q, u, mem_w->gate[0]);
 
     /* K: a single tanh projection is enough; the gate still controls it. */
-    mat_vec(t, &mem_w.k_w[0][0], mem_w.k_b, k, MEM_DIM, MEM_DIM);
+    mat_vec(t, &mem_w->k_w[0][0], mem_w->k_b, k, MEM_DIM, MEM_DIM);
     for (i = 0; i < MEM_DIM; i++)
         t[i] = mem_tanh(t[i]);
-    gated_mix(ko, k, t, mem_w.gate[1]);
+    gated_mix(ko, k, t, mem_w->gate[1]);
 
     /* V: two tanh layers; V is what later stages depend on most. */
-    mat_vec(t, &mem_w.v1_w[0][0], mem_w.v1_b, v, MEM_DIM, MEM_DIM);
+    mat_vec(t, &mem_w->v1_w[0][0], mem_w->v1_b, v, MEM_DIM, MEM_DIM);
     for (i = 0; i < MEM_DIM; i++)
         t[i] = mem_relu(t[i]);
-    mat_vec(u, &mem_w.v2_w[0][0], mem_w.v2_b, t, MEM_DIM, MEM_DIM);
+    mat_vec(u, &mem_w->v2_w[0][0], mem_w->v2_b, t, MEM_DIM, MEM_DIM);
     for (i = 0; i < MEM_DIM; i++)
         u[i] = mem_tanh(u[i]);
-    gated_mix(vo, v, u, mem_w.gate[2]);
+    gated_mix(vo, v, u, mem_w->gate[2]);
 }
 
 static void processor_run(const struct mem_processor_w *p, const mem_fx *qv,
@@ -386,34 +413,34 @@ static void subnet_run(unsigned int order, const struct mem_processor_w *p,
     if (order == ORDER_VKQ) {
         processor_run(&p[0], a, b, c, t, hid);
         for (i = 0; i < MEM_DIM; i++)
-            c[i] = mem_add(c[i], mem_mul(mem_w.subnet_res, t[i]));
+            c[i] = mem_add(c[i], mem_mul(mem_w->subnet_res, t[i]));
         processor_run(&p[1], a, b, c, t, hid);
         for (i = 0; i < MEM_DIM; i++)
-            b[i] = mem_add(b[i], mem_mul(mem_w.subnet_res, t[i]));
+            b[i] = mem_add(b[i], mem_mul(mem_w->subnet_res, t[i]));
         processor_run(&p[2], a, b, c, t, hid);
         for (i = 0; i < MEM_DIM; i++)
-            a[i] = mem_add(a[i], mem_mul(mem_w.subnet_res, t[i]));
+            a[i] = mem_add(a[i], mem_mul(mem_w->subnet_res, t[i]));
     } else if (order == ORDER_QVK) {
         processor_run(&p[0], a, b, c, t, hid);
         for (i = 0; i < MEM_DIM; i++)
-            a[i] = mem_add(a[i], mem_mul(mem_w.subnet_res, t[i]));
+            a[i] = mem_add(a[i], mem_mul(mem_w->subnet_res, t[i]));
         processor_run(&p[1], a, b, c, t, hid);
         for (i = 0; i < MEM_DIM; i++)
-            c[i] = mem_add(c[i], mem_mul(mem_w.subnet_res, t[i]));
+            c[i] = mem_add(c[i], mem_mul(mem_w->subnet_res, t[i]));
         processor_run(&p[2], a, b, c, t, hid);
         for (i = 0; i < MEM_DIM; i++)
-            b[i] = mem_add(b[i], mem_mul(mem_w.subnet_res, t[i]));
+            b[i] = mem_add(b[i], mem_mul(mem_w->subnet_res, t[i]));
     } else {
         /* K -> Q -> V; the third stage reads q_new, k_new and original v. */
         processor_run(&p[0], a, b, c, t, hid);
         for (i = 0; i < MEM_DIM; i++)
-            b[i] = mem_add(b[i], mem_mul(mem_w.subnet_res, t[i]));
+            b[i] = mem_add(b[i], mem_mul(mem_w->subnet_res, t[i]));
         processor_run(&p[1], a, b, c, t, hid);
         for (i = 0; i < MEM_DIM; i++)
-            a[i] = mem_add(a[i], mem_mul(mem_w.subnet_res, t[i]));
+            a[i] = mem_add(a[i], mem_mul(mem_w->subnet_res, t[i]));
         processor_run(&p[2], a, b, c, t, hid);
         for (i = 0; i < MEM_DIM; i++)
-            c[i] = mem_add(c[i], mem_mul(mem_w.subnet_res, t[i]));
+            c[i] = mem_add(c[i], mem_mul(mem_w->subnet_res, t[i]));
     }
 
     for (i = 0; i < MEM_DIM; i++) {
@@ -426,7 +453,7 @@ static void subnet_run(unsigned int order, const struct mem_processor_w *p,
 static void chain_run(unsigned int u, const mem_fx *q, const mem_fx *k,
                       const mem_fx *v, mem_fx *qo, mem_fx *ko, mem_fx *vo)
 {
-    const struct mem_unit_w *uw = &mem_w.unit[u];
+    const struct mem_unit_w *uw = &mem_w->unit[u];
     mem_fx q1[MEM_DIM];
     mem_fx k1[MEM_DIM];
     mem_fx v1[MEM_DIM];
@@ -438,18 +465,18 @@ static void chain_run(unsigned int u, const mem_fx *q, const mem_fx *k,
     mem_fx v3[MEM_DIM];
     unsigned int i;
 
-    subnet_run(uw->order[0], &uw->proc[0][0], q, k, v, q1, k1, v1, mem_w.hid);
-    subnet_run(uw->order[1], &uw->proc[1][0], q1, k1, v1, q2, k2, v2, mem_w.hid);
-    subnet_run(uw->order[2], &uw->proc[2][0], q2, k2, v2, q3, k3, v3, mem_w.hid);
+    subnet_run(uw->order[0], &uw->proc[0][0], q, k, v, q1, k1, v1, mem_w->hid);
+    subnet_run(uw->order[1], &uw->proc[1][0], q1, k1, v1, q2, k2, v2, mem_w->hid);
+    subnet_run(uw->order[2], &uw->proc[2][0], q2, k2, v2, q3, k3, v3, mem_w->hid);
 
     /* V is the dominant output; Q and K stay close to their residual. */
     for (i = 0; i < MEM_DIM; i++) {
         qo[i] = mem_add(mem_mul(q3[i], uw->unit_w[0]),
-                        mem_mul(q[i], mem_w.unit_res));
+                        mem_mul(q[i], mem_w->unit_res));
         ko[i] = mem_add(mem_mul(k3[i], uw->unit_w[1]),
-                        mem_mul(k[i], mem_w.unit_res));
+                        mem_mul(k[i], mem_w->unit_res));
         vo[i] = mem_add(mem_mul(v3[i], uw->unit_w[2]),
-                        mem_mul(v[i], mem_w.unit_res));
+                        mem_mul(v[i], mem_w->unit_res));
     }
 }
 
@@ -525,21 +552,21 @@ static mem_fx tri_balance(mem_fx *q, mem_fx *k, mem_fx *v)
     mr = mem_tanh(dot);
 
     /* V path: generate, transform, keep 70% of the original V. */
-    vw = mem_sigmoid(mem_w.tri_gate[1]);
+    vw = mem_sigmoid(mem_w->tri_gate[1]);
     for (i = 0; i < MEM_DIM; i++)
         vgen[i] = mem_mul(v[i], mem_add(MEM_FX_ONE, mem_mul(mr, vw)));
-    mat_vec(t, &mem_w.tri_w[2][0][0], mem_w.tri_b[2], vgen, MEM_DIM, MEM_DIM);
+    mat_vec(t, &mem_w->tri_w[2][0][0], mem_w->tri_b[2], vgen, MEM_DIM, MEM_DIM);
     for (i = 0; i < MEM_DIM; i++)
         vbal[i] = mem_add(mem_mul(v[i], 45875), mem_mul(t[i], 19661)); /* 0.7/0.3 */
 
     /* Q/K path: mix each with the average of V and the other branch. */
-    qkw = mem_sigmoid(mem_w.tri_gate[0]);
+    qkw = mem_sigmoid(mem_w->tri_gate[0]);
     for (i = 0; i < MEM_DIM; i++)
         t[i] = mem_div(mem_add(vbal[i], k[i]), mem_from_int(2));
     {
         mem_fx tmp[MEM_DIM];
 
-        mat_vec(tmp, &mem_w.tri_w[0][0][0], mem_w.tri_b[0], t, MEM_DIM, MEM_DIM);
+        mat_vec(tmp, &mem_w->tri_w[0][0][0], mem_w->tri_b[0], t, MEM_DIM, MEM_DIM);
         for (i = 0; i < MEM_DIM; i++)
             q[i] = mem_add(mem_mul(qkw, q[i]),
                            mem_mul(MEM_FX_ONE - qkw, tmp[i]));
@@ -549,14 +576,14 @@ static mem_fx tri_balance(mem_fx *q, mem_fx *k, mem_fx *v)
     {
         mem_fx tmp[MEM_DIM];
 
-        mat_vec(tmp, &mem_w.tri_w[1][0][0], mem_w.tri_b[1], t, MEM_DIM, MEM_DIM);
+        mat_vec(tmp, &mem_w->tri_w[1][0][0], mem_w->tri_b[1], t, MEM_DIM, MEM_DIM);
         for (i = 0; i < MEM_DIM; i++)
             k[i] = mem_add(mem_mul(qkw, k[i]),
                            mem_mul(MEM_FX_ONE - qkw, tmp[i]));
     }
 
     /* Static blend keeps a fixed fraction of the branch input. */
-    sf = mem_sigmoid(mem_w.tri_gate[2]);
+    sf = mem_sigmoid(mem_w->tri_gate[2]);
     for (i = 0; i < MEM_DIM; i++) {
         q[i] = mem_add(mem_mul(sf, q[i]), mem_mul(MEM_FX_ONE - sf, qin[i]));
         k[i] = mem_add(mem_mul(sf, k[i]), mem_mul(MEM_FX_ONE - sf, kin[i]));
@@ -752,8 +779,8 @@ static void readout_capture(void)
         mem_i64 l1 = 0;
 
         for (i = 0; i < MEM_DIM; i++) {
-            mem_out_ref[d][i] = mem_w.out_w[d][i];
-            l1 += mem_abs(mem_w.out_w[d][i]);
+            mem_out_ref[d][i] = mem_w->out_w[d][i];
+            l1 += mem_abs(mem_w->out_w[d][i]);
         }
         if (l1 <= 0)
             l1 = MEM_FX_ONE;
@@ -763,7 +790,7 @@ static void readout_capture(void)
 
 void mem_init(void)
 {
-    mem_weights_init(&mem_w);
+    mem_weights_init(mem_w);
     readout_capture();
     mem_reset();
     mem_ready = 1;
@@ -771,7 +798,7 @@ void mem_init(void)
 
 const struct mem_weights *mem_weights_get(void)
 {
-    return &mem_w;
+    return mem_w;
 }
 
 mem_u32 mem_weights_bytes(void)
@@ -781,7 +808,7 @@ mem_u32 mem_weights_bytes(void)
 
 mem_u32 mem_units(void)
 {
-    return mem_w.units;
+    return mem_w->units;
 }
 
 mem_u32 mem_units_max(void)
@@ -810,14 +837,14 @@ int mem_grow_unit(void)
 
     if (!mem_ready)
         mem_init();
-    if (mem_w.units >= MEM_UNITS_MAX)
+    if (mem_w->units >= MEM_UNITS_MAX)
         return -1;
 
-    nu = &mem_w.unit[mem_w.units];
-    *nu = mem_w.unit[0];
+    nu = &mem_w->unit[mem_w->units];
+    *nu = mem_w->unit[0];
 
     for (i = 0; i < MEM_SUBNETS; i++) {
-        unsigned int o = (unsigned int)mem_w.unit[0].order[i];
+        unsigned int o = (unsigned int)mem_w->unit[0].order[i];
 
         nu->order[i] = (mem_u8)((o + 1u) % MEM_SUBNETS);
     }
@@ -828,10 +855,10 @@ int mem_grow_unit(void)
             unsigned int n;
             unsigned int o;
 
-            for (n = 0; n < mem_w.hid * MEM_DIM * 3; n++)
+            for (n = 0; n < mem_w->hid * MEM_DIM * 3; n++)
                 pw1[n] = mem_add(pw1[n], prior_sym(MEM_GROW_NUDGE));
             for (o = 0; o < MEM_DIM; o++)
-                for (n = 0; n < mem_w.hid; n++)
+                for (n = 0; n < mem_w->hid; n++)
                     pr->w2[o][n] = mem_add(pr->w2[o][n],
                                            prior_sym(MEM_GROW_NUDGE));
         }
@@ -843,8 +870,8 @@ int mem_grow_unit(void)
     nu->fuse[1] = MEM_GROW_FUSE;
     nu->fuse[2] = MEM_GROW_FUSE;
 
-    mem_w.units++;
-    return (int)mem_w.units;
+    mem_w->units++;
+    return (int)mem_w->units;
 }
 
 const struct mem_report *mem_last_report(void)
@@ -854,7 +881,7 @@ const struct mem_report *mem_last_report(void)
 
 mem_u32 mem_hid(void)
 {
-    return mem_w.hid;
+    return mem_w->hid;
 }
 
 mem_u32 mem_hid_max(void)
@@ -889,14 +916,14 @@ int mem_widen_hidden(void)
 
     if (!mem_ready)
         mem_init();
-    base = mem_w.hid;
+    base = mem_w->hid;
     if (base >= MEM_HID_MAX || base * 2u > MEM_HID_MAX)
         return -1;
 
     for (u = 0; u < MEM_UNITS_MAX; u++) {
         for (s = 0; s < MEM_SUBNETS; s++) {
             for (p = 0; p < 3; p++) {
-                struct mem_processor_w *pr = &mem_w.unit[u].proc[s][p];
+                struct mem_processor_w *pr = &mem_w->unit[u].proc[s][p];
 
                 for (j = base; j < base * 2u; j++) {
                     unsigned int src = j - base;
@@ -912,8 +939,8 @@ int mem_widen_hidden(void)
         }
     }
 
-    mem_w.hid = base * 2u;
-    return (int)mem_w.hid;
+    mem_w->hid = base * 2u;
+    return (int)mem_w->hid;
 }
 
 const char *mem_drive_name(unsigned int drive)
@@ -937,7 +964,7 @@ static void drift_measure(void)
 
     for (d = 0; d < MEM_DRIVES; d++) {
         for (i = 0; i < MEM_DIM; i++) {
-            moved += mem_abs(mem_sub(mem_w.out_w[d][i], mem_out_ref[d][i]));
+            moved += mem_abs(mem_sub(mem_w->out_w[d][i], mem_out_ref[d][i]));
             base += mem_abs(mem_out_ref[d][i]);
         }
     }
@@ -971,16 +998,16 @@ static void hebb_update(const mem_fx *he)
         for (i = 0; i < MEM_DIM; i++) {
             mem_fx g = mem_mul(mem_mul(he[i], post), MEM_HEBB_LR);
 
-            mem_w.out_w[d][i] = mem_clamp(mem_add(mem_w.out_w[d][i], g),
+            mem_w->out_w[d][i] = mem_clamp(mem_add(mem_w->out_w[d][i], g),
                                           -MEM_HEBB_CAP, MEM_HEBB_CAP);
         }
         for (i = 0; i < MEM_DIM; i++)
-            l1 += mem_abs(mem_w.out_w[d][i]);
+            l1 += mem_abs(mem_w->out_w[d][i]);
         if (l1 > 0) {
             mem_fx scale = mem_div(mem_out_l1[d], (mem_fx)l1);
 
             for (i = 0; i < MEM_DIM; i++)
-                mem_w.out_w[d][i] = mem_mul(mem_w.out_w[d][i], scale);
+                mem_w->out_w[d][i] = mem_mul(mem_w->out_w[d][i], scale);
         }
     }
     mem_pl.hebb_steps++;
@@ -991,9 +1018,9 @@ static void hebb_update(const mem_fx *he)
     if ((mem_st.steps % MEM_PULL_EVERY) == 0u) {
         for (d = 0; d < MEM_DRIVES; d++) {
             for (i = 0; i < MEM_DIM; i++) {
-                mem_fx back = mem_sub(mem_out_ref[d][i], mem_w.out_w[d][i]);
+                mem_fx back = mem_sub(mem_out_ref[d][i], mem_w->out_w[d][i]);
 
-                mem_w.out_w[d][i] = mem_add(mem_w.out_w[d][i],
+                mem_w->out_w[d][i] = mem_add(mem_w->out_w[d][i],
                                             mem_mul(back, MEM_PULL_STEP));
             }
         }
@@ -1099,7 +1126,7 @@ mem_u32 mem_checkpoint(void *dst, mem_u32 cap)
     sec.bytes = (mem_u32)sizeof(struct mem_weights);
     blob_put(p + off, &sec, (mem_u32)sizeof(sec));
     off += (mem_u32)sizeof(sec);
-    blob_put(p + off, &mem_w, sec.bytes);
+    blob_put(p + off, mem_w, sec.bytes);
     off += sec.bytes;
 
     sec.id = MEM_CKPT_SECTION_STATUS;
@@ -1167,7 +1194,7 @@ static int restore_v4(const unsigned char *p, mem_u32 len)
         return -1;
 
     mem_init();
-    blob_get(&mem_w, p + sizeof(old), bytes);
+    blob_get(mem_w, p + sizeof(old), bytes);
     mem_st.steps = old.steps;
 
     mem_rinfo.version_in = 4u;
@@ -1218,7 +1245,7 @@ int mem_restore(const void *src, mem_u32 len)
             return -1;
         if (sec.id == MEM_CKPT_SECTION_WEIGHTS &&
             sec.bytes == (mem_u32)sizeof(struct mem_weights)) {
-            blob_get(&mem_w, p + off, sec.bytes);
+            blob_get(mem_w, p + off, sec.bytes);
             got_weights = 1u;
         } else if (sec.id == MEM_CKPT_SECTION_STATUS &&
                    sec.bytes == (mem_u32)sizeof(struct mem_persist)) {
@@ -1298,7 +1325,7 @@ void mem_step(const struct mem_input *in, struct mem_report *out)
             cat[i] = x.ch[i];
         cat[MEM_IN_EXT] = mem_st.osc_x;
         cat[MEM_IN_EXT + 1] = mem_st.osc_y;
-        mat_vec(t, &mem_w.in_w[0][0], mem_w.in_b, cat, MEM_DIM, MEM_IN_WIDTH);
+        mat_vec(t, &mem_w->in_w[0][0], mem_w->in_b, cat, MEM_DIM, MEM_IN_WIDTH);
         for (i = 0; i < MEM_DIM; i++)
             mem_st.h[i] = mem_tanh(t[i]);
     }
@@ -1345,8 +1372,8 @@ void mem_step(const struct mem_input *in, struct mem_report *out)
             mem_st.k1[i] = 0;
             mem_st.v1[i] = 0;
         }
-        for (u = 0; u < mem_w.units; u++) {
-            const struct mem_unit_w *uw = &mem_w.unit[u];
+        for (u = 0; u < mem_w->units; u++) {
+            const struct mem_unit_w *uw = &mem_w->unit[u];
 
             sumq = mem_add(sumq, uw->fuse[0]);
             sumk = mem_add(sumk, uw->fuse[1]);
@@ -1400,7 +1427,7 @@ void mem_step(const struct mem_input *in, struct mem_report *out)
     {
         mem_fx raw[MEM_DRIVES];
 
-        mat_vec(raw, &mem_w.out_w[0][0], mem_w.out_b, mem_st.qf, MEM_DRIVES, MEM_DIM);
+        mat_vec(raw, &mem_w->out_w[0][0], mem_w->out_b, mem_st.qf, MEM_DRIVES, MEM_DIM);
         for (i = 0; i < MEM_DRIVES; i++)
             mem_st.drives[i] = mem_sigmoid(raw[i]);
     }
@@ -1424,7 +1451,7 @@ void mem_step(const struct mem_input *in, struct mem_report *out)
 
     /* 10. 预测头。它读报告、不改报告，所以放在最后，任何一步的输出都不受
      * 它的影响。冻结时只预测不学。 */
-    mem_predict_step(&mem_w.predict, in->ch, mem_st.drives, mem_pl.on);
+    mem_predict_step(&mem_w->predict, in->ch, mem_st.drives, mem_pl.on);
 
     if (out != 0)
         *out = mem_st.report;
@@ -1432,5 +1459,5 @@ void mem_step(const struct mem_input *in, struct mem_report *out)
 
 const struct mem_predict *mem_predict_get(void)
 {
-    return &mem_w.predict;
+    return &mem_w->predict;
 }

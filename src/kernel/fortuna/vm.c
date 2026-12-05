@@ -195,8 +195,8 @@ void vm_enable(void)
 int vm_space_create_image(struct vm_space *space, u8 slot,
                           const void *src, u32 size)
 {
-    if (space == 0 || src == 0 || slot >= VM_SPACE_MAX ||
-        size > VM_USER_CODE_SIZE)
+    if (space == 0 || slot >= VM_SPACE_MAX ||
+        size > VM_USER_CODE_SIZE || (src == 0 && size != 0))
         return -1;
 
     memzero(space_code[slot], VM_USER_CODE_SIZE);
