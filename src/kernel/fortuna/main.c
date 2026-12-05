@@ -5,6 +5,7 @@
 #include "drivers/virtio_net.h"
 #include "fixed.h"
 #include "fortunafs.h"
+#include "memoria_task.h"
 #include "net/net.h"
 #include "path.h"
 #include "process.h"
@@ -163,6 +164,7 @@ int main(void)
 #ifndef FORTUNA_RENODE
     rt_control_start();
 #endif
+    memoria_task_start();
     timer_start();
 
     thread_exit();

@@ -7,6 +7,7 @@ CFLAGS ?= --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
                -ffreestanding -fno-builtin -nostdlib -O2 -Wall -Wextra -Werror \
                -I. -I../common/geometry -I../common/sched -I../common/rt -I../common/proc \
                -I../common/control_proto -I../common/motion \
+               -I../common/memoria -I../common/skill \
                -I../common/libc -I../common/libc/include \
                -DRT_BG_TASKS=$(RT_BG_TASKS)
 HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I. -I../common/geometry \
@@ -49,6 +50,10 @@ CONTROL_JOINT_OBJ := $(BUILD)/joint.o
 CONTROL_STATUS_OBJ := $(BUILD)/status.o
 WAN_OBJ := $(BUILD)/wan.o
 MOTION_OBJ := $(BUILD)/motion.o
+MEMORIA_OBJS := $(patsubst ../common/memoria/%.c,$(BUILD)/memoria_%.o,$(wildcard ../common/memoria/*.c))
+MEMORIA_TASK_OBJ := $(BUILD)/memoria_task.o
+DIV64_OBJ := $(BUILD)/div64.o
+SKILL_OBJS := $(BUILD)/skill.o $(BUILD)/roam.o
 LIBC_OBJ := $(BUILD)/libc.o
 LIBC_HEADERS := $(wildcard ../common/libc/include/*.h)
 BLOCK_CACHE_OBJ := $(BUILD)/block_cache.o
@@ -610,13 +615,28 @@ $(MAIN_OBJ): main.c block_cache.h drivers/plic.h drivers/uart.h drivers/virtio_b
 $(BUILD)/geom_%.o: ../common/geometry/%.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+$(BUILD)/memoria_%.o: ../common/memoria/%.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/skill.o: ../common/skill/skill.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/roam.o: ../common/skill/roam.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(MEMORIA_TASK_OBJ): memoria_task.c memoria_task.h ../common/memoria/memoria.h sched.h drivers/uart.h types.h | $(BUILD)
+	$(CC) $(CFLAGS) -c memoria_task.c -o $(MEMORIA_TASK_OBJ)
+
+$(DIV64_OBJ): arch/riscv/div64.c | $(BUILD)
+	$(CC) $(CFLAGS) -c arch/riscv/div64.c -o $(DIV64_OBJ)
+
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
                 $(PCI_OBJ) $(XHCI_OBJ) $(USB_HCI_OBJ) \
                 $(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(VIRTIO_BT_OBJ) $(BT_OBJ) $(HFP_OBJ) $(A2DP_OBJ) $(A2DP_CLIP_BLOB_OBJ) $(NOTIFY_OBJ) $(BLOCK_CACHE_OBJ) \
                 $(CONTROL_GOAL_OBJ) $(CONTROL_INTENT_OBJ) $(CONTROL_JOINT_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) $(LIBC_OBJ) \
                 $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
                 $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-                $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) arch/riscv/linker.ld
+                $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) $(MEMORIA_OBJS) $(MEMORIA_TASK_OBJ) $(SKILL_OBJS) $(DIV64_OBJ) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(PCI_OBJ) $(XHCI_OBJ) $(USB_HCI_OBJ) \
@@ -624,7 +644,7 @@ $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(CONTROL_GOAL_OBJ) $(CONTROL_INTENT_OBJ) $(CONTROL_JOINT_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) $(LIBC_OBJ) \
 		$(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) -o $(KERNEL)
+		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(GEOM_OBJS) $(MEMORIA_OBJS) $(MEMORIA_TASK_OBJ) $(SKILL_OBJS) $(DIV64_OBJ) -o $(KERNEL)
 
 DISK ?= $(BUILD)/disk.img
 

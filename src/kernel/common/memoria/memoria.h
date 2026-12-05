@@ -91,12 +91,13 @@ mem_u32 mem_hid_max(void);
 int mem_widen_hidden(void);  /* new hidden width, or -1 at the ceiling */
 
 /*
- * Checkpoints carry what the core has become, not where it happens to be
+ * Checkpoints carry what the core has become and what it was in the middle of
  * thinking: weights, the adapters that made repetition cheap, the oscillator
- * phase, the slot stamps and the plasticity ledger all travel together, so a
- * restarted core resumes a behaviour instead of a blank prior.  Working
- * memory (q/k/v of the last few beats) is deliberately left behind — it is
- * rebuilt from the next few inputs.
+ * phase, the slot stamps, the plasticity ledger and the working memory (q/k/v
+ * of the last few beats) all travel together, so a restarted core resumes a
+ * behaviour instead of a blank prior.  v4 carried only the weights and the
+ * status index; v5 added the contents, which is what a restore reports as a
+ * migration when it reads one.
  *
  * The blob is self describing (magic, version, size, per-section id and crc),
  * so a torn copy is refused instead of half loaded.  Versions older than the
