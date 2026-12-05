@@ -8,6 +8,7 @@
 #include "sched.h"
 #include "syscall.h"
 #include "types.h"
+#include "vm.h"
 
 #define SCAUSE_INTERRUPT 0x80000000u
 #define SCAUSE_CODE_MASK 0x7fffffffu
@@ -237,6 +238,27 @@ static void handle_user_page_fault(struct trap_frame *frame, u32 code, u32 scaus
     u32 stval;
 
     __asm__ volatile("csrr %0, stval" : "=r"(stval));
+
+    /*
+     * 许诺兑现：地址在许诺区间内就取一片、补页表，sepc 不动，
+     * 返回后这条指令重新执行。命中不算故障，只有落空才是 SIGSEGV。
+     */
+    if (p != 0 && p->desc.state != PROCESS_ZOMBIE &&
+        vm_fault(&p->vm, stval, scause == SCAUSE_STORE_PAGE_FAULT) == 0) {
+        static u32 committed_prints;
+
+        if (committed_prints < 4u) {
+            committed_prints++;
+            uart_puts("vm: commit va=0x");
+            uart_put_u32(stval);
+            uart_puts(" frames=");
+            uart_put_u32(vm_frame_used());
+            uart_puts("/");
+            uart_put_u32(vm_frame_total());
+            uart_puts("\n");
+        }
+        return;
+    }
 
     uart_puts("Fortuna user page fault: scause=");
     uart_put_u32(scause);

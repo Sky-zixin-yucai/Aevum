@@ -1,6 +1,10 @@
 #include "user/lib.h"
 
-#define FAULT_ADDR 0x81008000u
+/*
+ * 许诺区从 0x81008000 起之后，这个地址不再是“未映射”，而是可以兑现的堆。
+ * 默认动作与信号处理器仍用一棵永远不会兑现的地址来测：许诺窗口之外。
+ */
+#define FAULT_ADDR 0x83000000u
 #define GUARD_ADDR 0x81006000u
 
 static void fail(const char *why)

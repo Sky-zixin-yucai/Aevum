@@ -135,6 +135,13 @@ int main(void)
     struct process *shell;
 
     uart_puts("Fortuna S-mode boot\n");
+    uart_puts("vm: promise ");
+    uart_put_u32(VM_HEAP_SIZE >> 20);
+    uart_puts(" MiB from ");
+    uart_put_u32(VM_HEAP_BASE);
+    uart_puts(", frames ");
+    uart_put_u32(vm_frame_total());
+    uart_puts("\n");
     geometry_selftest();
 
     process_system_init();

@@ -2915,10 +2915,59 @@ bss 614,432 / dec 705,828 / hex ac524。`.user` 从 F003.26 的 16,336 B 增至
 提交：`c32c73e feat(fortuna): 增加 shell 作业表与 fg/bg 控制`。9 个文件，
 525 insertions / 36 deletions；本地提交，不 push。
 
+## F003.28 虚拟内存许诺与帧池
+
+动机：F003.27 之前，用户进程的地址空间和物理内存是同一件事——页表里没有的
+地址就是错的地址，进程能用的内存上限等于静态分给它的几页。要让“地址空间”成为
+承诺而不是既成事实，需要一个可以很大、但只在被访问时才占物理页的区段。
+
+做法：两件事分开记账。
+
+- 许诺表：`struct vm_area[4]` 每项只存 base/size/prot。`vm_space_create_image`
+  末尾默认许诺 `0x81008000`–`0x82000000` 共 15.9 MiB，页表不动。
+- 帧池：`frame_pool[512][4096]` 加 16 字位图，共 2 MiB，全局共享。`frame_alloc`
+  清零后交付，`frame_free` 只回收池内地址。
+- `vm_fault(space, va, write)`：查许诺表 → 命中则取片、写 PTE（`PTE_U_RW`）、
+  `sfence.vma`、返回 0。调用点在 `trap.c` 的 `handle_user_page_fault`，成功时
+  打印前四次 `vm: commit va=… frames=n/512` 后直接 return，`sepc` 不动。
+- 页表从每进程 1 张 L2 扩到 4 张，对应 4 个 4 MiB 窗口；`struct vm_space`
+  的 `l1_pa` 改为数组，`build_root()` 建 4 个窗口项。
+- `vm_space_clone` 复制父进程池内有效页：逐页 `frame_alloc` + `memcopy`，
+  权限位照抄，池不足则 `vm_space_free(dst)` 回滚并返回 -1。
+- `vm_init` / `build_root` 的内核映射从 1 个大页扩到 4 个（16 MiB）。
+
+接入时踩到的真实故障：帧池 2 MiB 加每进程静态页后，BSS 到 `0x80620560`，
+内核页表只映第一个 4 MiB 大页，访问池尾落进没有处理器的 S-mode 缺页，
+现象是 `shell ready` 之后完全静默、没有 fault 打印。扩到 4 个大页后恢复。
+
+验收：
+
+`/vmtest`（新）：`start` → `promised low ok` → `window cross ok` →
+`last page ok` → `fork copy isolated ok` → `pool exhausted sig 11 PASS` →
+`outside sig 11 PASS` → `PASS`。对应 `vm: commit va=0x81100000 frames=1/512`、
+`va=0x81400000 frames=2/512`、`va=0x81fff000 frames=3/512`；池空测试先
+`vmtest: 400 pages ok`（1.6 MiB 兑现成功），再写第 513 页起收到 SIGSEGV。
+
+回归：`/faulttest` default sig 11 / guard sig 11 / handler code 77 / PASS；
+`/sigtest` 全部段落到 `SIGCHLD PASS calls 1`；`/pipetest` 到 `default`；
+shell 逐字符输入与 `exec` 正常，`fortuna>` 回显正常。
+
+尺寸：`kernel.elf` 680,604 B；`llvm-size` text 179,940 / data 424,296 /
+bss 3,745,120 / dec 4,349,356 / hex 425dac。`.user` 14,880 B，位于
+`0x81000000..0x81003a1f`；六页 24,576 B，余 9,696 B。
+
+边界：无 swap、无 COW、无 `mmap`/`munmap`；许诺只在创建地址空间时由内核
+建立，用户态不能自己许诺；每进程最多 4 段；帧池全局共享、不按进程限额、
+不做回收，池空直接 SIGSEGV。`fork` 复制是同步全量复制，不是写时复制。
+
+提交：`feat(fortuna): 增加虚拟内存许诺与帧池`。7 个文件（`vm.h`、`vm.c`、
+`trap.c`、`main.c`、`ramfs.c`、`Makefile`、`user/vmtest.c`、`user/faulttest.c`），
+本地提交，不 push。
+
 ## 后续
 
 - 终端行规程 Ctrl-Z、完整 POSIX 作业控制、孤儿组规则和 `tcsetpgrp` 自动回收。
 - 多段管道、引号/转义和并发命令组；shell 先要减体积。
-- COW、按需分页和用户堆增长。
+- COW 与用户堆增长（按需分页已由 F003.28 落地，swap 仍未做）。
 - ELF 加载、argv/envp。
 - FortunaFS 的块位图、fsck 和根目录 inode 回收可以独立推进。
