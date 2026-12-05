@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "mem_body.h"
+#include "mem_habit.h"
 #include "mem_health.h"
 #include "mem_math.h"
 #include "mem_npc.h"
@@ -347,6 +348,137 @@ static void test_health(void)
     health_buf[sizeof(struct mem_health_head) + 3] ^= 0xFFu;
     check(mem_health_load(health_buf, mem_health_bytes(), &back) == -1,
           "a torn health snapshot is rejected");
+}
+
+/*
+ * 熟悉机制。四条：同一个东西见多了会降，没见过的东西仍是满的，久不出现会
+ * 回来，撞过的东西不许降到麻木。
+ */
+static const mem_u32 stim_door[1] = { 11 };
+static const mem_u32 stim_wall[1] = { 22 };
+static const mem_u32 stim_eight[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+static const mem_u32 stim_seven[7] = { 1, 2, 3, 4, 5, 6, 7 };
+static const mem_u32 stim_nine[1] = { 9 };
+
+static int habit_has(mem_u32 id)
+{
+    const struct mem_habit *h = mem_habit_get();
+    int i;
+
+    for (i = 0; i < MEM_STIM; i++)
+        if (h->slot[i].id == id)
+            return 1;
+    return 0;
+}
+
+/*
+ * 把同一件事接进核：错误压力通道的值先乘上习惯化增益，再看核报出来的
+ * caution。habitual 为 0 时不乘，作为对照。
+ */
+static double mean_caution(int steps, int habitual, mem_fx impact)
+{
+    struct mem_input in;
+    struct mem_report r;
+    mem_u32 id = 77;
+    mem_fx gain = MEM_FX_ONE;
+    double sum = 0.0;
+    int i;
+    int n = 0;
+
+    mem_init();
+    mem_habit_init();
+    for (i = 0; i < steps; i++) {
+        mk_input(&in, 1, 1, 0.2, 0.1, 0.2, 0.4);
+        in.ch[9] = mem_mul(52429, gain);   /* 0.80 的错误压力 */
+        mem_step(&in, &r);
+        mem_habit_step(&id, 1, (i == 0) ? impact : 0);
+        if (habitual)
+            gain = mem_habit_gain(id);
+        if (i >= steps - 20) {
+            sum += d(r.drives[MEM_DRIVE_CAUTION]);
+            n++;
+        }
+    }
+    return sum / n;
+}
+
+static void test_habit(void)
+{
+    mem_fx settled;
+    mem_fx back;
+    mem_fx hurt;
+    mem_fx plain;
+    int step;
+
+    mem_habit_init();
+    check(mem_habit_gain(11) == MEM_FX_ONE,
+          "an unseen stimulus is fully salient");
+    check(mem_habit_slots() == 0u, "nothing takes a slot before it happens");
+
+    for (step = 0; step < 20; step++)
+        mem_habit_step(stim_door, 1, 0);
+    check(mem_habit_slots() == 1u, "one stimulus takes one slot");
+    check(mem_habit_gain(11) > 52429, "twenty steps is not yet familiar");
+
+    for (step = 0; step < 180; step++)
+        mem_habit_step(stim_door, 1, 0);
+    settled = mem_habit_gain(11);
+    check(settled < 32768, "two hundred steps make it familiar");
+    check(settled >= MEM_HABIT_FLOOR - 100,
+          "and it settles at the floor instead of fading to nothing");
+
+    check(mem_habit_gain(22) == MEM_FX_ONE,
+          "a stimulus never seen before is still fully salient");
+
+    for (step = 0; step < 800; step++)
+        mem_habit_step(0, 0, 0);
+    back = mem_habit_gain(11);
+    check(back > 55706,
+          "eighty seconds without it brings the response back above 0.85");
+
+    /* 痛觉优先：撞过的东西，习惯化的底被抬高。 */
+    mem_habit_init();
+    mem_habit_step(stim_wall, 1, MEM_FX_ONE);
+    for (step = 0; step < 200; step++)
+        mem_habit_step(stim_wall, 1, 0);
+    hurt = mem_habit_gain(22);
+
+    mem_habit_init();
+    for (step = 0; step < 200; step++)
+        mem_habit_step(stim_door, 1, 0);
+    plain = mem_habit_gain(11);
+
+    check(hurt > plain,
+          "a stimulus that hurt stays sharper than one that did not");
+    check(hurt > 42598, "and it never settles below 0.65");
+    check(plain < 36045, "while the unharmed one settles under 0.55");
+
+    /* 槽满了，挤掉的是最久没出现的那个。 */
+    mem_habit_init();
+    mem_habit_step(stim_eight, 8, 0);
+    check(mem_habit_slots() == MEM_STIM, "slots stop at the ceiling");
+    for (step = 0; step < 40; step++)
+        mem_habit_step(stim_seven, 7, 0);
+    mem_habit_step(stim_nine, 1, 0);
+    check(habit_has(1), "a stimulus that kept showing up keeps its slot");
+    check(!habit_has(8), "the one that stopped showing up is the one evicted");
+    check(habit_has(9), "the newcomer gets a slot");
+    check(mem_habit_get()->evicted == 1u, "the eviction is counted");
+
+    /*
+     * 接进核：习惯化做在输入侧，所以要看它能不能改核给出的反应。同一条错
+     * 误压力通道喂满二百四十步后，核报的 caution 确实低了一点；幅度不大，
+     * 因为读出层把单通道稀释掉了，但方向稳定，且撞过之后不再降到那么低。
+     */
+    {
+        double plain = mean_caution(240, 0, 0);
+        double used = mean_caution(240, 1, 0);
+        double hurt = mean_caution(240, 1, MEM_FX_ONE);
+
+        check(used < plain, "habituation lowers the caution the core reports");
+        check(hurt > used,
+              "a hit keeps the same stimulus sharper than plain exposure");
+    }
 }
 
 /*
@@ -1022,6 +1154,7 @@ int main(void)
     test_stability();
     test_footprint();
     test_health();
+    test_habit();
     test_body();
     test_frozen_by_default();
     test_habituation();
