@@ -43,8 +43,10 @@
   };
 
   function sizeCanvas() {
-    var w = Math.max(1, Math.round(global.innerWidth));
-    var h = Math.max(1, Math.round(global.innerHeight));
+    /* 按设备像素比出图，否则高分屏上整幅画被放大，看着一直是虚的。 */
+    var dpr = Math.min(global.devicePixelRatio || 1, 1.5);
+    var w = Math.max(1, Math.round(global.innerWidth * dpr));
+    var h = Math.max(1, Math.round(global.innerHeight * dpr));
     if (canvas.width === w && canvas.height === h) return;
     canvas.width = w;
     canvas.height = h;

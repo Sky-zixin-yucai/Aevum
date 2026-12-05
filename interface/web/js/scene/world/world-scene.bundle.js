@@ -3508,19 +3508,21 @@
     world.postProcessing.colorGrading.temperature = 0.12;
     world.postProcessing.bloom.intensity = 0.16;
     world.postProcessing.vignette.intensity = 0.24;
-    world.postProcessing.filmGrain.intensity = 0.014;
     world.postProcessing.ssao.enabled = true;
     world.postProcessing.ssao.radius = 0.28;
     world.postProcessing.ssao.bias = 0.08;
     world.postProcessing.ssao.intensity = 0.55;
     world.postProcessing.ssao.range = 8;
     world.postProcessing.ssao.samples = 10;
-    world.postProcessing.dof.enabled = true;
+    /* 景深、颗粒、色散是捕获页的成像质感。嵌入式渲染的机位和焦距都由外面给，
+       18 米的焦平面落在车外面，画面会整体发虚，所以这三项在 render-only 关掉。 */
+    world.postProcessing.dof.enabled = !renderOnly;
     world.postProcessing.dof.focusDistance = 18;
     world.postProcessing.dof.focusRange = 12;
     world.postProcessing.dof.blurAmount = 3;
     world.postProcessing.dof.strength = 1;
-    world.postProcessing.chromaticAberration.enabled = true;
+    world.postProcessing.filmGrain.intensity = renderOnly ? 0 : 0.014;
+    world.postProcessing.chromaticAberration.enabled = !renderOnly;
     world.postProcessing.chromaticAberration.amount = 0.0004;
     world.sky.setTime(0.285);
     world.sky.update(0);
