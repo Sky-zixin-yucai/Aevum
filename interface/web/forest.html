@@ -1,0 +1,686 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aevum · 林中跑道</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { --ink:#cfd8cf; --dim:#7d8c7d; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; background:#080b08; overflow:hidden; }
+  body { font:13px/1.4 "Segoe UI", system-ui, sans-serif; color:var(--ink); }
+  #view { position:fixed; inset:0; display:block; width:100%; height:100%; cursor:grab; }
+  #view.drag { cursor:grabbing; }
+  .hud { position:fixed; padding:10px 13px 11px; border-radius:8px;
+    background:rgba(9,13,10,.66); border:1px solid rgba(180,220,180,.07);
+    backdrop-filter:blur(6px); }
+  #state { left:20px; top:20px; min-width:132px; }
+  #state .tag { display:block; font-size:10px; letter-spacing:.18em; color:#5f6f61; }
+  #mood { display:block; font-size:27px; font-weight:600; line-height:1.15; color:#6fd6a8; margin-top:2px; }
+  #verb { display:block; font-size:11px; letter-spacing:.09em; color:var(--dim); margin-top:1px; }
+  #state dl { margin:9px 0 0; display:grid; grid-template-columns:auto auto; gap:2px 16px; font-size:11px; color:var(--dim); }
+  #state dt { margin:0; }
+  #state dd { margin:0; text-align:right; color:var(--ink); font-variant-numeric:tabular-nums; }
+  #core { right:20px; top:20px; display:flex; align-items:center; gap:9px; font-size:11px; letter-spacing:.1em; color:var(--dim); }
+  #dot { width:7px; height:7px; border-radius:50%; background:#33403a; transition:background .25s; }
+  #dot.on { background:#6fd6a8; box-shadow:0 0 10px rgba(111,214,168,.8); }
+  #hint { position:fixed; left:50%; bottom:16px; transform:translateX(-50%);
+    color:#4f5f52; font-size:11px; letter-spacing:.04em; }
+  #boot { position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
+    color:#55665a; font-size:12px; letter-spacing:.16em; background:#080b08; transition:opacity .6s; }
+  #boot.gone { opacity:0; pointer-events:none; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+
+<div class="hud" id="state">
+  <span class="tag">STATE</span>
+  <b id="mood">未连接</b>
+  <span id="verb">waiting for the core</span>
+  <dl>
+    <dt>speed</dt><dd id="spd">0.00</dd>
+    <dt>odometer</dt><dd id="odo">0.0</dd>
+    <dt>hits</dt><dd id="hits">0</dd>
+    <dt>reward</dt><dd id="rw">0</dd>
+  </dl>
+</div>
+<div class="hud" id="core"><i id="dot"></i><span id="linkText">connecting</span></div>`n<div id="hint">拖拽 旋转视角　滚轮 远近</div>
+<div id="boot">LOADING FOREST</div>
+
+<script src="js/scene/gltf-mesh.js"></script>
+<script>
+/* 一块平地、一圈松树、一台车在环道上跑。
+   场景全部现画：树和影子跟着 /stream 里的障碍圆走，车用仓库那台 toy_offroad。
+   这里没有第二套策略，位姿从行为核那边过来，页面只负责摆和照。 */
+(function () {
+  "use strict";
+
+  var canvas = document.getElementById('view');
+  var gl = canvas.getContext('webgl2', { antialias: true, alpha: false });
+  if (!gl) { document.getElementById('boot').textContent = 'NO WEBGL2'; return; }
+
+  /* ---------------- 小矩阵库 ---------------- */
+  function m4id() { return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]); }
+  function m4mul(a, b) {
+    var o = new Float32Array(16);
+    for (var c = 0; c < 4; c++) for (var r = 0; r < 4; r++) {
+      var s = 0;
+      for (var k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+      o[c * 4 + r] = s;
+    }
+    return o;
+  }
+  function m4persp(fovy, aspect, near, far) {
+    var f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+    return new Float32Array([f / aspect,0,0,0, 0,f,0,0, 0,0,(far + near) * nf,-1, 0,0,2 * far * near * nf,0]);
+  }
+  function m4look(eye, target, up) {
+    var zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+    var zl = Math.hypot(zx, zy, zz) || 1; zx /= zl; zy /= zl; zz /= zl;
+    var xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
+    var xl = Math.hypot(xx, xy, xz) || 1; xx /= xl; xy /= xl; xz /= xl;
+    var yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+    return new Float32Array([
+      xx, yx, zx, 0,
+      xy, yy, zy, 0,
+      xz, yz, zz, 0,
+      -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+      -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+      -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
+      1
+    ]);
+  }
+  function m4model(x, y, z, yaw, sx, sy, sz) {
+    var c = Math.cos(yaw), s = Math.sin(yaw);
+    return new Float32Array([
+      c * sx, 0, -s * sx, 0,
+      0, sy, 0, 0,
+      s * sz, 0, c * sz, 0,
+      x, y, z, 1
+    ]);
+  }
+
+  /* ---------------- 着色 ---------------- */
+  var VS = [
+    '#version 300 es',
+    'layout(location=0) in vec3 aPos;',
+    'layout(location=1) in vec3 aNormal;',
+    'layout(location=2) in vec3 aColor;',
+    'uniform mat4 uVP; uniform mat4 uModel;',
+    'out vec3 vN; out vec3 vC; out vec3 vW;',
+    'void main(){',
+    '  vec4 w = uModel * vec4(aPos,1.0);',
+    '  vW = w.xyz;',
+    '  vN = mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz) * aNormal;',
+    '  vC = aColor;',
+    '  gl_Position = uVP * w;',
+    '}'
+  ].join('\n');
+
+  var FS_SOLID = [
+    '#version 300 es',
+    'precision highp float;',
+    'in vec3 vN; in vec3 vC; in vec3 vW;',
+    'uniform vec3 uLight; uniform vec3 uAmbient; uniform vec3 uEye;',
+    'out vec4 outColor;',
+    'void main(){',
+    '  vec3 n = normalize(vN);',
+    '  float ndl = max(dot(n, uLight), 0.0);',
+    '  vec3 lit = vC * (uAmbient + vec3(0.95,0.92,0.80) * ndl * 0.62);',
+    '  float d = length(vW - uEye);',
+    '  lit *= 1.0 - smoothstep(28.0, 70.0, d) * 0.55;',
+    '  outColor = vec4(lit, 1.0);',
+    '}'
+  ].join('\n');
+
+  /* 地面：两米一格的网，近处才看得见，远处直接化进暗色里。 */
+  var FS_GROUND = [
+    '#version 300 es',
+    'precision highp float;',
+    'in vec3 vN; in vec3 vC; in vec3 vW;',
+    'uniform vec3 uEye;',
+    'out vec4 outColor;',
+    'void main(){',
+    '  vec2 gp = vW.xz * 0.5;',
+    '  vec2 gw = abs(fract(gp - 0.5) - 0.5) / max(fwidth(gp), vec2(0.0001));',
+    '  float grid = 1.0 - min(min(gw.x, gw.y), 1.0);',
+    '  float d = length(vW - uEye);',
+    '  float near = 1.0 - smoothstep(10.0, 60.0, d);',
+    '  vec3 base = vC;',
+    '  base = mix(base, base * 1.70 + vec3(0.022,0.028,0.022), grid * 0.30 * near);',
+    '  base = mix(base, base * 0.74, smoothstep(28.0, 110.0, d));',
+    '  outColor = vec4(base, 1.0);',
+    '}'
+  ].join('\n');
+
+  /* 线和环只画颜色，不参与光照。 */
+  var VS_LINE = [
+    '#version 300 es',
+    'layout(location=0) in vec3 aPos;',
+    'uniform mat4 uVP; uniform mat4 uModel;',
+    'void main(){ gl_Position = uVP * uModel * vec4(aPos,1.0); }'
+  ].join('\n');
+  var FS_LINE = [
+    '#version 300 es',
+    'precision highp float;',
+    'uniform vec4 uColor;',
+    'out vec4 outColor;',
+    'void main(){ outColor = uColor; }'
+  ].join('\n');
+
+  function compile(type, src) {
+    var s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(s) || 'shader');
+    }
+    return s;
+  }
+  function link(vs, fs) {
+    var p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(p) || 'program');
+    }
+    return p;
+  }
+
+  var progSolid = link(VS, FS_SOLID);
+  var progGround = link(VS, FS_GROUND);
+  var progLine = link(VS_LINE, FS_LINE);
+  var uni = {
+    line: {
+      vp: gl.getUniformLocation(progLine, 'uVP'),
+      model: gl.getUniformLocation(progLine, 'uModel'),
+      color: gl.getUniformLocation(progLine, 'uColor')
+    },
+    solid: {
+      vp: gl.getUniformLocation(progSolid, 'uVP'),
+      model: gl.getUniformLocation(progSolid, 'uModel'),
+      light: gl.getUniformLocation(progSolid, 'uLight'),
+      amb: gl.getUniformLocation(progSolid, 'uAmbient'),
+      eye: gl.getUniformLocation(progSolid, 'uEye')
+    },
+    ground: {
+      vp: gl.getUniformLocation(progGround, 'uVP'),
+      model: gl.getUniformLocation(progGround, 'uModel'),
+      eye: gl.getUniformLocation(progGround, 'uEye')
+    }
+  };
+
+  /* ---------------- 几何 ---------------- */
+  function mesh(pos, nor, col, idx) {
+    var o = { vao: gl.createVertexArray(), count: idx.length, mode: gl.TRIANGLES };
+    gl.bindVertexArray(o.vao);
+    function buf(data, loc, size) {
+      var b = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, b);
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+    }
+    buf(new Float32Array(pos), 0, 3);
+    buf(new Float32Array(nor), 1, 3);
+    buf(new Float32Array(col), 2, 3);
+    var ib = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(idx), gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    return o;
+  }
+
+  function cone(out, baseY, radius, height, color, seg) {
+    var start = out.pos.length / 3;
+    var tip = start;
+    out.pos.push(0, baseY + height, 0);
+    out.nor.push(0, 1, 0);
+    out.col.push(color[0] * 1.35, color[1] * 1.30, color[2] * 1.35);
+    for (var i = 0; i <= seg; i++) {
+      var a = i / seg * Math.PI * 2;
+      var cx = Math.cos(a), cz = Math.sin(a);
+      out.pos.push(cx * radius, baseY, cz * radius);
+      var nl = Math.hypot(radius, height) || 1;
+      out.nor.push(cx * height / nl, radius / nl, cz * height / nl);
+      out.col.push(color[0], color[1], color[2]);
+    }
+    for (var j = 0; j < seg; j++) {
+      out.idx.push(tip, start + 2 + j, start + 1 + j);
+    }
+  }
+
+  function trunk(out, radius, height, color, seg) {
+    var start = out.pos.length / 3;
+    for (var i = 0; i <= seg; i++) {
+      var a = i / seg * Math.PI * 2;
+      var cx = Math.cos(a), cz = Math.sin(a);
+      out.pos.push(cx * radius, 0, cz * radius);
+      out.nor.push(cx, 0, cz);
+      out.col.push(color[0], color[1], color[2]);
+      out.pos.push(cx * radius * 0.85, height, cz * radius * 0.85);
+      out.nor.push(cx, 0, cz);
+      out.col.push(color[0] * 1.1, color[1] * 1.1, color[2] * 1.1);
+    }
+    for (var j = 0; j < seg; j++) {
+      var a0 = start + j * 2, b0 = a0 + 1, a1 = a0 + 2, b1 = a0 + 3;
+      out.idx.push(a0, a1, b0, b0, a1, b1);
+    }
+  }
+
+  function disc(out, rx, rz, color, seg) {
+    var start = out.pos.length / 3;
+    out.pos.push(0, 0, 0);
+    out.nor.push(0, 1, 0);
+    out.col.push(color[0], color[1], color[2]);
+    for (var i = 0; i <= seg; i++) {
+      var a = i / seg * Math.PI * 2;
+      out.pos.push(Math.cos(a) * rx, 0, Math.sin(a) * rz);
+      out.nor.push(0, 1, 0);
+      out.col.push(color[0], color[1], color[2]);
+    }
+    for (var j = 0; j < seg; j++) out.idx.push(start, start + 1 + j, start + 2 + j);
+  }
+
+  function empty() { return { pos: [], nor: [], col: [], idx: [] }; }
+
+  /* 一棵简笔松树：一根干，两层宽锥。顶层收窄，别做成尖塔。 */
+  function pine(r, seed) {
+    var o = empty();
+    var h = 3.0 + r * 1.3;
+    var dark = seed % 2 ? [0.104, 0.140, 0.110] : [0.118, 0.158, 0.122];
+    var bark = [0.240, 0.158, 0.108];
+    trunk(o, r * 0.14, h * 0.36, bark, 6);
+    cone(o, h * 0.30, r * 0.96, h * 0.64, dark, 9);
+    cone(o, h * 0.63, r * 0.70, h * 0.42, dark, 9);
+    return o;
+  }
+
+  var GRID_HALF = 120;
+  var groundMesh = (function () {
+    var o = empty();
+    var c = [0.140, 0.152, 0.112];
+    var s = GRID_HALF;
+    o.pos.push(-s, 0, -s, s, 0, -s, s, 0, s, -s, 0, s);
+    for (var i = 0; i < 4; i++) { o.nor.push(0, 1, 0); o.col.push(c[0], c[1], c[2]); }
+    o.idx.push(0, 1, 2, 0, 2, 3);
+    return mesh(o.pos, o.nor, o.col, o.idx);
+  })();
+
+  /* ---------------- 场景对象 ---------------- */
+  var trees = [];      /* { mesh, x, z, shadow } */
+  var carParts = null;
+  var carVAO = [];
+  var trail = [];      /* [{x,z}] */
+  var trailVbo = null, trailVao = null;
+  var goalRing = null;
+  var goalDot = null;
+
+  /* 树影是一个拉长的椭圆，统一朝一个方向倒下去。
+     长度按树冠算，别用树高，不然近处的树影会拖到画面外。 */
+  var SHADOW_DIR = [-0.898, 0.441];
+  var SHADOW_YAW = 3.60;
+
+  function buildTrees(list) {
+    trees.length = 0;
+    for (var i = 0; i < list.length; i++) {
+      var o = list[i];
+      var geo = pine(o[2], i);
+      var treeMesh = mesh(geo.pos, geo.nor, geo.col, geo.idx);
+
+      var R = o[2] * 0.96;
+      var so = empty();
+      disc(so, R * 1.90, R * 0.82, [0.046, 0.058, 0.046], 20);
+      var shadowMesh = mesh(so.pos, so.nor, so.col, so.idx);
+
+      trees.push({
+        mesh: treeMesh, shadow: shadowMesh,
+        x: o[0], z: o[1], r: o[2],
+        sx: o[0] + SHADOW_DIR[0] * R * 1.58,
+        sz: o[1] + SHADOW_DIR[1] * R * 1.58
+      });
+    }
+  }
+
+  /* 目标：一圈细环 + 圆心一个实心点。环半径就是内核的到点阈值（0.35 m），
+     车一进圈就算够到，不会出现"人在圈里却不算数"。 */
+  function buildRing() {
+    var seg = 40, radius = 0.35;
+    var data = new Float32Array(seg * 3);
+    for (var i = 0; i < seg; i++) {
+      var a = i / seg * Math.PI * 2;
+      data[i * 3] = Math.cos(a) * radius;
+      data[i * 3 + 1] = 0;
+      data[i * 3 + 2] = Math.sin(a) * radius;
+    }
+    var vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    var b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    return { vao: vao, count: seg };
+  }
+
+  function buildGoalDot() {
+    var seg = 16, radius = 0.07;
+    var data = new Float32Array((seg + 2) * 3);
+    for (var i = 0; i <= seg; i++) {
+      var a = i / seg * Math.PI * 2;
+      var k = (i + 1) * 3;
+      data[k] = Math.cos(a) * radius;
+      data[k + 1] = 0;
+      data[k + 2] = Math.sin(a) * radius;
+    }
+    var vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    var b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    return { vao: vao, count: seg + 2 };
+  }
+
+  function ensureTrail() {
+    if (trailVao) return;
+    trailVao = gl.createVertexArray();
+    gl.bindVertexArray(trailVao);
+    trailVbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, trailVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(1200 * 3), gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+  }
+
+  /* ---------------- 相机 ---------------- */
+  var view = { yaw: -1.9, pitch: 0.95, dist: 22 };
+  var focus = [0, 0];
+  var focusReady = false;
+
+  var dragging = false, px = 0, py = 0;
+  canvas.addEventListener('pointerdown', function (e) {
+    dragging = true; px = e.clientX; py = e.clientY; canvas.classList.add('drag');
+  });
+  window.addEventListener('pointerup', function () {
+    dragging = false; canvas.classList.remove('drag');
+  });
+  window.addEventListener('pointermove', function (e) {
+    if (!dragging) return;
+    view.yaw -= (e.clientX - px) * 0.005;
+    view.pitch = Math.max(0.30, Math.min(1.40, view.pitch - (e.clientY - py) * 0.004));
+    px = e.clientX; py = e.clientY;
+  });
+  window.addEventListener('wheel', function (e) {
+    view.dist = Math.max(7, Math.min(60, view.dist + e.deltaY * 0.014));
+  }, { passive: true });
+
+  function resize() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    var w = Math.max(1, Math.round(window.innerWidth * dpr));
+    var h = Math.max(1, Math.round(window.innerHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w; canvas.height = h;
+    }
+  }
+  resize();
+  window.addEventListener('resize', resize);
+
+  /* ---------------- 连接 ---------------- */
+  var coreLive = false;
+  var pose = null;
+  var odometer = 0, lastX = 0, lastZ = 0, hasLast = false;
+  var moodEl = document.getElementById('mood');
+  var verbEl = document.getElementById('verb');
+  var spdEl = document.getElementById('spd');
+  var odoEl = document.getElementById('odo');
+  var hitsEl = document.getElementById('hits');
+  var rwEl = document.getElementById('rw');
+  var dotEl = document.getElementById('dot');
+  var linkEl = document.getElementById('linkText');
+  var bootEl = document.getElementById('boot');
+
+  var MOOD_CN = ['休息', '空闲', '环视', '趋近', '专注', '退避'];
+  var MOOD_EN = ['rest', 'idle', 'scan', 'seek', 'work', 'avoid'];
+  var MOOD_COLOR = ['#8d9a8d', '#7d8c7d', '#5fc8c0', '#6fd6a8', '#5b9ee8', '#e8834f'];
+
+  var goal = [0, 0];
+  var goalReady = false;
+
+  function coreDown(text) {
+    coreLive = false;
+    pose = null;
+    hasLast = false;
+    trail.length = 0;
+    dotEl.classList.remove('on');
+    linkEl.textContent = text;
+    moodEl.textContent = '无核';
+    verbEl.textContent = 'no core';
+    moodEl.style.color = '#7a8a7d';
+    spdEl.textContent = '—';
+    odoEl.textContent = '—';
+    hitsEl.textContent = '—';
+    rwEl.textContent = '—';
+    odometer = 0;
+  }
+
+  function connect() {
+    var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    var ws;
+    try { ws = new WebSocket(proto + '//' + location.host + '/stream'); }
+    catch (e) { setTimeout(connect, 900); return; }
+
+    ws.onopen = function () {
+      dotEl.classList.add('on');
+      linkEl.textContent = 'wait · core';
+    };
+    ws.onclose = function () {
+      coreDown('lost · retry');
+      setTimeout(connect, 900);
+    };
+    ws.onmessage = function (ev) {
+      var msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (msg.type === 'core') {
+        if (msg.state === 'running') {
+          coreLive = true;
+          dotEl.classList.add('on');
+          linkEl.textContent = 'live';
+          bootEl.classList.add('gone');
+        } else {
+          coreDown(msg.state === 'exited' ? 'core gone' : 'no core');
+        }
+        return;
+      }
+      if (msg.type === 'world') {
+        buildTrees(msg.obs || []);
+        return;
+      }
+      if (msg.type !== 'pose') return;
+      if (!coreLive) return;
+
+      var m = MOOD_EN.indexOf(msg.mood);
+      if (m >= 0) {
+        moodEl.textContent = MOOD_CN[m];
+        verbEl.textContent = msg.mood;
+        moodEl.style.color = MOOD_COLOR[m];
+      }
+      spdEl.textContent = Number(msg.v || 0).toFixed(2);
+      hitsEl.textContent = msg.hits == null ? 0 : msg.hits;
+      rwEl.textContent = msg.rw == null ? 0 : msg.rw;
+
+      var mv = NaN;
+      if (hasLast) {
+        var dx = msg.x - lastX, dz = msg.z - lastZ;
+        var d = Math.sqrt(dx * dx + dz * dz);
+        if (d > 0.01) mv = Math.atan2(dz, dx);
+        odometer += d;
+        odoEl.textContent = odometer.toFixed(1);
+        if (d > 0.08 && d < 1.5) {
+          trail.push([msg.x, msg.z]);
+          if (trail.length > 1200) trail.shift();
+        }
+      }
+      lastX = msg.x; lastZ = msg.z; hasLast = true;
+
+      if (msg.tx != null && msg.tz != null) { goal[0] = msg.tx; goal[1] = msg.tz; goalReady = true; }
+
+      /* 车头在模型 +x 侧；m4model 把局部 x 轴送到 (cos yaw, -sin yaw)，
+         要让车头对上核的 head，取 yaw = -h。 */
+      pose = { x: msg.x, z: msg.z, h: msg.h, yaw: -msg.h, v: msg.v };
+      if (!focusReady) { focus[0] = pose.x; focus[1] = pose.z; focusReady = true; }
+    };
+  }
+
+  /* ---------------- 车 ---------------- */
+  function setCar(parts) {
+    carParts = parts;
+    carVAO = parts.map(function (p) {
+      var col = new Float32Array(p.positions.length);
+      for (var i = 0; i < p.positions.length / 3; i++) {
+        col[i * 3] = p.color[0];
+        col[i * 3 + 1] = p.color[1];
+        col[i * 3 + 2] = p.color[2];
+      }
+      var nor = p.normals || new Float32Array(p.positions.length);
+      return mesh(p.positions, nor, col, p.indices);
+    });
+  }
+
+  if (window.AEVUM_GLTF) {
+    window.AEVUM_GLTF.load('models/vehicle/toy_offroad.gltf')
+      .then(setCar)
+      .catch(function (e) { console.warn('[forest] 车模没读进来', e); });
+  }
+
+  /* ---------------- 主循环 ---------------- */
+  var CAR_SCALE = 4.6;
+
+  function frame() {
+    requestAnimationFrame(frame);
+    resize();
+
+    if (pose) {
+      focus[0] += (pose.x - focus[0]) * 0.10;
+      focus[1] += (pose.z - focus[1]) * 0.10;
+    }
+
+    var w = canvas.width, h = canvas.height;
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(0.060, 0.074, 0.058, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.disable(gl.CULL_FACE);
+
+    var horiz = Math.cos(view.pitch) * view.dist;
+    var lift = Math.sin(view.pitch) * view.dist;
+    var eye = [
+      focus[0] + Math.sin(view.yaw) * horiz,
+      lift,
+      focus[1] + Math.cos(view.yaw) * horiz
+    ];
+    var target = [focus[0], 0.6, focus[1]];
+    var vp = m4mul(m4persp(44 * Math.PI / 180, w / h, 0.1, 400), m4look(eye, target, [0, 1, 0]));
+    var light = (function () {
+      var l = [0.42, 0.80, 0.30], n = Math.hypot(l[0], l[1], l[2]);
+      return [l[0] / n, l[1] / n, l[2] / n];
+    })();
+
+    /* 地面 */
+    gl.useProgram(progGround);
+    gl.uniformMatrix4fv(uni.ground.vp, false, vp);
+    gl.uniformMatrix4fv(uni.ground.model, false, m4id());
+    gl.uniform3fv(uni.ground.eye, new Float32Array(eye));
+    gl.bindVertexArray(groundMesh.vao);
+    gl.drawElements(gl.TRIANGLES, groundMesh.count, gl.UNSIGNED_INT, 0);
+
+    /* 影子：纯色四边形，统一朝右下倒，压在地面上 */
+    gl.useProgram(progLine);
+    gl.uniformMatrix4fv(uni.line.vp, false, vp);
+    gl.uniform4f(uni.line.color, 0.052, 0.064, 0.052, 1.0);
+    for (var i = 0; i < trees.length; i++) {
+      var t = trees[i];
+      gl.uniformMatrix4fv(uni.line.model, false,
+        m4model(t.sx, 0.012, t.sz, SHADOW_YAW, 1, 1, 1));
+      gl.bindVertexArray(t.shadow.vao);
+      gl.drawElements(gl.TRIANGLES, t.shadow.count, gl.UNSIGNED_INT, 0);
+    }
+
+    /* 树 */
+    gl.useProgram(progSolid);
+    gl.uniformMatrix4fv(uni.solid.vp, false, vp);
+    gl.uniform3fv(uni.solid.light, new Float32Array(light));
+    gl.uniform3f(uni.solid.amb, 0.58, 0.60, 0.52);
+    gl.uniform3fv(uni.solid.eye, new Float32Array(eye));
+    for (var j = 0; j < trees.length; j++) {
+      var tr = trees[j];
+      gl.uniformMatrix4fv(uni.solid.model, false, m4model(tr.x, 0, tr.z, 0, 1, 1, 1));
+      gl.bindVertexArray(tr.mesh.vao);
+      gl.drawElements(gl.TRIANGLES, tr.mesh.count, gl.UNSIGNED_INT, 0);
+    }
+
+    /* 目标：环 + 圈心那个点 */
+    if (!goalRing) goalRing = buildRing();
+    if (!goalDot) goalDot = buildGoalDot();
+    if (goalReady) {
+      var gm = m4model(goal[0], 0.05, goal[1], 0, 1, 1, 1);
+      gl.useProgram(progLine);
+      gl.uniformMatrix4fv(uni.line.vp, false, vp);
+      gl.uniform4f(uni.line.color, 0.45, 0.92, 0.70, 1.0);
+      gl.uniformMatrix4fv(uni.line.model, false, gm);
+      gl.bindVertexArray(goalRing.vao);
+      gl.drawArrays(gl.LINE_LOOP, 0, goalRing.count);
+      gl.uniform4f(uni.line.color, 0.72, 1.0, 0.86, 1.0);
+      gl.bindVertexArray(goalDot.vao);
+      gl.drawArrays(gl.TRIANGLE_FAN, 0, goalDot.count);
+    }
+
+    /* 轨迹：车走过的路，一条细线，越旧越淡由深度自己处理 */
+    if (trail.length > 1) {
+      ensureTrail();
+      var arr = new Float32Array(trail.length * 3);
+      for (var k = 0; k < trail.length; k++) {
+        arr[k * 3] = trail[k][0];
+        arr[k * 3 + 1] = 0.045;
+        arr[k * 3 + 2] = trail[k][1];
+      }
+      gl.useProgram(progLine);
+      gl.uniformMatrix4fv(uni.line.vp, false, vp);
+      gl.uniform4f(uni.line.color, 0.56, 0.90, 0.75, 1.0);
+      gl.uniformMatrix4fv(uni.line.model, false, m4id());
+      gl.bindVertexArray(trailVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, trailVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, arr);
+      gl.drawArrays(gl.LINE_STRIP, 0, trail.length);
+    }
+
+    /* 车 */
+    gl.useProgram(progSolid);
+    if (pose && carVAO.length) {
+      var model = m4model(pose.x, 0, pose.z, pose.yaw, CAR_SCALE, CAR_SCALE, CAR_SCALE);
+      gl.uniformMatrix4fv(uni.solid.model, false, model);
+      for (var q = 0; q < carVAO.length; q++) {
+        gl.bindVertexArray(carVAO[q].vao);
+        gl.drawElements(gl.TRIANGLES, carVAO[q].count, gl.UNSIGNED_INT, 0);
+      }
+    }
+
+    gl.bindVertexArray(null);
+  }
+
+  connect();
+  requestAnimationFrame(frame);
+  /* 连不上也得把画面放出来，不然一直停在 LOADING。 */
+  setTimeout(function () { bootEl.classList.add('gone'); }, 2200);
+})();
+</script>
+</body>
+</html>
