@@ -22,7 +22,10 @@
 #include <string.h>
 
 #ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <io.h>
 #define SLEEP_MS(x) Sleep(x)
 #else
 #include <unistd.h>
@@ -47,6 +50,17 @@
 #define GOAL_FAR 6.5
 #define GOAL_SPREAD 2.2 /* 目标只落在车头正前方这个半角内，不必原地掉头 */
 #define STEPS 1800
+/*
+ * 矫正夹子。像驼背戴背夹子：不改想法，只让坏动作做不出来。戴够一段时间，
+ * 权重上留下痕，习惯就成形，那时候把这一段整块删掉，看它还直不直。
+ * 现在夹的是"倒车"：退得再急也只到 0.2 m/s，退不远，只能在原地转向绕着走。
+ */
+#define CORRECTION_BRACKET 1
+#if CORRECTION_BRACKET
+#define VREV_USED 0.20
+#else
+#define VREV_USED VREV
+#endif
 #define PI 3.14159265358979323846
 #define BOUND ((mem_fx)327680) /* 5 m */
 
@@ -370,6 +384,7 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     const struct mem_npc *npc;
     mem_u32 hit = 0;
     mem_u32 before;
+    mem_u32 mood;
     unsigned int i;
 
     memset(&in, 0, sizeof in);
@@ -400,10 +415,13 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     g->pose.fx = (mem_fx)(cos(g->head) * 65536.0);
     g->pose.fz = (mem_fx)(sin(g->head) * 65536.0);
 
-    /* 先用当前目标算动作；再看这一步到没到，换了目标就重算。 */
+    /* 先用当前目标算动作；再看这一步到没到，换了目标就重算。
+       有人牵着时按"趋近"给油门：避障照样在技能层里躲，但方向听绳子的，
+       不然它心里怕的时候会绕着自己的意思走，牵着也拉不动。 */
     before = g->roam.turns;
-    skill_drive(&g->pose, 1, obs, nobs, g->roam.tx, g->roam.tz, g->mood, &g->avoid, &g->out);
-    roam_step(&g->roam, &g->pose, 1, g->mood, 0, g->out.arrived, BOUND);
+    mood = g->roam.lock ? MEM_NPC_SEEK : g->mood;
+    skill_drive(&g->pose, 1, obs, nobs, g->roam.tx, g->roam.tz, mood, &g->avoid, &g->out);
+    roam_step(&g->roam, &g->pose, 1, mood, 0, g->out.arrived, BOUND);
 
     /*
      * 不设跑道：车爱怎么走怎么走，只在 roam 换目标那一刻，把这个随机目标
@@ -427,10 +445,18 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     g->was_rest = (g->mood == MEM_NPC_REST);
 
     if (g->roam.turns != before)
-        skill_drive(&g->pose, 1, obs, nobs, g->roam.tx, g->roam.tz, g->mood, &g->avoid, &g->out);
+        skill_drive(&g->pose, 1, obs, nobs, g->roam.tx, g->roam.tz,
+                    g->roam.lock ? MEM_NPC_SEEK : g->mood, &g->avoid, &g->out);
 
     g->speed += (double)g->out.throttle / 65536.0 * ACC * DT;
-    g->speed = clampd(g->speed, -VREV, VMAX);
+    /* 夹子只管"自己走"的时候；有人牵着，允许倒车——人拉车本来就得能退。
+       牵着的时候也压速度：绳子是慢慢带的，不是一脚油门。 */
+    g->speed = clampd(g->speed,
+                      g->roam.lock ? -VREV : -VREV_USED,
+                      g->roam.lock ? 1.2 : VMAX);
+    /* 牵着走时到了就停住等下一步：不然它会绕着那个环一直转。 */
+    if (g->roam.lock && g->out.arrived)
+        g->speed = 0;
     if (g->out.arrived)
         g->speed *= 0.5;
     if (g->out.blocked && g->speed > 0)
@@ -529,6 +555,138 @@ static int run_csv(void)
     return 0;
 }
 
+/* 高速跑：同一份核，不开服务、不睡，跑完落盘。用来"戴夹子跑几天"。 */
+static int run_fast(unsigned int n)
+{
+    struct rig g;
+    struct mem_report rep;
+    unsigned int count[MEM_NPC_COUNT];
+    unsigned int i;
+    unsigned int back = 0;
+    double dist = 0;
+    double px;
+    double pz;
+
+    memset(count, 0, sizeof count);
+    place_forest();
+    rig_init(&g);
+    px = g.x;
+    pz = g.z;
+    for (i = 0; i < n; i++) {
+        rig_step(&g, &rep);
+        count[g.mood]++;
+        if (g.speed < -0.02)
+            back++;
+        dist += sqrt((g.x - px) * (g.x - px) + (g.z - pz) * (g.z - pz));
+        px = g.x;
+        pz = g.z;
+    }
+    state_save(&g);
+    fprintf(stderr, "fast: %u steps, %.0f s 夹子=%d\n", n, n * DT,
+            CORRECTION_BRACKET);
+    fprintf(stderr, "fast: path %.1f m, hits %u, reverse %u (%.1f%%) , rewards %u\n",
+            dist, g.hits, back, 100.0 * back / (n ? n : 1u), g.rewards);
+    for (i = 0; i < MEM_NPC_COUNT; i++)
+        fprintf(stderr, "  %-6s %5.1f%%\n", mem_npc_mood_name(i),
+                100.0 * count[i] / (n ? n : 1u));
+    return 0;
+}
+
+/* 人手牵一下：页面把拖动和奖励写成一行塞进 stdin，这里当场改状态。
+   不是替核做决定，是给它一个外部事件——跟伸手把真车挪一下一样。
+   不用 stdio：fgets 会把多行预读进自己的缓冲，之后 PeekNamedPipe 就永远
+   看不到它们了。直接按字节读，自己切行。 */
+static void handle_cmd(struct rig *g, const char *line)
+{
+    double x;
+    double z;
+
+    if (sscanf(line, "grab %lf %lf", &x, &z) == 2) {
+        g->x = clampd(x, -WORLD, WORLD);
+        g->z = clampd(z, -WORLD, WORLD);
+        g->speed = 0;
+        g->pose.x = (mem_fx)(g->x * 65536.0);
+        g->pose.z = (mem_fx)(g->z * 65536.0);
+        /* 位置被换过了，旧目标没意义，下一步重挑。 */
+        g->roam.have = 0;
+        return;
+    }
+    if (sscanf(line, "goal %lf %lf", &x, &z) == 2) {
+        g->roam.tx = (mem_fx)(x * 65536.0);
+        g->roam.tz = (mem_fx)(z * 65536.0);
+        g->roam.have = 1;
+        /* 牵住：目标由人定，roam 这一段不自己换。 */
+        g->roam.lock = 1;
+        return;
+    }
+    if (strncmp(line, "free", 4) == 0) {
+        g->roam.lock = 0;
+        g->roam.have = 0;
+        return;
+    }
+    if (strncmp(line, "reward", 6) == 0) {
+        g->rewards++;
+        return;
+    }
+}
+
+/*
+ * 指令走 UDP，不走 stdin。stdin 是别人给的管道，句柄在服务里经常拿不到，
+ * 埋在句柄里调试比网络贵。一个 UDP 口谁都能发，页面、脚本、命令行都行。
+ */
+#ifdef _WIN32
+static SOCKET g_cmd_sock = INVALID_SOCKET;
+
+static void cmd_sock_open(void)
+{
+    WSADATA w;
+    struct sockaddr_in a;
+    u_long nonblock = 1;
+
+    if (WSAStartup(MAKEWORD(2, 2), &w) != 0)
+        return;
+    g_cmd_sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (g_cmd_sock == INVALID_SOCKET)
+        return;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(8094);
+    a.sin_addr.s_addr = inet_addr("127.0.0.1");
+    if (bind(g_cmd_sock, (struct sockaddr *)&a, sizeof a) == SOCKET_ERROR) {
+        closesocket(g_cmd_sock);
+        g_cmd_sock = INVALID_SOCKET;
+        return;
+    }
+    ioctlsocket(g_cmd_sock, FIONBIO, &nonblock);
+}
+
+static void drain_cmd_sock(struct rig *g)
+{
+    char buf[256];
+    struct sockaddr_in from;
+    int fl;
+    int n;
+
+    if (g_cmd_sock == INVALID_SOCKET)
+        return;
+    for (;;) {
+        fl = (int)sizeof from;
+        n = recvfrom(g_cmd_sock, buf, (int)sizeof buf - 1, 0,
+                     (struct sockaddr *)&from, &fl);
+        if (n <= 0)
+            return;
+        buf[n] = 0;
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+            buf[--n] = 0;
+        if (n > 0)
+            handle_cmd(g, buf);
+    }
+}
+#else
+static void cmd_sock_open(void) {}
+static void drain_cmd_sock(struct rig *g) { (void)g; }
+#endif
+
 static int run_serve(void)
 {
     struct rig g;
@@ -537,6 +695,7 @@ static int run_serve(void)
 
     place_forest();
     rig_init(&g);
+    cmd_sock_open();
     signal(SIGINT, on_stop);
     signal(SIGTERM, on_stop);
 
@@ -550,6 +709,7 @@ static int run_serve(void)
     fflush(stdout);
 
     for (;;) {
+        drain_cmd_sock(&g);
         rig_step(&g, &rep);
         printf("{\"type\":\"pose\",\"t\":%.1f,\"x\":%.3f,\"z\":%.3f,\"h\":%.4f,"
                "\"v\":%.3f,\"mood\":\"%s\",\"thr\":%.3f,\"steer\":%.3f,"
@@ -575,17 +735,22 @@ static int run_serve(void)
 int main(int argc, char **argv)
 {
     int serve = 0;
+    unsigned int fast = 0;
     int i;
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--serve") == 0) {
             serve = 1;
+        } else if (strcmp(argv[i], "--fast") == 0 && i + 1 < argc) {
+            fast = (unsigned int)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--state") == 0 && i + 1 < argc) {
             snprintf(g_state, sizeof g_state, "%s", argv[++i]);
         }
     }
     /* 哪个二进制在跑，日志里要认得出，不然"换了没有"没法核对。 */
     fprintf(stderr, "build: %s %s\n", __DATE__, __TIME__);
+    if (fast)
+        return run_fast(fast);
     if (serve)
         return run_serve();
     return run_csv();

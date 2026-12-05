@@ -229,7 +229,11 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
         thr = (mem_fx)45875; /* 0.70 */
         break;
     case SKILL_AVOID:
-        thr = (mem_fx)-39322; /* -0.60 */
+        /*
+         * 夹子：退避不许倒。要绕就往前带一点，同时打舵拐过去。
+         * 原来这里给负油门，一进退避就一路倒，成了"习惯性后退"。
+         */
+        thr = (mem_fx)6554; /* 0.10 往前蹭，靠舵绕 */
         break;
     case SKILL_SCAN:
         thr = 0; /* 原地看，不动 */
@@ -363,12 +367,20 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
      * 变成原地磨——油门一给又顶上，撞一下速度掉到零，掉到零就转不了弯，
      * 下一拍再顶上，车就一直贴在那里。退出接触范围再重新看这一步。
      */
-    if (nearest <= AVOID_STOP)
+    /*
+     * 贴住锁（夹子）。贴到刹车线以内先停住，只留满舵：不倒退，等速度归零后
+     * 靠舵和前蹭脱开。以前这里连着倒退几拍，就是"习惯性后退"的直接来源。
+     */
+    if (nearest <= AVOID_STOP && av->hard >= 4)
         av->back = AVOID_BACK_TICKS;
     if (av->back > 0) {
         av->back--;
         out->steer = clamp1((mem_fx)(av->side >= 0 ? 1 : -1) * AVOID_GAIN);
-        out->throttle = AVOID_BACK;
+        /*
+         * 只给极小的负油门。自行车模型速度为零就转不了向，贴死了完全不给油
+         * 会死锁在原地；给大负油门又变成一路倒。留 -0.05，退得比走还慢。
+         */
+        out->throttle = (mem_fx)-3277; /* -0.05 */
         out->gain = av->gain;
     }
 }

@@ -15,6 +15,7 @@ void roam_init(struct roam_state *r)
     r->taps = 0;
     r->turns = 0;
     r->mood_last = 0xFFFFFFFFu;   /* 没有 mood 跟它相同，第一拍必换 */
+    r->lock = 0;
 }
 
 void roam_step(struct roam_state *r, const struct skill_pose *pose, mem_u32 posed,
@@ -28,6 +29,15 @@ void roam_step(struct roam_state *r, const struct skill_pose *pose, mem_u32 pose
 
     if (!posed || pose == 0)
         return;
+
+    /*
+     * 有人牵着：目标由外面定，这一层不换。车照样自己挑油门和方向，
+     * 只是"去哪"暂时听人的——像手里那根绳，不是把手按在方向盘上。
+     */
+    if (r->lock) {
+        r->leg = 0;
+        return;
+    }
 
     /*
      * 休息：目标就是此刻的脚下，而且每一拍都跟着脚下走。只设一次不够——
@@ -70,8 +80,16 @@ void roam_step(struct roam_state *r, const struct skill_pose *pose, mem_u32 pose
         r->tx = pose->x + mem_mul((mem_fx)196608, pose->fz);
         r->tz = pose->z - mem_mul((mem_fx)196608, pose->fx);
     } else if (mood == SKILL_AVOID) {
-        r->tx = pose->x - mem_mul((mem_fx)327680, pose->fx);
-        r->tz = pose->z - mem_mul((mem_fx)327680, pose->fz);
+        /*
+         * 绕行点放在侧前方，不放在身后。放身后等于命令它一路倒车，那就是
+         * "习惯性后退"的根。绕过去才是避障，退出去只是躲。
+         * 左右按换目标的次数交替，免得每次都往同一侧绕。
+         */
+        mem_fx fwd = (mem_fx)262144;  /* 4.0 m */
+        mem_fx side = (mem_fx)((r->turns & 1u) ? 196608 : -196608); /* ±3.0 m */
+
+        r->tx = pose->x + mem_mul(fwd, pose->fx) + mem_mul(side, pose->fz);
+        r->tz = pose->z + mem_mul(fwd, pose->fz) - mem_mul(side, pose->fx);
     } else {
         /*
          * 步数哈希选向：同一段步数序列走同一条线，没有随机源。

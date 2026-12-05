@@ -32,7 +32,7 @@ $sources = @(
 if ($Build) {
     & "C:\msys64\ucrt64\bin\gcc.exe" -O2 -std=c99 -Wall `
         -Isrc/kernel/common/memoria -Isrc/kernel/common/skill `
-        @sources -lm -o build\driver-forest.exe
+        @sources -lm -lws2_32 -o build\driver-forest.exe
     if ($LASTEXITCODE -ne 0) { throw "gcc failed with $LASTEXITCODE" }
     "built build\driver-forest.exe"
 }

@@ -25,6 +25,7 @@ struct roam_state {
     mem_u32 taps;   /* 总共被调用多少拍，选向的哈希输入 */
     mem_u32 turns;  /* 换过几次目标，只用于读数 */
     mem_u32 mood_last;  /* 上一拍的 mood，用来抓"刚决定休息"那一拍 */
+    mem_u32 lock;   /* 目标由外面牵着，自己不换：鼠标拉着走时置 1 */
 };
 
 void roam_init(struct roam_state *r);

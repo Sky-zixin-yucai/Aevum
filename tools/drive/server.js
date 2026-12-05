@@ -12,8 +12,13 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const dgram = require('dgram');
 const { spawn } = require('child_process');
 const readline = require('readline');
+
+/* 指令不走 driver 的 stdin：那个口在某些启动方式下拿不到。UDP 一个口最稳。 */
+const CMD_PORT = 8094;
+const cmdSock = dgram.createSocket('udp4');
 
 const PORT = parseInt(process.argv[2] || '8090', 10);
 const ROOT = path.resolve(__dirname, '..', '..', 'interface', 'web');
@@ -68,6 +73,31 @@ function broadcast(line) {
 
 const server = http.createServer((req, res) => {
   let url = decodeURIComponent(req.url.split('?')[0]);
+
+  /*
+   * 人手牵车：页面把"拖到哪 / 给一分 / 指个目标"写成 POST，这里原样写进
+   * driver 的 stdin。服务照旧不做决定，只当一根线。
+   */
+  if (url === '/cmd') {
+    if (req.method !== 'POST') { res.writeHead(405).end(); return; }
+    let body = '';
+    req.on('data', (d) => { body += d; if (body.length > 4096) req.destroy(); });
+    req.on('end', () => {
+      let line = '';
+      try {
+        const j = JSON.parse(body);
+        if (j.op === 'grab' && isFinite(j.x) && isFinite(j.z)) line = 'grab ' + j.x + ' ' + j.z + '\n';
+        else if (j.op === 'goal' && isFinite(j.x) && isFinite(j.z)) line = 'goal ' + j.x + ' ' + j.z + '\n';
+        else if (j.op === 'free') line = 'free\n';
+        else if (j.op === 'reward') line = 'reward\n';
+      } catch (e) { line = ''; }
+      if (line) cmdSock.send(line, CMD_PORT, '127.0.0.1');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: !!line && !!driver }));
+    });
+    return;
+  }
+
   /* 世界页用 /engine/... 引引擎脚本，这里把它映射回仓库里的 engine 目录。 */
   let base = ROOT;
   if (url.startsWith('/engine/')) { base = ENGINE; url = url.slice('/engine'.length); }
@@ -125,7 +155,7 @@ function startDriver() {
 
   /* 快照路径原样交给 driver：换二进制时两边指着同一个文件，行为接着走。 */
   if (si > 0 && process.argv[si + 1]) args.push('--state', process.argv[si + 1]);
-  driver = spawn(DRIVER, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  driver = spawn(DRIVER, args, { stdio: ['pipe', 'pipe', 'pipe'] });
   readline.createInterface({ input: driver.stdout }).on('line', broadcast);
   driver.stderr.on('data', (d) => process.stderr.write('[driver] ' + d));
   driver.on('exit', (code) => {

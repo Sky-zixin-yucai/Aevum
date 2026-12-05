@@ -12,6 +12,7 @@
   body { font:13px/1.4 "Segoe UI", system-ui, sans-serif; color:var(--ink); }
   #view { position:fixed; inset:0; display:block; width:100%; height:100%; cursor:grab; }
   #view.drag { cursor:grabbing; }
+  #ui { position:fixed; inset:0; width:100%; height:100%; pointer-events:none; }
   .hud { position:fixed; padding:10px 13px 11px; border-radius:8px;
     background:rgba(9,13,10,.66); border:1px solid rgba(180,220,180,.07);
     backdrop-filter:blur(6px); }
@@ -34,6 +35,7 @@
 </head>
 <body>
 <canvas id="view"></canvas>
+<canvas id="ui"></canvas>
 
 <div class="hud" id="state">
   <span class="tag">STATE</span>
@@ -46,7 +48,7 @@
     <dt>reward</dt><dd id="rw">0</dd>
   </dl>
 </div>
-<div class="hud" id="core"><i id="dot"></i><span id="linkText">connecting</span></div>`n<div id="hint">拖拽 旋转视角　滚轮 远近</div>
+<div class="hud" id="core"><i id="dot"></i><span id="linkText">connecting</span></div>`n<div id="hint">按住地面牵车　点车 +1　右键转视角　滚轮 远近</div>
 <div id="boot">LOADING FOREST</div>
 
 <script src="js/scene/gltf-mesh.js"></script>
@@ -60,6 +62,8 @@
   var canvas = document.getElementById('view');
   var gl = canvas.getContext('webgl2', { antialias: true, alpha: false });
   if (!gl) { document.getElementById('boot').textContent = 'NO WEBGL2'; return; }
+  var uic = document.getElementById('ui');
+  var uig = uic.getContext('2d');
 
   /* ---------------- 小矩阵库 ---------------- */
   function m4id() { return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]); }
@@ -404,20 +408,220 @@
   var view = { yaw: -1.9, pitch: 0.95, dist: 22 };
   var focus = [0, 0];
   var focusReady = false;
+  var CAM = { eye: null, target: null };
 
-  var dragging = false, px = 0, py = 0;
+  /* 屏幕点打到地面上：用相机基向量直接求交，不碰矩阵布局。 */
+  function screenToGround(cx, cy) {
+    if (!CAM.eye || !CAM.target) return null;
+    var rect = canvas.getBoundingClientRect();
+    var nx = ((cx - rect.left) / rect.width) * 2 - 1;
+    var ny = 1 - ((cy - rect.top) / rect.height) * 2;
+    var f = [CAM.target[0] - CAM.eye[0], CAM.target[1] - CAM.eye[1], CAM.target[2] - CAM.eye[2]];
+    var fl = Math.hypot(f[0], f[1], f[2]);
+    if (fl < 1e-6) return null;
+    f[0] /= fl; f[1] /= fl; f[2] /= fl;
+    var r = [-f[2], 0, f[0]];
+    var rl = Math.hypot(r[0], r[2]);
+    if (rl < 1e-6) return null;
+    r[0] /= rl; r[2] /= rl;
+    var u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+    var tanH = Math.tan(22 * Math.PI / 180);
+    var aspect = rect.width / Math.max(1, rect.height);
+    var d = [
+      f[0] + r[0] * (nx * tanH * aspect) + u[0] * (ny * tanH),
+      f[1] + r[1] * (nx * tanH * aspect) + u[1] * (ny * tanH),
+      f[2] + r[2] * (nx * tanH * aspect) + u[2] * (ny * tanH)
+    ];
+    if (d[1] > -1e-4) return null;
+    var t = -CAM.eye[1] / d[1];
+    if (t < 0) return null;
+    return [CAM.eye[0] + d[0] * t, CAM.eye[2] + d[2] * t];
+  }
+
+  function sendCmd(op) {
+    try {
+      fetch('/cmd', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(op)
+      });
+    } catch (e) { /* 服务没在也不要紧，下一次再发 */ }
+  }
+
+  /* 相机基向量：屏幕<->地面两个方向都用它 */
+  function camBasis() {
+    if (!CAM.eye || !CAM.target) return null;
+    var f = [CAM.target[0] - CAM.eye[0], CAM.target[1] - CAM.eye[1], CAM.target[2] - CAM.eye[2]];
+    var fl = Math.hypot(f[0], f[1], f[2]);
+    if (fl < 1e-6) return null;
+    f[0] /= fl; f[1] /= fl; f[2] /= fl;
+    var r = [-f[2], 0, f[0]];
+    var rl = Math.hypot(r[0], r[2]);
+    if (rl < 1e-6) return null;
+    r[0] /= rl; r[2] /= rl;
+    var u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+    return { f: f, r: r, u: u };
+  }
+
+  /* 世界点投到屏幕像素：用来找车的屏幕位置，画绳子、判有没有点中它 */
+  function projectToScreen(x, y, z) {
+    var b = camBasis();
+    if (!b) return null;
+    var d = [x - CAM.eye[0], y - CAM.eye[1], z - CAM.eye[2]];
+    var cz = d[0] * b.f[0] + d[1] * b.f[1] + d[2] * b.f[2];
+    if (cz <= 0.05) return null;
+    var rect = canvas.getBoundingClientRect();
+    var tanH = Math.tan(22 * Math.PI / 180);
+    var aspect = rect.width / Math.max(1, rect.height);
+    var cx = d[0] * b.r[0] + d[1] * b.r[1] + d[2] * b.r[2];
+    var cy = d[0] * b.u[0] + d[1] * b.u[1] + d[2] * b.u[2];
+    var nx = cx / (cz * tanH * aspect);
+    var ny = cy / (cz * tanH);
+    return [rect.left + (nx * 0.5 + 0.5) * rect.width,
+            rect.top + (1 - (ny * 0.5 + 0.5)) * rect.height];
+  }
+
+  /* ---------------- 鼠标：绳子牵着走 ---------------- */
+  var mode = null;      /* 'rope' 牵 | 'pat' 点车 | 'orbit' 转视角 */
+  var px = 0, py = 0, moved = 0;
+  var rope = { on: false, mx: 0, my: 0 };
+  var floaters = [];
+  var lastGoal = 0;
+
+  function carScreen() {
+    if (!pose) return null;
+    return projectToScreen(pose.x, 0.30, pose.z);
+  }
+
+  function pat() {
+    sendCmd({ op: 'reward' });
+    var s = carScreen();
+    if (s) floaters.push({ t: performance.now(), x: s[0], y: s[1] - 26 });
+    if (floaters.length > 8) floaters.shift();
+  }
+
+  function pull(x, y) {
+    var g = screenToGround(x, y);
+    if (!g) return;
+    var now = performance.now();
+    if (now - lastGoal < 70) return;   /* 别把口子刷爆，车也跟不上 */
+    lastGoal = now;
+    /* 目标卡在车前方不远处：绳子松了它不必一路冲过去 */
+    var x2 = g[0], z2 = g[1];
+    if (pose) {
+      var dx = x2 - pose.x, dz = z2 - pose.z;
+      var d = Math.hypot(dx, dz);
+      var LIM = 3.2;
+      if (d > LIM) { x2 = pose.x + dx / d * LIM; z2 = pose.z + dz / d * LIM; }
+    }
+    sendCmd({ op: 'goal', x: +x2.toFixed(3), z: +z2.toFixed(3) });
+  }
+
+  canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+
   canvas.addEventListener('pointerdown', function (e) {
-    dragging = true; px = e.clientX; py = e.clientY; canvas.classList.add('drag');
+    px = e.clientX; py = e.clientY; moved = 0;
+    if (e.button === 2) {
+      mode = 'orbit';
+    } else if (e.button === 0) {
+      var s = carScreen();
+      if (s && Math.hypot(e.clientX - s[0], e.clientY - s[1]) < 64) {
+        /* 点在车上，不是在拉它：拍一下，给一分。 */
+        mode = 'pat';
+        pat();
+      } else if (screenToGround(e.clientX, e.clientY)) {
+        mode = 'rope';
+        rope.on = true; rope.mx = e.clientX; rope.my = e.clientY;
+        pull(e.clientX, e.clientY);
+      } else {
+        mode = 'orbit';
+      }
+    }
+    canvas.classList.add('drag');
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
   });
-  window.addEventListener('pointerup', function () {
-    dragging = false; canvas.classList.remove('drag');
-  });
+
   window.addEventListener('pointermove', function (e) {
-    if (!dragging) return;
-    view.yaw -= (e.clientX - px) * 0.005;
-    view.pitch = Math.max(0.30, Math.min(1.40, view.pitch - (e.clientY - py) * 0.004));
+    if (!mode) return;
+    var dx = e.clientX - px, dy = e.clientY - py;
+    moved += Math.abs(dx) + Math.abs(dy);
+    if (mode === 'orbit') {
+      view.yaw -= dx * 0.005;
+      view.pitch = Math.max(0.30, Math.min(1.40, view.pitch - dy * 0.004));
+    } else if (mode === 'rope') {
+      rope.mx = e.clientX; rope.my = e.clientY;
+      pull(e.clientX, e.clientY);
+    }
     px = e.clientX; py = e.clientY;
   });
+
+  window.addEventListener('pointerup', function (e) {
+    /* 松手：绳交回去，它自己接着走。 */
+    if (mode === 'rope') { rope.on = false; sendCmd({ op: 'free' }); }
+    /* 右键没拖动，也算拍一下。 */
+    if (mode === 'orbit' && e.button === 2 && moved < 6) pat();
+    mode = null;
+    canvas.classList.remove('drag');
+    try { canvas.releasePointerCapture(e.pointerId); } catch (err) {}
+  });
+
+  /* 绳子与 +1：一层 2D 画在最上面，不碰 WebGL */
+  function drawUI() {
+    var w = uic.clientWidth, h = uic.clientHeight;
+    var dpr = uic.width / Math.max(1, w);
+    uig.setTransform(dpr, 0, 0, dpr, 0, 0);
+    uig.clearRect(0, 0, w, h);
+    if (rope.on) {
+      var s = carScreen();
+      if (s) {
+        var mx = rope.mx, my = rope.my;
+        var len = Math.hypot(mx - s[0], my - s[1]);
+        /* 挂钩点在车壳外：沿背离方向退一点，绳不压到车身 */
+        var hx = s[0], hy = s[1];
+        if (len > 1) { hx = s[0] + (s[0] - mx) / len * 22; hy = s[1] + (s[1] - my) / len * 22; }
+        var sag = Math.min(90, len * 0.26);
+        var cx1 = (hx + mx) / 2, cy1 = (hy + my) / 2 + sag;
+        /* 绳：先描一道暗底，再压一道亮麻色，暗林里才看得见 */
+        uig.lineCap = 'round';
+        uig.strokeStyle = 'rgba(24,20,12,.55)';
+        uig.lineWidth = 4.2;
+        uig.beginPath();
+        uig.moveTo(hx, hy);
+        uig.quadraticCurveTo(cx1, cy1, mx, my);
+        uig.stroke();
+        uig.strokeStyle = 'rgba(232,208,146,.92)';
+        uig.lineWidth = 2.2;
+        uig.stroke();
+        /* 车端挂钩 */
+        uig.fillStyle = 'rgba(232,208,146,.95)';
+        uig.beginPath();
+        uig.arc(hx, hy, 2.6, 0, Math.PI * 2);
+        uig.fill();
+        /* 手端绳环 */
+        uig.strokeStyle = 'rgba(232,208,146,.85)';
+        uig.lineWidth = 1.6;
+        uig.beginPath();
+        uig.arc(mx, my, 7, 0, Math.PI * 2);
+        uig.stroke();
+        uig.fillStyle = 'rgba(232,208,146,.9)';
+        uig.beginPath();
+        uig.arc(mx, my, 2.4, 0, Math.PI * 2);
+        uig.fill();
+      }
+    }
+    var now = performance.now();
+    floaters = floaters.filter(function (f) { return now - f.t < 900; });
+    for (var i = 0; i < floaters.length; i++) {
+      var f = floaters[i];
+      var k = (now - f.t) / 900;
+      uig.globalAlpha = 1 - k;
+      uig.fillStyle = '#8fe3b4';
+      uig.font = '600 16px "Segoe UI", system-ui, sans-serif';
+      uig.textAlign = 'center';
+      uig.fillText('+1', f.x, f.y - k * 34);
+      uig.globalAlpha = 1;
+    }
+  }
   window.addEventListener('wheel', function (e) {
     view.dist = Math.max(7, Math.min(60, view.dist + e.deltaY * 0.014));
   }, { passive: true });
@@ -428,6 +632,9 @@
     var h = Math.max(1, Math.round(window.innerHeight * dpr));
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w; canvas.height = h;
+    }
+    if (uic.width !== w || uic.height !== h) {
+      uic.width = w; uic.height = h;
     }
   }
   resize();
@@ -535,6 +742,7 @@
       /* 车头在模型 +x 侧；m4model 把局部 x 轴送到 (cos yaw, -sin yaw)，
          要让车头对上核的 head，取 yaw = -h。 */
       pose = { x: msg.x, z: msg.z, h: msg.h, yaw: -msg.h, v: msg.v };
+      window.POS = { x: msg.x, z: msg.z, v: msg.v, mood: msg.mood };
       if (!focusReady) { focus[0] = pose.x; focus[1] = pose.z; focusReady = true; }
     };
   }
@@ -588,6 +796,8 @@
       focus[1] + Math.cos(view.yaw) * horiz
     ];
     var target = [focus[0], 0.6, focus[1]];
+    CAM.eye = eye;
+    CAM.target = target;
     var vp = m4mul(m4persp(44 * Math.PI / 180, w / h, 0.1, 400), m4look(eye, target, [0, 1, 0]));
     var light = (function () {
       var l = [0.42, 0.80, 0.30], n = Math.hypot(l[0], l[1], l[2]);
@@ -674,6 +884,7 @@
     }
 
     gl.bindVertexArray(null);
+    drawUI();
   }
 
   connect();
