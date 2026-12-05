@@ -240,7 +240,7 @@ static void handle_user_page_fault(struct trap_frame *frame, u32 code, u32 scaus
     __asm__ volatile("csrr %0, stval" : "=r"(stval));
 
     /*
-     * 许诺兑现：地址在许诺区间内就取一片、补页表，sepc 不动，
+     * 虚拟内存兑现：地址在许下的区间内就取一片、补页表，sepc 不动，
      * 返回后这条指令重新执行。命中不算故障，只有落空才是 SIGSEGV。
      */
     if (p != 0 && p->desc.state != PROCESS_ZOMBIE &&
@@ -249,12 +249,12 @@ static void handle_user_page_fault(struct trap_frame *frame, u32 code, u32 scaus
 
         if (committed_prints < 4u) {
             committed_prints++;
-            uart_puts("vm: commit va=0x");
-            uart_put_u32(stval);
-            uart_puts(" frames=");
+            uart_puts("vm: shard ");
             uart_put_u32(vm_frame_used());
             uart_puts("/");
             uart_put_u32(vm_frame_total());
+            uart_puts(" at 0x");
+            uart_put_hex(stval);
             uart_puts("\n");
         }
         return;

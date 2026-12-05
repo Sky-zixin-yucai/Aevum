@@ -18,18 +18,18 @@
 #define VM_PCIE_MMIO_BASE 0x40000000u
 
 /*
- * 帧：物理内存的最小可交付单位。
+ * 片：分片机存储的最小可交付单位。
  *
- * 内核没有堆分配器，所以池是编译期定长的一块静态内存，位图管空闲。
- * 许诺可以远大于它——这正是虚拟内存的意思：地址空间是许诺，帧是兑现。
- * 池空了就是空了，调用方必须处理，不假装还有内存。
+ * 内核没有堆分配器，所以存储是编译期定长的一块静态内存，位图管空闲。
+ * 虚拟内存可以远大于它——地址空间许给分片机，物理内存只按片兑现。
+ * 存储空了就是空了，调用方必须处理，不假装还有内存。
  */
 #define VM_FRAME_SIZE 4096u
 #define VM_FRAME_COUNT 512u                     /* 2 MiB 可交付 */
 #define VM_FRAME_BYTES (VM_FRAME_SIZE * VM_FRAME_COUNT)
 
 /*
- * 许诺窗口：0x81008000 起 16 MiB，覆盖 4 个 4 MiB 窗口。
+ * 虚拟内存窗口：0x81008000 起 16 MiB，覆盖 4 个 4 MiB 窗口。
  * 代码段与栈仍在窗口 0（0x81000000），堆从窗口 0 的尾部接下去。
  */
 #define VM_HEAP_BASE VM_USER_TOP
@@ -41,7 +41,7 @@
 #define VM_PROT_READ 1u
 #define VM_PROT_WRITE 2u
 
-/* 一段许诺：只记账，不建页表。fault 时才向帧池要片。 */
+/* 虚拟内存的一段：只记账，不建页表。fault 时才向分片机存储要片。 */
 struct vm_area {
     u32 base;
     u32 size;
@@ -50,9 +50,9 @@ struct vm_area {
 };
 
 /*
- * 每个进程一份 Sv32 根页表、四张二级页表，以及自己的许诺表。
- * root/l1 仍是静态物理页，按进程槽对应；代码与栈仍是静态页，
- * 只有许诺区里的页才来自帧池。
+ * 一台分片机：一份 Sv32 根页表、四张二级页表，以及自己的虚拟内存表。
+ * root/l1 仍是静态物理页，按分片机槽对应；代码与栈仍是静态页，
+ * 只有虚拟内存区里的页才来自分片机存储。
  */
 struct vm_space {
     u32 root_pa;
@@ -96,14 +96,15 @@ int vm_space_code_writable(struct vm_space *space);
 int vm_space_code_executable(struct vm_space *space);
 
 /*
- * 许诺一段地址：只在表里记一笔，页表不动，物理页不占。
+ * 虚拟内存：许下一段地址。只在表里记一笔，页表不动，物理页不占。
  * 失败返回 -1（表满或越界）。
  */
 int vm_reserve(struct vm_space *space, u32 va, u32 size, u32 prot);
 
 /*
- * 兑现一次访问：地址落在许诺内就取片、填页表、返回 0（调用方重新执行
- * 那条指令）；落在许诺外或权限不符返回 -1，缺页仍按故障处理。
+ * 分片机交付：一次访问的地址落在虚拟内存里，就取一片、填页表、返回 0
+ * （调用方重新执行那条指令）；落在虚拟内存外或权限不符返回 -1，缺页仍按
+ * 故障处理。
  */
 int vm_fault(struct vm_space *space, u32 va, int write);
 

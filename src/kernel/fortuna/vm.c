@@ -26,12 +26,12 @@
 /*
  * 内核页表只映射 S-mode 需要的东西：
  * - PLIC、UART；
- * - 0x80000000 起的四个内核大页（16 MiB）。帧池与每进程静态页都是
+ * - 0x80000000 起的四个内核大页（16 MiB）。分片机存储与每台分片机的静态页都是
  *   编译期数组，BSS 已经越过第一个 4 MiB 大页，映射少了会在访问池尾
  *   时直接掉进无处理器的 S-mode page fault，表现为启动后静默卡住；
  * - 0x81000000 的引导镜像大页，启动时用来把 .user 拷进每进程页帧。
  * 用户进程页表使用独立的根页表和四张二级页表，用户代码/栈 VA 固定，
- * 堆是许诺区，页由帧池在缺页时兑现。
+ * 堆是虚拟内存区，页由分片机存储在缺页时兑现。
  */
 #define VM_KERNEL_MAP_PAGES 4u
 
@@ -44,7 +44,7 @@ static u8 space_code[VM_SPACE_MAX][VM_USER_CODE_SIZE]
     __attribute__((aligned(4096)));
 static u8 space_stack[VM_SPACE_MAX][4096] __attribute__((aligned(4096)));
 
-/* 片池：位图 1 = 已交付。池空即 OOM，没有第二来源。 */
+/* 分片机存储：位图 1 = 已交付。空了即 OOM，没有第二来源。 */
 static u8 frame_pool[VM_FRAME_COUNT][VM_FRAME_SIZE]
     __attribute__((aligned(4096)));
 #define FRAME_WORDS ((VM_FRAME_COUNT + 31u) / 32u)
@@ -227,7 +227,7 @@ int vm_space_create_image(struct vm_space *space, u8 slot,
         }
     }
 
-    /* 每个新地址空间默认许诺整段堆，物理一个字节都不占。 */
+    /* 每台分片机默认许下整段堆的虚拟内存，物理一个字节都不占。 */
     (void)vm_reserve(space, VM_HEAP_BASE, VM_HEAP_SIZE,
                      VM_PROT_READ | VM_PROT_WRITE);
     return 0;
@@ -258,13 +258,13 @@ int vm_space_clone(struct vm_space *dst, const struct vm_space *src, u8 slot)
 
         for (i = 0; i < VM_L1_COUNT; i++)
             dst->l1_pa[i] = (u32)space_l1[slot][i];
-        /* 许诺照抄：fork 出来的进程继承同样的地址空间形状。 */
+        /* 虚拟内存照抄：fork 出来的分片机继承同样的地址空间形状。 */
         for (i = 0; i < VM_AREA_MAX; i++)
             dst->area[i] = src->area[i];
 
         /*
          * 父进程已经兑现的页要真的复制：fork 的语义是子进程拿到同样的
-         * 内容，不是同一片零页。还没兑现的部分继续留在许诺里。
+         * 内容，不是同一片零页。还没兑现的部分继续留在虚拟内存里。
          */
         for (i = 0; i < VM_L1_COUNT; i++) {
             const u32 *pl1 = (const u32 *)src->l1_pa[i];
@@ -297,7 +297,7 @@ void vm_space_free(struct vm_space *space)
     if (space == 0)
         return;
 
-    /* 只回收片池里的页；代码与栈是静态页，不归片池管。 */
+    /* 只回收分片机存储里的片；代码与栈是静态页，不归存储管。 */
     if (space->used && space->slot < VM_SPACE_MAX) {
         for (w = 0; w < VM_L1_COUNT; w++) {
             u32 *l1 = space_l1[space->slot][w];
