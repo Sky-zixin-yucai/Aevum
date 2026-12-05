@@ -13,6 +13,7 @@
 #include "mem_voice.h"
 #include "memoria.h"
 #include "ref_float.h"
+#include "skill.h"
 
 static int failures;
 
@@ -1501,6 +1502,94 @@ static void test_voice_policy(void)
     }
 }
 
+/*
+ * 技能层不是核的一部分，但它和核共用一套定点原语与一套构建，所以测试放
+ * 在这里跑。它要证明的只有一件事：同样的位姿、目标、障碍，两次调用逐位
+ * 相同，且方向符号与世界坐标一致（x 右、z 前）。
+ */
+static void test_skill(void)
+{
+    struct skill_pose p;
+    struct skill_obs obs[2];
+    struct skill_out a;
+    struct skill_out b;
+
+    /* 六态数值必须与核一致，否则桥接时静默错位。 */
+    check((int)SKILL_REST == (int)MEM_NPC_REST && (int)SKILL_IDLE == (int)MEM_NPC_IDLE &&
+              (int)SKILL_SCAN == (int)MEM_NPC_SCAN && (int)SKILL_SEEK == (int)MEM_NPC_SEEK &&
+              (int)SKILL_WORK == (int)MEM_NPC_WORK && (int)SKILL_AVOID == (int)MEM_NPC_AVOID,
+          "skill moods line up with the core");
+
+    p.x = 0;
+    p.z = 0;
+    p.fx = 0;
+    p.fz = MEM_FX_ONE; /* 朝 +z，也就是正前 */
+
+    /* 正前方一米、无遮挡：给油、几乎不打方向。 */
+    skill_drive(&p, 1, 0, 0, 0, MEM_FX_ONE, SKILL_WORK, &a);
+    check(a.throttle > q(0.5), "a clear target ahead gets throttle");
+    check(a.steer > -q(0.1) && a.steer < q(0.1), "and almost no steering");
+    check(a.blocked == 0, "nothing in the way");
+    check(a.arrived == 0, "and not there yet");
+
+    /* 目标在左（-x）：方向向左，steer 为负。 */
+    skill_drive(&p, 1, 0, 0, -MEM_FX_ONE, 0, SKILL_WORK, &a);
+    check(a.steer < -q(0.5), "a target on the left steers left");
+    check(a.throttle < q(0.5), "and eases off while turning");
+
+    /* 目标在右：反过来。 */
+    skill_drive(&p, 1, 0, 0, MEM_FX_ONE, 0, SKILL_WORK, &a);
+    check(a.steer > q(0.5), "a target on the right steers right");
+
+    /* 背后：分不出左右，但必须打满方向并收油。 */
+    skill_drive(&p, 1, 0, 0, 0, -MEM_FX_ONE, SKILL_WORK, &a);
+    check(a.steer > q(0.9) || a.steer < -q(0.9), "a target behind turns hard");
+    check(a.throttle < q(0.4), "and does not floor it");
+
+    /* 到点：停。 */
+    skill_drive(&p, 1, 0, 0, 0, q(0.05), SKILL_WORK, &a);
+    check(a.arrived == 1, "a target underfoot is arrival");
+    check(a.throttle == 0, "and the car stops");
+
+    /* 正前方 0.3 m 一根半径 0.1 的柱子：表面 0.2，被挡，停下。 */
+    obs[0].x = 0;
+    obs[0].z = q(0.3);
+    obs[0].r = q(0.1);
+    skill_drive(&p, 1, obs, 1, 0, MEM_FX_ONE, SKILL_WORK, &a);
+    check(a.blocked == 1, "a post right ahead blocks");
+    check(a.throttle == 0, "and the car refuses to push into it");
+
+    /* 同样的柱子放到侧方：不挡。 */
+    obs[0].x = q(0.4);
+    obs[0].z = 0;
+    skill_drive(&p, 1, obs, 1, 0, MEM_FX_ONE, SKILL_WORK, &a);
+    check(a.blocked == 0, "a post beside the path does not block");
+
+    /* 意图：休息不动，退避后退，扫描只转不走。 */
+    skill_drive(&p, 1, 0, 0, 0, MEM_FX_ONE, SKILL_REST, &a);
+    check(a.throttle == 0, "rest does not move");
+    skill_drive(&p, 1, 0, 0, 0, MEM_FX_ONE, SKILL_AVOID, &a);
+    check(a.throttle < 0, "avoid backs off");
+    skill_drive(&p, 1, 0, 0, -MEM_FX_ONE, 0, SKILL_SCAN, &a);
+    check(a.throttle == 0 && a.steer < 0, "scan turns in place");
+
+    /* 没有位姿：什么都不做。 */
+    skill_drive(&p, 0, 0, 0, 0, MEM_FX_ONE, SKILL_WORK, &a);
+    check(a.throttle == 0 && a.steer == 0 && a.arrived == 0,
+          "no pose, no motion");
+
+    /* 纯函数：同输入两次调用逐位相同。 */
+    obs[0].x = 0;
+    obs[0].z = q(0.6);
+    obs[0].r = q(0.1);
+    skill_drive(&p, 1, obs, 1, q(0.4), MEM_FX_ONE, SKILL_WORK, &a);
+    skill_drive(&p, 1, obs, 1, q(0.4), MEM_FX_ONE, SKILL_WORK, &b);
+    check(a.throttle == b.throttle && a.steer == b.steer &&
+              a.front == b.front && a.blocked == b.blocked &&
+              a.arrived == b.arrived,
+          "same input, same output, bit for bit");
+}
+
 int main(void)
 {
     test_math();
@@ -1524,6 +1613,7 @@ int main(void)
     test_voice_policy();
     test_lex();
     test_tick();
+    test_skill();
 
     if (failures) {
         printf("%d failure(s)\n", failures);
