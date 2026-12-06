@@ -762,8 +762,22 @@ static void rig_step(struct rig *g, struct mem_report *rep)
          * 敢不敢走"，就该由技能层按场景自己选。动作头只在它没接管时混。
          */
         if (g->avoid.turn == 0u) {
-            g->out.throttle = (mem_fx)((1.0 - g_act_mix) * (double)g->out.throttle +
-                                       g_act_mix * (double)ao.throttle);
+            mem_fx st = g->out.throttle;
+            mem_fx at = (mem_fx)((1.0 - g_act_mix) * (double)st +
+                                 g_act_mix * (double)ao.throttle);
+
+            /*
+             * 技能的安全边界，不是意图。前面 0.6 米内有东西时，动作头的油门
+             * 不许超过技能给的那个；技能已经判定要退时，动作头不许反向
+             * 前冲。边界之内怎么开仍然由它自己定——原来这里是纯线性混合，
+             * 一 mix=1 就把避障整段丢掉，技能写得再对也撞。
+             */
+            if (g->out.front < (mem_fx)39322 && at > st)
+                at = st;
+            if (st < 0 && at > 0)
+                at = st;
+
+            g->out.throttle = at;
             g->out.steer = (mem_fx)((1.0 - g_act_mix) * (double)g->out.steer +
                                     g_act_mix * (double)ao.steer);
         }

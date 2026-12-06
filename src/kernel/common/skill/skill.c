@@ -43,9 +43,14 @@
 #define AVOID_GIVEUP 30u               /* 30 拍仍危情：满舵后退 */
 #define AVOID_CALM 10u                 /* 安全 10 拍才开始恢复 */
 #define AVOID_BACK ((mem_fx)-32768)    /* -0.50 */
-#define AVOID_BACK_THR ((mem_fx)-9830)  /* -0.15：贴住后自己脱开的退车油门 */
+#define AVOID_BACK_THR ((mem_fx)-22938) /* -0.35：贴住后脱开的退车油门 */
 #define AVOID_BACK_HALF ((mem_fx)-16384) /* -0.25：死局脱身的退车油门 */
-#define AVOID_BACK_TICKS 5u            /* 贴到刹车线以内，连着退这么多拍 */
+/*
+ * 退够远才停。原来 5 拍、-0.15：稳态速度只有 0.34 m/s，半秒位移不到
+ * 0.05 m，退完还在原地，一给油又顶上去，贴住就变成磨。12 拍、-0.35
+ * 能退半米，车头也摆过去了，下次进去是另一个角度。
+ */
+#define AVOID_BACK_TICKS 12u
 #define AVOID_NEAR_OK ((mem_fx)1311)   /* 0.02 m，判"有没有变好" */
 /* 弧的横向幅度：转弯半径 1.34 m，走 90 度弧车心横移 1.34 m，留点余量。 */
 #define SKILL_ARC ((mem_fx)98304)
@@ -328,7 +333,8 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
          * 每 5 拍翻一次，车在口上左右抽，越抽越进不去。
          */
         av->last = nearest;
-        if (nearest <= AVOID_STOP)
+        /* 只有正前方贴住才算卡住：侧面有树时该继续往前绕，不该钉在原地倒。 */
+        if (nf <= AVOID_STOP)
             av->hard++; /* 真贴到刹车线以内才算卡住 */
         else
             av->hard = 0;
@@ -400,7 +406,7 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
      * 贴住锁（夹子）。贴到刹车线以内先停住，只留满舵：不倒退，等速度归零后
      * 靠舵和前蹭脱开。以前这里连着倒退几拍，就是"习惯性后退"的直接来源。
      */
-    if (nearest <= AVOID_STOP && av->hard >= 6)
+    if (nf <= AVOID_STOP && av->hard >= 6)
         av->back = AVOID_BACK_TICKS;
     if (av->back > 0) {
         av->back--;
