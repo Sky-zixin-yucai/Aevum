@@ -267,8 +267,6 @@ static int g_force_mood = -1;
 /* 动作头接管比例：0 全听 skill，1 全听动作头。 */
 static double g_act_mix = 0.0;
 /* 倒车保持：给了负油门就锁这么多拍，免得退一拍又踩油门。 */
-static mem_u32 g_back_prim = 0;  /* 卡死原语剩余拍数 */
-
 /*
  * 停-打-走。
  *
@@ -792,32 +790,6 @@ static void rig_step(struct rig *g, struct mem_report *rep)
         }
     }
 
-    /*
-     * 卡死兜底。连续贴住 20 拍以上，这就不是擦过，是卡住了——原来的表现
-     * 是抵着树来回蹭几十拍。出得来的动作只有一个：停一拍让速度过零，把
-     * 车头摆向目标，然后退。因为退车时车头按舵的方向转（见上面的 |v|），
-     * 朝目标打舵，退完车头就朝着目标，可以直接走。只在真卡死时触发，
-     * 正常行驶完全不碰。
-     */
-    if (g->run >= 20u && g_back_prim == 0u)
-        g_back_prim = 13u;
-    if (g_back_prim > 0u) {
-        if (g_back_prim == 13u) {
-            g->out.throttle = 0;
-        } else {
-            double tdx = (double)g->roam.tx / 65536.0 - g->x;
-            double tdz = (double)g->roam.tz / 65536.0 - g->z;
-            double trel = atan2(tdz, tdx) - g->head;
-
-            while (trel > PI)
-                trel -= 2 * PI;
-            while (trel < -PI)
-                trel += 2 * PI;
-            g->out.throttle = (mem_fx)-32768; /* -0.5 */
-            g->out.steer = trel > 0 ? (mem_fx)49152 : (mem_fx)-49152;
-        }
-        g_back_prim--;
-    }
 
     /*
      * 速度不再只往上堆。原来只有油门积分、没有任何阻力，油门只要为正，
@@ -1124,7 +1096,6 @@ static int run_bench(unsigned int seeds, unsigned int n)
         g.hit_ep = 0;
         g.run = 0;
         g.run_max = 0;
-        g_back_prim = 0;
         g.rw_pulse = 0;
 
         /* 探索噪声也换一条：否则五个种子其实是同一条噪声线上的五次采样。 */
