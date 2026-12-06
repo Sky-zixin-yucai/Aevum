@@ -109,6 +109,26 @@ void thread_sleep(u32 ticks)
     fake_ticks += ticks;
 }
 
+/*
+ * host 上没有调度器：拒绝挂起，让调用点退回一拍轮询，行为和接事件之前
+ * 完全一致；唤醒也没什么可叫的。
+ */
+int sched_block_on(struct process *p, u32 kind, const void *obj, u32 max_ticks)
+{
+    (void)p;
+    (void)kind;
+    (void)obj;
+    (void)max_ticks;
+    return -1;
+}
+
+u32 sched_wake_waiters(u32 kind, const void *obj)
+{
+    (void)kind;
+    (void)obj;
+    return 0;
+}
+
 static void feed(const char *text)
 {
     while (*text != '\0')
