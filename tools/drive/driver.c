@@ -938,16 +938,17 @@ struct bench_row {
     unsigned arrive;
     unsigned rest;
     unsigned rewards;
+    double prog;
     double speed;
 };
 
 static void bench_print(const struct bench_row *r, unsigned steps)
 {
-    printf("%u,%u,%.1f,%.1f,%.3f,%u,%u,%.1f,%u,%u,%u,%.2f\n",
+    printf("%u,%u,%.1f,%.1f,%.3f,%u,%u,%.1f,%u,%u,%u,%.2f,%.2f\n",
            r->seed, steps, r->path, r->net,
            r->path > 1e-6 ? r->net / r->path : 0.0,
            r->hits, r->outs, 100.0 * (double)r->back / (double)(steps ? steps : 1u),
-           r->arrive, r->rest, r->rewards,
+           r->arrive, r->rest, r->rewards, r->prog,
            (double)r->speed / (double)(steps ? steps : 1u));
 }
 
@@ -957,7 +958,8 @@ static int run_bench(unsigned int seeds, unsigned int n)
     unsigned int s;
     unsigned int i;
     double sum_path = 0, sum_net = 0, sum_eff = 0, sum_hits = 0, sum_outs = 0;
-    double sum_rev = 0, sum_arr = 0, sum_rest = 0, sum_rw = 0, sum_spd = 0;
+    double sum_rev = 0, sum_arr = 0, sum_rest = 0, sum_rw = 0, sum_prog = 0;
+    double sum_spd = 0;
 
     if (seeds == 0u)
         seeds = 5u;
@@ -967,7 +969,7 @@ static int run_bench(unsigned int seeds, unsigned int n)
         n = STEPS;
 
     printf("seed,steps,path_m,net_disp_m,path_eff,hits,outs,rev_pct,"
-           "arrive,rest,rewards,avg_speed\n");
+           "arrive,rest,rewards,prog_sum,avg_speed\n");
 
     for (s = 0; s < seeds; s++) {
         struct rig g;
@@ -1018,6 +1020,7 @@ static int run_bench(unsigned int seeds, unsigned int n)
         for (i = 0; i < n; i++) {
             rig_step(&g, &rep);
             mc[g.mood]++;
+            r->prog += g.prog;
             if (g.speed < -0.02)
                 r->back++;
             r->speed += g.speed < 0.0 ? -g.speed : g.speed;
@@ -1056,13 +1059,15 @@ static int run_bench(unsigned int seeds, unsigned int n)
         sum_arr += (double)r->arrive;
         sum_rest += (double)r->rest;
         sum_rw += (double)r->rewards;
+        sum_prog += r->prog;
         sum_spd += (double)r->speed / (double)(n ? n : 1u);
     }
 
-    printf("mean,%u,%.1f,%.1f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.2f\n",
+    printf("mean,%u,%.1f,%.1f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.2f,%.2f\n",
            n, sum_path / seeds, sum_net / seeds, sum_eff / seeds,
            sum_hits / seeds, sum_outs / seeds, sum_rev / seeds,
-           sum_arr / seeds, sum_rest / seeds, sum_rw / seeds, sum_spd / seeds);
+           sum_arr / seeds, sum_rest / seeds, sum_rw / seeds, sum_prog / seeds,
+           sum_spd / seeds);
     fflush(stdout);
     return 0;
 }
