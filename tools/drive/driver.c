@@ -203,6 +203,8 @@ static int pick_goal(struct rig *g, double *gx, double *gz)
 }
 
 static char g_state[512];
+/* 诊断用：把心情钉死在某个值上跑一段，看这一层到底管不管事。-1 为不干预。 */
+static int g_force_mood = -1;
 static volatile sig_atomic_t g_stop;
 static unsigned char *g_blob;
 static size_t g_blob_cap;
@@ -255,6 +257,20 @@ static void state_save(const struct rig *g)
             (double)g->roam.tx, (double)g->roam.tz, g->roam.have, g->roam.leg,
             g->roam.taps, g->roam.turns, g->rewards);
     fclose(f);
+
+    /* 评分权重单独一份：它学的是"什么感觉配什么心情"，跟着车走，
+       不塞进 v5 快照的二进制布局里，换版本不用迁移。 */
+    snprintf(side, sizeof side, "%s.w", g_state);
+    f = fopen(side, "w");
+    if (f) {
+        const mem_i32 *w = mem_npc_w();
+        unsigned int i;
+
+        for (i = 0; i < MEM_NPC_COUNT * MEM_DRIVES; i++)
+            fprintf(f, "%d%c", (int)w[i],
+                    i + 1u < MEM_NPC_COUNT * MEM_DRIVES ? ' ' : '\n');
+        fclose(f);
+    }
 }
 
 static void state_load(struct rig *g)
@@ -325,6 +341,23 @@ static void state_load(struct rig *g)
             g->rewards = 0;
     }
     fclose(f);
+
+    /* 评分权重：读得到就接着学。读不到就留在原表上，不算错。 */
+    snprintf(side, sizeof side, "%s.w", g_state);
+    f = fopen(side, "r");
+    if (f) {
+        mem_i32 *w = mem_npc_w();
+        unsigned int i;
+
+        for (i = 0; i < MEM_NPC_COUNT * MEM_DRIVES; i++) {
+            int v;
+
+            if (fscanf(f, "%d", &v) != 1)
+                break;
+            w[i] = (mem_i32)v;
+        }
+        fclose(f);
+    }
     /* 蹭树次数是这一场的读数，不是遗产：每次开机从 0 开始数。 */
     g->hits = 0;
     g->pose.fx = (mem_fx)(cos(g->head) * 65536.0);
@@ -447,8 +480,13 @@ static void rig_step(struct rig *g, struct mem_report *rep)
         g->rw_pulse--;
 
     mem_step(&in, rep);
+    /* 先结上一拍的账，再选这一拍的心情：奖励落在已经发生的那次选择上。 */
+    if (g_force_mood < 0)
+        mem_npc_credit(in.ch[11]);
     npc = mem_npc_step(rep->drives);
     g->mood = npc->mood;
+    if (g_force_mood >= 0)
+        g->mood = (mem_u32)g_force_mood;
 
     g->pose.fx = (mem_fx)(cos(g->head) * 65536.0);
     g->pose.fz = (mem_fx)(sin(g->head) * 65536.0);
@@ -787,10 +825,11 @@ static int run_serve(void)
         fflush(stdout);
         /* 每两秒把 mindset 和它换来的动作配在一起打一行：看标签和动作对不对得上。 */
         if (g.steps % 20u == 0u)
-            fprintf(stderr, "tick mood=%s v=%.2f thr=%.2f steer=%.2f arr=%u rw=%u prog=%.3f credit=%u drift=%.4f\n",
+            fprintf(stderr, "tick mood=%s v=%.2f thr=%.2f steer=%.2f arr=%u rw=%u prog=%.3f credit=%u npcl=%u drift=%.4f\n",
                     mem_npc_mood_name(g.mood), g.speed,
                     (double)g.out.throttle, (double)g.out.steer,
                     g.out.arrived, g.rewards, g.prog, mem_credit_steps(),
+                    mem_npc_credit_steps(),
                     (double)mem_plasticity_get()->drift / 65536.0);
         /* 每五秒落一次：杀进程不带商量，不能只指望退出那一拍。 */
         if (g.steps % 50u == 0u)
@@ -820,6 +859,9 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--no-bracket") == 0) {
             /* 摘夹子：倒车回到 VREV，跟没戴过一样。想对照就这一行。 */
             vrev_used = VREV;
+        } else if (strcmp(argv[i], "--mood") == 0 && i + 1 < argc) {
+            /* 诊断：钉死心情，量这一层对行为的影响。 */
+            g_force_mood = atoi(argv[++i]);
         }
     }
     /* 哪个二进制在跑，日志里要认得出，不然"换了没有"没法核对。 */

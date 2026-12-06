@@ -83,6 +83,27 @@ static struct mem_npc npc;
 static mem_u32 avoid_run;
 static mem_u32 avoid_cool;
 
+/*
+ * 学习：奖励来了，把"当时身体是这个感觉"和"选了这件事"绑得更紧。
+ * 只改被选中那一行——没发生的选择不该分到信用。这是策略梯度的单样本
+ * 形式 Δw = lr · r · dev，dev 是当时 drives 相对中位的偏差。
+ */
+#define MEM_NPC_LR 262        /* 1/250：一行只有八个权重，不必像 out_w 那么慢 */
+#define MEM_NPC_EVENT 13107   /* 0.20：超过算一次"好事"，不是每拍都算 */
+#define MEM_NPC_EVENT_GAP 20u /* 一次奖励最多记一次，别把三十拍的脉冲记三十遍 */
+#define MEM_NPC_W_CAP 65536   /* ±1.0：留出翻转的余地，也不许吃满 */
+
+/* 原表每行绝对值之和：学完按这个量贴回，行与行始终可比，不会有一行独大。 */
+static const mem_i32 npc_l1[MEM_NPC_COUNT] = {
+    216150, 72050, 131000, 196500, 183400, 203050
+};
+
+static mem_fx credit_dev[MEM_DRIVES];   /* 上一拍选心情时读的那套偏差 */
+static mem_u32 credit_mood;             /* 上一拍选中的那一行 */
+static mem_u32 credit_ready;            /* 第一拍还没有账可结 */
+static mem_u32 credit_gap;              /* 事件档的冷却，单位拍 */
+static mem_u32 credit_count;            /* 改过多少次，核对用 */
+
 static mem_fx score_mood(unsigned int mood, const mem_fx drives[MEM_DRIVES])
 {
     mem_i64 acc = 0;
@@ -127,6 +148,9 @@ void mem_npc_init(void)
     npc.gain = npc_gain[MEM_NPC_IDLE];
     avoid_run = 0;
     avoid_cool = 0;
+    credit_ready = 0;
+    credit_gap = 0;
+    credit_count = 0;
     for (i = 0; i < MEM_NPC_COUNT; i++)
         npc.score[i] = 0;
     for (i = 0; i < MEM_DRIVES; i++)
@@ -230,7 +254,79 @@ done:
         avoid_cool--;
     if (npc.dwell < 0xFFFFFFFFu)
         npc.dwell++;
+    /* 记下这一拍是谁凭着什么被选中的：奖励下一拍才到，账要记在这上头。 */
+    for (i = 0; i < MEM_DRIVES; i++)
+        credit_dev[i] = mem_sub(npc.seen[i], 32768);
+    credit_mood = npc.mood;
+    credit_ready = 1;
     return &npc;
+}
+
+/*
+ * 把权重按原表每行的 L1 贴回去。学习可以改相对结构，但不许让某一行
+ * 把分数整体抬高——六行必须一直在同一把尺子上比。
+ */
+static void npc_pull(unsigned int m)
+{
+    mem_i64 sum = 0;
+    unsigned int d;
+
+    for (d = 0; d < MEM_DRIVES; d++)
+        sum += npc_w[m][d] < 0 ? -(mem_i64)npc_w[m][d] : (mem_i64)npc_w[m][d];
+    if (sum == 0)
+        return;
+    for (d = 0; d < MEM_DRIVES; d++)
+        npc_w[m][d] = (mem_i32)((mem_i64)npc_w[m][d] * npc_l1[m] / sum);
+}
+
+void mem_npc_credit(mem_fx level)
+{
+    mem_fx over;
+    mem_i64 r;
+    unsigned int d;
+
+    if (credit_gap > 0u)
+        credit_gap--;
+    if (!credit_ready)
+        return;
+    /* 1.0 是基线。只认明确的好事（到点、进休息），不认进度：
+       进度是控制层的功劳，同一份信号喂两层就是重复记账，二十拍就能把
+       这张手写的表涂花。 */
+    over = mem_sub(level, MEM_FX_ONE);
+    if (over < MEM_NPC_EVENT)
+        return;
+    if (credit_gap > 0u)
+        return;
+    credit_gap = MEM_NPC_EVENT_GAP;
+    r = (mem_i64)over;
+    if (r > 32768)
+        r = 32768;
+    for (d = 0; d < MEM_DRIVES; d++) {
+        mem_i64 dw = r * (mem_i64)credit_dev[d] / 65536;
+        mem_i64 v;
+
+        dw = dw * MEM_NPC_LR / 65536;
+        if (dw == 0)
+            continue;
+        v = (mem_i64)npc_w[credit_mood][d] + dw;
+        if (v > MEM_NPC_W_CAP)
+            v = MEM_NPC_W_CAP;
+        else if (v < -MEM_NPC_W_CAP)
+            v = -MEM_NPC_W_CAP;
+        npc_w[credit_mood][d] = (mem_i32)v;
+    }
+    npc_pull(credit_mood);
+    credit_count++;
+}
+
+mem_u32 mem_npc_credit_steps(void)
+{
+    return credit_count;
+}
+
+mem_i32 *mem_npc_w(void)
+{
+    return &npc_w[0][0];
 }
 
 const struct mem_npc *mem_npc_get(void)

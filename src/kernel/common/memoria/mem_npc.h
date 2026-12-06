@@ -56,4 +56,14 @@ const struct mem_npc *mem_npc_get(void);
 const char *mem_npc_mood_name(unsigned int mood);   /* "rest", "scan", ... */
 const char *mem_npc_verb(unsigned int mood);        /* "rest", "look", ... */
 
+/*
+ * 奖励结算：把这一拍的奖励记到上一拍选中的心情上。动作之后奖励才到，
+ * 所以结算的是"已经发生的那次选择"，不是这一拍还没做的选择。
+ */
+void mem_npc_credit(mem_fx level);
+mem_u32 mem_npc_credit_steps(void);
+
+/* 6×8 个评分权重，Q16.16，行优先。给落盘和诊断用。 */
+mem_i32 *mem_npc_w(void);
+
 #endif
