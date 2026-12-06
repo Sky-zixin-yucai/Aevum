@@ -770,10 +770,10 @@ static int run_serve(void)
         fflush(stdout);
         /* 每两秒把 mindset 和它换来的动作配在一起打一行：看标签和动作对不对得上。 */
         if (g.steps % 20u == 0u)
-            fprintf(stderr, "tick mood=%s v=%.2f thr=%.2f steer=%.2f arr=%u rw=%u\n",
+            fprintf(stderr, "tick mood=%s v=%.2f thr=%.2f steer=%.2f arr=%u rw=%u credit=%u\n",
                     mem_npc_mood_name(g.mood), g.speed,
                     (double)g.out.throttle, (double)g.out.steer,
-                    g.out.arrived, g.rewards);
+                    g.out.arrived, g.rewards, mem_credit_steps());
         /* 每五秒落一次：杀进程不带商量，不能只指望退出那一拍。 */
         if (g.steps % 50u == 0u)
             state_save(&g);

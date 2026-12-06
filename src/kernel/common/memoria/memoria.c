@@ -983,6 +983,81 @@ static void drift_measure(void)
 }
 
 /*
+ * 三因子学习：资格迹。
+ *
+ * Hebbian 那条规则是"现在一起亮的就连一点"，问题是奖励总是晚到——等到
+ * 人拍了车，动作早换了好几拍，权重根本不知道是哪一步换来的分。这里按
+ * 生物的做法补一条痕：每个权重自己记一段"最近一起亮过多少"，约两秒
+ * 的样子衰减；奖励到达时，按痕的深浅一起调，而不是只调当前一拍。
+ *
+ * 奖励电平走 ch[11]：基线是 1.0，抬起来的部分才算奖励。惩罚以后走错误
+ * 压力那条通道，符号一翻就行，这里先把正向的做通。
+ */
+#define MEM_TRACE_DECAY 61604    /* 0.94：十赫兹下约两秒 */
+#define MEM_TRACE_LR 164         /* 1/400：比无监督那一步小，别盖掉基线 */
+
+static mem_fx hebb_tr[MEM_DRIVES][MEM_DIM];
+/* 奖励真的按下过多少次改善：不落盘，只用来核对这条路径通没通。 */
+static mem_u32 credit_steps;
+
+mem_u32 mem_credit_steps(void)
+{
+    return credit_steps;
+}
+
+static void credit_update(mem_fx bias)
+{
+    unsigned int d;
+    unsigned int i;
+    static mem_u32 last_credit_step;
+    /*
+     * 奖励是事件，不是电平：余味会持续三十拍，若每拍都按迹调一遍，同一段
+     * 迹会被重复记三十次。同一事件只记一次；连续奖励挨得近，也至少隔开
+     * 两秒再记，免得一次松懈被当成十次。
+     */
+    if (!mem_pl.on)
+        return;
+    if (bias <= MEM_FX_ONE)
+        return;
+    if (mem_st.steps - last_credit_step < 20u)
+        return;
+    last_credit_step = mem_st.steps;
+
+    {
+        mem_fx r = mem_sub(bias, MEM_FX_ONE);
+
+        if (r > MEM_FX_ONE / 2)
+            r = MEM_FX_ONE / 2;  /* 一次最多算半份，免得一拍把权重顶飞 */
+        for (d = 0; d < MEM_DRIVES; d++) {
+            mem_fx post = mem_sub(mem_st.drives[d], MEM_FX_ONE / 2);
+            mem_i64 l1 = 0;
+
+            if (post == 0)
+                post = 1;
+            for (i = 0; i < MEM_DIM; i++) {
+                mem_fx g = mem_mul(mem_mul(mem_mul(hebb_tr[d][i], r), post),
+                                   MEM_TRACE_LR);
+
+                if (g == 0)
+                    continue;
+                mem_w->out_w[d][i] = mem_clamp(mem_add(mem_w->out_w[d][i], g),
+                                               -MEM_HEBB_CAP, MEM_HEBB_CAP);
+            }
+            /* 和上面一样的道理：学的是方向，不是总量，每行贴回原质量。 */
+            for (i = 0; i < MEM_DIM; i++)
+                l1 += mem_abs(mem_w->out_w[d][i]);
+            if (l1 > 0) {
+                mem_fx scale = mem_div(mem_out_l1[d], (mem_fx)l1);
+
+                for (i = 0; i < MEM_DIM; i++)
+                    mem_w->out_w[d][i] = mem_mul(mem_w->out_w[d][i], scale);
+            }
+        }
+        credit_steps++;
+    }
+}
+
+/*
  * Readout Hebbian, novelty gated.  The post term is (drive - rest), so the
  * rule is covariance rather than raw co-activation: a fused state that keeps
  * appearing while a drive sits above rest pulls that channel up, and the
@@ -994,6 +1069,11 @@ static void hebb_update(const mem_fx *he)
 {
     unsigned int d;
     unsigned int i;
+
+    /* 迹自己会褪，学不学都褪：它是"刚才"的记性，不是账本。 */
+    for (d = 0; d < MEM_DRIVES; d++)
+        for (i = 0; i < MEM_DIM; i++)
+            hebb_tr[d][i] = mem_mul(hebb_tr[d][i], MEM_TRACE_DECAY);
 
     if (!mem_pl.on || mem_pl.novelty < MEM_HEBB_GATE)
         return;
@@ -1007,6 +1087,7 @@ static void hebb_update(const mem_fx *he)
         for (i = 0; i < MEM_DIM; i++) {
             mem_fx g = mem_mul(mem_mul(he[i], post), MEM_HEBB_LR);
 
+            hebb_tr[d][i] = mem_add(hebb_tr[d][i], mem_mul(he[i], post));
             mem_w->out_w[d][i] = mem_clamp(mem_add(mem_w->out_w[d][i], g),
                                           -MEM_HEBB_CAP, MEM_HEBB_CAP);
         }
@@ -1452,6 +1533,12 @@ void mem_step(const struct mem_input *in, struct mem_report *out)
 
     /* 9. Readout plasticity, then diagnostics. */
     hebb_update(mem_st.he);
+    /*
+     * 9b. 三因子信用分配。上面那一更新只看当前这一拍，奖励晚了三拍就记不到
+     * 谁头上。这里先让每条权重攒一段"最近谁和谁一起亮"的迹，奖励到达时按迹
+     * 一起记账：Dale 的规则是相关性，这里再乘一个门（奖励）。
+     */
+    credit_update(in->ch[11]);
     {
         mem_fx qs = 0;
         mem_fx vs = 0;

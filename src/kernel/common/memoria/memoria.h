@@ -77,7 +77,11 @@ const char *mem_drive_name(unsigned int drive);
 
 void mem_plasticity_set(mem_u32 on);
 const struct mem_plasticity *mem_plasticity_get(void);
-
+/*
+ * 三因子学习走过的步数：奖励电平高过基线、并且真的按资格迹动过权重
+ * 的次数。不落盘，只用来核对这条路径通没通。
+ */
+mem_u32 mem_credit_steps(void);
 /*
  * Growth.  The core starts at MEM_UNITS and can be raised, one unit at a time,
  * up to MEM_UNITS_MAX.  A new unit enters as a 2% partner of the incumbent, so
