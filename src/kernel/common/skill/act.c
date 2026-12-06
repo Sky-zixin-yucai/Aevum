@@ -8,9 +8,12 @@
  * 这里给的是一个粗解：油门随前方净空减小而减小，方向朝目标方位打。
  * 学习要做的是把这个粗解改好，而不是从一片空白里赌出来。
  */
-#define ACT_LR 655        /* 1/100：二十个参数，比 out_w 可以快得多 */
+#define ACT_LR 1966       /* 3/100：迹把十拍的梯度攒起来，单拍步长跟着放大，但不能大到漂 */
 #define ACT_NOISE 6554    /* 0.10：加了才探索得到，太大车会抖 */
 #define ACT_CAP 131072    /* ±2.0：留出翻转余地，不许吃满 */
+#define ACT_TRACE_DECAY 58982 /* γλ = 0.90：一拍的奖励能追到前六拍的动作上 */
+#define ACT_TRACE_CAP 196608  /* ±3.0：迹不许无限攒 */
+#define ACT_BASE_RATE 655     /* 0.01：baseline 是奖励的百拍滑动均值 */
 
 static mem_fx act_weight[ACT_OUT][ACT_IN] = {
     /*
@@ -26,6 +29,14 @@ static mem_fx act_bias[ACT_OUT];
 
 static mem_fx last_feat[ACT_IN];
 static mem_fx last_eps[ACT_OUT];
+/*
+ * 资格迹：每个参数一条，记着"最近几拍是往哪个方向推的、推了多狠"。
+ * 奖励不是每拍都有，到点的 +0.25 和撞树的 -0.25 都只能记在迹上，
+ * 等它们发生的时候再回头找那几拍的动作算账。这就是 TD(λ) 的 λ。
+ */
+static mem_fx act_trace[ACT_OUT][ACT_IN];
+/* baseline：奖励的慢速滑动均值。减掉它，剩下的才算"这个动作额外带来的好处"。 */
+static mem_fx act_base;
 static mem_u32 act_ready;
 static mem_u32 act_count;
 static mem_u32 act_seed = 20261206u;
@@ -56,9 +67,14 @@ static mem_fx act_clamp1(mem_i64 v)
 void act_init(void)
 {
     unsigned int i;
+    unsigned int j;
 
-    for (i = 0; i < ACT_OUT; i++)
+    for (i = 0; i < ACT_OUT; i++) {
         act_bias[i] = 0;
+        for (j = 0; j < ACT_IN; j++)
+            act_trace[i][j] = 0;
+    }
+    act_base = 0;
     act_ready = 0;
     act_count = 0;
     /* seed 不在这里重置：命令行可能在 init 前后设，重置会把它吃掉。 */
@@ -90,24 +106,57 @@ void act_credit(mem_fx reward)
 {
     unsigned int i;
     unsigned int j;
-    mem_i64 r;
+    mem_fx adv;
 
-    if (!act_ready)
+    /*
+     * 新动作产生了，就把这一拍的 ε⊗feat 叠进迹。同一拍记第二次账时
+     * （act_step 之后的碰撞）沿用现有迹，不把同一个方向叠两遍。
+     */
+    if (act_ready) {
+        for (i = 0; i < ACT_OUT; i++) {
+            for (j = 0; j < ACT_IN; j++) {
+                mem_i64 t = (mem_i64)act_trace[i][j] * ACT_TRACE_DECAY / 65536;
+
+                t += (mem_i64)last_eps[i] * (mem_i64)last_feat[j] / 65536;
+                if (t > ACT_TRACE_CAP)
+                    t = ACT_TRACE_CAP;
+                else if (t < -ACT_TRACE_CAP)
+                    t = -ACT_TRACE_CAP;
+                act_trace[i][j] = (mem_fx)t;
+            }
+        }
+        act_ready = 0;
+    }
+
+    /*
+     * 奖励减掉它自己的滑动均值。原来直接拿奖励乘 ε，等于把"这一拍本来
+     * 就该有的进度"也当成这个动作的功劳；减掉之后，只有高出常态的部分
+     * 才推权重，方差就下来了。
+     */
+    act_base += (mem_fx)(((mem_i64)reward - (mem_i64)act_base) * ACT_BASE_RATE / 65536);
+
+    adv = reward - act_base;
+    if (adv > 16384)
+        adv = 16384;
+    else if (adv < -16384)
+        adv = -16384;
+    if (adv == 0)
         return;
-    act_ready = 0;
-    if (reward == 0)
-        return;
-    r = reward;
-    if (r > 32768)
-        r = 32768;
-    else if (r < -32768)
-        r = -32768;
+
     for (i = 0; i < ACT_OUT; i++) {
         for (j = 0; j < ACT_IN; j++) {
-            mem_i64 dw = r * (mem_i64)last_eps[i] / 65536;
+            mem_i64 dw = (mem_i64)adv * (mem_i64)act_trace[i][j] / 65536;
 
-            dw = dw * (mem_i64)last_feat[j] / 65536;
             dw = dw * ACT_LR / 65536;
+            /*
+             * 单步梯度裁剪。碰撞那一拍 rewards 是 ±16384，乘上攒了十拍的迹，
+             * 一步就能把权重推到边界；权重一锁在 ACT_CAP，策略就再也回不来。
+             * 限住单步，让它一步一步挪，而不是一巴掌打飞。
+             */
+            if (dw > 500)
+                dw = 500;
+            else if (dw < -500)
+                dw = -500;
             if (dw == 0)
                 continue;
             act_weight[i][j] += (mem_fx)dw;
