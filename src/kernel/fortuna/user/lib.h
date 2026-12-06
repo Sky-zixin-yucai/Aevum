@@ -66,6 +66,7 @@
 #define SYS_SCHED_WAIT_STATS 60u
 #define SYS_GETPRIORITY 61u
 #define SYS_SETPRIORITY 62u
+#define SYS_PROC_CPU_TICKS 63u
 
 #define SIGINT 2u
 #define SIGQUIT 3u
@@ -381,6 +382,17 @@ static inline long user_sig_last(void)
 static inline long user_sleep(long ticks)
 {
     return syscall3(SYS_SLEEP, ticks, 0, 0);
+}
+
+static inline long user_ticks(void)
+{
+    return syscall3(SYS_TICKS, 0, 0, 0);
+}
+
+/* 目标进程累计在 CPU 上跑过的拍数；pid 传 0 表示自己。 */
+static inline long user_proc_cpu_ticks(long pid)
+{
+    return syscall3(SYS_PROC_CPU_TICKS, pid, 0, 0);
 }
 
 static inline long user_proc_ppid(long index)

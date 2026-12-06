@@ -594,8 +594,12 @@ void sched_tick(void)
 {
     u32 i;
 
-    if (is_table_thread(current_thread))
+    if (is_table_thread(current_thread)) {
         sched_policy_account(&policy, &current_thread->entity);
+        /* 这一拍确实跑在 current 上，记进它的进程账本。 */
+        if (current_thread->process != 0)
+            current_thread->process->utime++;
+    }
     ticks++;
     for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
         struct thread *t = &threads[i];

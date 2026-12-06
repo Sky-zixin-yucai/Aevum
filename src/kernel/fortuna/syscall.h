@@ -71,6 +71,11 @@
  */
 #define SYS_GETPRIORITY 61u
 #define SYS_SETPRIORITY 62u
+/*
+ * 每进程累计的 CPU 拍数（tick 中断里加）。a0 = pid（0 表示自己），
+ * 返回累计拍数，失败 -1。权限与优先级一致：自己或自己直接子进程。
+ */
+#define SYS_PROC_CPU_TICKS 63u
 
 /* 无读端 pipe 写的公开错误码，与 Linux EPIPE 对齐。 */
 #define FORTUNA_EPIPE (-32)

@@ -92,6 +92,7 @@ struct process {
     u32 blocks;             /* 进入 BLOCKED 的累计次数 */
     const void *wait_obj;   /* 事件等待对象（pipe 等），0 表示不在等 */
     u32 wait_kind;          /* SCHED_WAIT_*，定义在 sched.h */
+    u32 utime;              /* 累计在 CPU 上跑过的拍数，tick 中断里加 */
     u32 restart_pc;         /* F003.12：被打断的 ecall 地址 */
     u32 restart_a0;         /* F003.12：ecall 前的原始 a0 */
     u32 sig_alt_base;       /* F003.13：备用信号栈底 */

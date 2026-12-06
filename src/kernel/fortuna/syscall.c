@@ -589,10 +589,10 @@ static void sys_sched_wait_stats(struct trap_frame *frame)
 }
 
 /*
- * 优先级的目标解析：pid == 0 表示自己，否则只接受自己或自己的直接子进程。
- * 子进程用 wait 扫描来找，所以已停止和已退出的子进程也能读到优先级。
+ * 目标解析：pid == 0 表示自己，否则只接受自己或自己的直接子进程。
+ * 子进程用 wait 扫描来找，所以已停止和已退出的子进程也能读到。
  */
-static struct process *prio_target(u32 pid)
+static struct process *target_process(u32 pid)
 {
     struct process *self = process_current();
 
@@ -605,7 +605,7 @@ static struct process *prio_target(u32 pid)
 
 static void sys_getpriority(struct trap_frame *frame)
 {
-    struct process *p = prio_target(frame->regs[9]);
+    struct process *p = target_process(frame->regs[9]);
     u8 prio = 0;
 
     if (p == 0 || sched_get_priority(p, &prio) != 0) {
@@ -617,7 +617,7 @@ static void sys_getpriority(struct trap_frame *frame)
 
 static void sys_setpriority(struct trap_frame *frame)
 {
-    struct process *p = prio_target(frame->regs[9]);
+    struct process *p = target_process(frame->regs[9]);
     u32 prio = frame->regs[10];
 
     /* 越界检查必须在转成 u8 之前做，否则 256 会截成 0 混过去。 */
@@ -627,6 +627,13 @@ static void sys_setpriority(struct trap_frame *frame)
         return;
     }
     frame->regs[9] = 0;
+}
+
+static void sys_proc_cpu_ticks(struct trap_frame *frame)
+{
+    struct process *p = target_process(frame->regs[9]);
+
+    frame->regs[9] = p != 0 ? p->utime : (u32)-1;
 }
 
 static void sys_thread_pid(struct trap_frame *frame)
@@ -1438,6 +1445,9 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_SETPRIORITY:
         sys_setpriority(frame);
+        break;
+    case SYS_PROC_CPU_TICKS:
+        sys_proc_cpu_ticks(frame);
         break;
     case SYS_SIGRETURN:
         sys_sigreturn(frame);
