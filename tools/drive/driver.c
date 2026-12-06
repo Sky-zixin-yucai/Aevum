@@ -754,11 +754,27 @@ static void rig_step(struct rig *g, struct mem_report *rep)
         double d = sqrt(dx * dx + dz * dz);
         if (d < orr + CAR_R) {
             double push = (orr + CAR_R) - d;
+            double keep = 0.10;
+
             if (d > 1e-6) {
-                g->x += dx / d * push;
-                g->z += dz / d * push;
+                double nx = dx / d;
+                double nz = dz / d;
+                double along = cos(g->head) * nx + sin(g->head) * nz;
+
+                g->x += nx * push;
+                g->z += nz * push;
+                /*
+                 * 擦过和撞正是两件事。速度是沿车头的一个标量，法向那部分
+                 * 被树吃掉，切向那部分应该留下——车是非完整约束的，贴着
+                 * 树面滑出去靠的就是它。原来一律乘 0.1，把切向也一起抹了，
+                 * 车一碰就粘住，打死轮也起不来，弧线根本走不出来。
+                 * along 是车头与接触法线的夹角余弦：1 是正对，0 是擦边。
+                 */
+                if (along < 0)
+                    along = -along;
+                keep = 0.10 + 0.85 * (1.0 - along);
             }
-            g->speed *= 0.1; /* 蹭上就掉速，别往回弹：镜头里倒退看着像坏了 */
+            g->speed *= keep;
             hit = 1;
             g->hits++;
         }
