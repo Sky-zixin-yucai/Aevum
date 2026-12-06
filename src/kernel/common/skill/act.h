@@ -1,0 +1,45 @@
+#ifndef AEVUM_COMMON_SKILL_ACT_H
+#define AEVUM_COMMON_SKILL_ACT_H
+
+#include "mem_types.h"
+
+/*
+ * 动作头：世界 → 油门与方向。
+ *
+ * 为什么它不接在核的 hidden 上：核的 16 个输入通道讲的全是身体和设备
+ * （tick、链路、负载、错误），没有一个字讲树在哪、目标在哪、车多快。
+ * 把动作头挂在 hidden 上，它输出的只会是"我累了"的函数，看不见世界。
+ * 所以要单开一层，直接吃这八个 0..1 的量。
+ *
+ * 可学的是一个 2×8 的线性读出加两个偏置，二十来个参数。小，是故意的：
+ * 先证明"奖励能推动走法"这件事成立，再谈加宽加层。
+ */
+#define ACT_IN 8
+#define ACT_OUT 2
+
+struct act_out {
+    mem_fx throttle; /* -1..1 */
+    mem_fx steer;    /* -1..1，正为右 */
+};
+
+void act_init(void);
+
+/* 吃一拍特征，给一拍动作；同时记下这一拍加过的探索噪声，供下一拍结算。 */
+void act_step(const mem_fx feat[ACT_IN], struct act_out *out);
+
+/*
+ * 奖励结算：用上一拍的噪声和特征更新权重。这是加性噪声下的 REINFORCE，
+ * Δw = lr · r · ε · feat——只有真的加了扰动、并且结果好，才动。
+ */
+void act_credit(mem_fx reward);
+
+mem_u32 act_steps(void);   /* 结算过多少次 */
+
+/* 权重与偏置（2×8 + 2），Q16.16，给落盘用。 */
+mem_fx *act_w(void);
+mem_fx *act_b(void);
+
+/* 当前探索噪声幅度，0..1，供读数。 */
+mem_fx act_noise_level(void);
+
+#endif

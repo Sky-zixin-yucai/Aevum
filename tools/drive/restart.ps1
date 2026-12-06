@@ -3,11 +3,13 @@
 #   .\restart.ps1            只重启，不重编
 #   .\restart.ps1 -Build     改了 driver.c 之后：重编再重启
 #   .\restart.ps1 -NoBracket 摘掉矫正夹子（倒车恢复满量程），默认是戴着的
+#   .\restart.ps1 -Act 0.5   动作头接管一半（0 全听 skill，1 全听动作头）
 #
 # 权重固定指 dist\weights\forest.state，换二进制也指同一个文件，行为接着走。
 param(
     [switch]$Build,
     [switch]$NoBracket,
+    [double]$Act = 0,
     [int]$Port = 8091
 )
 
@@ -29,6 +31,7 @@ $sources = @(
     "src/kernel/common/memoria/mem_voice.c"
     "src/kernel/common/skill/skill.c"
     "src/kernel/common/skill/roam.c"
+    "src/kernel/common/skill/act.c"
 )
 
 if ($Build) {
@@ -52,6 +55,7 @@ $state = "dist\weights\forest.state"
 if (-not (Test-Path $state)) { New-Item -ItemType Directory -Force -Path "dist\weights" | Out-Null }
 $serverArgs = @("tools\drive\server.js", "$Port", "--driver", "--state", $state)
 if ($NoBracket) { $serverArgs += "--no-bracket" }
+if ($Act -gt 0) { $serverArgs += @("--act", "$Act") }
 Start-Process node `
     -ArgumentList $serverArgs `
     -RedirectStandardOutput build\srv.log -RedirectStandardError build\srv.err -WindowStyle Hidden

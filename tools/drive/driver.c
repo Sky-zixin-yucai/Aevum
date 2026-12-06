@@ -37,6 +37,7 @@
 #include "memoria.h"
 #include "roam.h"
 #include "skill.h"
+#include "act.h"
 
 #define DT 0.1
 #define VMAX 3.0
@@ -205,6 +206,8 @@ static int pick_goal(struct rig *g, double *gx, double *gz)
 static char g_state[512];
 /* 诊断用：把心情钉死在某个值上跑一段，看这一层到底管不管事。-1 为不干预。 */
 static int g_force_mood = -1;
+/* 动作头接管比例：0 全听 skill，1 全听动作头。 */
+static double g_act_mix = 0.0;
 static volatile sig_atomic_t g_stop;
 static unsigned char *g_blob;
 static size_t g_blob_cap;
@@ -269,6 +272,21 @@ static void state_save(const struct rig *g)
         for (i = 0; i < MEM_NPC_COUNT * MEM_DRIVES; i++)
             fprintf(f, "%d%c", (int)w[i],
                     i + 1u < MEM_NPC_COUNT * MEM_DRIVES ? ' ' : '\n');
+        fclose(f);
+    }
+
+    /* 动作头二十个参数，单独一份：它学的是"看见什么该怎么动"。 */
+    snprintf(side, sizeof side, "%s.act", g_state);
+    f = fopen(side, "w");
+    if (f) {
+        mem_fx *w = act_w();
+        mem_fx *b = act_b();
+        unsigned int i;
+
+        for (i = 0; i < ACT_OUT * ACT_IN; i++)
+            fprintf(f, "%d ", (int)w[i]);
+        for (i = 0; i < ACT_OUT; i++)
+            fprintf(f, "%d%c", (int)b[i], i + 1u < ACT_OUT ? ' ' : '\n');
         fclose(f);
     }
 }
@@ -358,6 +376,28 @@ static void state_load(struct rig *g)
         }
         fclose(f);
     }
+
+    /* 动作头：读得到就接着学，读不到就留在粗解上。 */
+    snprintf(side, sizeof side, "%s.act", g_state);
+    f = fopen(side, "r");
+    if (f) {
+        mem_fx *w = act_w();
+        mem_fx *b = act_b();
+        unsigned int i;
+        int v;
+
+        for (i = 0; i < ACT_OUT * ACT_IN; i++) {
+            if (fscanf(f, "%d", &v) != 1)
+                break;
+            w[i] = (mem_fx)v;
+        }
+        for (i = 0; i < ACT_OUT; i++) {
+            if (fscanf(f, "%d", &v) != 1)
+                break;
+            b[i] = (mem_fx)v;
+        }
+        fclose(f);
+    }
     /* 蹭树次数是这一场的读数，不是遗产：每次开机从 0 开始数。 */
     g->hits = 0;
     g->pose.fx = (mem_fx)(cos(g->head) * 65536.0);
@@ -413,6 +453,7 @@ static void rig_init(struct rig *g)
     mem_plasticity_set(1);
     roam_init(&g->roam);
     skill_avoid_init(&g->avoid);
+    act_init();
     g->pose.fx = MEM_FX_ONE;
     g->pose.fz = 0;
     g->pose.x = 0;
@@ -514,6 +555,9 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     if (g->out.arrived && !g->was_arrived) {
         g->rewards++;
         g->rw_pulse = RW_PULSE;
+        /* 这一拍真的加了扰动、也真的走到了，才让动作头记账。 */
+        if (g_act_mix > 0.0)
+            act_credit((mem_fx)16384); /* 0.25 */
     }
     g->was_arrived = g->out.arrived;
 
@@ -521,11 +565,41 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     if (g->mood == MEM_NPC_REST && !g->was_rest) {
         g->rewards++;
         g->rw_pulse = RW_PULSE;
+        if (g_act_mix > 0.0)
+            act_credit((mem_fx)16384);
     }
 
     if (g->roam.turns != before)
         skill_drive(&g->pose, 1, obs, nobs, g->roam.tx, g->roam.tz,
                     g->roam.lock ? MEM_NPC_SEEK : g->mood, &g->avoid, &g->out);
+
+    /*
+     * 动作头。核看不见树、看不见目标方位——它那十六个通道讲的全是身体。
+     * 所以这一层直接吃世界：目标在哪个方向、多远、前面还有多少空、车多快。
+     * 八个特征进，油门与方向出，跟 skill 按 --act 的比例混合。
+     */
+    if (g_act_mix > 0.0) {
+        struct act_out ao;
+        mem_fx feat[ACT_IN];
+        double dx = (double)g->roam.tx / 65536.0 - g->x;
+        double dz = (double)g->roam.tz / 65536.0 - g->z;
+        double dist = sqrt(dx * dx + dz * dz);
+        double rel = atan2(dz, dx) - g->head;
+
+        feat[0] = (mem_fx)(sin(rel) * 65536.0);
+        feat[1] = (mem_fx)(cos(rel) * 65536.0);
+        feat[2] = (mem_fx)(clampd(dist / GOAL_FAR, 0.0, 1.0) * 65536.0);
+        feat[3] = g->out.front;
+        feat[4] = (mem_fx)(clampd(g->speed / VMAX, -1.0, 1.0) * 65536.0);
+        feat[5] = (mem_fx)((double)g->mood / (double)(MEM_NPC_COUNT - 1) * 65536.0);
+        feat[6] = MEM_FX_ONE;
+        feat[7] = 0;
+        act_step(feat, &ao);
+        g->out.throttle = (mem_fx)((1.0 - g_act_mix) * (double)g->out.throttle +
+                                   g_act_mix * (double)ao.throttle);
+        g->out.steer = (mem_fx)((1.0 - g_act_mix) * (double)g->out.steer +
+                                g_act_mix * (double)ao.steer);
+    }
 
     /*
      * 速度不再只往上堆。原来只有油门积分、没有任何阻力，油门只要为正，
@@ -825,11 +899,11 @@ static int run_serve(void)
         fflush(stdout);
         /* 每两秒把 mindset 和它换来的动作配在一起打一行：看标签和动作对不对得上。 */
         if (g.steps % 20u == 0u)
-            fprintf(stderr, "tick mood=%s v=%.2f thr=%.2f steer=%.2f arr=%u rw=%u prog=%.3f credit=%u npcl=%u drift=%.4f\n",
+            fprintf(stderr, "tick mood=%s v=%.2f thr=%.2f steer=%.2f arr=%u rw=%u prog=%.3f credit=%u npcl=%u act=%u drift=%.4f\n",
                     mem_npc_mood_name(g.mood), g.speed,
                     (double)g.out.throttle, (double)g.out.steer,
                     g.out.arrived, g.rewards, g.prog, mem_credit_steps(),
-                    mem_npc_credit_steps(),
+                    mem_npc_credit_steps(), act_steps(),
                     (double)mem_plasticity_get()->drift / 65536.0);
         /* 每五秒落一次：杀进程不带商量，不能只指望退出那一拍。 */
         if (g.steps % 50u == 0u)
@@ -862,6 +936,13 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--mood") == 0 && i + 1 < argc) {
             /* 诊断：钉死心情，量这一层对行为的影响。 */
             g_force_mood = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--act") == 0 && i + 1 < argc) {
+            /* 动作头接管比例，0..1。0 时不接管、也不学。 */
+            g_act_mix = atof(argv[++i]);
+            if (g_act_mix < 0.0)
+                g_act_mix = 0.0;
+            else if (g_act_mix > 1.0)
+                g_act_mix = 1.0;
         }
     }
     /* 哪个二进制在跑，日志里要认得出，不然"换了没有"没法核对。 */
