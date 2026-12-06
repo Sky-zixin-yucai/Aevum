@@ -21,6 +21,7 @@ BUILD ?= build/rv32-renode
 else
 BUILD ?= build/rv32
 endif
+CFLAGS += -I$(BUILD)
 RENODE_BUILD := build/rv32-renode
 RENODE_STUB_OBJ := $(RENODE_BUILD)/fortuna-mmode.o
 RENODE_STUB := $(RENODE_BUILD)/fortuna-mmode.bin
@@ -42,8 +43,8 @@ HFP_OBJ := $(BUILD)/hfp.o
 NOTIFY_OBJ := $(BUILD)/notify.o
 A2DP_OBJ := $(BUILD)/a2dp.o
 A2DP_CLIP_BIN := tools/notify_sbc.bin
-A2DP_CLIP_BLOB_C := $(BUILD)/a2dp_clip_blob.c
-A2DP_CLIP_BLOB_OBJ := $(BUILD)/a2dp_clip_blob.o
+CLIP_INFO_H := $(BUILD)/clip_info.h
+CLIP_BASE ?= 0x80C00000
 CONTROL_GOAL_OBJ := $(BUILD)/goal.o
 CONTROL_INTENT_OBJ := $(BUILD)/intent.o
 CONTROL_JOINT_OBJ := $(BUILD)/joint.o
@@ -280,15 +281,13 @@ $(HFP_OBJ): net/hfp.c net/hfp.h drivers/usb_hci.h drivers/uart.h types.h | $(BUI
 $(NOTIFY_OBJ): net/notify.c net/net.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c net/notify.c -o $(NOTIFY_OBJ)
 
-$(A2DP_OBJ): net/a2dp.c net/a2dp.h drivers/usb_hci.h drivers/uart.h sched.h types.h | $(BUILD)
+$(A2DP_OBJ): net/a2dp.c net/a2dp.h drivers/usb_hci.h drivers/uart.h sched.h types.h $(CLIP_INFO_H) | $(BUILD)
 	$(CC) $(CFLAGS) -c net/a2dp.c -o $(A2DP_OBJ)
 
-# A2DP 的 SBC 载荷：宿主 tools/make_sbc.py 用 libsbc 编好，内嵌进内核
-$(A2DP_CLIP_BLOB_C): $(A2DP_CLIP_BIN) | $(BUILD)
-	xxd -i -n a2dp_clip_bin $(A2DP_CLIP_BIN) > $(A2DP_CLIP_BLOB_C)
-
-$(A2DP_CLIP_BLOB_OBJ): $(A2DP_CLIP_BLOB_C)
-	$(CC) $(CFLAGS) -c $(A2DP_CLIP_BLOB_C) -o $(A2DP_CLIP_BLOB_OBJ)
+# A2DP 的 SBC 载荷不进内核镜像：宿主编好 tools/notify_sbc.bin，
+# 启动时由 QEMU loader 或板上的 flash 分区提供。内核只保留地址和长度。
+$(CLIP_INFO_H): $(A2DP_CLIP_BIN) | $(BUILD)
+	@printf '#define CLIP_BASE %su\n#define CLIP_LEN %uu\n' $(CLIP_BASE) "$$(wc -c < $(A2DP_CLIP_BIN))" > $@
 
 $(CONTROL_GOAL_OBJ): ../common/control_proto/goal.c ../common/control_proto/goal.h ../common/geometry/geom_types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c ../common/control_proto/goal.c -o $(CONTROL_GOAL_OBJ)
@@ -757,7 +756,7 @@ $(DIV64_OBJ): arch/riscv/div64.c | $(BUILD)
 
 $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
                 $(PCI_OBJ) $(XHCI_OBJ) $(USB_HCI_OBJ) \
-                $(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(VIRTIO_BT_OBJ) $(BT_OBJ) $(HFP_OBJ) $(A2DP_OBJ) $(A2DP_CLIP_BLOB_OBJ) $(NOTIFY_OBJ) $(BLOCK_CACHE_OBJ) \
+                $(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(VIRTIO_BT_OBJ) $(BT_OBJ) $(HFP_OBJ) $(A2DP_OBJ) $(NOTIFY_OBJ) $(BLOCK_CACHE_OBJ) \
                 $(CONTROL_GOAL_OBJ) $(CONTROL_INTENT_OBJ) $(CONTROL_JOINT_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) $(LIBC_OBJ) \
                 $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
                 $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
@@ -765,7 +764,7 @@ $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(PCI_OBJ) $(XHCI_OBJ) $(USB_HCI_OBJ) \
-		$(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(VIRTIO_BT_OBJ) $(BT_OBJ) $(HFP_OBJ) $(A2DP_OBJ) $(A2DP_CLIP_BLOB_OBJ) $(NOTIFY_OBJ) $(BLOCK_CACHE_OBJ) \
+		$(VIRTIO_BLK_OBJ) $(VIRTIO_NET_OBJ) $(NET_OBJ) $(WAN_OBJ) $(VIRTIO_BT_OBJ) $(BT_OBJ) $(HFP_OBJ) $(A2DP_OBJ) $(NOTIFY_OBJ) $(BLOCK_CACHE_OBJ) \
 		$(CONTROL_GOAL_OBJ) $(CONTROL_INTENT_OBJ) $(CONTROL_JOINT_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) $(LIBC_OBJ) \
 		$(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
@@ -795,13 +794,15 @@ renode:
 	$(MAKE) RENODE=1 all
 	$(MAKE) RENODE=1 $(RENODE_STUB)
 
-run: $(KERNEL)
-	qemu-system-riscv32 -machine virt -m 128M -nographic -monitor none -bios default \
-		-kernel $(KERNEL)
-
-run-disk: $(KERNEL) disk
+run: $(KERNEL) $(A2DP_CLIP_BIN)
 	qemu-system-riscv32 -machine virt -m 128M -nographic -monitor none -bios default \
 		-kernel $(KERNEL) \
+		-device loader,file=$(A2DP_CLIP_BIN),addr=$(CLIP_BASE),force-raw=on
+
+run-disk: $(KERNEL) disk $(A2DP_CLIP_BIN)
+	qemu-system-riscv32 -machine virt -m 128M -nographic -monitor none -bios default \
+		-kernel $(KERNEL) \
+		-device loader,file=$(A2DP_CLIP_BIN),addr=$(CLIP_BASE),force-raw=on \
 		-drive file=$(DISK),if=none,format=raw,id=hd0 \
 		-device virtio-blk-device,drive=hd0
 

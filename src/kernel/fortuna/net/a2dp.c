@@ -380,7 +380,7 @@ static void avdtp_input(const u8 *p, u16 n)
         credit_us = 0;
         last_tick = sched_ticks();
         if (clip_packets() == 0u) {
-            uart_puts("a2dp: no clip embedded\n");
+            uart_puts("a2dp: no clip loaded\n");
             return;
         }
         uart_puts("a2dp: streaming packets=");
@@ -396,20 +396,28 @@ static void avdtp_input(const u8 *p, u16 n)
 
 /*
  * SBC 编码留在宿主做：tools/make_sbc.py 用 libsbc 把 WAV 编成
- * "帧数 + N 个 SBC 帧" 的定长记录，生成的 tools/notify_sbc.bin 在建
- * 内核时内嵌进来。内核只管 AVDTP 协商、RTP 打包和 100Hz 发送节奏，
- * 这样音频不会卡在宿主/虚拟网卡的来回延迟上。
+ * "帧数 + N 个 SBC 帧" 的定长记录，生成 tools/notify_sbc.bin。
+ * 数据不进内核镜像：QEMU 由 -device loader 放到 CLIP_BASE，物理板从 flash
+ * 分区映射到同一地址，内核只记地址和长度（build/clip_info.h）。
  */
 
 #define SBC_FRAME_BYTES 119u
 #define CLIP_RECORD (1u + FRAMES_PER_PACKET * SBC_FRAME_BYTES)
 
-extern const u8 a2dp_clip_bin[];
-extern const u32 a2dp_clip_bin_len;
+#include "clip_info.h"
 
 static u32 clip_packets(void)
 {
-    return a2dp_clip_bin_len / CLIP_RECORD;
+    if (CLIP_LEN < CLIP_RECORD)
+        return 0;
+    if (*(volatile const u8 *)CLIP_BASE == 0u)
+        return 0; /* 外部区没有加载 */
+    return CLIP_LEN / CLIP_RECORD;
+}
+
+u32 a2dp_clip_packets(void)
+{
+    return clip_packets();
 }
 
 /* 到点就发一包：RTP 头 + 帧数 + SBC 帧。节奏用“时间配额”算，
@@ -441,7 +449,7 @@ static void media_pump(void)
         if (credit_us < PACKET_US)
             return;
 
-        rec = &a2dp_clip_bin[want_idx * CLIP_RECORD];
+        rec = (const u8 *)(CLIP_BASE + want_idx * CLIP_RECORD);
         frames = rec[0];
         if (frames == 0u || frames > FRAMES_PER_PACKET) {
             want_idx++;

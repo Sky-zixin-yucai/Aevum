@@ -6,6 +6,7 @@
 #include "fixed.h"
 #include "fortunafs.h"
 #include "memoria_task.h"
+#include "net/a2dp.h"
 #include "net/net.h"
 #include "path.h"
 #include "process.h"
@@ -150,6 +151,13 @@ int main(void)
     tty_init();
     ramfs_init();
     mount_block_device();
+    uart_puts("a2dp: clip ");
+    if (a2dp_clip_packets() == 0u)
+        uart_puts("absent\n");
+    else {
+        uart_put_u32(a2dp_clip_packets());
+        uart_puts(" packets\n");
+    }
     uart_enable_rx_irq();
     bring_up_network();
 

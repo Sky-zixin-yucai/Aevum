@@ -7,8 +7,8 @@
  * A2DP 源端：L2CAP -> AVDTP -> RTP/SBC。
  *
  * 编码器不在内核里：宿主用 tools/make_sbc.py 把 WAV 编成“帧数 + N 个 SBC 帧”
- * 的定长记录（tools/notify_sbc.bin），编译内核时内嵌进来。内核只做 AVDTP
- * 协商、RTP 打包和按 14.5ms 的节奏发送，也就是蓝牙音频链路本身。
+ * 的定长记录（tools/notify_sbc.bin）。数据不进内核镜像：QEMU 由 -device loader
+ * 放到 CLIP_BASE，物理板从 flash 分区映射到同一地址。
  */
 
 /* 媒体模式开关：为 1 时 bt.c 走 A2DP，不再进 HFP。 */
@@ -26,5 +26,8 @@ int a2dp_state(void);
 
 /* 统计：已发出的媒体包数 / 已排到的包序号。 */
 int a2dp_stats(u32 *sent, u32 *need);
+
+/* 外部载荷是否就位：0 表示没有加载，非 0 是可用记录数。 */
+u32 a2dp_clip_packets(void);
 
 #endif
