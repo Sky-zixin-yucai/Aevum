@@ -55,15 +55,19 @@ static const mem_i32 npc_gain[MEM_NPC_COUNT] = {
     65536   /* avoid 1.00 */
 };
 
-/* Scores in hundredths.  Columns follow the drive order in memoria.h:
- * arousal, fatigue, focus, curiosity, caution, social, energy, boredom. */
-static const signed short npc_w[MEM_NPC_COUNT][MEM_DRIVES] = {
-    {   0,  140,  -40,  -30,   10,  -40,  -60,   10 },  /* rest  */
-    { -10,   20,  -30,  -20,    0,  -10,   10,   10 },  /* idle  */
-    {  20,  -30,   10,   60,   20,   10,   10,   40 },  /* scan  */
-    {  30,  -20,    0,  120,  -40,   30,   20,   40 },  /* seek  */
-    {  10,  -30,  130,    0,    0,  -20,   30,  -60 },  /* work  */
-    {  40,  -20,  -10,  -40,  140,  -40,    0,  -20 }   /* avoid */
+/* Scores in Q16.16.  Columns follow the drive order in memoria.h:
+ * arousal, fatigue, focus, curiosity, caution, social, energy, boredom.
+ *
+ * 这张表原来是常量，现在是被奖励改的权重：初值就是原来那张百分数表
+ * 乘 655，数值逐位不变。可塑性的位置从"驱动量"挪到"选心情"这一层。 */
+#define NPC_W(q) ((mem_i32)(q) * 655)
+static mem_i32 npc_w[MEM_NPC_COUNT][MEM_DRIVES] = {
+    { NPC_W(0),   NPC_W(140), NPC_W(-40), NPC_W(-30), NPC_W(10),  NPC_W(-40), NPC_W(-60), NPC_W(10) },  /* rest  */
+    { NPC_W(-10), NPC_W(20),  NPC_W(-30), NPC_W(-20), NPC_W(0),   NPC_W(-10), NPC_W(10),  NPC_W(10) },  /* idle  */
+    { NPC_W(20),  NPC_W(-30), NPC_W(10),  NPC_W(60),  NPC_W(20),  NPC_W(10),  NPC_W(10),  NPC_W(40) },  /* scan  */
+    { NPC_W(30),  NPC_W(-20), NPC_W(0),   NPC_W(120), NPC_W(-40), NPC_W(30),  NPC_W(20),  NPC_W(40) },  /* seek  */
+    { NPC_W(10),  NPC_W(-30), NPC_W(130), NPC_W(0),   NPC_W(0),   NPC_W(-20), NPC_W(30),  NPC_W(-60) }, /* work  */
+    { NPC_W(40),  NPC_W(-20), NPC_W(-10), NPC_W(-40), NPC_W(140), NPC_W(-40), NPC_W(0),   NPC_W(-20) }  /* avoid */
 };
 
 static const char npc_names[][6] = {
@@ -79,9 +83,6 @@ static struct mem_npc npc;
 static mem_u32 avoid_run;
 static mem_u32 avoid_cool;
 
-/* 1/100 in Q16.16.  The table is in hundredths so a person can read it. */
-#define NPC_W_SCALE 655
-
 static mem_fx score_mood(unsigned int mood, const mem_fx drives[MEM_DRIVES])
 {
     mem_i64 acc = 0;
@@ -89,7 +90,7 @@ static mem_fx score_mood(unsigned int mood, const mem_fx drives[MEM_DRIVES])
 
     for (d = 0; d < MEM_DRIVES; d++) {
         mem_fx dev = mem_sub(drives[d], 32768);
-        mem_i32 w = (mem_i32)npc_w[mood][d] * NPC_W_SCALE;
+        mem_i32 w = npc_w[mood][d];
 
         acc += mem_mul64(w, dev);
     }
