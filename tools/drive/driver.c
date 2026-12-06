@@ -61,6 +61,11 @@
 #else
 #define VREV_USED VREV
 #endif
+/*
+ * 夹子戴不戴，启动时定：默认照着 VREV_USED 夹，带 --no-bracket 就摘掉，
+ * 倒车回到满量程。同一份权重两边都能跑，才比得出夹子到底改了什么。
+ */
+static double vrev_used = VREV_USED;
 #define PI 3.14159265358979323846
 /*
  * 奖励余味：被夸之后三十拍内偏置口抬起来。一拍就给到 1.5，然后线性落回 1.0，
@@ -468,7 +473,7 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     /* 夹子只管"自己走"的时候；有人牵着，允许倒车——人拉车本来就得能退。
        牵着的时候也压速度：绳子是慢慢带的，不是一脚油门。 */
     g->speed = clampd(g->speed,
-                      g->roam.lock ? -VREV : -VREV_USED,
+                      g->roam.lock ? -VREV : -vrev_used,
                       g->roam.lock ? 1.2 : VMAX);
     /* 牵着走时到了就停住等下一步：不然它会绕着那个环一直转。 */
     if (g->roam.lock && g->out.arrived)
@@ -764,10 +769,15 @@ int main(int argc, char **argv)
             fast = (unsigned int)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--state") == 0 && i + 1 < argc) {
             snprintf(g_state, sizeof g_state, "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--no-bracket") == 0) {
+            /* 摘夹子：倒车回到 VREV，跟没戴过一样。想对照就这一行。 */
+            vrev_used = VREV;
         }
     }
     /* 哪个二进制在跑，日志里要认得出，不然"换了没有"没法核对。 */
     fprintf(stderr, "build: %s %s\n", __DATE__, __TIME__);
+    fprintf(stderr, "bracket: %s (vrev_used %.2f)\n",
+            vrev_used < VREV ? "on" : "off", vrev_used);
     if (fast)
         return run_fast(fast);
     if (serve)

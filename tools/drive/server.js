@@ -155,6 +155,8 @@ function startDriver() {
 
   /* 快照路径原样交给 driver：换二进制时两边指着同一个文件，行为接着走。 */
   if (si > 0 && process.argv[si + 1]) args.push('--state', process.argv[si + 1]);
+  /* 夹子开关也原样传下去，页面这一层不解释它。 */
+  if (process.argv.indexOf('--no-bracket') > 0) args.push('--no-bracket');
   driver = spawn(DRIVER, args, { stdio: ['pipe', 'pipe', 'pipe'] });
   readline.createInterface({ input: driver.stdout }).on('line', broadcast);
   driver.stderr.on('data', (d) => process.stderr.write('[driver] ' + d));

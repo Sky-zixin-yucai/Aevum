@@ -2,10 +2,12 @@
 #
 #   .\restart.ps1            只重启，不重编
 #   .\restart.ps1 -Build     改了 driver.c 之后：重编再重启
+#   .\restart.ps1 -NoBracket 摘掉矫正夹子（倒车恢复满量程），默认是戴着的
 #
 # 权重固定指 dist\weights\forest.state，换二进制也指同一个文件，行为接着走。
 param(
     [switch]$Build,
+    [switch]$NoBracket,
     [int]$Port = 8091
 )
 
@@ -48,11 +50,13 @@ if ($Build) {
 
 $state = "dist\weights\forest.state"
 if (-not (Test-Path $state)) { New-Item -ItemType Directory -Force -Path "dist\weights" | Out-Null }
+$serverArgs = @("tools\drive\server.js", "$Port", "--driver", "--state", $state)
+if ($NoBracket) { $serverArgs += "--no-bracket" }
 Start-Process node `
-    -ArgumentList "tools\drive\server.js", "$Port", "--driver", "--state", $state `
+    -ArgumentList $serverArgs `
     -RedirectStandardOutput build\srv.log -RedirectStandardError build\srv.err -WindowStyle Hidden
 
 Start-Sleep -Seconds 3
-$lines = Select-String -Path build\srv.err -Pattern "restored|units|forest:|not there" -ErrorAction SilentlyContinue
+$lines = Select-String -Path build\srv.err -Pattern "restored|units|forest:|bracket:|not there" -ErrorAction SilentlyContinue
 if ($lines) { $lines | ForEach-Object { $_.Line } } else { "no driver log yet, check build\srv.err" }
 "http://127.0.0.1:$Port/forest.html"
