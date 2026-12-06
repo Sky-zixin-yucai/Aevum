@@ -249,6 +249,20 @@ static char g_state[512];
 static int g_force_mood = -1;
 /* 动作头接管比例：0 全听 skill，1 全听动作头。 */
 static double g_act_mix = 0.0;
+
+/*
+ * 停-打-走。
+ *
+ * 车被卡住时，现在只有技能层那一脚"躲不开就退"：退是撞出来的反应，
+ * 不是决定。真的窄处挪车是三件事——先停住，再把方向打到要的角度，
+ * 最后才决定往前还是往后。停下来是这里唯一能让轮子"白打"的时刻：
+ * 速度为零时打满方向不花一分钱，起步那一下车头就已经偏过去了。
+ *
+ * 状态：0 正常，1 停住打轮，2 起步（前进或倒车）。
+ */
+
+static mem_u32 g_turn_fire;
+static mem_u32 g_turn_prev;
 static volatile sig_atomic_t g_stop;
 static unsigned char *g_blob;
 static size_t g_blob_cap;
@@ -515,6 +529,9 @@ static void rig_init(struct rig *g)
     g->speed = 0;
     g->load = 0.18;
     g->was_rest = 0;
+
+    g_turn_fire = 0;
+    g_turn_prev = 0;
 }
 
 /* 一拍。位姿与动作留在 g 里。 */
@@ -594,6 +611,9 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     before = g->roam.turns;
     mood = g->roam.lock ? MEM_NPC_SEEK : g->mood;
     skill_drive(&g->pose, 1, obs, nobs, g->roam.tx, g->roam.tz, mood, &g->avoid, &g->out);
+    if (g->avoid.turn != 0u && g_turn_prev == 0u)
+        g_turn_fire++;
+    g_turn_prev = g->avoid.turn;
     roam_step(&g->roam, &g->pose, 1, mood, 0, g->out.arrived, BOUND);
 
     /*
@@ -679,11 +699,18 @@ static void rig_step(struct rig *g, struct mem_report *rep)
         /* 近处的树才有方位可言，远处的只是噪声 */
         feat[9] = (mem_fx)(clampd(nd < 1.5 ? nlat / GOAL_FAR : 0.0, -1.0, 1.0) * 65536.0);
         feat[10] = (mem_fx)(clampd(1.0 - nd / GOAL_FAR, 0.0, 1.0) * 65536.0);
+        act_credit((mem_fx)(g->prog * 6554.0));
         act_step(feat, &ao);
-        g->out.throttle = (mem_fx)((1.0 - g_act_mix) * (double)g->out.throttle +
-                                   g_act_mix * (double)ao.throttle);
-        g->out.steer = (mem_fx)((1.0 - g_act_mix) * (double)g->out.steer +
-                                g_act_mix * (double)ao.steer);
+        /*
+         * 摆正（停-打-走）在 skill 里定，不由这里覆盖：它属于"往哪走、
+         * 敢不敢走"，就该由技能层按场景自己选。动作头只在它没接管时混。
+         */
+        if (g->avoid.turn == 0u) {
+            g->out.throttle = (mem_fx)((1.0 - g_act_mix) * (double)g->out.throttle +
+                                       g_act_mix * (double)ao.throttle);
+            g->out.steer = (mem_fx)((1.0 - g_act_mix) * (double)g->out.steer +
+                                    g_act_mix * (double)ao.steer);
+        }
     }
 
     /*
@@ -869,8 +896,8 @@ static int run_fast(unsigned int n)
     state_save(&g);
     fprintf(stderr, "fast: %u steps, %.0f s 夹子=%d\n", n, n * DT,
             CORRECTION_BRACKET);
-    fprintf(stderr, "fast: path %.1f m, hits %u, reverse %u (%.1f%%) , rewards %u\n",
-            dist, g.hits, back, 100.0 * back / (n ? n : 1u), g.rewards);
+    fprintf(stderr, "fast: path %.1f m, hits %u, reverse %u (%.1f%%) , rewards %u, turn %u\n",
+            dist, g.hits, back, 100.0 * back / (n ? n : 1u), g.rewards, g_turn_fire);
     for (i = 0; i < MEM_NPC_COUNT; i++)
         fprintf(stderr, "  %-6s %5.1f%%\n", mem_npc_mood_name(i),
                 100.0 * count[i] / (n ? n : 1u));

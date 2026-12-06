@@ -45,6 +45,12 @@
 #define AVOID_BACK ((mem_fx)-32768)    /* -0.50 */
 #define AVOID_BACK_TICKS 8u            /* 贴到刹车线以内，连着退这么多拍 */
 #define AVOID_NEAR_OK ((mem_fx)1311)   /* 0.02 m，判"有没有变好" */
+/* 弧的横向幅度：转弯半径 1.34 m，走 90 度弧车心横移 1.34 m，留点余量。 */
+#define SKILL_ARC ((mem_fx)98304)
+#define SKILL_TURN_HOLD 2u
+#define SKILL_TURN_RUN 4u
+#define SKILL_TURN_COOL 6u
+#define SKILL_TURN_THR ((mem_fx)19661) /* 0.30 */
 
 static mem_fx clamp1(mem_fx v)
 {
@@ -74,6 +80,12 @@ void skill_avoid_init(struct skill_avoid *a)
     a->side = 0;
     a->gain = MEM_FX_ONE;
     a->last = SKILL_NONE;
+    a->turn = 0;
+    a->turn_hold = 0;
+    a->turn_cnt = 0;
+    a->turn_cool = 0;
+    a->turn_dir = 1;
+    a->turn_steer = 0;
 }
 
 void skill_drive(const struct skill_pose *pose, mem_u32 posed,
@@ -389,5 +401,48 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
          */
         out->throttle = (mem_fx)14418; /* 0.22 */
         out->gain = av->gain;
+    }
+
+    /*
+     * 摆正。目标偏到侧后方（偏角 60 度以外），而弧正要扫过去的那一侧又
+     * 扫不开（该侧最近表面 < 1.5 m），就不沿弧蹭过去：停两拍，方向盘一次
+     * 打到目标方向，再直线走或退四拍。这里不读速度——给不给油是行为，
+     * 停没停稳是车的事。弧那边空着的时候它不会进来，所以稀林里看不到它，
+     * 密林或贴着树时才自己切过来。
+     */
+    if (av->turn == 0 && av->turn_cool > 0)
+        av->turn_cool--;
+    if (av->turn == 0 && av->turn_cool == 0 && !out->arrived
+        && coserr < (mem_fx)32768) {
+        mem_fx arc_side = (cross > 0) ? nl : nr;
+
+        if (arc_side < SKILL_ARC) {
+            av->turn = 1;
+            av->turn_hold = SKILL_TURN_HOLD;
+            av->turn_steer = (cross > 0) ? (mem_fx)-49152 : (mem_fx)49152;
+            av->turn_dir = (coserr < (mem_fx)-32768) ? -1 : 1;
+        }
+    }
+    if (av->turn == 1) {
+        out->throttle = 0;
+        out->steer = av->turn_steer;
+        if (av->turn_hold > 0) {
+            av->turn_hold--;
+        } else {
+            av->turn = 2;
+            av->turn_cnt = SKILL_TURN_RUN;
+        }
+    } else if (av->turn == 2) {
+        out->throttle = (av->turn_dir > 0) ? SKILL_TURN_THR
+                                           : (mem_fx)(-SKILL_TURN_THR);
+        /* 倒车时同一个 δ 会把车身带向反方向，方向要跟着反。 */
+        out->steer = (av->turn_dir > 0) ? av->turn_steer
+                                        : (mem_fx)(-av->turn_steer);
+        if (av->turn_cnt > 0)
+            av->turn_cnt--;
+        if (av->turn_cnt == 0) {
+            av->turn = 0;
+            av->turn_cool = SKILL_TURN_COOL;
+        }
     }
 }

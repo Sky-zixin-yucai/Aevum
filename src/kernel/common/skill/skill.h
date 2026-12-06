@@ -54,6 +54,16 @@ struct skill_avoid {
     int side;      /* -1 往左，+1 往右，0 未定 */
     mem_fx gain;   /* 对这一侧的习惯化增益，0.35..1.0 */
     mem_fx last;   /* 上一拍最近表面距离 */
+    /*
+     * 摆正。和避障放在同一个状态里，因为它们是同一个本能的两种走法：
+     * 沿弧蹭过去，还是停住把车正过来再直线走。选哪种按场景算，不写死。
+     */
+    mem_u32 turn;      /* 0 空闲，1 停，2 走 */
+    mem_u32 turn_hold; /* 还要停几拍 */
+    mem_u32 turn_cnt;  /* 还要走几拍 */
+    mem_u32 turn_cool; /* 走完冷却，防止在原地反复摆 */
+    int turn_dir;      /* +1 前进，-1 后退 */
+    mem_fx turn_steer; /* 摆正后的方向 */
 };
 
 void skill_avoid_init(struct skill_avoid *a);
