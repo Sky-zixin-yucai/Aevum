@@ -266,6 +266,8 @@ static char g_state[512];
 static int g_force_mood = -1;
 /* 动作头接管比例：0 全听 skill，1 全听动作头。 */
 static double g_act_mix = 0.0;
+/* 倒车保持：给了负油门就锁这么多拍，免得退一拍又踩油门。 */
+static mem_u32 g_back_prim = 0;  /* 卡死原语剩余拍数 */
 
 /*
  * 停-打-走。
@@ -791,6 +793,33 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     }
 
     /*
+     * 卡死兜底。连续贴住 20 拍以上，这就不是擦过，是卡住了——原来的表现
+     * 是抵着树来回蹭几十拍。出得来的动作只有一个：停一拍让速度过零，把
+     * 车头摆向目标，然后退。因为退车时车头按舵的方向转（见上面的 |v|），
+     * 朝目标打舵，退完车头就朝着目标，可以直接走。只在真卡死时触发，
+     * 正常行驶完全不碰。
+     */
+    if (g->run >= 20u && g_back_prim == 0u)
+        g_back_prim = 13u;
+    if (g_back_prim > 0u) {
+        if (g_back_prim == 13u) {
+            g->out.throttle = 0;
+        } else {
+            double tdx = (double)g->roam.tx / 65536.0 - g->x;
+            double tdz = (double)g->roam.tz / 65536.0 - g->z;
+            double trel = atan2(tdz, tdx) - g->head;
+
+            while (trel > PI)
+                trel -= 2 * PI;
+            while (trel < -PI)
+                trel += 2 * PI;
+            g->out.throttle = (mem_fx)-32768; /* -0.5 */
+            g->out.steer = trel > 0 ? (mem_fx)49152 : (mem_fx)-49152;
+        }
+        g_back_prim--;
+    }
+
+    /*
      * 速度不再只往上堆。原来只有油门积分、没有任何阻力，油门只要为正，
      * 不管多小都会一路加到上限：退避给 0.055 也照样滑到 3.0 m/s，于是
      * "想退避"的身体一直满速前进，标签和动作彻底分家。
@@ -823,7 +852,15 @@ static void rig_step(struct rig *g, struct mem_report *rep)
         g->speed *= 0.5;
 
     {
-        double dh = g->speed / WHEELBASE *
+        /*
+         * 倒车时车头也按舵的方向转。运动学里 dh = v/WB·tan δ，v 为负时
+         * dh 自然反号：同一把舵，前进让车头往左、倒车让它往右。指令的
+         * 语义就跟着翻，智能按"朝目标打"给的舵，一退就把车头推离目标，
+         * 退完更偏，只好再退——倒不好车的根子在这。这里取 |v|，让
+         * "往左打死就车头往左"对前进后退都一样。
+         */
+        double vs = g->speed < 0 ? -g->speed : g->speed;
+        double dh = vs / WHEELBASE *
                     tan((double)g->out.steer / 65536.0 * STEER_MAX) * DT;
         if (!g_quiet && g->steps < 60)
             fprintf(stderr, "dh %u dh=%.5f steer=%.3f v=%.3f head=%.2f\n",
@@ -1087,6 +1124,7 @@ static int run_bench(unsigned int seeds, unsigned int n)
         g.hit_ep = 0;
         g.run = 0;
         g.run_max = 0;
+        g_back_prim = 0;
         g.rw_pulse = 0;
 
         /* 探索噪声也换一条：否则五个种子其实是同一条噪声线上的五次采样。 */
