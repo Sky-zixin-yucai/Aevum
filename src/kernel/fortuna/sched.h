@@ -58,6 +58,12 @@ struct thread *thread_create_user(u32 entry, u32 user_sp, u8 priority,
 struct thread *thread_fork_user(struct trap_frame *parent,
                                 struct process *process, u8 priority);
 int sched_release_thread(struct thread *t);
+/*
+ * 改/读线程优先级。改的口子只给 0..FORTUNA_RT_PRIORITY-1，普通进程不能
+ * 自己升进 RT 类。返回值 0 成功，-1 表示目标无效或越界。
+ */
+int sched_set_priority(struct process *p, u8 priority);
+int sched_get_priority(struct process *p, u8 *out);
 int sched_wake_process(struct process *p);
 int sched_stop_process(struct process *p);
 int sched_continue_process(struct process *p);

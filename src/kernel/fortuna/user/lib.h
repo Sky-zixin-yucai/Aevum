@@ -64,6 +64,8 @@
 #define SYS_BT_AUDIO 58u
 #define SYS_BT_AUDIO_STATE 59u
 #define SYS_SCHED_WAIT_STATS 60u
+#define SYS_GETPRIORITY 61u
+#define SYS_SETPRIORITY 62u
 
 #define SIGINT 2u
 #define SIGQUIT 3u
@@ -427,6 +429,17 @@ static inline long user_sigpending(u32 *set)
 static inline long user_sigwait(u32 set, u32 *sig)
 {
     return syscall3(SYS_SIGWAIT, (long)set, (long)sig, 0);
+}
+
+/* pid 传 0 表示自己；只有自己和自己直接子进程可读可改。 */
+static inline long user_getpriority(long pid)
+{
+    return syscall3(SYS_GETPRIORITY, pid, 0, 0);
+}
+
+static inline long user_setpriority(long pid, long priority)
+{
+    return syscall3(SYS_SETPRIORITY, pid, priority, 0);
 }
 
 #endif

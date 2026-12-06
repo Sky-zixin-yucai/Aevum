@@ -27,7 +27,13 @@ static sched_u32 entity_weight(const sched_entity_t *entity)
 
     if (!entity)
         return 1u;
-    w = 1u << (entity->priority >> 3);
+    /*
+     * 每 4 级优先级翻一倍权重：0..3→1、4..7→2、8..11→4、12..15→8、
+     * 16..19→16、20..23→32。用户态优先级只有 0..23，按 3 位分组的话
+     * 0..7 全落在同一档，setpriority 就观察不到差别。RT 实体不记 fair
+     * 账，这个权重对它们没有意义。
+     */
+    w = 1u << (entity->priority >> 2);
     return w ? w : 1u;
 }
 

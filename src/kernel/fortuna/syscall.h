@@ -64,6 +64,13 @@
 #define SYS_BT_AUDIO_STATE 59u
 /* 事件等待统计：a0 指向两个 u32，依次写入事件唤醒与兜底唤醒次数。 */
 #define SYS_SCHED_WAIT_STATS 60u
+/*
+ * 优先级：a0 = pid（0 表示自己），set 再带 a1 = priority。
+ * get 返回 0..23，失败 -1；set 返回 0，越界或无权限 -1。
+ * 只有自己和自己直接子进程可被读写，且不接受 >= FORTUNA_RT_PRIORITY。
+ */
+#define SYS_GETPRIORITY 61u
+#define SYS_SETPRIORITY 62u
 
 /* 无读端 pipe 写的公开错误码，与 Linux EPIPE 对齐。 */
 #define FORTUNA_EPIPE (-32)

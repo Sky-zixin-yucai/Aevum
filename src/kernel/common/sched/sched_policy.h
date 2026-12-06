@@ -74,7 +74,9 @@ sched_entity_t *sched_policy_pick(sched_policy_t *policy);
 /* 只查看不摘除的同一选序，供“是否有可运行实体”检查使用。 */
 sched_entity_t *sched_policy_peek(const sched_policy_t *policy);
 
-/* 当前实体运行一个 tick 的 fair 账本；RT/idle 不记账。 */
+/* 当前实体运行一个 tick 的 fair 账本；RT/idle 不记账。
+ * 每 tick 记 WEIGHT_QUANTUM / weight，weight = 1 << (priority >> 2)，
+ * 也就是每 4 级优先级翻一倍 CPU 份额。 */
 void sched_policy_account(sched_policy_t *policy, sched_entity_t *entity);
 
 /* 只读审计：0 表示队列结构和实体状态一致。 */

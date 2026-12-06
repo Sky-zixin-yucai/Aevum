@@ -334,6 +334,40 @@ void sched_exit_current(void)
     need_resched = 1;
 }
 
+/*
+ * 改线程优先级。用户态只允许 0..FORTUNA_RT_PRIORITY-1，把普通进程提进
+ * RT 类会直接抢控制环的时间，不给这个口子。
+ * 就绪线程立刻按新权重重新入队；运行中的线程等下一次切出时自然落到新
+ * 位置，fair 权重在记账时读取，改完下一个 tick 就生效；阻塞的线程醒来
+ * 入队时也用新优先级。
+ */
+int sched_set_priority(struct process *p, u8 priority)
+{
+    struct thread *t;
+
+    if (p == 0 || priority >= FORTUNA_RT_PRIORITY)
+        return -1;
+    t = p->thread;
+    if (t == 0 || t->process != p)
+        return -1;
+    t->priority = priority;
+    t->entity.priority = priority;
+    sched_policy_set_rt(&t->entity, 0);
+    if (t->state == THREAD_READY)
+        set_thread_state(t, THREAD_READY);
+    return 0;
+}
+
+int sched_get_priority(struct process *p, u8 *out)
+{
+    if (p == 0 || out == 0)
+        return -1;
+    if (p->thread == 0 || p->thread->process != p)
+        return -1;
+    *out = p->thread->priority;
+    return 0;
+}
+
 int sched_wake_process(struct process *p)
 {
     struct thread *t;
