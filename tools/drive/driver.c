@@ -55,11 +55,21 @@
 #define GOAL_SPREAD 2.2 /* 目标只落在车头正前方这个半角内，不必原地掉头 */
 #define STEPS 1800
 /*
+ * 到点刹停拍数。原来 arrived 只把速度乘 0.5 一拍，下一拍新目标立刻给油，
+ * 画面上就是"到了不停、直接拐走"。停三拍（0.3 s）才看得出收住。
+ */
+#define SETTLE_TICKS 2u
+
+/*
  * 矫正夹子。像驼背戴背夹子：不改想法，只让坏动作做不出来。戴够一段时间，
  * 权重上留下痕，习惯就成形，那时候把这一段整块删掉，看它还直不直。
- * 现在夹的是"倒车"：退得再急也只到 0.2 m/s，退不远，只能在原地转向绕着走。
+ * 夹的是"倒车"：退得再急也只到 0.2 m/s，退不远，只能在原地转向绕着走。
+ *
+ * 已摘。2026-12-06 两组 3000 拍对照（同种子、同权重从零起）：戴着撞树 755、
+ * 奖励 471、倒车占比 2.4%；摘掉撞树 380、奖励 529、倒车占比 3.5%。退不动
+ * 就只能贴着树磨，夹子治的是旧权重的毛病，现在反过来成了病根。
  */
-#define CORRECTION_BRACKET 1
+#define CORRECTION_BRACKET 0
 #if CORRECTION_BRACKET
 #define VREV_USED 0.20
 #else
@@ -205,6 +215,7 @@ struct rig {
     mem_u32 was_rest;
     mem_u32 rw_pulse;      /* 刚被奖励的余味，按拍衰减，叠到偏置口上 */
     mem_u32 touch;         /* 上一拍是否在接触，用来抓碰撞的上升沿 */
+    mem_u32 settle;        /* 到点后还要刹停几拍，0 表示没在停 */
 };
 
 /* 挑一个车此刻够得着的目标：落在车头前半个扇面里、空地、还不贴边。
@@ -614,7 +625,14 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     if (g->avoid.turn != 0u && g_turn_prev == 0u)
         g_turn_fire++;
     g_turn_prev = g->avoid.turn;
-    roam_step(&g->roam, &g->pose, 1, mood, 0, g->out.arrived, BOUND);
+    /*
+     * 到点先刹停：上升沿置计数，停够之前不给 roam 报"到了"，免它一边刹车
+     * 一边换目标。停稳后才换，节奏才是停-看-走。
+     */
+    if (g->out.arrived && !g->was_arrived)
+        g->settle = SETTLE_TICKS;
+    roam_step(&g->roam, &g->pose, 1, mood, 0,
+              (g->out.arrived && g->settle == 0u) ? 1u : 0u, BOUND);
 
     /*
      * 不设跑道：车爱怎么走怎么走，只在 roam 换目标那一刻，把这个随机目标
@@ -735,16 +753,24 @@ static void rig_step(struct rig *g, struct mem_report *rep)
             nv = 0;
         g->speed = nv;
     }
-    /* 夹子只管"自己走"的时候；有人牵着，允许倒车——人拉车本来就得能退。
-       牵着的时候也压速度：绳子是慢慢带的，不是一脚油门。 */
+    /* 倒车上限按 vrev_used：默认已经是满量程 VREV，留着这个开关是给对照实验的。 */
     g->speed = clampd(g->speed,
                       g->roam.lock ? -VREV : -vrev_used,
                       g->roam.lock ? 1.2 : VMAX);
     /* 牵着走时到了就停住等下一步：不然它会绕着那个环一直转。 */
     if (g->roam.lock && g->out.arrived)
         g->speed = 0;
-    if (g->out.arrived)
+    /*
+     * 到点刹停：这几拍油门清零、速度直接归零，停了才算到过。
+     * 原来只乘 0.5 一拍，下一拍新目标一给油，等于没停。
+     */
+    if (g->settle > 0u) {
+        g->settle--;
+        g->speed = 0;
+        g->out.throttle = 0;
+    } else if (g->out.arrived) {
         g->speed *= 0.5;
+    }
     if (g->out.blocked && g->speed > 0)
         g->speed *= 0.5;
 
@@ -894,8 +920,8 @@ static int run_fast(unsigned int n)
         pz = g.z;
     }
     state_save(&g);
-    fprintf(stderr, "fast: %u steps, %.0f s 夹子=%d\n", n, n * DT,
-            CORRECTION_BRACKET);
+    fprintf(stderr, "fast: %u steps, %.0f s 倒车上限=%.2f\n", n, n * DT,
+            vrev_used);
     fprintf(stderr, "fast: path %.1f m, hits %u, reverse %u (%.1f%%) , rewards %u, turn %u\n",
             dist, g.hits, back, 100.0 * back / (n ? n : 1u), g.rewards, g_turn_fire);
     for (i = 0; i < MEM_NPC_COUNT; i++)

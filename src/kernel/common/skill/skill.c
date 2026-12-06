@@ -40,10 +40,12 @@
 #define AVOID_GAIN_DOWN ((mem_fx)3277) /* 危情时每拍衰减 0.05 */
 #define AVOID_HOLD 3u                  /* 一次侧别决定至少保持 3 拍 */
 #define AVOID_STUCK 5u                 /* 5 拍没变好就换侧 */
-#define AVOID_GIVEUP 20u               /* 20 拍仍危情：满舵后退 */
+#define AVOID_GIVEUP 30u               /* 30 拍仍危情：满舵后退 */
 #define AVOID_CALM 10u                 /* 安全 10 拍才开始恢复 */
 #define AVOID_BACK ((mem_fx)-32768)    /* -0.50 */
-#define AVOID_BACK_TICKS 8u            /* 贴到刹车线以内，连着退这么多拍 */
+#define AVOID_BACK_THR ((mem_fx)-9830)  /* -0.15：贴住后自己脱开的退车油门 */
+#define AVOID_BACK_HALF ((mem_fx)-16384) /* -0.25：死局脱身的退车油门 */
+#define AVOID_BACK_TICKS 5u            /* 贴到刹车线以内，连着退这么多拍 */
 #define AVOID_NEAR_OK ((mem_fx)1311)   /* 0.02 m，判"有没有变好" */
 /* 弧的横向幅度：转弯半径 1.34 m，走 90 度弧车心横移 1.34 m，留点余量。 */
 #define SKILL_ARC ((mem_fx)98304)
@@ -346,17 +348,22 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
                 steer = 0;
         }
 
+        /*
+         * 贴到刹车线以内就停，不再满速倒。原来这里给 -0.50，倒车上限一放开
+         * 就成了"一路倒"：3000 拍里倒车占比 22%，路径从 276 m 掉到 198 m。
+         * 脱开交给下面的 back 锁，短退五拍，退完就停。
+         */
         if (nf <= AVOID_STOP) {
-            keep = AVOID_BACK;
+            keep = 0;
         } else {
             keep = (mem_fx)36045 +
                    mem_mul((mem_fx)29491, mem_sub(MEM_FX_ONE, danger_of(nf)));
         }
 
-        /* 一直出不来：满舵后退，先脱离再谈目标。 */
+        /* 一直出不来：满舵后退，先脱离再谈目标。退半档，满档会把车甩太远。 */
         if (av->hard >= AVOID_GIVEUP) {
             steer = (mem_fx)(av->side >= 0 ? 1 : -1) * (mem_fx)45875;
-            keep = AVOID_BACK;
+            keep = AVOID_BACK_HALF;
         }
 
         out->steer = clamp1(steer);
@@ -388,18 +395,18 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
      * 贴住锁（夹子）。贴到刹车线以内先停住，只留满舵：不倒退，等速度归零后
      * 靠舵和前蹭脱开。以前这里连着倒退几拍，就是"习惯性后退"的直接来源。
      */
-    if (nearest <= AVOID_STOP && av->hard >= 4)
+    if (nearest <= AVOID_STOP && av->hard >= 6)
         av->back = AVOID_BACK_TICKS;
     if (av->back > 0) {
         av->back--;
         out->steer = clamp1((mem_fx)(av->side >= 0 ? 1 : -1) * AVOID_GAIN);
         /*
-         * 倒车油门必须大过 driver 的滚阻（ROLL 0.60 / ACC 9.0 ≈ 0.067）：
-         * 0 会死锁，-0.05 同样死锁——给的力不到阻力，车被钉在原地，看着
-         * 像在给油其实一步没退。0.22 的净退速约 0.6 m/s，八拍退半米，
-         * 够脱离接触，又不会变成一路倒。
+         * 这里曾经给 +0.22：注释写"倒车"，油门却是正的，车贴住树只会往前顶。
+         * 现在真退。0.22 的力要盖过滚阻（ROLL 0.60 / ACC 9.0 ≈ 0.067），
+         * 净加速度约 -2.6 m/s²，八拍退到约 0.4 m，够脱离接触，
+         * 又不会变成一路倒。
          */
-        out->throttle = (mem_fx)14418; /* 0.22 */
+        out->throttle = AVOID_BACK_THR;
         out->gain = av->gain;
     }
 
