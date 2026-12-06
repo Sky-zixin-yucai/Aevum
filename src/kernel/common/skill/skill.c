@@ -47,15 +47,18 @@
 #define AVOID_BACK_HALF ((mem_fx)-16384) /* -0.25：死局脱身的退车油门 */
 /*
  * 退够远才停。原来 5 拍、-0.15：稳态速度只有 0.34 m/s，半秒位移不到
- * 0.05 m，退完还在原地，一给油又顶上去，贴住就变成磨。12 拍、-0.35
- * 能退半米，车头也摆过去了，下次进去是另一个角度。
+ * 0.05 m，退完还在原地，一给油又顶上去，贴住就变成磨。后来改成 12 拍，
+ * 退半米——可"只能退半米"本身就是错的：倒车不是退一步，退一米、退三米
+ * 都是正常操作，只要前面确实堵着。这个数现在只是兜底上限，真正的终止
+ * 条件是"退开了"（nf 回到 AVOID_WARN 以上），退得开就继续退，退到 40 拍
+ * 还没脱离才算卡死。
  */
-#define AVOID_BACK_TICKS 12u
+#define AVOID_BACK_TICKS 40u
 #define AVOID_NEAR_OK ((mem_fx)1311)   /* 0.02 m，判"有没有变好" */
 /* 弧的横向幅度：转弯半径 1.34 m，走 90 度弧车心横移 1.34 m，留点余量。 */
 #define SKILL_ARC ((mem_fx)98304)
 #define SKILL_TURN_HOLD 2u
-#define SKILL_TURN_RUN 4u
+#define SKILL_TURN_RUN 30u
 #define SKILL_TURN_COOL 6u
 #define SKILL_TURN_THR ((mem_fx)19661) /* 0.30 */
 
@@ -414,11 +417,14 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
         /*
          * 这里曾经给 +0.22：注释写"倒车"，油门却是正的，车贴住树只会往前顶。
          * 现在真退。0.22 的力要盖过滚阻（ROLL 0.60 / ACC 9.0 ≈ 0.067），
-         * 净加速度约 -2.6 m/s²，八拍退到约 0.4 m，够脱离接触，
-         * 又不会变成一路倒。
+         * 净加速度约 -2.6 m/s²。原来退满 12 拍就收，等于规定"只能退半米"，
+         * 退完还在树跟前；现在退到真的脱开（前方净空回到 AVOID_WARN）为止，
+         * 退多远都行。撞上去的那拍会重新上锁，所以不会一路倒出林子。
          */
         out->throttle = AVOID_BACK_THR;
         out->gain = av->gain;
+        if (nf > AVOID_WARN)
+            av->back = 0;
     }
 
     /*
@@ -451,16 +457,24 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
             av->turn_cnt = SKILL_TURN_RUN;
         }
     } else if (av->turn == 2) {
-        out->throttle = (av->turn_dir > 0) ? SKILL_TURN_THR
-                                           : (mem_fx)(-SKILL_TURN_THR);
-        /* 倒车时同一个 δ 会把车身带向反方向，方向要跟着反。 */
-        out->steer = (av->turn_dir > 0) ? av->turn_steer
-                                        : (mem_fx)(-av->turn_steer);
-        if (av->turn_cnt > 0)
-            av->turn_cnt--;
-        if (av->turn_cnt == 0) {
+        /*
+         * 退着摆正。原来是原地 0.3 油门往前开四拍——退半米、进半米，车头
+         * 又转回原处，等于没倒，这就是"倒半米打方向又前进半米"的来源。
+         * 摆正本来要靠退：按 |v| 的转向语义，倒车时车头照样跟着舵转，
+         * 所以这里不需要再反号（反一次正好把刚转的角度转回去）。
+         * 退到车头朝向目标（偏角 60° 以内）就结束。
+         */
+        out->throttle = AVOID_BACK_THR;
+        out->steer = av->turn_steer;
+        if (coserr >= SKILL_ALIGN) {
             av->turn = 0;
             av->turn_cool = SKILL_TURN_COOL;
+        } else if (av->turn_cnt > 0) {
+            av->turn_cnt--;
+            if (av->turn_cnt == 0) {
+                av->turn = 0;
+                av->turn_cool = SKILL_TURN_COOL;
+            }
         }
     }
 }
