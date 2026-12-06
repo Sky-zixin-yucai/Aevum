@@ -352,7 +352,7 @@
   /* 目标：一圈细环 + 圆心一个实心点。环半径就是内核的到点阈值（0.35 m），
      车一进圈就算够到，不会出现"人在圈里却不算数"。 */
   function buildRing() {
-    var seg = 40, radius = 0.35;
+    var seg = 40, radius = 0.65;
     var data = new Float32Array(seg * 3);
     for (var i = 0; i < seg; i++) {
       var a = i / seg * Math.PI * 2;
