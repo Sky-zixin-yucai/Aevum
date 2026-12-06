@@ -99,6 +99,7 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
     mem_fx dx;
     mem_fx dz;
     mem_fx dist;
+    mem_fx dd;
     mem_fx dot;
     mem_fx cross;
     mem_fx coserr;
@@ -200,15 +201,20 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
     dz = mem_sub(tz, pose->z);
     dist = mem_sqrt(mem_add(mem_mul(dx, dx), mem_mul(dz, dz)));
 
-    if (dist < SKILL_ARRIVE) {
+    /*
+     * 到点只是事实，不是停车的命令。原来这里直接 return，等于替智能决定
+     * "到了就停"；停不停该由 mood 与动作头说。动作照常算，只把归一化
+     * 分母钉在下限上——目标在脚下时方向几乎无定义，不钉会满舵抖。
+     */
+    if (dist < SKILL_ARRIVE)
         out->arrived = 1;
-        return;
-    }
 
     if (dist <= 0) {
         /* 目标就在脚下但没判到点：给一点转向，不给油。 */
         return;
     }
+
+    dd = dist < (mem_fx)19661 ? (mem_fx)19661 : dist; /* 分母下限 0.30 m */
 
     /* sin 与 cos 是相对前向的偏角。坐标约定：x 右、z 前。目标在左时
      * cross 为正，所以打方向取负号；目标在正后方时分不出左右，统一先
@@ -222,8 +228,8 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
      * 沿用上一拍的锁定值，不留抖的缝。
      */
     {
-        mem_fx coserr_lock = mem_div(dot, dist);
-        mem_fx steer_aim = clamp1(mem_mul(mem_div(cross, dist), SKILL_TURN_GAIN));
+        mem_fx coserr_lock = mem_div(dot, dd);
+        mem_fx steer_aim = clamp1(mem_mul(mem_div(cross, dd), SKILL_TURN_GAIN));
 
         if (coserr_lock < (mem_fx)9830) { /* 偏角大于约 81° */
             if (av->spin == 0)
@@ -237,7 +243,7 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
         }
     }
 
-    coserr = mem_div(dot, dist);
+    coserr = mem_div(dot, dd);
 
     switch (mood) {
     case SKILL_WORK:
@@ -349,12 +355,11 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
         }
 
         /*
-         * 贴到刹车线以内就停，不再满速倒。原来这里给 -0.50，倒车上限一放开
-         * 就成了"一路倒"：3000 拍里倒车占比 22%，路径从 276 m 掉到 198 m。
-         * 脱开交给下面的 back 锁，短退五拍，退完就停。
+         * 贴到刹车线以内可以退。退是技能，退不退由动作头定；这里只给半档，
+         * 够脱开，又不至于一路倒。act 接管时这段只在摆正状态下才生效。
          */
         if (nf <= AVOID_STOP) {
-            keep = 0;
+            keep = AVOID_BACK_HALF;
         } else {
             keep = (mem_fx)36045 +
                    mem_mul((mem_fx)29491, mem_sub(MEM_FX_ONE, danger_of(nf)));
