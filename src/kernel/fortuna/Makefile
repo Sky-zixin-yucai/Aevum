@@ -10,6 +10,9 @@ CFLAGS ?= --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
                -I../common/memoria -I../common/skill \
                -I../common/libc -I../common/libc/include \
                -DRT_BG_TASKS=$(RT_BG_TASKS) -DMEM_W_DYNAMIC
+# 分片机存储的帧数；物理板按可用内存传不同的值，默认仍是 4 MiB。
+MEM_FRAMES ?= 1024
+CFLAGS += -DVM_FRAME_COUNT=$(MEM_FRAMES)
 HOSTCFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I. -I../common/geometry \
                      -I../common/sched -I../common/proc -I../common/control_proto \
                      -I../common/motion -I../common/libc -I../common/libc/include
@@ -26,6 +29,14 @@ RENODE_BUILD := build/rv32-renode
 RENODE_STUB_OBJ := $(RENODE_BUILD)/fortuna-mmode.o
 RENODE_STUB := $(RENODE_BUILD)/fortuna-mmode.bin
 HOST_BUILD ?= build/host
+# 帧数是编译期常量，改了不会自动重编；用一个 stamp 记住上次的值，
+# 值变了就让 vm.o 过期，免得 make MEM_FRAMES=128 却链回旧的 4 MiB 池。
+FRAME_STAMP := $(BUILD)/mem-frames
+.PHONY: FORCE
+FORCE:
+$(FRAME_STAMP): FORCE | $(BUILD)
+	@echo $(MEM_FRAMES) > $@.tmp; \
+	if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
 START_OBJ := $(BUILD)/start.o
 TRAP_OBJ := $(BUILD)/trap_entry.o
@@ -338,7 +349,7 @@ $(PROCESS_OBJ): process.c process.h fd.h vm.h types.h | $(BUILD)
 $(TRAP_C_OBJ): trap.c trap.h sbi.h sched.h syscall.h drivers/plic.h drivers/uart.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c trap.c -o $(TRAP_C_OBJ)
 
-$(VM_OBJ): vm.c vm.h types.h | $(BUILD)
+$(VM_OBJ): vm.c vm.h types.h $(FRAME_STAMP) | $(BUILD)
 	$(CC) $(CFLAGS) -c vm.c -o $(VM_OBJ)
 
 $(SYSCALL_OBJ): syscall.c syscall.h fortunafs.h trap.h sched.h tty.h vfs.h fd.h process.h block_cache.h vm.h drivers/uart.h types.h | $(BUILD)
