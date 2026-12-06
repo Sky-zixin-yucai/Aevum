@@ -219,6 +219,9 @@ struct rig {
     mem_u32 was_rest;
     mem_u32 rw_pulse;      /* 刚被奖励的余味，按拍衰减，叠到偏置口上 */
     mem_u32 touch;         /* 上一拍是否在接触，用来抓碰撞的上升沿 */
+    mem_u32 hit_ep;        /* 碰撞段数：贴住磨二十拍只算一次 */
+    mem_u32 run;           /* 当前这段贴住已经几拍 */
+    mem_u32 run_max;       /* 最长的一段 */
 };
 
 /* 挑一个车此刻够得着的目标：落在车头前半个扇面里、空地、还不贴边。
@@ -519,6 +522,10 @@ static void state_load(struct rig *g)
 
     /* 蹭树次数是这一场的读数，不是遗产：每次开机从 0 开始数。 */
     g->hits = 0;
+    g->hit_ep = 0;
+    g->run = 0;
+    g->run_max = 0;
+    g->touch = 0;
     g->pose.fx = (mem_fx)(cos(g->head) * 65536.0);
     g->pose.fz = (mem_fx)(sin(g->head) * 65536.0);
     g->pose.x = (mem_fx)(g->x * 65536.0);
@@ -882,6 +889,15 @@ static void rig_step(struct rig *g, struct mem_report *rep)
         if (!g->touch && g_act_mix > 0.0)
             act_credit((mem_fx)-16384); /* -0.25：刚才那个动作不对 */
     }
+    if (hit && !g->touch)
+        g->hit_ep++;
+    if (hit) {
+        g->run++;
+        if (g->run > g->run_max)
+            g->run_max = g->run;
+    } else {
+        g->run = 0;
+    }
     g->touch = hit;
 
     g->pose.x = (mem_fx)(g->x * 65536.0);
@@ -988,6 +1004,8 @@ struct bench_row {
     double path;
     double net;
     unsigned hits;
+    unsigned hit_ep;
+    unsigned run_max;
     unsigned outs;
     unsigned back;
     unsigned arrive;
@@ -999,10 +1017,11 @@ struct bench_row {
 
 static void bench_print(const struct bench_row *r, unsigned steps)
 {
-    printf("%u,%u,%.1f,%.1f,%.3f,%u,%u,%.1f,%u,%u,%u,%.2f,%.2f\n",
+    printf("%u,%u,%.1f,%.1f,%.3f,%u,%u,%.1f,%u,%u,%.1f,%u,%u,%u,%.2f,%.2f\n",
            r->seed, steps, r->path, r->net,
            r->path > 1e-6 ? r->net / r->path : 0.0,
-           r->hits, r->outs, 100.0 * (double)r->back / (double)(steps ? steps : 1u),
+           r->hits, r->hit_ep, r->hits && r->hit_ep ? (double)r->hits / (double)r->hit_ep : 0.0,
+           r->run_max, r->outs, 100.0 * (double)r->back / (double)(steps ? steps : 1u),
            r->arrive, r->rest, r->rewards, r->prog,
            (double)r->speed / (double)(steps ? steps : 1u));
 }
@@ -1014,6 +1033,7 @@ static int run_bench(unsigned int seeds, unsigned int n)
     unsigned int i;
     double sum_path = 0, sum_net = 0, sum_eff = 0, sum_hits = 0, sum_outs = 0;
     double sum_rev = 0, sum_arr = 0, sum_rest = 0, sum_rw = 0, sum_prog = 0;
+    double sum_ep = 0, sum_run = 0;
     double sum_spd = 0;
 
     if (seeds == 0u)
@@ -1023,8 +1043,8 @@ static int run_bench(unsigned int seeds, unsigned int n)
     if (n == 0u)
         n = STEPS;
 
-    printf("seed,steps,path_m,net_disp_m,path_eff,hits,outs,rev_pct,"
-           "arrive,rest,rewards,prog_sum,avg_speed\n");
+    printf("seed,steps,path_m,net_disp_m,path_eff,hits,hit_ep,hit_per_ep,"
+           "run_max,outs,rev_pct,arrive,rest,rewards,prog_sum,avg_speed\n");
 
     for (s = 0; s < seeds; s++) {
         struct rig g;
@@ -1064,6 +1084,9 @@ static int run_bench(unsigned int seeds, unsigned int n)
         g.was_arrived = 0;
         g.was_rest = 0;
         g.touch = 0;
+        g.hit_ep = 0;
+        g.run = 0;
+        g.run_max = 0;
         g.rw_pulse = 0;
 
         /* 探索噪声也换一条：否则五个种子其实是同一条噪声线上的五次采样。 */
@@ -1093,6 +1116,8 @@ static int run_bench(unsigned int seeds, unsigned int n)
         r->seed = g_forest_seed;
         r->net = sqrt(g.x * g.x + g.z * g.z);
         r->hits = g.hits;
+        r->hit_ep = g.hit_ep;
+        r->run_max = g.run_max;
         r->outs = g.outs;
         r->rewards = g.rewards;
 
@@ -1109,6 +1134,8 @@ static int run_bench(unsigned int seeds, unsigned int n)
         sum_net += r->net;
         sum_eff += r->path > 1e-6 ? r->net / r->path : 0.0;
         sum_hits += (double)r->hits;
+        sum_ep += (double)r->hit_ep;
+        sum_run += (double)r->run_max;
         sum_outs += (double)r->outs;
         sum_rev += 100.0 * (double)r->back / (double)(n ? n : 1u);
         sum_arr += (double)r->arrive;
@@ -1118,9 +1145,11 @@ static int run_bench(unsigned int seeds, unsigned int n)
         sum_spd += (double)r->speed / (double)(n ? n : 1u);
     }
 
-    printf("mean,%u,%.1f,%.1f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.2f,%.2f\n",
+    printf("mean,%u,%.1f,%.1f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.2f,%.2f\n",
            n, sum_path / seeds, sum_net / seeds, sum_eff / seeds,
-           sum_hits / seeds, sum_outs / seeds, sum_rev / seeds,
+           sum_hits / seeds, sum_ep / seeds,
+           sum_ep > 0 ? sum_hits / sum_ep : 0.0, sum_run / seeds,
+           sum_outs / seeds, sum_rev / seeds,
            sum_arr / seeds, sum_rest / seeds, sum_rw / seeds, sum_prog / seeds,
            sum_spd / seeds);
     fflush(stdout);
