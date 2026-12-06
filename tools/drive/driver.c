@@ -164,6 +164,7 @@ struct rig {
     mem_u32 was_arrived;
     mem_u32 was_rest;
     mem_u32 rw_pulse;      /* 刚被奖励的余味，按拍衰减，叠到偏置口上 */
+    mem_u32 touch;         /* 上一拍是否在接触，用来抓碰撞的上升沿 */
 };
 
 /* 挑一个车此刻够得着的目标：落在车头前半个扇面里、空地、还不贴边。
@@ -495,6 +496,12 @@ static void rig_step(struct rig *g, struct mem_report *rep)
         g->load += (want - g->load) * rate;
     }
     in.ch[6] = (mem_fx)(g->load * 65536.0);
+    /*
+     * 疼痛不走核。ch[9] 抬起来会被融合层读成"累"：峰值 0.70 时 rest 从
+     * 2% 涨到 17%，而 rest 的时候车照样在跑，标签和动作又分家了。疼只给
+     * 动作头——那才是真正决定动作的一层。核的怕，等它能分开"危险"和
+     * "疲劳"再接。
+     */
     in.ch[9] = (mem_fx)6554;
     /*
      * 进度也算到手边：每拍量一次到目标多远，近了给正的、远了给负的。
@@ -679,6 +686,16 @@ static void rig_step(struct rig *g, struct mem_report *rep)
         }
     }
 
+    /*
+     * 疼：撞上那一拍给动作头一次负的，只抓上升沿——贴着树磨十拍是一件
+     * 事，不该记十次。
+     */
+    if (hit) {
+        if (!g->touch && g_act_mix > 0.0)
+            act_credit((mem_fx)-16384); /* -0.25：刚才那个动作不对 */
+    }
+    g->touch = hit;
+
     g->pose.x = (mem_fx)(g->x * 65536.0);
     g->pose.z = (mem_fx)(g->z * 65536.0);
     g->steps++;
@@ -691,7 +708,6 @@ static void rig_step(struct rig *g, struct mem_report *rep)
                 (double)g->out.throttle, (double)g->out.steer,
                 (double)g->out.gain, g->rw_pulse);
     }
-    (void)hit;
 }
 
 static int run_csv(void)

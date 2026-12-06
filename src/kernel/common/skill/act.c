@@ -91,11 +91,13 @@ void act_credit(mem_fx reward)
     if (!act_ready)
         return;
     act_ready = 0;
-    if (reward <= 0)
+    if (reward == 0)
         return;
     r = reward;
     if (r > 32768)
         r = 32768;
+    else if (r < -32768)
+        r = -32768;
     for (i = 0; i < ACT_OUT; i++) {
         for (j = 0; j < ACT_IN; j++) {
             mem_i64 dw = r * (mem_i64)last_eps[i] / 65536;
