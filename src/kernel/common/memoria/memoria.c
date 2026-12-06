@@ -1012,16 +1012,24 @@ static void credit_update(mem_fx bias)
     static mem_u32 last_credit_step;
     /*
      * 奖励是事件，不是电平：余味会持续三十拍，若每拍都按迹调一遍，同一段
-     * 迹会被重复记三十次。同一事件只记一次；连续奖励挨得近，也至少隔开
-     * 两秒再记，免得一次松懈被当成十次。
+     * 迹会被重复记三十次。
+     * 但进度是每拍都在的细流，不能按同一个节拍压。所以：高过基线很多的
+     * 算事件，二十拍内只记一次；只高一点点的算进度，每拍都记。
      */
     if (!mem_pl.on)
         return;
     if (bias <= MEM_FX_ONE)
         return;
-    if (mem_st.steps - last_credit_step < 20u)
-        return;
-    last_credit_step = mem_st.steps;
+    {
+        mem_fx over = mem_sub(bias, MEM_FX_ONE);
+        mem_u32 step_now = mem_st.steps;
+
+        if (over > (mem_fx)13107) {          /* 0.20 以上算事件 */
+            if (step_now - last_credit_step < 20u)
+                return;
+            last_credit_step = step_now;
+        }
+    }
 
     {
         mem_fx r = mem_sub(bias, MEM_FX_ONE);

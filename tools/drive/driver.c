@@ -153,6 +153,8 @@ struct rig {
     double x;
     double z;
     double load;
+    double prev_dist;   /* 上一拍到目标的距离，用来算每拍进度 */
+    double prog;        /* 这一拍的进度，正数是在靠近 */
     mem_u32 mood;
     mem_u32 hits;
     mem_u32 outs;
@@ -421,11 +423,26 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     in.ch[6] = (mem_fx)(g->load * 65536.0);
     in.ch[9] = (mem_fx)6554;
     /*
-     * 偏置口原来写死 1.0，对核来说是条常量线，学不出东西。现在把"刚被奖励"
-     * 叠上去：拍车、到位、歇一次都在这里留三十拍的余味。核这才第一次看见
-     * "刚才那一下是好"，Hebbian 才有方向可偏。
+     * 进度也算到手边：每拍量一次到目标多远，近了给正的、远了给负的。
+     * 奖励计数几秒才来一次，迹每天没有东西可学；进度每拍都有，这才是
+     * 能让"怎么走"和"走得好不好"在同一拍里对上的东西。
      */
-    in.ch[11] = MEM_FX_ONE + (mem_fx)(g->rw_pulse * (65536u / RW_PULSE) / 2u);
+    {
+        double dx = (double)g->roam.tx / 65536.0 - g->x;
+        double dz = (double)g->roam.tz / 65536.0 - g->z;
+        double d = sqrt(dx * dx + dz * dz);
+        double dr = g->prev_dist > 0.0 ? (g->prev_dist - d) : 0.0;
+
+        g->prev_dist = d;
+        g->prog = clampd(dr * 2.0, -0.12, 0.12); /* 每拍走 0.1 m 算满分 */
+    }
+    /*
+     * 偏置口原来写死 1.0，对核来说是条常量线，学不出东西。现在把"刚被奖励"
+     * 和"这一拍在靠近"都叠上去：核这才第一次看见"刚才那一下是好"，
+     * Hebbian 才有方向可偏。
+     */
+    in.ch[11] = MEM_FX_ONE + (mem_fx)(g->rw_pulse * (65536u / RW_PULSE) / 2u)
+                + (mem_fx)(g->prog * 65536.0);
     if (g->rw_pulse)
         g->rw_pulse--;
 
@@ -770,10 +787,11 @@ static int run_serve(void)
         fflush(stdout);
         /* 每两秒把 mindset 和它换来的动作配在一起打一行：看标签和动作对不对得上。 */
         if (g.steps % 20u == 0u)
-            fprintf(stderr, "tick mood=%s v=%.2f thr=%.2f steer=%.2f arr=%u rw=%u credit=%u\n",
+            fprintf(stderr, "tick mood=%s v=%.2f thr=%.2f steer=%.2f arr=%u rw=%u prog=%.3f credit=%u drift=%.4f\n",
                     mem_npc_mood_name(g.mood), g.speed,
                     (double)g.out.throttle, (double)g.out.steer,
-                    g.out.arrived, g.rewards, mem_credit_steps());
+                    g.out.arrived, g.rewards, g.prog, mem_credit_steps(),
+                    (double)mem_plasticity_get()->drift / 65536.0);
         /* 每五秒落一次：杀进程不带商量，不能只指望退出那一拍。 */
         if (g.steps % 50u == 0u)
             state_save(&g);
