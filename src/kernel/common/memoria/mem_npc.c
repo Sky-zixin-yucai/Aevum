@@ -26,6 +26,16 @@
 #define MEM_NPC_SEEN_RATE 8192   /* 1/8 per step: ~0.8 s time constant */
 
 /*
+ * 退避不许多年不变。caution 的权重是学出来的，学到了饱和就每拍都压着
+ * 0.92 的反射线，标签于是永远停在 avoid：身体在慢慢蹭，心里一直躲。
+ * 这里不是改判据，是给"一直躲"本身加个时限：连着躲满 RUN 拍就先放一放，
+ * 冷却期内不许再被选中，等它用别的状态看一眼世界再谈怕不怕。
+ */
+#define MEM_NPC_AVOID_RUN 100u   /* 10 s */
+#define MEM_NPC_AVOID_COOL 80u   /* 8 s */
+#define MEM_NPC_PENALTY 26214    /* 0.40: 够把 avoid 从第一拉到后面 */
+
+/*
  * 疲劳不是开关。身体在累到崩溃之前会先想歇一会儿，所以休息不该只在
  * 0.95 的硬反射里才被承认。这一段把"开始累了"直接算成 rest 的分数：
  * 疲劳过了 TIRED 就线性加分，越累越想歇，还没到崩溃就已经值得停。
@@ -65,6 +75,9 @@ static const char npc_verbs[][9] = {
 };
 
 static struct mem_npc npc;
+/* 不落盘的临时计数：躲了多久、冷却还剩多久。换二进制就重来，无妨。 */
+static mem_u32 avoid_run;
+static mem_u32 avoid_cool;
 
 /* 1/100 in Q16.16.  The table is in hundredths so a person can read it. */
 #define NPC_W_SCALE 655
@@ -111,6 +124,8 @@ void mem_npc_init(void)
     npc.turns = 0;
     npc.urgency = 0;
     npc.gain = npc_gain[MEM_NPC_IDLE];
+    avoid_run = 0;
+    avoid_cool = 0;
     for (i = 0; i < MEM_NPC_COUNT; i++)
         npc.score[i] = 0;
     for (i = 0; i < MEM_DRIVES; i++)
@@ -120,6 +135,7 @@ void mem_npc_init(void)
 const struct mem_npc *mem_npc_step(const mem_fx drives[MEM_DRIVES])
 {
     unsigned int best = 0;
+    unsigned int second = 0;
     unsigned int i;
     mem_fx best_score = 0;
     mem_fx second_score = 0;
@@ -132,7 +148,7 @@ const struct mem_npc *mem_npc_step(const mem_fx drives[MEM_DRIVES])
         npc.urgency = MEM_FX_ONE;
         goto done;
     }
-    if (drives[MEM_DRIVE_CAUTION] >= MEM_NPC_FLINCH) {
+    if (drives[MEM_DRIVE_CAUTION] >= MEM_NPC_FLINCH && avoid_cool == 0u) {
         enter(MEM_NPC_AVOID, 2);
         npc.urgency = MEM_FX_ONE;
         goto done;
@@ -153,6 +169,9 @@ const struct mem_npc *mem_npc_step(const mem_fx drives[MEM_DRIVES])
 
         if (i == npc.mood)
             s = mem_add(s, MEM_NPC_STICK);
+        /* 冷却期内退避没有资格参选：权重学到饱和，它本来就永远第一。 */
+        if (i == MEM_NPC_AVOID && avoid_cool > 0u)
+            s = mem_sub(s, (mem_fx)MEM_NPC_PENALTY * 4);
         npc.score[i] = s;
         if (i == 0 || s > best_score) {
             best = i;
@@ -167,6 +186,7 @@ const struct mem_npc *mem_npc_step(const mem_fx drives[MEM_DRIVES])
         if (!have_second || npc.score[i] > second_score) {
             have_second = 1;
             second_score = npc.score[i];
+            second = i;
         }
     }
     npc.urgency = mem_clamp(mem_sub(best_score, second_score), 0, MEM_FX_ONE);
@@ -181,6 +201,32 @@ const struct mem_npc *mem_npc_step(const mem_fx drives[MEM_DRIVES])
         enter(best, 0);
 
 done:
+    /*
+     * 躲满时限就放一放：切到这一拍分数第二的那个状态，并给退避一段冷却。
+     * 冷却不是惩罚，只是让别的状态有机会被看见——不然标签一辈子不变。
+     */
+    if (npc.mood == MEM_NPC_AVOID) {
+        if (avoid_run < 0xFFFFFFFFu)
+            avoid_run++;
+        if (avoid_run >= MEM_NPC_AVOID_RUN) {
+            unsigned int to = second;
+
+            avoid_run = 0;
+            avoid_cool = MEM_NPC_AVOID_COOL;
+            /*
+             * 放一放要放出动作来。原样交给第二名多半是环视或发呆，车会
+             * 站着不动八秒，标签换了、事还是没做。除了躲，就只剩往前。
+             */
+            if (to == MEM_NPC_AVOID || to == MEM_NPC_SCAN ||
+                to == MEM_NPC_IDLE || to == MEM_NPC_REST)
+                to = MEM_NPC_SEEK;
+            enter(to, 0);
+        }
+    } else {
+        avoid_run = 0;
+    }
+    if (avoid_cool > 0u)
+        avoid_cool--;
     if (npc.dwell < 0xFFFFFFFFu)
         npc.dwell++;
     return &npc;
