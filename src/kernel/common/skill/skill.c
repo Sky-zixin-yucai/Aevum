@@ -410,16 +410,18 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
      * 靠舵和前蹭脱开。以前这里连着倒退几拍，就是"习惯性后退"的直接来源。
      */
     if (nf <= AVOID_STOP && av->hard >= 6)
-        av->back = AVOID_BACK_TICKS;
-    if (av->back > 0) {
-        av->back--;
+        av->back = 1;
+    if (av->back != 0u) {
         out->steer = clamp1((mem_fx)(av->side >= 0 ? 1 : -1) * AVOID_GAIN);
         /*
          * 这里曾经给 +0.22：注释写"倒车"，油门却是正的，车贴住树只会往前顶。
          * 现在真退。0.22 的力要盖过滚阻（ROLL 0.60 / ACC 9.0 ≈ 0.067），
-         * 净加速度约 -2.6 m/s²。原来退满 12 拍就收，等于规定"只能退半米"，
-         * 退完还在树跟前；现在退到真的脱开（前方净空回到 AVOID_WARN）为止，
-         * 退多远都行。撞上去的那拍会重新上锁，所以不会一路倒出林子。
+         * 净加速度约 -2.6 m/s²。
+         *
+         * 距离不设上限。12 拍是半米，40 拍是三米，都还是代码在规定"能退
+         * 多远"——倒车不是退一步，前面堵着就该一直退到能走的距离。唯一
+         * 的终止条件是"退开了"：前方净空回到 AVOID_WARN 以上。撞上去的
+         * 那拍会重新上锁，所以它是一段一段退，不是一路倒。
          */
         out->throttle = AVOID_BACK_THR;
         out->gain = av->gain;
@@ -462,19 +464,15 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
          * 又转回原处，等于没倒，这就是"倒半米打方向又前进半米"的来源。
          * 摆正本来要靠退：按 |v| 的转向语义，倒车时车头照样跟着舵转，
          * 所以这里不需要再反号（反一次正好把刚转的角度转回去）。
-         * 退到车头朝向目标（偏角 60° 以内）就结束。
+         *
+         * 退到车头朝目标（偏角 60° 以内）就结束，不设拍数上限。三十拍是
+         * 三秒、退了不到两米，真要掉头常常不够；什么时候转正由角度说了算。
          */
         out->throttle = AVOID_BACK_THR;
         out->steer = av->turn_steer;
         if (coserr >= SKILL_ALIGN) {
             av->turn = 0;
             av->turn_cool = SKILL_TURN_COOL;
-        } else if (av->turn_cnt > 0) {
-            av->turn_cnt--;
-            if (av->turn_cnt == 0) {
-                av->turn = 0;
-                av->turn_cool = SKILL_TURN_COOL;
-            }
         }
     }
 }
