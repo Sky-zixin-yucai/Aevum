@@ -144,6 +144,10 @@ static double ray_clear(double x, double z, double dx, double dz, double reach)
 /* 一片松林。同一颗种子撒出来的位置每次都一样，谁能绕过去由核与技能决定，
    不由这里决定。树与树之间留的缝比车宽一倍多，林子穿得过去。 */
 static mem_u32 g_seed;
+/* 林子的种子。默认值就是原来写死的那个；bench 换种子才动它。 */
+static unsigned int g_forest_seed = 20261205u;
+/* 跑分时闭嘴：前 60 拍的 dh、前 20 次避障那些是给人看的，不是给 csv 看的。 */
+static int g_quiet;
 
 static mem_u32 forest_rand(void)
 {
@@ -159,7 +163,7 @@ static void place_forest(void)
     nobs = 0;
 
     /* 外围一圈松林：林子的边界，也是画面里最像森林的那一层。 */
-    g_seed = 20261205u;
+    g_seed = g_forest_seed;
     for (tries = 0; tries < 8000u && nobs < SKILL_OBS; tries++) {
         double ang = (double)(forest_rand() % 1000u) / 1000.0 * 2.0 * 3.14159265358979;
         /* 两道林带夹着跑道：内带贴里圈，外带往外退，中间给车留出一米多的净空。 */
@@ -759,7 +763,7 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     {
         double dh = g->speed / WHEELBASE *
                     tan((double)g->out.steer / 65536.0 * STEER_MAX) * DT;
-        if (g->steps < 60)
+        if (!g_quiet && g->steps < 60)
             fprintf(stderr, "dh %u dh=%.5f steer=%.3f v=%.3f head=%.2f\n",
                     g->steps, dh, (double)g->out.steer / 65536.0, g->speed, g->head);
         g->head += dh;
@@ -830,7 +834,7 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     g->steps++;
 
     /* 前 20 次避障打一行：石头在哪一侧、打多少方向、增益被压到多少。 */
-    if ((g->out.gain < MEM_FX_ONE || g->out.blocked) && g->avoid_prints < 20u) {
+    if (!g_quiet && (g->out.gain < MEM_FX_ONE || g->out.blocked) && g->avoid_prints < 20u) {
         g->avoid_prints++;
         fprintf(stderr, "avoid: mood=%s front=%.2f thr=%.2f steer=%.2f gain=%.2f rw=%u\n",
                 mem_npc_mood_name(g->mood), (double)g->out.front,
@@ -909,6 +913,157 @@ static int run_fast(unsigned int n)
     for (i = 0; i < MEM_NPC_COUNT; i++)
         fprintf(stderr, "  %-6s %5.1f%%\n", mem_npc_mood_name(i),
                 100.0 * count[i] / (n ? n : 1u));
+    return 0;
+}
+
+/*
+ * 跑分：把"跑得怎么样"变成一行数字。
+ *
+ * 每个种子一棵固定的林子、一条固定的目标流、一段固定的探索噪声；同一起点、
+ * 同一份权重、同样拍数。种子之间只有世界不同，算法完全一样，所以种子间的
+ * 离散度就是这套配置自身的抖动。改一行代码后拿中位数比，才知道是真的变好了
+ * 还是在噪声里晃。
+ *
+ * 每跑完一个种子都重新 mem_init + state_load，把权重拉回磁盘上那一份：
+ * 不这样做，第一个种子学完的权重会带进第二个种子，五个数就不是同一个起点了。
+ * 跑完也不落盘——跑分只是看，不是训练。
+ */
+struct bench_row {
+    unsigned seed;
+    double path;
+    double net;
+    unsigned hits;
+    unsigned outs;
+    unsigned back;
+    unsigned arrive;
+    unsigned rest;
+    unsigned rewards;
+    double speed;
+};
+
+static void bench_print(const struct bench_row *r, unsigned steps)
+{
+    printf("%u,%u,%.1f,%.1f,%.3f,%u,%u,%.1f,%u,%u,%u,%.2f\n",
+           r->seed, steps, r->path, r->net,
+           r->path > 1e-6 ? r->net / r->path : 0.0,
+           r->hits, r->outs, 100.0 * (double)r->back / (double)(steps ? steps : 1u),
+           r->arrive, r->rest, r->rewards,
+           (double)r->speed / (double)(steps ? steps : 1u));
+}
+
+static int run_bench(unsigned int seeds, unsigned int n)
+{
+    struct bench_row rows[32];
+    unsigned int s;
+    unsigned int i;
+    double sum_path = 0, sum_net = 0, sum_eff = 0, sum_hits = 0, sum_outs = 0;
+    double sum_rev = 0, sum_arr = 0, sum_rest = 0, sum_rw = 0, sum_spd = 0;
+
+    if (seeds == 0u)
+        seeds = 5u;
+    if (seeds > 32u)
+        seeds = 32u;
+    if (n == 0u)
+        n = STEPS;
+
+    printf("seed,steps,path_m,net_disp_m,path_eff,hits,outs,rev_pct,"
+           "arrive,rest,rewards,avg_speed\n");
+
+    for (s = 0; s < seeds; s++) {
+        struct rig g;
+        struct mem_report rep;
+        struct bench_row *r = &rows[s];
+        unsigned int mc[MEM_NPC_COUNT];
+        double px, pz;
+        unsigned prev_arr = 0;
+        unsigned prev_rest = 0;
+
+        memset(r, 0, sizeof *r);
+        memset(mc, 0, sizeof mc);
+
+        /* 每个种子一棵不同的林子；7919 只是随手挑的质数，把种子拉开。 */
+        g_forest_seed = 20261205u + s * 7919u;
+        place_forest();
+        rig_init(&g);
+
+        /*
+         * 统一起点。存档里的位置是"上次被打断的地方"，跑分不能用它，
+         * 否则每个种子的起跑线都不一样。方向也回零，车头一律朝 +x。
+         */
+        g.x = 0;
+        g.z = 0;
+        g.head = 0;
+        g.speed = 0;
+        g.pose.x = 0;
+        g.pose.z = 0;
+        g.pose.fx = MEM_FX_ONE;
+        g.pose.fz = 0;
+        g.roam.have = 0;
+        g.roam.lock = 0;
+        g.steps = 0;
+        g.hits = 0;
+        g.outs = 0;
+        g.rewards = 0;
+        g.was_arrived = 0;
+        g.was_rest = 0;
+        g.touch = 0;
+        g.rw_pulse = 0;
+
+        /* 探索噪声也换一条：否则五个种子其实是同一条噪声线上的五次采样。 */
+        act_seed_set(20261205u + s * 104729u);
+
+        px = g.x;
+        pz = g.z;
+
+        for (i = 0; i < n; i++) {
+            rig_step(&g, &rep);
+            mc[g.mood]++;
+            if (g.speed < -0.02)
+                r->back++;
+            r->speed += g.speed < 0.0 ? -g.speed : g.speed;
+            r->path += sqrt((g.x - px) * (g.x - px) + (g.z - pz) * (g.z - pz));
+            px = g.x;
+            pz = g.z;
+            if (g.out.arrived && !prev_arr)
+                r->arrive++;
+            prev_arr = g.out.arrived;
+            if (g.mood == MEM_NPC_REST && !prev_rest)
+                r->rest++;
+            prev_rest = (g.mood == MEM_NPC_REST) ? 1u : 0u;
+        }
+
+        r->seed = g_forest_seed;
+        r->net = sqrt(g.x * g.x + g.z * g.z);
+        r->hits = g.hits;
+        r->outs = g.outs;
+        r->rewards = g.rewards;
+
+        bench_print(r, n);
+        fflush(stdout);
+
+        fprintf(stderr, "bench seed %u: mood", g_forest_seed);
+        for (i = 0; i < MEM_NPC_COUNT; i++)
+            fprintf(stderr, " %s=%.0f%%", mem_npc_mood_name(i),
+                    100.0 * (double)mc[i] / (double)(n ? n : 1u));
+        fprintf(stderr, "\n");
+
+        sum_path += r->path;
+        sum_net += r->net;
+        sum_eff += r->path > 1e-6 ? r->net / r->path : 0.0;
+        sum_hits += (double)r->hits;
+        sum_outs += (double)r->outs;
+        sum_rev += 100.0 * (double)r->back / (double)(n ? n : 1u);
+        sum_arr += (double)r->arrive;
+        sum_rest += (double)r->rest;
+        sum_rw += (double)r->rewards;
+        sum_spd += (double)r->speed / (double)(n ? n : 1u);
+    }
+
+    printf("mean,%u,%.1f,%.1f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.2f\n",
+           n, sum_path / seeds, sum_net / seeds, sum_eff / seeds,
+           sum_hits / seeds, sum_outs / seeds, sum_rev / seeds,
+           sum_arr / seeds, sum_rest / seeds, sum_rw / seeds, sum_spd / seeds);
+    fflush(stdout);
     return 0;
 }
 
@@ -1066,11 +1221,21 @@ int main(int argc, char **argv)
 {
     int serve = 0;
     unsigned int fast = 0;
+    unsigned int bench = 0;
+    unsigned int bench_steps = 0;
     int i;
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--serve") == 0) {
             serve = 1;
+        } else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) {
+            /* 跑分：几个种子。世界、噪声、起点都按种子钉死，输出一行一个种子。 */
+            bench = (unsigned int)strtoul(argv[++i], NULL, 10);
+            g_quiet = 1;
+        } else if (strcmp(argv[i], "--benchsteps") == 0 && i + 1 < argc) {
+            bench_steps = (unsigned int)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--quiet") == 0) {
+            g_quiet = 1;
         } else if (strcmp(argv[i], "--fast") == 0 && i + 1 < argc) {
             fast = (unsigned int)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--state") == 0 && i + 1 < argc) {
@@ -1097,6 +1262,8 @@ int main(int argc, char **argv)
     fprintf(stderr, "build: %s %s\n", __DATE__, __TIME__);
     fprintf(stderr, "bracket: %s (vrev_used %.2f)\n",
             vrev_used < VREV ? "on" : "off", vrev_used);
+    if (bench)
+        return run_bench(bench, bench_steps);
     if (fast)
         return run_fast(fast);
     if (serve)
