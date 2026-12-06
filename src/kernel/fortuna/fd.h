@@ -127,5 +127,7 @@ int fd_pipe(struct fd_table *table, int fds[2]);
 int fd_dup(struct fd_table *table, int fd);
 int fd_dup2(struct fd_table *table, int fd, int newfd);
 int fd_is_tty(const struct fd_table *table, int fd);
+/* 取 fd 背后的 pipe，非 pipe fd 返回 0；用于事件等待登记对象。 */
+struct pipe *fd_pipe_ptr(const struct fd_table *table, int fd);
 
 #endif

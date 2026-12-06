@@ -11,6 +11,17 @@
 /* 达到该优先级的线程进入 RT 类；其余进入 fair 类。 */
 #define FORTUNA_RT_PRIORITY 24u
 
+/*
+ * 事件等待：进程阻塞在某对象上，由对象状态变化唤醒。
+ * wait_kind 为 NONE 表示不在事件等待（普通睡眠或就绪）。
+ * 兜底拍数是单核上必须的：从“检查完条件”到“真正睡下”之间有一条缝，
+ * 中断里到达的事件会丢；丢了只是晚 SCHED_WAIT_TIMEOUT 拍重查，不会死等。
+ */
+#define SCHED_WAIT_NONE 0u
+#define SCHED_WAIT_PIPE_READ 1u
+#define SCHED_WAIT_PIPE_WRITE 2u
+#define SCHED_WAIT_TIMEOUT 20u
+
 struct process;
 struct trap_frame;
 
@@ -63,5 +74,16 @@ struct trap_frame *sched_on_trap(struct trap_frame *frame);
 void thread_yield(void);
 void thread_sleep(u32 ticks);
 void thread_exit(void) __attribute__((noreturn));
+
+/*
+ * 阻塞当前进程直到 obj 上发生 kind 事件，或 max_ticks 拍兜底到期。
+ * 只能由当前线程对自己的进程调用；唤醒后条件要由调用方重新检查。
+ */
+int sched_block_on(struct process *p, u32 kind, const void *obj,
+                   u32 max_ticks);
+/* 唤醒所有阻塞在 (kind, obj) 上的进程，返回唤醒个数。 */
+u32 sched_wake_waiters(u32 kind, const void *obj);
+/* 事件唤醒 / 兜底唤醒的累计次数，用来验证那条缝是否还在。 */
+void sched_wake_stats(u32 *event, u32 *timeout);
 
 #endif

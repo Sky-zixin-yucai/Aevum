@@ -12,6 +12,8 @@ static struct thread *current_thread;
 static struct thread *idle_thread;
 static volatile u32 ticks;
 static volatile int need_resched;
+static u32 wake_event_count;
+static u32 wake_timeout_count;
 static sched_policy_t policy;
 static sched_entity_t *entity_ptr[SCHED_POLICY_MAX];
 static struct thread *entity_thread[SCHED_POLICY_MAX];
@@ -343,9 +345,75 @@ int sched_wake_process(struct process *p)
         return -1;
     if (t->state != THREAD_BLOCKED)
         return 0;
+    p->wait_kind = SCHED_WAIT_NONE;
+    p->wait_obj = 0;
     set_thread_state(t, THREAD_READY);
     sched_request();
     return 1;
+}
+
+/*
+ * 事件等待：把当前线程挂到 (kind, obj) 上，最长睡 max_ticks 拍。
+ * 调用点必须自己保证“检查条件”和“进入这里”之间没有别的线程能改状态，
+ * 单核上 trap 入口关中断已满足；兜底只是防腐，不是设计意图。
+ */
+int sched_block_on(struct process *p, u32 kind, const void *obj,
+                   u32 max_ticks)
+{
+    struct thread *t;
+
+    if (p == 0 || kind == SCHED_WAIT_NONE)
+        return -1;
+    if (max_ticks == 0)
+        max_ticks = SCHED_WAIT_TIMEOUT;
+    t = p->thread;
+    if (t == 0 || t != current_thread || t->state != THREAD_RUNNING)
+        return -1;
+
+    p->wait_kind = kind;
+    p->wait_obj = obj;
+    t->wake_tick = ticks + max_ticks;
+    set_thread_state(t, THREAD_BLOCKED);
+    sched_request();
+    wait_running();
+    p->wait_kind = SCHED_WAIT_NONE;
+    p->wait_obj = 0;
+    return 0;
+}
+
+u32 sched_wake_waiters(u32 kind, const void *obj)
+{
+    u32 i;
+    u32 n = 0;
+
+    if (kind == SCHED_WAIT_NONE)
+        return 0;
+    for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
+        struct thread *t = &threads[i];
+        struct process *p = t->process;
+
+        if (t->state != THREAD_BLOCKED || p == 0)
+            continue;
+        if (p->wait_kind != kind || p->wait_obj != obj)
+            continue;
+        p->wait_kind = SCHED_WAIT_NONE;
+        p->wait_obj = 0;
+        set_thread_state(t, THREAD_READY);
+        n++;
+    }
+    if (n != 0) {
+        wake_event_count += n;
+        sched_request();
+    }
+    return n;
+}
+
+void sched_wake_stats(u32 *event, u32 *timeout)
+{
+    if (event != 0)
+        *event = wake_event_count;
+    if (timeout != 0)
+        *timeout = wake_timeout_count;
 }
 
 /*
@@ -499,8 +567,15 @@ void sched_tick(void)
         struct thread *t = &threads[i];
 
         if (t->state == THREAD_BLOCKED &&
-            (s32)(t->wake_tick - ticks) <= 0)
+            (s32)(t->wake_tick - ticks) <= 0) {
+            if (t->process != 0 &&
+                t->process->wait_kind != SCHED_WAIT_NONE) {
+                t->process->wait_kind = SCHED_WAIT_NONE;
+                t->process->wait_obj = 0;
+                wake_timeout_count++;
+            }
             set_thread_state(t, THREAD_READY);
+        }
     }
     need_resched = 1;
 }

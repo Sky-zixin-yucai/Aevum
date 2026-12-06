@@ -201,6 +201,7 @@ static void sys_fd_read(struct trap_frame *frame)
     u32 ptr = frame->regs[10];
     u32 len = frame->regs[11];
     struct fd_table *fds = current_fd_table();
+    struct pipe *w;
     int blocked = 0;
     int n;
 
@@ -227,7 +228,17 @@ static void sys_fd_read(struct trap_frame *frame)
             frame->regs[9] = (u32)-3;
             return;
         }
-        thread_sleep(1);
+        /*
+         * 管道读端挂到 (pipe, READ) 上等写者唤醒；写者写成功后调
+         * sched_wake_waiters。非管道 fd 保持原来的一拍轮询语义。
+         * trap 入口已关中断，检查与阻塞之间没有别人能插入。
+         */
+        w = fd_pipe_ptr(fds, (int)fd);
+        if (w != 0)
+            (void)sched_block_on(process_current(), SCHED_WAIT_PIPE_READ,
+                                 w, SCHED_WAIT_TIMEOUT);
+        else
+            thread_sleep(1);
     }
     frame->regs[9] = (u32)n;
 }
@@ -270,6 +281,13 @@ static void sys_fd_write(struct trap_frame *frame)
         (void)process_signal_send(process_current(), FORTUNA_SIGPIPE);
         frame->regs[9] = (u32)FORTUNA_EPIPE;
         return;
+    }
+    if (n > 0) {
+        /* 数据进管道：叫醒挂在这个管道上的读端。 */
+        struct pipe *w = fd_pipe_ptr(fds, (int)fd);
+
+        if (w != 0)
+            (void)sched_wake_waiters(SCHED_WAIT_PIPE_READ, w);
     }
     frame->regs[9] = (u32)n;
 }

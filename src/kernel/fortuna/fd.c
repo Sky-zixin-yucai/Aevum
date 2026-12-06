@@ -153,6 +153,15 @@ int fd_is_tty(const struct fd_table *table, int fd)
     return table->entries[fd].used && table->entries[fd].type == FD_TYPE_TTY;
 }
 
+struct pipe *fd_pipe_ptr(const struct fd_table *table, int fd)
+{
+    if (table == 0 || fd < 0 || (u32)fd >= FD_MAX)
+        return 0;
+    if (!table->entries[fd].used || table->entries[fd].type != FD_TYPE_PIPE)
+        return 0;
+    return table->entries[fd].pipe;
+}
+
 int fd_pipe(struct fd_table *table, int fds[2])
 {
     struct fd_entry *read_end;
