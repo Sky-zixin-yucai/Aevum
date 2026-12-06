@@ -539,6 +539,7 @@ static void sys_exec(struct trap_frame *frame)
         frame->regs[9] = (u32)-1;
         return;
     }
+    /* 代码页整页先清零，再铺映像。 */
     for (i = 0; i < USER_CODE_PAGE; i++)
         code[i] = 0;
     for (i = USER_EXEC_HEADER; i < node->size; i++)

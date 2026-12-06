@@ -38,6 +38,8 @@ extern unsigned char priotest_program_bin[];
 extern unsigned int priotest_program_bin_len;
 extern unsigned char prioexp_program_bin[];
 extern unsigned int prioexp_program_bin_len;
+extern unsigned char mixexp_program_bin[];
+extern unsigned int mixexp_program_bin_len;
 
 static const char motd[] =
     "Fortuna RV32\n"
@@ -92,4 +94,6 @@ void ramfs_init(void)
                  priotest_program_bin_len);
     vfs_register("/prioexp", (const char *)prioexp_program_bin,
                  prioexp_program_bin_len);
+    vfs_register("/mixexp", (const char *)mixexp_program_bin,
+                 mixexp_program_bin_len);
 }
