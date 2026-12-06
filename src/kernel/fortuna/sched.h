@@ -20,7 +20,13 @@
 #define SCHED_WAIT_NONE 0u
 #define SCHED_WAIT_PIPE_READ 1u
 #define SCHED_WAIT_PIPE_WRITE 2u
+#define SCHED_WAIT_TTY_READ 3u
 #define SCHED_WAIT_TIMEOUT 20u
+/*
+ * 控制台的读等待由 UART RX 中断唤醒，中断本身可靠，兜底只用来防死锁，
+ * 所以拉长到 2 s：空闲时不再每 200 ms 空转一次。
+ */
+#define SCHED_WAIT_TTY_TIMEOUT 200u
 
 struct process;
 struct trap_frame;

@@ -18,6 +18,8 @@
  * 内核负责光标、UTF-8、历史和 Ctrl 组合键，用户态 read(2) 仍看到整行。
  */
 static struct termios tty_term;
+/* 控制台只有一个，事件等待的对象身份就用这个静态地址。 */
+static u32 tty_wait_tag;
 static struct winsize tty_win = {24u, 80u, 0u, 0u};
 
 static char edit_buf[TTY_LINE_MAX];
@@ -1479,6 +1481,8 @@ void tty_input(char c)
 {
     tty_input_inner(c);
     ixoff_update();
+    /* 有字符进来就叫醒等控制台的读者；没人在等时扫表开销可忽略。 */
+    (void)sched_wake_waiters(SCHED_WAIT_TTY_READ, &tty_wait_tag);
 }
 
 /*
@@ -1520,6 +1524,7 @@ void tty_break(void)
         insert_bytes(&zero, 1);
     }
     ixoff_update();
+    (void)sched_wake_waiters(SCHED_WAIT_TTY_READ, &tty_wait_tag);
 }
 
 static int raw_read(char *buf, u32 cap)
@@ -1593,7 +1598,16 @@ static int raw_read(char *buf, u32 cap)
                     break;
             }
             uart_poll();
-            thread_sleep(1);
+            /*
+             * VTIME 的定时精度是 1 拍，不能睡满兜底窗口，否则超时会晚；
+             * VMIN>0 且 VTIME=0 是无限等，可以挂到事件上由输入唤醒。
+             */
+            if (vtime != 0)
+                thread_sleep(1);
+            else if (sched_block_on(process_current(), SCHED_WAIT_TTY_READ,
+                                    &tty_wait_tag,
+                                    SCHED_WAIT_TTY_TIMEOUT) != 0)
+                thread_sleep(1);
         }
     }
 
@@ -1664,11 +1678,13 @@ int tty_read_line(char *buf, u32 cap)
             return -3;
 
         /*
-         * 当前还没有等待队列，shell 每 10 ms 轮询一次。
-         * 这个延迟是 P2 的临时边界，后续接阻塞 read 时再换。
+         * 挂到控制台的 TTY 事件上：tty_input 每收一个字符就叫醒一次，
+         * 醒来发现还没凑够一行就再睡。兜底只防输入事件丢失。
          */
         uart_poll();
-        thread_sleep(1);
+        if (sched_block_on(process_current(), SCHED_WAIT_TTY_READ,
+                           &tty_wait_tag, SCHED_WAIT_TTY_TIMEOUT) != 0)
+            thread_sleep(1);
     }
 }
 

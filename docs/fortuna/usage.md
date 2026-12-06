@@ -37,6 +37,15 @@ F003.28 把 pipe 读从一拍轮询改成事件阻塞：进程用 `wait_kind/wai
 `SYS_SCHED_WAIT_STATS(60)` 导出事件唤醒与兜底唤醒次数，独立 `/waittest` 让
 读端先阻塞、写端每 10 拍写一字节，24 轮验收 `event 24 timeout 0`。
 
+同一机制扩到写端和控制台：写端在管道满时挂到 `SCHED_WAIT_PIPE_WRITE`，读者
+读走数据后唤醒它；`close` 任一端会双向唤醒，让另一端重查 EOF/EPIPE。控制台读
+由 `tty_input`/`tty_break` 在收到字节时唤醒，raw 模式下仍保留一拍轮询，因为
+VTIME 的定时精度就是一个拍。控制台的兜底单独放宽到 `SCHED_WAIT_TTY_TIMEOUT`
+（200 拍 / 2 s）——它的唤醒源是可靠的 UART RX 中断，不需要按 pipe 的短窗口
+防丢事件，空闲时也就不会每 200 ms 空转一次。
+`/waittest` 因此加了一段写端验收：写端一次写 96 字节（大于 64 字节容量），
+读者先睡 10 拍再消费，实测 `read event 24 timeout 0 write event 2 timeout 0`。
+
 ## 构建与启动
 
 ```bash

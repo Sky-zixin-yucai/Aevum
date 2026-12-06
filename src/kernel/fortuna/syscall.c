@@ -157,9 +157,21 @@ static void sys_open(struct trap_frame *frame)
 static void sys_close(struct trap_frame *frame)
 {
     struct fd_table *fds = current_fd_table();
+    struct pipe *w;
+    int rc;
 
-    frame->regs[9] = fds != 0 ? (u32)fd_close(fds, (int)frame->regs[9]) :
-                                (u32)-1;
+    if (fds == 0) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    w = fd_pipe_ptr(fds, (int)frame->regs[9]);
+    rc = fd_close(fds, (int)frame->regs[9]);
+    if (rc == 0 && w != 0) {
+        /* 关掉一端会改变 EOF / EPIPE 条件，把两边的等待者都叫醒重查。 */
+        (void)sched_wake_waiters(SCHED_WAIT_PIPE_READ, w);
+        (void)sched_wake_waiters(SCHED_WAIT_PIPE_WRITE, w);
+    }
+    frame->regs[9] = (u32)rc;
 }
 
 static void sys_pipe(struct trap_frame *frame)
@@ -240,6 +252,12 @@ static void sys_fd_read(struct trap_frame *frame)
         else
             thread_sleep(1);
     }
+    if (n > 0) {
+        /* 读走字节腾出空位：叫醒等这个管道空间的写端。 */
+        w = fd_pipe_ptr(fds, (int)fd);
+        if (w != 0)
+            (void)sched_wake_waiters(SCHED_WAIT_PIPE_WRITE, w);
+    }
     frame->regs[9] = (u32)n;
 }
 
@@ -249,6 +267,7 @@ static void sys_fd_write(struct trap_frame *frame)
     u32 ptr = frame->regs[10];
     u32 len = frame->regs[11];
     struct fd_table *fds = current_fd_table();
+    struct pipe *w;
     int blocked = 0;
     int n;
 
@@ -275,7 +294,12 @@ static void sys_fd_write(struct trap_frame *frame)
             frame->regs[9] = (u32)-3;
             return;
         }
-        thread_sleep(1);
+        /* 管道满：挂到 (pipe, WRITE) 上，等读端消费后唤醒。 */
+        w = fd_pipe_ptr(fds, (int)fd);
+        if (w == 0 ||
+            sched_block_on(process_current(), SCHED_WAIT_PIPE_WRITE,
+                           w, SCHED_WAIT_TIMEOUT) != 0)
+            thread_sleep(1);
     }
     if (n == PIPE_NO_READER) {
         (void)process_signal_send(process_current(), FORTUNA_SIGPIPE);
@@ -284,8 +308,7 @@ static void sys_fd_write(struct trap_frame *frame)
     }
     if (n > 0) {
         /* 数据进管道：叫醒挂在这个管道上的读端。 */
-        struct pipe *w = fd_pipe_ptr(fds, (int)fd);
-
+        w = fd_pipe_ptr(fds, (int)fd);
         if (w != 0)
             (void)sched_wake_waiters(SCHED_WAIT_PIPE_READ, w);
     }
