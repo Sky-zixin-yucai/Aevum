@@ -16,6 +16,9 @@
  */
 #define PLATFORM_KERNEL_MAP_PAGES 4u
 
+/* 页池直接开在 BSS 里：QEMU 的 DRAM 够放，不需要另找一段物理内存。 */
+#define PLATFORM_POOL_STATIC 1
+
 /* NS16550A 在 0x10000000，IRQ 10。 */
 #define PLATFORM_UART_BASE 0x10000000u
 #define PLATFORM_UART_IRQ 10u

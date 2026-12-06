@@ -44,9 +44,21 @@ static u8 space_code[VM_SPACE_MAX][VM_USER_CODE_SIZE]
     __attribute__((aligned(4096)));
 static u8 space_stack[VM_SPACE_MAX][4096] __attribute__((aligned(4096)));
 
-/* 分片机存储：位图 1 = 已交付。空了即 OOM，没有第二来源。 */
+/*
+ * 分片机存储：位图 1 = 已交付。空了即 OOM，没有第二来源。
+ *
+ * 池本身不一定在 BSS 里。QEMU 的 DRAM 够，直接开静态数组；SRAM 只有
+ * 512 KB 的板子放不下 4 MiB 池，改由平台给一段物理内存（S31 上是 PSRAM
+ * 窗口），访问前必须先由平台建好映射。管理逻辑不区分这两种情况。
+ */
+#if PLATFORM_POOL_STATIC
 static u8 frame_pool[VM_FRAME_COUNT][VM_FRAME_SIZE]
     __attribute__((aligned(4096)));
+#define VM_FRAME_BASE ((u32)frame_pool)
+#else
+#define VM_FRAME_BASE (PLATFORM_POOL_BASE)
+#endif
+#define FRAME_PTR(i) ((u8 *)(VM_FRAME_BASE + (u32)(i) * VM_FRAME_SIZE))
 #define FRAME_WORDS ((VM_FRAME_COUNT + 31u) / 32u)
 static u32 frame_bits[FRAME_WORDS];
 
@@ -101,7 +113,7 @@ static void memcopy(void *dst, const void *src, u32 size)
 
 static int pa_in_pool(u32 pa)
 {
-    return pa >= (u32)frame_pool && pa < (u32)frame_pool + VM_FRAME_BYTES;
+    return pa >= VM_FRAME_BASE && pa < VM_FRAME_BASE + VM_FRAME_BYTES;
 }
 
 static int frame_alloc(u32 *pa)
@@ -114,8 +126,8 @@ static int frame_alloc(u32 *pa)
         if ((frame_bits[i >> 5] & bit) != 0)
             continue;
         frame_bits[i >> 5] |= bit;
-        memzero(frame_pool[i], VM_FRAME_SIZE);
-        *pa = (u32)frame_pool[i];
+        memzero(FRAME_PTR(i), VM_FRAME_SIZE);
+        *pa = (u32)FRAME_PTR(i);
         return 0;
     }
     return -1;
@@ -127,7 +139,7 @@ static void frame_free(u32 pa)
 
     if (!pa_in_pool(pa))
         return;
-    i = (pa - (u32)frame_pool) / VM_FRAME_SIZE;
+    i = (pa - VM_FRAME_BASE) / VM_FRAME_SIZE;
     frame_bits[i >> 5] &= ~(1u << (i & 31u));
 }
 

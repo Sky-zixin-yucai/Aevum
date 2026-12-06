@@ -40,6 +40,14 @@
  */
 #define PLATFORM_KERNEL_MAP_PAGES 1u
 
+/*
+ * 页池不占 BSS。整块 HP SRAM 只有 512 KB，装不下 4 MiB 池，所以池直接
+ * 落在 PSRAM 的 cache 窗口里；P3.3 把这段映射建好之后才能碰。
+ * 这段内存不存在于 C 数组里，靠 vm.c 的 FRAME_PTR 按帧号索引。
+ */
+#define PLATFORM_POOL_STATIC 0
+#define PLATFORM_POOL_BASE 0x50000000u
+
 /* ---------- 外部存储器 ---------- */
 
 /* 经 cache 的窗口：flash 256 MB，外接 RAM 64 MB。 */
