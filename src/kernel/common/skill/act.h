@@ -42,4 +42,7 @@ mem_fx *act_b(void);
 /* 当前探索噪声幅度，0..1，供读数。 */
 mem_fx act_noise_level(void);
 
+/* 诊断用：换一条探索噪声序列。 */
+void act_seed_set(mem_u32 s);
+
 #endif

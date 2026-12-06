@@ -57,7 +57,7 @@ void act_init(void)
         act_bias[i] = 0;
     act_ready = 0;
     act_count = 0;
-    act_seed = 20261206u;
+    /* seed 不在这里重置：命令行可能在 init 前后设，重置会把它吃掉。 */
 }
 
 void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
@@ -134,4 +134,10 @@ mem_fx *act_b(void)
 mem_fx act_noise_level(void)
 {
     return ACT_NOISE;
+}
+
+/* 诊断用：换一条探索噪声序列。单次跑分不清是效果还是运气，靠它做多种子对照。 */
+void act_seed_set(mem_u32 s)
+{
+    act_seed = s ? s : 1u;
 }

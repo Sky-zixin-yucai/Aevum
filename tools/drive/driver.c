@@ -959,6 +959,9 @@ int main(int argc, char **argv)
                 g_act_mix = 0.0;
             else if (g_act_mix > 1.0)
                 g_act_mix = 1.0;
+        } else if (strcmp(argv[i], "--actseed") == 0 && i + 1 < argc) {
+            /* 诊断：换探索噪声序列，量两组配置的差别是不是随机波动。 */
+            act_seed_set((mem_u32)strtoul(argv[++i], NULL, 10));
         }
     }
     /* 哪个二进制在跑，日志里要认得出，不然"换了没有"没法核对。 */
