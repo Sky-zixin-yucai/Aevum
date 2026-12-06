@@ -62,6 +62,11 @@
 #define VREV_USED VREV
 #endif
 #define PI 3.14159265358979323846
+/*
+ * 奖励余味：被夸之后三十拍内偏置口抬起来。一拍就给到 1.5，然后线性落回 1.0，
+ * 好让"那一下动作"和"那一下好"在同一段时间里对上，而不是散在一秒之外。
+ */
+#define RW_PULSE 30u
 #define BOUND ((mem_fx)327680) /* 5 m */
 
 static struct skill_obs obs[SKILL_OBS];
@@ -147,6 +152,7 @@ struct rig {
     mem_u32 rewards;
     mem_u32 was_arrived;
     mem_u32 was_rest;
+    mem_u32 rw_pulse;      /* 刚被奖励的余味，按拍衰减，叠到偏置口上 */
 };
 
 /* 挑一个车此刻够得着的目标：落在车头前半个扇面里、空地、还不贴边。
@@ -406,7 +412,14 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     }
     in.ch[6] = (mem_fx)(g->load * 65536.0);
     in.ch[9] = (mem_fx)6554;
-    in.ch[11] = MEM_FX_ONE;
+    /*
+     * 偏置口原来写死 1.0，对核来说是条常量线，学不出东西。现在把"刚被奖励"
+     * 叠上去：拍车、到位、歇一次都在这里留三十拍的余味。核这才第一次看见
+     * "刚才那一下是好"，Hebbian 才有方向可偏。
+     */
+    in.ch[11] = MEM_FX_ONE + (mem_fx)(g->rw_pulse * (65536u / RW_PULSE) / 2u);
+    if (g->rw_pulse)
+        g->rw_pulse--;
 
     mem_step(&in, rep);
     npc = mem_npc_step(rep->drives);
@@ -435,14 +448,17 @@ static void rig_step(struct rig *g, struct mem_report *rep)
             g->roam.tz = (mem_fx)(nz * 65536.0);
         }
     }
-    if (g->out.arrived && !g->was_arrived)
+    if (g->out.arrived && !g->was_arrived) {
         g->rewards++;
+        g->rw_pulse = RW_PULSE;
+    }
     g->was_arrived = g->out.arrived;
 
     /* 歇一次也算一分：进休息的那一拍记上，和够到目标同一个计数器。 */
-    if (g->mood == MEM_NPC_REST && !g->was_rest)
+    if (g->mood == MEM_NPC_REST && !g->was_rest) {
         g->rewards++;
-    g->was_rest = (g->mood == MEM_NPC_REST);
+        g->rw_pulse = RW_PULSE;
+    }
 
     if (g->roam.turns != before)
         skill_drive(&g->pose, 1, obs, nobs, g->roam.tx, g->roam.tz,
@@ -512,9 +528,10 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     /* 前 20 次避障打一行：石头在哪一侧、打多少方向、增益被压到多少。 */
     if ((g->out.gain < MEM_FX_ONE || g->out.blocked) && g->avoid_prints < 20u) {
         g->avoid_prints++;
-        fprintf(stderr, "avoid: front=%.2f thr=%.2f steer=%.2f gain=%.2f\n",
-                (double)g->out.front, (double)g->out.throttle,
-                (double)g->out.steer, (double)g->out.gain);
+        fprintf(stderr, "avoid: mood=%s front=%.2f thr=%.2f steer=%.2f gain=%.2f rw=%u\n",
+                mem_npc_mood_name(g->mood), (double)g->out.front,
+                (double)g->out.throttle, (double)g->out.steer,
+                (double)g->out.gain, g->rw_pulse);
     }
     (void)hit;
 }
@@ -626,6 +643,8 @@ static void handle_cmd(struct rig *g, const char *line)
     }
     if (strncmp(line, "reward", 6) == 0) {
         g->rewards++;
+        /* 人拍的那一下最算数：直接给它三十拍的余味。 */
+        g->rw_pulse = RW_PULSE;
         return;
     }
 }
