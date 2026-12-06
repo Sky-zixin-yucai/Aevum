@@ -91,6 +91,46 @@ static void put_obs(double x, double z, double r)
     nobs++;
 }
 
+/*
+ * 一条射线打出去，看最近的树表面还有多远，归一化成 0..1（1 = reach 内无遮挡）。
+ * 只算"擦得到的"：树心在后方、或者横向偏出车身加树半径的，不算遮挡。
+ *
+ * reach 取一米，和 skill 层的 SKILL_FAR 对齐：那边 front 在 1 m 外就是满值，
+ * 早先按 6.5 m 归一，两米外只给三成油，车爬不动，一直停在树前。
+ */
+#define CLEAR_REACH 1.0
+
+static double ray_clear(double x, double z, double dx, double dz, double reach)
+{
+    unsigned int i;
+    double best = reach;
+
+    for (i = 0; i < nobs; i++) {
+        double ox = (double)obs[i].x / 65536.0;
+        double oz = (double)obs[i].z / 65536.0;
+        double orr = (double)obs[i].r / 65536.0;
+        double rx = ox - x;
+        double rz = oz - z;
+        double t = rx * dx + rz * dz;
+        double p;
+
+        if (t <= 0.0)
+            continue;
+        p = rx * dz - rz * dx;
+        if (p < 0.0)
+            p = -p;
+        if (p > orr + CAR_R)
+            continue;
+        if (t - orr < best)
+            best = t - orr;
+    }
+    if (best < 0.0)
+        best = 0.0;
+    if (best > reach)
+        best = reach;
+    return best / reach;
+}
+
 /* 一片松林。同一颗种子撒出来的位置每次都一样，谁能绕过去由核与技能决定，
    不由这里决定。树与树之间留的缝比车宽一倍多，林子穿得过去。 */
 static mem_u32 g_seed;
@@ -382,20 +422,29 @@ static void state_load(struct rig *g)
     snprintf(side, sizeof side, "%s.act", g_state);
     f = fopen(side, "r");
     if (f) {
-        mem_fx *w = act_w();
-        mem_fx *b = act_b();
+        mem_fx tmp[ACT_OUT * ACT_IN + ACT_OUT];
+        unsigned int got = 0;
         unsigned int i;
         int v;
 
-        for (i = 0; i < ACT_OUT * ACT_IN; i++) {
+        for (i = 0; i < ACT_OUT * ACT_IN + ACT_OUT; i++) {
             if (fscanf(f, "%d", &v) != 1)
                 break;
-            w[i] = (mem_fx)v;
+            tmp[i] = (mem_fx)v;
+            got++;
         }
-        for (i = 0; i < ACT_OUT; i++) {
-            if (fscanf(f, "%d", &v) != 1)
-                break;
-            b[i] = (mem_fx)v;
+        /*
+         * 全有或全无。旧档是八特征时的二十二个数，特征顺序也变了，
+         * 按位置硬套只会把偏置读成权重，宁可从头学。
+         */
+        if (got == ACT_OUT * ACT_IN + ACT_OUT) {
+            mem_fx *w = act_w();
+            mem_fx *b = act_b();
+
+            for (i = 0; i < ACT_OUT * ACT_IN; i++)
+                w[i] = tmp[i];
+            for (i = 0; i < ACT_OUT; i++)
+                b[i] = tmp[ACT_OUT * ACT_IN + i];
         }
         fclose(f);
     }
@@ -582,8 +631,8 @@ static void rig_step(struct rig *g, struct mem_report *rep)
 
     /*
      * 动作头。核看不见树、看不见目标方位——它那十六个通道讲的全是身体。
-     * 所以这一层直接吃世界：目标在哪个方向、多远、前面还有多少空、车多快。
-     * 八个特征进，油门与方向出，跟 skill 按 --act 的比例混合。
+     * 所以这一层直接吃世界：目标在哪、多远，左正右三路净空，车多快，
+     * 最近的树在左还是在右、还有多近。十一个特征进，油门与方向出。
      */
     if (g_act_mix > 0.0) {
         struct act_out ao;
@@ -592,15 +641,44 @@ static void rig_step(struct rig *g, struct mem_report *rep)
         double dz = (double)g->roam.tz / 65536.0 - g->z;
         double dist = sqrt(dx * dx + dz * dz);
         double rel = atan2(dz, dx) - g->head;
+        double ch = cos(g->head);
+        double sh = sin(g->head);
+        double cl_l = ray_clear(g->x, g->z, cos(g->head - 0.5236), sin(g->head - 0.5236), CLEAR_REACH);
+        double cl_r = ray_clear(g->x, g->z, cos(g->head + 0.5236), sin(g->head + 0.5236), CLEAR_REACH);
+        double nd = GOAL_FAR;
+        double nlat = 0.0;
+        unsigned int k;
+
+        /* 最近的树，以及它偏在车身右边多少（右为正） */
+        for (k = 0; k < nobs; k++) {
+            double ox = (double)obs[k].x / 65536.0;
+            double oz = (double)obs[k].z / 65536.0;
+            double orr = (double)obs[k].r / 65536.0;
+            double rx = ox - g->x;
+            double rz = oz - g->z;
+            double d = sqrt(rx * rx + rz * rz) - orr;
+
+            if (d < nd) {
+                nd = d;
+                nlat = rx * (-sh) + rz * ch;
+            }
+        }
+        if (nd < 0.0)
+            nd = 0.0;
 
         feat[0] = (mem_fx)(sin(rel) * 65536.0);
         feat[1] = (mem_fx)(cos(rel) * 65536.0);
         feat[2] = (mem_fx)(clampd(dist / GOAL_FAR, 0.0, 1.0) * 65536.0);
-        feat[3] = g->out.front;
-        feat[4] = (mem_fx)(clampd(g->speed / VMAX, -1.0, 1.0) * 65536.0);
-        feat[5] = (mem_fx)((double)g->mood / (double)(MEM_NPC_COUNT - 1) * 65536.0);
-        feat[6] = MEM_FX_ONE;
-        feat[7] = 0;
+        feat[3] = (mem_fx)(cl_l * 65536.0);
+        /* 正前用 skill 算的扇形最近距离：单射线太窄，树缝里就归零卡死。 */
+        feat[4] = g->out.front;
+        feat[5] = (mem_fx)(cl_r * 65536.0);
+        feat[6] = (mem_fx)(clampd(g->speed / VMAX, -1.0, 1.0) * 65536.0);
+        feat[7] = (mem_fx)((double)g->mood / (double)(MEM_NPC_COUNT - 1) * 65536.0);
+        feat[8] = MEM_FX_ONE;
+        /* 近处的树才有方位可言，远处的只是噪声 */
+        feat[9] = (mem_fx)(clampd(nd < 1.5 ? nlat / GOAL_FAR : 0.0, -1.0, 1.0) * 65536.0);
+        feat[10] = (mem_fx)(clampd(1.0 - nd / GOAL_FAR, 0.0, 1.0) * 65536.0);
         act_step(feat, &ao);
         g->out.throttle = (mem_fx)((1.0 - g_act_mix) * (double)g->out.throttle +
                                    g_act_mix * (double)ao.throttle);
