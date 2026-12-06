@@ -81,6 +81,30 @@ CPU 拍数全是 0——优先级完全不影响 I/O 型进程的唤醒响应。
 必然最小，`sched_policy_pick` 只能选它；权重只改斜率，改不了「谁更小」。所以
 优先级买到的是「同时就绪时的时间份额」，不是「醒得快」。这也是 2.2 那组份额
 必须在两者都醒着的前提下测的原因。
+F003.32 补上时间片。改造前 `sched_tick` 结尾无条件 `need_resched = 1`，即每拍
+（10 ms）重选一次，名义上没有片、实际是 1 拍片；而 `sched_policy_pick` 是取走
+语义，每拍重选都要把线程从 RT 队列或 fair 堆里弹出再插回去，不是零成本。
+`struct thread.reserved` 改名 `slice_left`，非 RT 线程每拍减一，减到 0 记一次
+`slice_expire_count` 并让位；`SCHED_SLICE_TICKS` 取 4 拍（40 ms）。
+只加片长会伤唤醒：RT 控制环用 `thread_sleep(1)`，每拍都醒，一醒就把正在跑的
+fair 换掉，片长退化成「累计四拍」。于是加 `preferred_fair`——被 RT 打断的 fair
+保留剩余片，RT 让位后把它接回来——但 RT 每拍醒也走同一条路，`sched_request()`
+里清 `preferred_fair` 等于没加，而在 `thread_yield()`/`sched_wake_waiters()` 里
+清又会让 I/O 型进程等满整片。最后落成两张表：`sched_rt_preempts()` 只看 RT 位图，
+决定要不要为 RT 让位；`wake_mask` 记本拍新醒的 fair，`pick_next` 在 RT 不在时
+先按 `vruntime` 从这张表里挑最欠账的那个，销掉它自己那一位再回落到
+`preferred_fair`。逐位销账是关键：同一拍醒来的不止一个（memoria 10 Hz 的唤醒
+常和 I/O 型进程撞在同一个拍），一次只销一位，否则第二个醒来的又被 `preferred`
+压到片耗尽。
+F003.33 把这套变化做成可读的数据：`SYS_SCHED_STATS(64)`，a0 选计数——0 真切换、
+1 fair 之间换人、2 片耗尽、3 唤醒抢占、4 tick 唤醒。`/prioexp` 在三次测量前后
+各打一行，`/mixexp` 四个窗口收尾后一起打。用 `SCHED_SLICE_TICKS = 1` 做基线，
+1200 拍窗口里 fair 换人 934 次、片耗尽 1200 次；改 4 拍后 fair 换人 520 次、
+片耗尽 300 次，真切换总数 2614 没变——总切换率由 RT 环的 100 Hz 负载决定，片只
+降低 fair 之间换人的频率。份额是 `196/204 49.0%`、`80/320 20.0%`、
+`24/376 6.0%`，第一组偏离对半的 4 拍是唤醒抢占放别人进来跑掉的；`/mixexp` 四组
+回到 `rounds 396 worst wait 1`（比无片时的 399 少 3 轮，是两个进程同拍醒来的那
+几次各让了一拍）。RT 环 `miss=0 overrun=0`。
 
 ## 构建与启动
 

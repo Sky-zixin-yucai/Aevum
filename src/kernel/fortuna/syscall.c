@@ -637,6 +637,37 @@ static void sys_proc_cpu_ticks(struct trap_frame *frame)
     frame->regs[9] = p != 0 ? p->utime : (u32)-1;
 }
 
+static void sys_sched_stats(struct trap_frame *frame)
+{
+    u32 switches = 0;
+    u32 fair = 0;
+    u32 slices = 0;
+    u32 wake_preempts = 0;
+    u32 tick_wakes = 0;
+
+    sched_stats(&switches, &fair, &slices, &wake_preempts, &tick_wakes);
+    switch (frame->regs[9]) {
+    case 0:
+        frame->regs[9] = switches;
+        break;
+    case 1:
+        frame->regs[9] = fair;
+        break;
+    case 2:
+        frame->regs[9] = slices;
+        break;
+    case 3:
+        frame->regs[9] = wake_preempts;
+        break;
+    case 4:
+        frame->regs[9] = tick_wakes;
+        break;
+    default:
+        frame->regs[9] = (u32)-1;
+        break;
+    }
+}
+
 static void sys_thread_pid(struct trap_frame *frame)
 {
     frame->regs[9] = sched_thread_pid(frame->regs[9]);
@@ -1449,6 +1480,9 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_PROC_CPU_TICKS:
         sys_proc_cpu_ticks(frame);
+        break;
+    case SYS_SCHED_STATS:
+        sys_sched_stats(frame);
         break;
     case SYS_SIGRETURN:
         sys_sigreturn(frame);

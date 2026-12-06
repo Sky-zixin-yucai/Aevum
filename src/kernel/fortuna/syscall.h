@@ -76,6 +76,11 @@
  * 返回累计拍数，失败 -1。权限与优先级一致：自己或自己直接子进程。
  */
 #define SYS_PROC_CPU_TICKS 63u
+/*
+ * 调度计数：a0 选 0 = 真切换、1 = fair 之间换人、2 = 片耗尽，返回累计值。
+ * 只读，用来量化时间片把重选频率压下去多少。
+ */
+#define SYS_SCHED_STATS 64u
 
 /* 无读端 pipe 写的公开错误码，与 Linux EPIPE 对齐。 */
 #define FORTUNA_EPIPE (-32)

@@ -14,6 +14,19 @@ static volatile u32 ticks;
 static volatile int need_resched;
 static u32 wake_event_count;
 static u32 wake_timeout_count;
+/* 时间片验收用的三个计数：真切换、fair 换人、片耗尽。 */
+static u32 switch_count;
+static u32 fair_change_count;
+static u32 slice_expire_count;
+static u8 last_fair_id = SCHED_POLICY_NONE;
+/* 片没耗尽就被切走的 fair 线程，下次上 CPU 优先接它。 */
+static struct thread *preferred_fair;
+/* 本拍新醒的 fair 位图：同一拍醒了不止一个时，按 vruntime 挑最欠账的。 */
+static u32 wake_mask;
+static u32 tick_wake_count;
+static u32 wake_preempt_count;
+/* 这一次 need_resched 是 RT 抢占引起的，切走时要把 prev 记成 preferred。 */
+static int preempting;
 static sched_policy_t policy;
 static sched_entity_t *entity_ptr[SCHED_POLICY_MAX];
 static struct thread *entity_thread[SCHED_POLICY_MAX];
@@ -95,18 +108,89 @@ static void wait_running(void)
         __asm__ volatile("nop");
 }
 
+static struct thread *pick_woken(void)
+{
+    struct thread *best = 0;
+    u32 i;
+
+    for (i = 0; i < FORTUNA_MAX_THREADS; i++) {
+        struct thread *t;
+
+        if ((wake_mask & (1u << i)) == 0)
+            continue;
+        t = &threads[i];
+        if (t->state != THREAD_READY || t->entity.rt || t->entity.idle) {
+            /* 已经又睡下或者被接走了，这一位作废。 */
+            wake_mask &= ~(1u << i);
+            continue;
+        }
+        if (best == 0 || t->entity.vruntime < best->entity.vruntime)
+            best = t;
+    }
+    return best;
+}
+
 static struct thread *pick_next(void)
 {
-    sched_entity_t *entity = sched_policy_pick(&policy);
+    sched_entity_t *head = sched_policy_peek(&policy);
 
-    if (entity != 0)
-        return entity_thread[entity->id];
+    if (head == 0)
+        return idle_thread;
+    /*
+     * RT 就绪时片不能挡路；fair 分两种：
+     *   wake_mask —— 本拍有 fair 刚醒，先把它们中最欠账的那个放上来；
+     *   否则 —— 把上一个“片还没用完”的线程接回来。
+     * 没有这一段，RT 每拍打断一次，pick 就按 vruntime 换一次人，片长只剩
+     * “累计四拍”的意思，换人次数跟片耗尽次数对不上。
+     */
+    if (!head->rt) {
+        struct thread *w = pick_woken();
+
+        if (w != 0) {
+            sched_policy_remove(&policy, &w->entity);
+            return w;
+        }
+        {
+            struct thread *p = preferred_fair;
+
+            if (p != 0 && p->state == THREAD_READY && p->slice_left > 0) {
+                sched_policy_remove(&policy, &p->entity);
+                return p;
+            }
+        }
+    }
+    {
+        sched_entity_t *entity = sched_policy_pick(&policy);
+
+        if (entity != 0)
+            return entity_thread[entity->id];
+    }
     return idle_thread;
 }
 
 static int is_table_thread(const struct thread *t)
 {
     return t >= &threads[0] && t < &threads[FORTUNA_MAX_THREADS];
+}
+
+/*
+ * 片内要不要让 RT 先跑。只看 RT 位图，不掺 fair。
+ *
+ * fair 的唤醒判定不能走这里：RT 每拍都醒，peek 永远先返回 RT，fair 那一支
+ * 根本轮不到。所以 tick 里对“本拍刚醒的 fair”单独比 vruntime，见 sched_tick。
+ */
+static int sched_rt_preempts(void)
+{
+    sched_entity_t *next;
+    sched_entity_t *cur;
+
+    if (!is_table_thread(current_thread))
+        return 0;
+    cur = &current_thread->entity;
+    next = sched_policy_peek(&policy);
+    if (next == 0 || next == cur || next->idle || !next->rt)
+        return 0;
+    return cur->rt == 0 || next->priority > cur->priority;
 }
 
 static void set_thread_state(struct thread *t, u8 state)
@@ -166,11 +250,46 @@ static struct trap_frame *sched_switch(struct trap_frame *frame)
         set_thread_state(prev, THREAD_READY);
 
     next = pick_next();
+    /*
+     * 刚醒的那个拿到 CPU 后，只销它自己那一位：同一拍还醒着别人时留到下一次
+     * pick，否则它们又要被 preferred 压到片耗尽。
+     */
+    if (next != 0 && is_table_thread(next) && !next->entity.rt &&
+        !next->entity.idle)
+        wake_mask &= ~(1u << next->id);
     if (next == prev) {
+        if (prev != 0 && is_table_thread(prev) &&
+            prev->slice_left == 0)
+            prev->slice_left = SCHED_SLICE_TICKS;
         if (prev != 0)
             set_thread_state(prev, THREAD_RUNNING);
         return frame;
     }
+
+    switch_count++;
+    if (preempting) {
+        /* RT 打断的 fair 线程留着剩余片，切回来先接着它跑。 */
+        if (prev != 0 && is_table_thread(prev) &&
+            prev->state == THREAD_READY && !prev->entity.rt &&
+            !prev->entity.idle && prev->slice_left > 0)
+            preferred_fair = prev;
+        else
+            preferred_fair = 0;
+        preempting = 0;
+    }
+    /*
+     * fair 之间的人换没换，不能只看 prev/next 两边都是 fair：这里的实际路径
+     * 是 fair → RT → fair，prev 每次都是 RT。改成“fair 每次上 CPU 时和上一个
+     * 上 CPU 的 fair 比”，才数得到真正的换人。
+     */
+    if (is_table_thread(next) && !next->entity.rt && !next->entity.idle &&
+        last_fair_id != next->entity.id) {
+        last_fair_id = next->entity.id;
+        fair_change_count++;
+    }
+    /* 额度用完才续下一片；被抢占的线程留着剩余片，回来接着用。 */
+    if (next->slice_left == 0)
+        next->slice_left = SCHED_SLICE_TICKS;
 
     if (prev != 0)
         prev->sp = (u32 *)frame;
@@ -199,7 +318,7 @@ void sched_init(void)
         threads[i].id = (u8)i;
         threads[i].priority = 0;
         threads[i].state = THREAD_UNUSED;
-        threads[i].reserved = 0;
+        threads[i].slice_left = SCHED_SLICE_TICKS;
         entity_thread[i] = &threads[i];
         entity_ptr[i] = &threads[i].entity;
     }
@@ -212,9 +331,18 @@ void sched_init(void)
     boot_thread.id = 0;
     boot_thread.priority = 0;
     boot_thread.state = THREAD_RUNNING;
+    boot_thread.slice_left = SCHED_SLICE_TICKS;
     current_thread = &boot_thread;
     ticks = 0;
     need_resched = 0;
+    switch_count = 0;
+    fair_change_count = 0;
+    last_fair_id = SCHED_POLICY_NONE;
+    preferred_fair = 0;
+    wake_mask = 0;
+    wake_mask = 0;
+    preempting = 0;
+    slice_expire_count = 0;
 
     idle_thread = thread_create(idle_main, 0, 0);
     if (idle_thread != 0) {
@@ -248,6 +376,7 @@ struct thread *thread_create(void (*fn)(void *), void *arg, u8 priority)
     t->wake_tick = 0;
     t->process = 0;
     t->priority = priority;
+    t->slice_left = SCHED_SLICE_TICKS;
     t->entity.priority = priority;
     sched_policy_set_idle(&t->entity, 0);
     sched_policy_set_rt(&t->entity, priority >= FORTUNA_RT_PRIORITY);
@@ -283,6 +412,7 @@ struct thread *thread_create_user(u32 entry, u32 user_sp, u8 priority,
     t->wake_tick = 0;
     t->process = process;
     t->priority = priority;
+    t->slice_left = SCHED_SLICE_TICKS;
     t->entity.priority = priority;
     sched_policy_set_idle(&t->entity, 0);
     sched_policy_set_rt(&t->entity, priority >= FORTUNA_RT_PRIORITY);
@@ -320,6 +450,7 @@ struct thread *thread_fork_user(struct trap_frame *parent,
     t->wake_tick = 0;
     t->process = process;
     t->priority = priority;
+    t->slice_left = SCHED_SLICE_TICKS;
     t->entity.priority = priority;
     sched_policy_set_idle(&t->entity, 0);
     sched_policy_set_rt(&t->entity, priority >= FORTUNA_RT_PRIORITY);
@@ -437,6 +568,8 @@ u32 sched_wake_waiters(u32 kind, const void *obj)
     }
     if (n != 0) {
         wake_event_count += n;
+        /* 事件唤醒要抢，不能让上一片的旧主把它挡在后面。 */
+        preferred_fair = 0;
         sched_request();
     }
     return n;
@@ -593,6 +726,8 @@ const char *sched_state_name(u8 state)
 void sched_tick(void)
 {
     u32 i;
+    int woke = 0;
+    sched_entity_t *woken_fair = 0;
 
     if (is_table_thread(current_thread)) {
         sched_policy_account(&policy, &current_thread->entity);
@@ -613,9 +748,78 @@ void sched_tick(void)
                 wake_timeout_count++;
             }
             set_thread_state(t, THREAD_READY);
+            woke = 1;
+            tick_wake_count++;
+            /*
+             * 只记本拍真醒来的 fair，而且取最欠账的那个。不能用 peek 顶上
+             * 那个：堆顶可能是早就该跑、只是被片挡住的线程，拿它比等于
+             * 每拍都抢。
+             */
+            if (!t->entity.rt && !t->entity.idle &&
+                (woken_fair == 0 ||
+                 t->entity.vruntime < woken_fair->vruntime))
+                woken_fair = &t->entity;
+            if (!t->entity.rt && !t->entity.idle)
+                wake_mask |= 1u << i;
         }
     }
-    need_resched = 1;
+
+    /*
+     * 片内不重选，只认三件事：片耗尽、有更高优先级的 RT 醒来、本拍醒来的
+     * fair 比当前更欠账。事件唤醒走 sched_request()，不经过这里。
+     */
+    if (!is_table_thread(current_thread)) {
+        need_resched = 1;
+    } else if (current_thread->state == THREAD_RUNNING) {
+        if (!current_thread->entity.rt) {
+            if (current_thread->slice_left > 0)
+                current_thread->slice_left--;
+            if (current_thread->slice_left == 0) {
+                slice_expire_count++;
+                /* 片用完就该换人，不接旧主。 */
+                preferred_fair = 0;
+                need_resched = 1;
+            }
+        }
+        if (!need_resched && woke && sched_rt_preempts()) {
+            /* RT 抢：让位，但被抢的 fair 保留剩余片，回来接着用完。 */
+            wake_preempt_count++;
+            preempting = 1;
+            need_resched = 1;
+        }
+        /*
+         * fair 的唤醒判定单独做，不和上面互斥：RT 常常和 fair 同一拍醒，
+         * 若因为 RT 先置了 need_resched 就把这条跳过去，wake_mask 不会置位，
+         * RT 让出 CPU 后 preferred 又把旧主接回来，I/O 型就等满整片。
+         * 位也不在这一拍销，留到 pick 真把它选上来为止。
+         */
+        if (woken_fair != 0) {
+            /*
+             * 有 fair 醒来就让旧主靠边，不比 vruntime：一直醒着、只是被片挡住的
+             * 线程和刚醒的算出来可能一样，严格比会漏掉；纯 CPU 之间的竞争不走
+             * 这条，片长照旧。
+             */
+            if (!need_resched) {
+                wake_preempt_count++;
+                need_resched = 1;
+            }
+        }
+    }
+}
+
+void sched_stats(u32 *switches, u32 *fair_switches, u32 *slices,
+                 u32 *wake_preempts, u32 *tick_wakes)
+{
+    if (switches != 0)
+        *switches = switch_count;
+    if (fair_switches != 0)
+        *fair_switches = fair_change_count;
+    if (wake_preempts != 0)
+        *wake_preempts = wake_preempt_count;
+    if (tick_wakes != 0)
+        *tick_wakes = tick_wake_count;
+    if (slices != 0)
+        *slices = slice_expire_count;
 }
 
 void sched_request(void)
@@ -639,6 +843,8 @@ struct trap_frame *sched_on_trap(struct trap_frame *frame)
 
 void thread_yield(void)
 {
+    /* 主动让出就是不接旧片，否则 yield 会变成空操作。 */
+    preferred_fair = 0;
     if (current_thread->state == THREAD_RUNNING)
         set_thread_state(current_thread, THREAD_READY);
     sched_request();

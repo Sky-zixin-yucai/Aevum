@@ -52,6 +52,18 @@ static void fail(const char *why)
         ;
 }
 
+/* 调度计数：真切换 / fair 之间换人 / 片耗尽，三次实验的整体量。 */
+static void put_stats(void)
+{
+    user_puts("prioexp: switches ");
+    put_u32((u32)user_sched_stats(0));
+    user_puts(" fair ");
+    put_u32((u32)user_sched_stats(1));
+    user_puts(" slices ");
+    put_u32((u32)user_sched_stats(2));
+    user_puts("\n");
+}
+
 /* 一直算到 ticks 到达 deadline；内层够长，超期不会超过一拍的零头。 */
 static void busy_until(u32 deadline)
 {
@@ -160,9 +172,11 @@ void user_entry(void) __attribute__((section(".user_entry"), noreturn));
 
 void user_entry(void)
 {
+    put_stats();
     measure(16, 16);
     measure(8, 16);
     measure(0, 16);
+    put_stats();
     user_puts("prioexp: done\n");
     user_exit(0);
     for (;;)

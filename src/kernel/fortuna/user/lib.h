@@ -67,6 +67,7 @@
 #define SYS_GETPRIORITY 61u
 #define SYS_SETPRIORITY 62u
 #define SYS_PROC_CPU_TICKS 63u
+#define SYS_SCHED_STATS 64u
 
 #define SIGINT 2u
 #define SIGQUIT 3u
@@ -393,6 +394,12 @@ static inline long user_ticks(void)
 static inline long user_proc_cpu_ticks(long pid)
 {
     return syscall3(SYS_PROC_CPU_TICKS, pid, 0, 0);
+}
+
+/* which：0 = 真切换、1 = fair 之间换人、2 = 片耗尽。 */
+static inline long user_sched_stats(long which)
+{
+    return syscall3(SYS_SCHED_STATS, which, 0, 0);
 }
 
 static inline long user_proc_ppid(long index)

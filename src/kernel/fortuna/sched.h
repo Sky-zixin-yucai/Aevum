@@ -10,6 +10,11 @@
 #define FORTUNA_STACK_SIZE 4096u
 /* 达到该优先级的线程进入 RT 类；其余进入 fair 类。 */
 #define FORTUNA_RT_PRIORITY 24u
+/*
+ * fair 类一次上 CPU 的额度，4 拍 = 40 ms（时基 100 Hz）。
+ * RT 类按优先级抢占，不计片；片只决定两个 fair 线程之间多久换一次人。
+ */
+#define SCHED_SLICE_TICKS 4u
 
 /*
  * 事件等待：进程阻塞在某对象上，由对象状态变化唤醒。
@@ -47,7 +52,7 @@ struct thread {
     u8 id;
     u8 priority;
     u8 state;
-    u8 reserved;
+    u8 slice_left;      /* fair 类剩余片；RT 类不使用 */
     sched_entity_t entity;
 };
 
@@ -97,5 +102,8 @@ int sched_block_on(struct process *p, u32 kind, const void *obj,
 u32 sched_wake_waiters(u32 kind, const void *obj);
 /* 事件唤醒 / 兜底唤醒的累计次数，用来验证那条缝是否还在。 */
 void sched_wake_stats(u32 *event, u32 *timeout);
+/* 时间片的三个计数：真切换、fair 之间换人、片耗尽。 */
+void sched_stats(u32 *switches, u32 *fair_switches, u32 *slices,
+                u32 *wake_preempts, u32 *tick_wakes);
 
 #endif
