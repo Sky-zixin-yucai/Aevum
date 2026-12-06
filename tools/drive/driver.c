@@ -42,6 +42,9 @@
 #define VMAX 3.0
 #define VREV 0.8
 #define ACC 9.0
+/* 阻力两项：空气随速度平方近似成线性，滚阻按接地常数。一起决定稳态车速。 */
+#define DRAG 2.2
+#define ROLL 0.60
 #define WHEELBASE 0.572
 #define STEER_MAX 0.45
 #define CAR_R 0.42
@@ -469,7 +472,28 @@ static void rig_step(struct rig *g, struct mem_report *rep)
         skill_drive(&g->pose, 1, obs, nobs, g->roam.tx, g->roam.tz,
                     g->roam.lock ? MEM_NPC_SEEK : g->mood, &g->avoid, &g->out);
 
-    g->speed += (double)g->out.throttle / 65536.0 * ACC * DT;
+    /*
+     * 速度不再只往上堆。原来只有油门积分、没有任何阻力，油门只要为正，
+     * 不管多小都会一路加到上限：退避给 0.055 也照样滑到 3.0 m/s，于是
+     * "想退避"的身体一直满速前进，标签和动作彻底分家。
+     * 现在给两条阻力：随速度走的空气项，和接地滚阻。油门多大，最后就
+     * 稳在哪个速度上，标签才和动作对得上。
+     */
+    {
+        double dir = g->speed > 0.01 ? 1.0 : (g->speed < -0.01 ? -1.0 : 0.0);
+        double acc = (double)g->out.throttle / 65536.0 * ACC
+                     - DRAG * g->speed - ROLL * dir;
+        double nv = g->speed + acc * DT;
+
+        /* 阻力是耗能，不是动力：不许把车从静止推着走，也不许推过零。 */
+        if (dir > 0 && nv < 0)
+            nv = 0;
+        if (dir < 0 && nv > 0)
+            nv = 0;
+        if (nv < 0.01 && nv > -0.01)
+            nv = 0;
+        g->speed = nv;
+    }
     /* 夹子只管"自己走"的时候；有人牵着，允许倒车——人拉车本来就得能退。
        牵着的时候也压速度：绳子是慢慢带的，不是一脚油门。 */
     g->speed = clampd(g->speed,

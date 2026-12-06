@@ -236,8 +236,9 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
         /*
          * 夹子：退避不许倒。要绕就往前带一点，同时打舵拐过去。
          * 原来这里给负油门，一进退避就一路倒，成了"习惯性后退"。
+         * 加速时有阻力兜着，0.28 大约稳在 0.8 m/s：慢慢蹭，不会堆到满速。
          */
-        thr = (mem_fx)6554; /* 0.10 往前蹭，靠舵绕 */
+        thr = (mem_fx)18350; /* 0.28 */
         break;
     case SKILL_SCAN:
         thr = 0; /* 原地看，不动 */
