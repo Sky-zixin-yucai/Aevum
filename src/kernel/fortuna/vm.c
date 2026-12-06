@@ -1,5 +1,6 @@
 #include "vm.h"
 
+#include "platform.h"
 #include "types.h"
 
 #define PTE_V (1u << 0)
@@ -26,14 +27,13 @@
 /*
  * 内核页表只映射 S-mode 需要的东西：
  * - PLIC、UART；
- * - 0x80000000 起的四个内核大页（16 MiB）。分片机存储与每台分片机的静态页都是
- *   编译期数组，BSS 已经越过第一个 4 MiB 大页，映射少了会在访问池尾
- *   时直接掉进无处理器的 S-mode page fault，表现为启动后静默卡住；
+ * - PLATFORM_RAM_BASE 起的内核大页（默认 4 页，16 MiB）。分片机存储与每台
+ *   分片机的静态页都是编译期数组，BSS 已经越过第一个 4 MiB 大页，映射少了
+ *   会在访问池尾时直接掉进无处理器的 S-mode page fault，表现为启动后静默卡住；
  * - 0x81000000 的引导镜像大页，启动时用来把 .user 拷进每进程页帧。
  * 用户进程页表使用独立的根页表和四张二级页表，用户代码/栈 VA 固定，
  * 堆是虚拟内存区，页由分片机存储在缺页时兑现。
  */
-#define VM_KERNEL_MAP_PAGES 4u
 
 static u32 kernel_pt[1024] __attribute__((aligned(4096)));
 
@@ -71,8 +71,8 @@ static void map_kernel(u32 *root)
 {
     u32 i;
 
-    for (i = 0; i < VM_KERNEL_MAP_PAGES; i++) {
-        u32 base = 0x80000000u + i * 0x400000u;
+    for (i = 0; i < PLATFORM_KERNEL_MAP_PAGES; i++) {
+        u32 base = PLATFORM_RAM_BASE + i * 0x400000u;
 
         root[base >> 22] = pte_megapage(base, PTE_S_RWX);
     }
@@ -151,8 +151,8 @@ static void build_root(u32 *root, u32 l1[VM_L1_COUNT][1024],
         root[USER_ROOT_INDEX + i] = pte_page((u32)l1[i], PTE_V);
     }
 
-    root[0x0c000000u >> 22] = pte_megapage(0x0c000000u, PTE_S_RW);
-    root[0x10000000u >> 22] = pte_megapage(0x10000000u, PTE_S_RW);
+    root[PLATFORM_PLIC_BASE >> 22] = pte_megapage(PLATFORM_PLIC_BASE, PTE_S_RW);
+    root[PLATFORM_UART_BASE >> 22] = pte_megapage(PLATFORM_UART_BASE, PTE_S_RW);
     map_kernel(root);
     root[VM_PCIE_ECAM_BASE >> 22] = pte_megapage(VM_PCIE_ECAM_BASE, PTE_S_RW);
     root[VM_PCIE_MMIO_BASE >> 22] = pte_megapage(VM_PCIE_MMIO_BASE, PTE_S_RW);
@@ -173,8 +173,10 @@ void vm_init(void)
     for (i = 0; i < 1024u; i++)
         kernel_pt[i] = 0;
 
-    kernel_pt[0x0c000000u >> 22] = pte_megapage(0x0c000000u, PTE_S_RW);
-    kernel_pt[0x10000000u >> 22] = pte_megapage(0x10000000u, PTE_S_RW);
+    kernel_pt[PLATFORM_PLIC_BASE >> 22] =
+        pte_megapage(PLATFORM_PLIC_BASE, PTE_S_RW);
+    kernel_pt[PLATFORM_UART_BASE >> 22] =
+        pte_megapage(PLATFORM_UART_BASE, PTE_S_RW);
     map_kernel(kernel_pt);
     kernel_pt[VM_PCIE_ECAM_BASE >> 22] =
         pte_megapage(VM_PCIE_ECAM_BASE, PTE_S_RW);

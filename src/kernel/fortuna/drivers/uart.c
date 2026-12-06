@@ -2,10 +2,10 @@
 
 #include <stddef.h>
 
+#include "platform.h"
 #include "status.h"
 #include "tty.h"
 
-#define UART0_BASE 0x10000000u
 #define UART_THR 0u
 #define UART_IER 1u
 #define UART_LCR 3u
@@ -17,7 +17,7 @@
 
 #define FRAME_MAX_VALUES 16u
 
-static volatile unsigned char *uart0 = (volatile unsigned char *)UART0_BASE;
+static volatile unsigned char *uart0 = (volatile unsigned char *)PLATFORM_UART_BASE;
 
 void uart_putc(char c)
 {
