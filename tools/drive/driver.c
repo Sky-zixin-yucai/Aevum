@@ -358,6 +358,20 @@ static void state_save(const struct rig *g)
             fprintf(f, "%d%c", (int)b[i], i + 1u < ACT_OUT ? ' ' : '\n');
         fclose(f);
     }
+
+    /* 价值头：11 个权重 + 1 个偏置。单独一份，不塞进 .act——
+       那边是全有或全无，多一个数旧权重就整个作废。 */
+    snprintf(side, sizeof side, "%s.v", g_state);
+    f = fopen(side, "w");
+    if (f) {
+        mem_fx *vw = act_v();
+        unsigned int i;
+
+        for (i = 0; i < ACT_IN; i++)
+            fprintf(f, "%d ", (int)vw[i]);
+        fprintf(f, "%d\n", (int)*act_vbias());
+        fclose(f);
+    }
 }
 
 static void state_load(struct rig *g)
@@ -476,6 +490,33 @@ static void state_load(struct rig *g)
         }
         fclose(f);
     }
+
+    /* 价值头：十二个数。读不到就从零开始，几百拍就跟上来了。 */
+    snprintf(side, sizeof side, "%s.v", g_state);
+    f = fopen(side, "r");
+    if (f) {
+        mem_fx vtmp[ACT_IN + 1];
+        unsigned int vgot = 0;
+        unsigned int vi;
+        int vv;
+
+        for (vi = 0; vi < ACT_IN + 1u; vi++) {
+            if (fscanf(f, "%d", &vv) != 1)
+                break;
+            vtmp[vi] = (mem_fx)vv;
+            vgot++;
+        }
+        if (vgot == ACT_IN + 1u) {
+            mem_fx *vw = act_v();
+            mem_fx *vb = act_vbias();
+
+            for (vi = 0; vi < ACT_IN; vi++)
+                vw[vi] = vtmp[vi];
+            *vb = vtmp[ACT_IN];
+        }
+        fclose(f);
+    }
+
     /* 蹭树次数是这一场的读数，不是遗产：每次开机从 0 开始数。 */
     g->hits = 0;
     g->pose.fx = (mem_fx)(cos(g->head) * 65536.0);

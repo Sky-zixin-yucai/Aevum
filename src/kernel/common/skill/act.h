@@ -28,16 +28,22 @@ void act_init(void);
 void act_step(const mem_fx feat[ACT_IN], struct act_out *out);
 
 /*
- * 奖励结算：用上一拍的噪声和特征更新权重。这是加性噪声下的 REINFORCE，
- * Δw = lr · r · ε · feat——只有真的加了扰动、并且结果好，才动。
+ * 奖励结算：优势 = 本拍奖励 - 该状态的价值 V(s)，再乘资格迹更新权重。
+ * 这是带状态基线的 REINFORCE，Δw = lr · (r - V) · e，e 是 γλ 衰减的迹。
+ * V 自己也在学，学的是"站在这里大概能拿多少"。
  */
 void act_credit(mem_fx reward);
 
 mem_u32 act_steps(void);   /* 结算过多少次 */
 
-/* 权重与偏置（2×8 + 2），Q16.16，给落盘用。 */
+/* 权重与偏置（2×11 + 2），Q16.16，给落盘用。 */
 mem_fx *act_w(void);
 mem_fx *act_b(void);
+
+/* 价值头：11 个权重 + 1 个偏置，单独落盘。.act 那边是全有或全无，
+   多一个数旧权重就整个作废，所以价值不能塞进去。 */
+mem_fx *act_v(void);
+mem_fx *act_vbias(void);
 
 /* 当前探索噪声幅度，0..1，供读数。 */
 mem_fx act_noise_level(void);

@@ -13,7 +13,14 @@
 #define ACT_CAP 131072    /* ±2.0：留出翻转余地，不许吃满 */
 #define ACT_TRACE_DECAY 58982 /* γλ = 0.90：一拍的奖励能追到前六拍的动作上 */
 #define ACT_TRACE_CAP 196608  /* ±3.0：迹不许无限攒 */
-#define ACT_BASE_RATE 655     /* 0.01：baseline 是奖励的百拍滑动均值 */
+#define ACT_VLR 3277      /* 5/100：价值头学得比策略快一点，baseline 才跟得上 */
+#define ACT_VCAP 262144   /* ±4.0：价值就这个量级，不许再大 */
+/*
+ * 学习率衰减：lr = ACT_LR / (1 + t/HORIZON)。固定学习率跑一万拍会把学到的
+ * 东西又推走——策略一直在动，它没有"停在一个好解上"的机会。前三千拍按满速
+ * 学，之后越来越慢，最后基本停住。
+ */
+#define ACT_LR_HORIZON 3000
 
 static mem_fx act_weight[ACT_OUT][ACT_IN] = {
     /*
@@ -35,8 +42,15 @@ static mem_fx last_eps[ACT_OUT];
  * 等它们发生的时候再回头找那几拍的动作算账。这就是 TD(λ) 的 λ。
  */
 static mem_fx act_trace[ACT_OUT][ACT_IN];
-/* baseline：奖励的慢速滑动均值。减掉它，剩下的才算"这个动作额外带来的好处"。 */
-static mem_fx act_base;
+/*
+ * 状态价值 V(s) = vw·feat + vb。它不产生动作，只回答"站在这个位置上，
+ * 接下来大概能拿多少奖励"。actor 拿 r - V(s) 当优势，比减一个全局均值
+ * 准得多：靠近目标时 V 本来就高，这时候拿到同样的奖励不算功劳；朝空处
+ * 走时 V 低，稍微靠近一点就是正优势。
+ */
+static mem_fx act_vw[ACT_IN];
+static mem_fx act_vb;
+static mem_fx last_v;
 static mem_u32 act_ready;
 static mem_u32 act_count;
 static mem_u32 act_seed = 20261206u;
@@ -74,7 +88,10 @@ void act_init(void)
         for (j = 0; j < ACT_IN; j++)
             act_trace[i][j] = 0;
     }
-    act_base = 0;
+    for (j = 0; j < ACT_IN; j++)
+        act_vw[j] = 0;
+    act_vb = 0;
+    last_v = 0;
     act_ready = 0;
     act_count = 0;
     /* seed 不在这里重置：命令行可能在 init 前后设，重置会把它吃掉。 */
@@ -93,6 +110,17 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
             s += (mem_i64)act_weight[i][j] * (mem_i64)feat[j] / 65536;
         last_eps[i] = act_noise();
         y[i] = act_clamp1(s + (mem_i64)last_eps[i]);
+    }
+    {
+        mem_i64 v = act_vb;
+
+        for (j = 0; j < ACT_IN; j++)
+            v += (mem_i64)act_vw[j] * (mem_i64)feat[j] / 65536;
+        if (v > ACT_VCAP)
+            v = ACT_VCAP;
+        else if (v < -ACT_VCAP)
+            v = -ACT_VCAP;
+        last_v = (mem_fx)v;
     }
     for (j = 0; j < ACT_IN; j++)
         last_feat[j] = feat[j];
@@ -129,25 +157,57 @@ void act_credit(mem_fx reward)
     }
 
     /*
-     * 奖励减掉它自己的滑动均值。原来直接拿奖励乘 ε，等于把"这一拍本来
-     * 就该有的进度"也当成这个动作的功劳；减掉之后，只有高出常态的部分
-     * 才推权重，方差就下来了。
+     * 优势 = 实际拿到的奖励 - 这个状态本来就值多少。V 由下面的 critic
+     * 自己学，所以"因为快到目标了所以有进度"这件事不再算动作的功劳，
+     * 只有超出预期的部分才推权重。
      */
-    act_base += (mem_fx)(((mem_i64)reward - (mem_i64)act_base) * ACT_BASE_RATE / 65536);
-
-    adv = reward - act_base;
+    adv = reward - last_v;
     if (adv > 16384)
         adv = 16384;
     else if (adv < -16384)
         adv = -16384;
+
+    /* critic：把 V(last_feat) 拉向 reward。误差是 adv，梯度是特征本身。 */
+    {
+        mem_i64 dv = (mem_i64)adv * ACT_VLR / 65536;
+
+        for (j = 0; j < ACT_IN; j++) {
+            mem_i64 dwv = (mem_i64)adv * (mem_i64)last_feat[j] / 65536;
+
+            dwv = dwv * ACT_VLR / 65536;
+            if (dwv > 500)
+                dwv = 500;
+            else if (dwv < -500)
+                dwv = -500;
+            if (dwv == 0)
+                continue;
+            act_vw[j] += (mem_fx)dwv;
+            if (act_vw[j] > ACT_VCAP)
+                act_vw[j] = ACT_VCAP;
+            else if (act_vw[j] < -ACT_VCAP)
+                act_vw[j] = -ACT_VCAP;
+        }
+        if (dv > 500)
+            dv = 500;
+        else if (dv < -500)
+            dv = -500;
+        act_vb += (mem_fx)dv;
+        if (act_vb > ACT_VCAP)
+            act_vb = ACT_VCAP;
+        else if (act_vb < -ACT_VCAP)
+            act_vb = -ACT_VCAP;
+    }
+
     if (adv == 0)
         return;
 
     for (i = 0; i < ACT_OUT; i++) {
         for (j = 0; j < ACT_IN; j++) {
+            mem_i64 lr = (mem_i64)ACT_LR * ACT_LR_HORIZON /
+                         (ACT_LR_HORIZON + (mem_i64)act_count);
             mem_i64 dw = (mem_i64)adv * (mem_i64)act_trace[i][j] / 65536;
 
-            dw = dw * ACT_LR / 65536;
+            dw = dw * lr / 65536;
             /*
              * 单步梯度裁剪。碰撞那一拍 rewards 是 ±16384，乘上攒了十拍的迹，
              * 一步就能把权重推到边界；权重一锁在 ACT_CAP，策略就再也回不来。
@@ -182,6 +242,16 @@ mem_fx *act_w(void)
 mem_fx *act_b(void)
 {
     return act_bias;
+}
+
+mem_fx *act_v(void)
+{
+    return act_vw;
+}
+
+mem_fx *act_vbias(void)
+{
+    return &act_vb;
 }
 
 mem_fx act_noise_level(void)
