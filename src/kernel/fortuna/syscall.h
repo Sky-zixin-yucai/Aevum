@@ -62,6 +62,8 @@
 #define SYS_NOTIFY 57u
 #define SYS_BT_AUDIO 58u
 #define SYS_BT_AUDIO_STATE 59u
+/* 事件等待统计：a0 指向两个 u32，依次写入事件唤醒与兜底唤醒次数。 */
+#define SYS_SCHED_WAIT_STATS 60u
 
 /* 无读端 pipe 写的公开错误码，与 Linux EPIPE 对齐。 */
 #define FORTUNA_EPIPE (-32)

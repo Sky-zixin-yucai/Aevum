@@ -63,6 +63,7 @@
 #define SYS_NOTIFY 57u
 #define SYS_BT_AUDIO 58u
 #define SYS_BT_AUDIO_STATE 59u
+#define SYS_SCHED_WAIT_STATS 60u
 
 #define SIGINT 2u
 #define SIGQUIT 3u
@@ -337,6 +338,12 @@ static inline long user_wait_options(long pid, long *code, long options)
 static inline long user_pipe(long *fds)
 {
     return syscall3(SYS_PIPE, (long)fds, 0, 0);
+}
+
+/* out[0] 事件唤醒次数，out[1] 兜底唤醒次数，内核累计值。 */
+static inline long user_sched_wait_stats(u32 *out)
+{
+    return syscall3(SYS_SCHED_WAIT_STATS, (long)out, 0, 0);
 }
 
 static inline long user_dup(long fd)

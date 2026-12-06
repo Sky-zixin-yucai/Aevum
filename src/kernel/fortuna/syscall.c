@@ -549,6 +549,22 @@ static void sys_getpid(struct trap_frame *frame)
     frame->regs[9] = p != 0 ? p->desc.pid : (u32)-1;
 }
 
+static void sys_sched_wait_stats(struct trap_frame *frame)
+{
+    u32 ptr = frame->regs[9];
+    u32 event = 0;
+    u32 timeout = 0;
+
+    if (!user_range_ok(ptr, 2u * sizeof(u32))) {
+        frame->regs[9] = (u32)-1;
+        return;
+    }
+    sched_wake_stats(&event, &timeout);
+    ((volatile u32 *)ptr)[0] = event;
+    ((volatile u32 *)ptr)[1] = timeout;
+    frame->regs[9] = 0;
+}
+
 static void sys_thread_pid(struct trap_frame *frame)
 {
     frame->regs[9] = sched_thread_pid(frame->regs[9]);
@@ -1349,6 +1365,9 @@ void syscall_dispatch(struct trap_frame *frame)
         break;
     case SYS_BT_AUDIO_STATE:
         sys_bt_audio_state(frame);
+        break;
+    case SYS_SCHED_WAIT_STATS:
+        sys_sched_wait_stats(frame);
         break;
     case SYS_SIGRETURN:
         sys_sigreturn(frame);

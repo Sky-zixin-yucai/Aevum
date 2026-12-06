@@ -32,6 +32,8 @@ extern unsigned char vmtest_program_bin[];
 extern unsigned int vmtest_program_bin_len;
 extern unsigned char ttictest_program_bin[];
 extern unsigned int ttictest_program_bin_len;
+extern unsigned char waittest_program_bin[];
+extern unsigned int waittest_program_bin_len;
 
 static const char motd[] =
     "Fortuna RV32\n"
@@ -80,4 +82,6 @@ void ramfs_init(void)
                  vmtest_program_bin_len);
     vfs_register("/ttictest", (const char *)ttictest_program_bin,
                  ttictest_program_bin_len);
+    vfs_register("/waittest", (const char *)waittest_program_bin,
+                 waittest_program_bin_len);
 }

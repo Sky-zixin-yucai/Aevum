@@ -32,6 +32,10 @@ SIGPIPE 时可区分 EPIPE 与普通失败；F003.18 增加 `cmd >> path` 追加
 F003.21 增加控制终端会话和前台进程组，`/jobctltest` 验收前台组切换、跨会话
 拒绝和 `setsid` 后失去控制终端；F003.25 增加 `SIGTSTP/SIGTTIN/SIGTTOU`
 默认停止和后台 TTY 读写拦截，`/ttictest` 验收后台读、后台写和 TSTP。
+F003.28 把 pipe 读从一拍轮询改成事件阻塞：进程用 `wait_kind/wait_obj` 登记
+在等哪个对象的哪类事件，写者写成功后唤醒该管道的读者；兜底 20 拍只防丢事件。
+`SYS_SCHED_WAIT_STATS(60)` 导出事件唤醒与兜底唤醒次数，独立 `/waittest` 让
+读端先阻塞、写端每 10 拍写一字节，24 轮验收 `event 24 timeout 0`。
 
 ## 构建与启动
 
