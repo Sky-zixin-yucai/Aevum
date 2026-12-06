@@ -218,11 +218,11 @@ P2–P8 的完整施工记录在 [`src/kernel/host/console/robot/README.md`](src
 
 ### Fortuna（RV32）
 
-`src/kernel/fortuna/` 从零实现，目标 RV32。OpenSBI 引导，内核 S-mode 在 `0x80200000`；Sv32 页表，shell 在 U-mode `0x81000000`。
+`src/kernel/fortuna/` 从零实现，目标 RV32。OpenSBI 引导，内核 S-mode 在 `0x80200000`；Sv32 页表，shell 在 U-mode `0x81000000`。它唯一调用的固件接口是 `sbi_set_timer`（`trap.c`）；console 由 `drivers/uart.c` 直接写 `0x10000000` 上的 16550，Renode 路径用 344 字节的 M-mode 垫片替代 OpenSBI。平台假设是四个常量——RAM 起点 `0x80000000`、内核 `0x80200000`、串口 `0x10000000`、PLIC `0x0c000000`。
 
 | 方面 | 已具备 |
 | --- | --- |
-| 引导 | OpenSBI，S-mode 内核 `0x80200000`，Sv32，用户镜像 `0x81000000` |
+| 引导 | OpenSBI（只有一条 `sbi_set_timer`），S-mode 内核 `0x80200000`，Sv32，用户镜像 `0x81000000`；Renode 构建改用 344 字节 M-mode 垫片 |
 | shell | `help/echo/uptime/ps/pid/fork/spawn/jobs/fg/bg/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/touch/append/truncate/exec/clear/exit`；canonical 行规程，方向键、Home/End、Delete/Insert、8 条历史、Ctrl-A/E/B/F/K/U/W/Y/L/P/N/C/D/Z |
 | 进程 | 16 个静态进程槽，每进程 fd 表，shell 绑定 PID 1，`fork`/`wait`，每线程 4 KB 内核栈，`ps` 显示 `PID TID PRI TSTATE PSTATE BLK` |
 | 信号 | 32 位 pending 位图、每进程屏蔽字与 `SIG_IGN`、用户 handler 与 148 B 信号帧、`sigreturn`、备用栈、`EINTR(-3)` 与逐信号 `SA_RESTART`、`SIGSTOP`/`SIGCONT`、`pgid`/`sid`、组信号、`SIGTSTP/SIGTTIN/SIGTTOU` |
@@ -269,7 +269,20 @@ make disk
 make run-disk   # QEMU，带 FortunaFS
 ```
 
-clang + `ld.lld`，`--target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`，开着 `-Werror`。当前 `kernel.elf` 684,904 B：text 181,630、data 424,296、bss 5,380,160。启动输出是 `Fortuna S-mode boot`、`shell ready`、`Fortuna user shell (U-mode)`，然后是 `fortuna> `。`make test` 输出 `fortuna process tests: OK`、`fortuna fd tests: OK` 和 `fortuna vfs tests: OK`。
+clang + `ld.lld`，`--target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`，开着 `-Werror`。当前 `kernel.elf` 704,576 B：text 188,388、data 434,064、bss 5,380,928——其中 4 MiB 是 1024 帧页池，393 KB 是内嵌的 A2DP 音频。启动输出是 `Fortuna S-mode boot`、`shell ready`、`Fortuna user shell (U-mode)`，然后是 `fortuna> `。`make test` 输出 `fortuna process tests: OK`、`fortuna fd tests: OK` 和 `fortuna vfs tests: OK`。
+
+#### 平台
+
+S-mode 以上的内核与平台无关。换板要提供的只有四项，每项都只用在一处：
+
+| 需要 | QEMU virt | 内核里用在哪 |
+| --- | --- | --- |
+| RAM 起点 | `0x80000000` | `arch/riscv/linker.ld`、`vm.c` |
+| 串口 | 16550 @ `0x10000000`，IRQ 10 | `drivers/uart.c`、`drivers/plic.c` |
+| 中断控制器 | PLIC @ `0x0c000000`，S context 1 | `drivers/plic.c` |
+| 定时器 | `rdtime` + `sbi_set_timer` | `trap.c` |
+
+移植就是替换这四行——板级常量、串口驱动、定时器源、中断控制器；调度、虚拟内存、VFS 和 syscall 层不动。任何具备 S-mode 与 Sv32 的 RV32 核，只要按目标板的内存图重新链接，就能跑这份内核。
 
 #### 边界
 
@@ -277,7 +290,7 @@ clang + `ld.lld`，`--target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`，
 
 ### RV32 机器
 
-`tools/machine/` 是自造的 RV32 机器，不依赖 QEMU。它实现内核用到的 M/A/C 扩展、Sv32 地址翻译、CLINT/PLIC、SBI 的定时器与 console 调用，并在启动前把 ELF 装进内存。
+`tools/machine/` 是自造的 RV32 机器，不依赖 QEMU。它实现内核用到的 M/A/C 扩展、Sv32 地址翻译、CLINT/PLIC、SBI 定时器调用与 16550 串口，并在启动前把 ELF 装进内存。
 
 | 构建 | 命令 | 产物 |
 | --- | --- | --- |

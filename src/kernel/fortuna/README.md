@@ -76,6 +76,10 @@ TIOCOUTQ/TIOCSTI/TIOCGWINSZ/TIOCSWINSZ`；canonical/raw 双模式、`VMIN/VTIME`
 ## 已接通
 
 - OpenSBI 引导，内核在 S-mode、`0x80200000`；Sv32 + U-mode + 系统调用。
+- 固件只用一条 `sbi_set_timer`（`sbi.h`，调用点在 `trap.c:94` 与 `trap.c:313`）；
+  console 由 `drivers/uart.c` 直接写 16550 的 THR，不走 SBI。Renode 路径用
+  `arch/riscv/renode/fortuna-mmode.S`（344 B）替代 OpenSBI：设 `medeleg/mideleg/
+  PMP/mcounteren` 后 `mret` 到 S-mode，并把 timer ecall 转成 SSIP 节拍。
 - `trap.S` 保存 `x1..x31 / sepc / sstatus`；每个线程有独立 4 KiB 内核栈，
   U-mode 陷入经 `sscratch` 换栈，trap frame 不再放用户栈；定时器、软件中断、
   PLIC 外部中断可用。U-mode 的 load/store/instruction page fault 现在按
@@ -234,6 +238,21 @@ TIOCOUTQ/TIOCSTI/TIOCGWINSZ/TIOCSWINSZ`；canonical/raw 双模式、`VMIN/VTIME`
 - `drivers/virtio_blk.c`：扫描 `0x10001000 + i*0x1000` 的 MMIO 槽，兼容
   legacy（version 1）和 modern（version 2）；8 项 split queue，轮询 used ring，
   单次读或写 512 字节扇区，超时返回错误。
+
+## 平台前提
+
+S-mode 以上的内核与平台无关。换板要提供的只有四项，每项都只用在一处：
+
+| 需要 | QEMU virt | 内核里用在哪 |
+| --- | --- | --- |
+| RAM 起点 | `0x80000000` | `arch/riscv/linker.ld`、`vm.c` |
+| 串口 | 16550 @ `0x10000000`，IRQ 10 | `drivers/uart.c`、`drivers/plic.c` |
+| 中断控制器 | PLIC @ `0x0c000000`，S context 1 | `drivers/plic.c` |
+| 定时器 | `rdtime` + `sbi_set_timer` | `trap.c` |
+
+移植就是替换这四行——板级常量、串口驱动、定时器源、中断控制器；调度、虚拟内存、
+VFS 和 syscall 层不动。任何具备 S-mode 与 Sv32 的 RV32 核，只要按目标板的
+内存图重新链接，就能跑这份内核。
 
 ## 构建
 

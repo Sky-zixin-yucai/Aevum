@@ -218,11 +218,11 @@ The full P2–P8 construction log lives in [`src/kernel/host/console/robot/READM
 
 ### Fortuna (RV32)
 
-`src/kernel/fortuna/` is written from scratch for RV32 and boots under OpenSBI into S-mode at `0x80200000`. The shell runs in U-mode at `0x81000000` behind Sv32 page tables.
+`src/kernel/fortuna/` is written from scratch for RV32 and boots under OpenSBI into S-mode at `0x80200000`. The shell runs in U-mode at `0x81000000` behind Sv32 page tables. The only firmware call it makes is `sbi_set_timer` (`trap.c`); the console writes the 16550 at `0x10000000` directly, and the Renode path replaces OpenSBI with a 344-byte M-mode shim. Its platform assumptions are four constants — RAM base `0x80000000`, kernel `0x80200000`, UART `0x10000000`, PLIC `0x0c000000`.
 
 | Area | What exists |
 | --- | --- |
-| Boot | OpenSBI, S-mode kernel at `0x80200000`, Sv32, U-mode image at `0x81000000` |
+| Boot | OpenSBI (a single `sbi_set_timer` call), S-mode kernel at `0x80200000`, Sv32, U-mode image at `0x81000000`; the Renode build uses a 344-byte M-mode shim instead |
 | Shell | `help/echo/uptime/ps/pid/fork/spawn/jobs/fg/bg/kill/wait/sig/ppid/orphan/sink/ls/cat/write/cache/touch/append/truncate/exec/clear/exit`; canonical line discipline with arrows, Home/End, Delete/Insert, 8-entry history and Ctrl-A/E/B/F/K/U/W/Y/L/P/N/C/D/Z |
 | Processes | 16 static process slots, fd table per process, shell as PID 1, `fork`/`wait`, per-thread 4 KiB kernel stacks, `ps` with `PID TID PRI TSTATE PSTATE BLK` |
 | Signals | 32-bit pending bitmap, per-process mask and `SIG_IGN`, handlers plus 148-byte user signal frame and `sigreturn`, alternate stack, `EINTR(-3)` with per-signal `SA_RESTART`, `SIGSTOP`/`SIGCONT`, `pgid`/`sid`, group sends, `SIGTSTP/SIGTTIN/SIGTTOU` |
@@ -269,7 +269,20 @@ make disk
 make run-disk   # QEMU with FortunaFS
 ```
 
-The build is clang + `ld.lld`, `--target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`, `-Werror`. Current `kernel.elf` is 684,904 B: text 181,630, data 424,296, bss 5,380,160. Boot output starts with `Fortuna S-mode boot`, `shell ready`, `Fortuna user shell (U-mode)`, then `fortuna> `. `make test` prints `fortuna process tests: OK`, `fortuna fd tests: OK` and `fortuna vfs tests: OK`.
+The build is clang + `ld.lld`, `--target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`, `-Werror`. Current `kernel.elf` is 704,576 B: text 188,388, data 434,064, bss 5,380,928 — of which 4 MiB is the 1024-frame page pool and 393 KB is the embedded A2DP clip. Boot output starts with `Fortuna S-mode boot`, `shell ready`, `Fortuna user shell (U-mode)`, then `fortuna> `. `make test` prints `fortuna process tests: OK`, `fortuna fd tests: OK` and `fortuna vfs tests: OK`.
+
+#### Platform
+
+Above S-mode the kernel is platform-free. A board has to supply four things, and each is used in one place:
+
+| Need | QEMU virt | Used in |
+| --- | --- | --- |
+| RAM base | `0x80000000` | `arch/riscv/linker.ld`, `vm.c` |
+| UART | 16550 at `0x10000000`, IRQ 10 | `drivers/uart.c`, `drivers/plic.c` |
+| Interrupt controller | PLIC at `0x0c000000`, S-mode context 1 | `drivers/plic.c` |
+| Timer | `rdtime` plus `sbi_set_timer` | `trap.c` |
+
+Porting therefore means replacing those four rows — board constants, a UART driver, a timer source and an interrupt controller — and not touching the scheduler, VM, VFS or syscall layer. Any RV32 core with S-mode and Sv32 can run this kernel once it is linked for that board's memory map.
 
 #### Limits
 
@@ -277,7 +290,7 @@ No swap, no COW, no `mmap`. Virtual memory is only promised at shard creation; U
 
 ### RV32 machine
 
-`tools/machine/` is a hand-written RV32 machine, independent of QEMU. It implements the M/A/C extensions used by the kernel, Sv32 translation, CLINT/PLIC, the SBI timer and console calls, and loads an ELF into memory before starting it.
+`tools/machine/` is a hand-written RV32 machine, independent of QEMU. It implements the M/A/C extensions used by the kernel, Sv32 translation, CLINT/PLIC, the SBI timer call and a 16550 UART, and loads an ELF into memory before starting it.
 
 | Build | Command | Output |
 | --- | --- | --- |
