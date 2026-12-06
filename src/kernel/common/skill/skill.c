@@ -382,10 +382,12 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
         av->back--;
         out->steer = clamp1((mem_fx)(av->side >= 0 ? 1 : -1) * AVOID_GAIN);
         /*
-         * 只给极小的负油门。自行车模型速度为零就转不了向，贴死了完全不给油
-         * 会死锁在原地；给大负油门又变成一路倒。留 -0.05，退得比走还慢。
+         * 倒车油门必须大过 driver 的滚阻（ROLL 0.60 / ACC 9.0 ≈ 0.067）：
+         * 0 会死锁，-0.05 同样死锁——给的力不到阻力，车被钉在原地，看着
+         * 像在给油其实一步没退。0.22 的净退速约 0.6 m/s，八拍退半米，
+         * 够脱离接触，又不会变成一路倒。
          */
-        out->throttle = (mem_fx)-3277; /* -0.05 */
+        out->throttle = (mem_fx)14418; /* 0.22 */
         out->gain = av->gain;
     }
 }
