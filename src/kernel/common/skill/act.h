@@ -14,7 +14,7 @@
  * "前面有多空"，撞上之后它知道刚才不好，却不知道该往哪边让。方向必须
  * 在输入里，否则策略层再会算也学不出绕行。
  */
-#define ACT_IN 11
+#define ACT_IN 15
 #define ACT_OUT 2
 
 struct act_out {

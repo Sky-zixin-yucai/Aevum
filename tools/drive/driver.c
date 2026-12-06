@@ -266,7 +266,10 @@ static char g_state[512];
 static int g_force_mood = -1;
 /* 动作头接管比例：0 全听 skill，1 全听动作头。 */
 static double g_act_mix = 0.0;
-/* 倒车保持：给了负油门就锁这么多拍，免得退一拍又踩油门。 */
+/* 上一拍的动作与速度。动作头原来只看当下，退半米就翻回油门。 */
+static mem_fx g_prev_thr = 0;
+static mem_fx g_prev_steer = 0;
+static double g_prev_speed = 0.0;
 /*
  * 停-打-走。
  *
@@ -490,6 +493,25 @@ static void state_load(struct rig *g)
                 w[i] = tmp[i];
             for (i = 0; i < ACT_OUT; i++)
                 b[i] = tmp[ACT_OUT * ACT_IN + i];
+        } else if (got == 24u) {
+            /*
+             * 旧档：十一特征、两行权重、两个偏置。前十一列原样搬过去，
+             * 新加的四路记忆从零开始学——特征顺序没动过，搬是安全的。
+             */
+            mem_fx *w = act_w();
+            mem_fx *b = act_b();
+            unsigned int j;
+
+            for (j = 0; j < 11u; j++) {
+                w[j] = tmp[j];
+                w[ACT_IN + j] = tmp[11u + j];
+            }
+            for (j = 11u; j < ACT_IN; j++) {
+                w[j] = 0;
+                w[ACT_IN + j] = 0;
+            }
+            b[0] = tmp[22];
+            b[1] = tmp[23];
         }
         fclose(f);
     }
@@ -516,6 +538,16 @@ static void state_load(struct rig *g)
             for (vi = 0; vi < ACT_IN; vi++)
                 vw[vi] = vtmp[vi];
             *vb = vtmp[ACT_IN];
+        } else if (vgot == 12u) {
+            /* 旧档：十一特征 + 偏置。记忆那四路从零起。 */
+            mem_fx *vw = act_v();
+            mem_fx *vb = act_vbias();
+
+            for (vi = 0; vi < 11u; vi++)
+                vw[vi] = vtmp[vi];
+            for (vi = 11u; vi < ACT_IN; vi++)
+                vw[vi] = 0;
+            *vb = vtmp[11];
         }
         fclose(f);
     }
@@ -762,6 +794,15 @@ static void rig_step(struct rig *g, struct mem_report *rep)
         /* 近处的树才有方位可言，远处的只是噪声 */
         feat[9] = (mem_fx)(clampd(nd < 1.5 ? nlat / GOAL_FAR : 0.0, -1.0, 1.0) * 65536.0);
         feat[10] = (mem_fx)(clampd(1.0 - nd / GOAL_FAR, 0.0, 1.0) * 65536.0);
+        /*
+         * 记忆四路：上一拍的油门、方向、速度，以及连着贴住几拍。前面十一
+         * 路全是"此刻"的样子，它不知道自己在退、刚撞过、还是正在转身。
+         * 倒车退半米就翻油门、贴着树来回蹭，缺的就是这一段。
+         */
+        feat[11] = g_prev_thr;
+        feat[12] = g_prev_steer;
+        feat[13] = (mem_fx)(clampd(g_prev_speed / VMAX, -1.0, 1.0) * 65536.0);
+        feat[14] = (mem_fx)(clampd((double)g->run / 20.0, 0.0, 1.0) * 65536.0);
         act_credit((mem_fx)(g->prog * 6554.0));
         act_step(feat, &ao);
         /*
@@ -908,6 +949,11 @@ static void rig_step(struct rig *g, struct mem_report *rep)
         g->run = 0;
     }
     g->touch = hit;
+
+    /* 这一拍实际发出去的动作，下一拍作为记忆输入。 */
+    g_prev_thr = g->out.throttle;
+    g_prev_steer = g->out.steer;
+    g_prev_speed = g->speed;
 
     g->pose.x = (mem_fx)(g->x * 65536.0);
     g->pose.z = (mem_fx)(g->z * 65536.0);
@@ -1096,6 +1142,9 @@ static int run_bench(unsigned int seeds, unsigned int n)
         g.hit_ep = 0;
         g.run = 0;
         g.run_max = 0;
+        g_prev_thr = 0;
+        g_prev_steer = 0;
+        g_prev_speed = 0.0;
         g.rw_pulse = 0;
 
         /* 探索噪声也换一条：否则五个种子其实是同一条噪声线上的五次采样。 */
