@@ -5,8 +5,8 @@
   <p><sub>MPL-2.0 · WebGL2 engine · 32-bit x86 kernel · RV32 Fortuna kernel · hand-written RISC-V machine</sub></p>
   <p><b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
   <p><a href="https://origintech.live/products/aevum?o=00dc650"><img src="https://origintech.live/badge.svg" width="200" height="44" alt="Featured on Origin Tech"></a></p>
-  <p><a href="https://atomgit.com/AevumArk/Aevum"><img src="https://atomgit.com/AevumArk/Aevum/star/new_badge.svg" height="44" alt="Aevum on AtomGit"></a></p>
-  <p><sub>Hosted on <a href="https://atomgit.com/AevumArk/Aevum">AtomGit</a> — the domestic open-source platform: same commits, faster access from mainland China.</sub></p>
+  <p><a href="https://gitcode.com/AevumArk/Aevum"><img src="https://gitcode.com/AevumArk/Aevum/star/new_badge.svg" height="44" alt="Aevum on AtomGit"></a></p>
+  <p><sub>Hosted on <a href="https://gitcode.com/AevumArk/Aevum">AtomGit</a> — the domestic open-source platform: same commits, faster access from mainland China.</sub></p>
 </div>
 
 <br>
@@ -376,7 +376,7 @@ Every kernel or Forge test leaves a record in [`TESTING.md`](TESTING.md): object
 
 ## License
 
-Code is **MPL-2.0**; see [LICENSE](LICENSE). Conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md). Repository: `https://github.com/Sky-zixin-yucai/Aevum`; domestic mirror on AtomGit: `https://atomgit.com/AevumArk/Aevum`. Maintainer mail: `open@mrhua.cn`.
+Code is **MPL-2.0**; see [LICENSE](LICENSE). Conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md). Repository: `https://github.com/Sky-zixin-yucai/Aevum`; domestic mirror on AtomGit: `https://gitcode.com/AevumArk/Aevum`. Maintainer mail: `open@mrhua.cn`.
 
 Character models, textures and motions keep their original licenses. The code license does not cover these assets.
 

@@ -268,6 +268,25 @@ static int save_model(const char *path)
     return 1;
 }
 
+/* 只把上下文塞进窗口，不训练。空窗补的是零字节，不是空格。 */
+static void prime(const char *s)
+{
+    size_t n = strlen(s);
+    size_t k = 0;
+
+    if (!n)
+        return;
+    /*
+     * 窗口只有一百二十八个字节，短上下文一走完，前面剩的全是零字节，
+     * 模型看到的是"一百多个空字符接一句话"，等于没给上下文。
+     * 把这句话重复填满整个窗口，窗口里就全是真字节。
+     */
+    while (g_fill < BP_CTX) {
+        g_win[g_fill++] = (unsigned char)s[k % n];
+        k++;
+    }
+}
+
 /*
  * 拿窗口里最后一个字当引子，一个字节一个字节往下写。
  * 新字节必须推进窗口末尾，和训练那边同一套顺序；
@@ -293,6 +312,7 @@ int main(int argc, char **argv)
 {
     const char *data = NULL;
     const char *model = NULL;
+    const char *prompt = NULL;
     char line[1 << 20];
     FILE *fp;
     int i;
@@ -318,6 +338,8 @@ int main(int argc, char **argv)
             g_skip = (unsigned int)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--span") && i + 1 < argc)
             g_span = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--prompt") && i + 1 < argc)
+            prompt = argv[++i];
     }
     if (!model) {
         fprintf(stderr, "need --model\n");
@@ -369,7 +391,10 @@ int main(int argc, char **argv)
             fprintf(stderr, "saved: %s (%u bytes, %u steps)\n",
                     model, bp_size(), g_step);
     }
-    if (g_gen)
+    if (g_gen) {
+        if (prompt)
+            prime(prompt);
         gen_text(g_gen);
+    }
     return 0;
 }
