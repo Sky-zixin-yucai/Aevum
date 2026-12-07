@@ -348,11 +348,6 @@ static int train_batch(int n)
     for (k = 0; k < n; k++) {
         size_t off;
 
-        if (!g_off || (g_step % 2000u) == 0u) {
-            size_t room = g_n - (size_t)BP_CTX - 1;
-
-            g_off = (size_t)(rnd32() % (unsigned int)(room ? room : 1));
-        }
         off = g_off++;
         if (off + (size_t)BP_CTX >= g_n)
             g_off = 0;
