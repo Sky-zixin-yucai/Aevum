@@ -130,7 +130,12 @@ static mem_u32 act_win;
 #define ACT_ZCAP 262144        /* z 到 ±4.0 之后 φ 基本饱和，别让它继续涨 */
 static mem_fx act_uw[ACT_UNIT_MAX][ACT_IN];
 static mem_fx act_ub[ACT_UNIT_MAX];
-static mem_fx act_ua[ACT_UNIT_MAX];
+/*
+ * 共享基的系数：基函数 uw 是全专家共用的一套，但系数按输出维分开——
+ * 同一个弯折，第一维用它往上，第二维可以用它往下。nout*
+ * ACT_UNIT_MAX，按需分配。
+ */
+static mem_fx *act_eua;
 static mem_fx act_h[ACT_UNIT_MAX];
 static mem_fx act_ut[ACT_UNIT_MAX];   /* 基系数的迹，让小优势攒得起来 */
 static mem_u32 act_nunit;
@@ -177,6 +182,9 @@ static mem_fx *act_ybuf; /* nout：这一拍的输出，宽了也放得下 */
  */
 #define ACT_TCAP 65536
 #define ACT_TLR 256
+/* 基那一层单独一个步长：它乘进去的是 h（约 7k），比特征小一截，用同一个
+ * 步长会爬得比线性那层慢一个量级。 */
+#define ACT_TLA 8192
 static mem_fx *act_tgt;
 static mem_u32 act_tgt_n;
 /*
@@ -215,6 +223,7 @@ static mem_u32 act_seed = 20261206u;
 #define EXW(e,i,j) act_exw[(((mem_u32)(e) * act_nout) + (mem_u32)(i)) * ACT_IN + (mem_u32)(j)]
 #define EXB(e,i)   act_exb[((mem_u32)(e) * act_nout) + (mem_u32)(i)]
 #define TRC(e,i,j) act_trace[(((mem_u32)(e) * act_nout) + (mem_u32)(i)) * ACT_IN + (mem_u32)(j)]
+#define EUA(i,k) act_eua[((mem_u32)(i)) * ACT_UNIT_MAX + (mem_u32)(k)]
 #define MET(i,j)   act_m[(mem_u32)(i) * ACT_IN + (mem_u32)(j)]
 #define AWV(k,i)   act_aw[(mem_u32)(k) * act_nout + (mem_u32)(i)]
 #define ATV(k,i)   act_at[(mem_u32)(k) * act_nout + (mem_u32)(i)]
@@ -336,6 +345,10 @@ static int act_grow(mem_u32 need)
     if (!p)
         return 0;
     act_ybuf = p;
+    p = realloc(act_eua, (size_t)act_nout * ACT_UNIT_MAX * sizeof(mem_fx));
+    if (!p)
+        return 0;
+    act_eua = p;
     act_cap = cap;
     return 1;
 }
@@ -441,6 +454,21 @@ int act_set_width(mem_u32 n)
                 act_ybuf[i] = 0;
         }
     }
+    {
+        mem_fx *nu = (mem_fx *)calloc((size_t)n * ACT_UNIT_MAX, sizeof(mem_fx));
+
+        if (!nu) {
+            act_nout = n;
+            return 0;
+        }
+        if (act_eua)
+            for (i = 0; i < n && i < old; i++)
+                for (k = 0; k < ACT_UNIT_MAX; k++)
+                    nu[(size_t)i * ACT_UNIT_MAX + k] =
+                        act_eua[(size_t)i * ACT_UNIT_MAX + k];
+        free(act_eua);
+        act_eua = nu;
+    }
     act_nout = n;
     return 1;
 }
@@ -494,7 +522,8 @@ void act_init(void)
         mem_u32 u = k * 7919u + 3u;
 
         act_ub[k] = 0;
-        act_ua[k] = 0;
+        for (i = 0; i < act_nout; i++)
+            EUA(i,k) = 0;
         act_h[k] = 0;
         act_ut[k] = 0;
         for (j = 0; j < ACT_IN; j++) {
@@ -856,7 +885,7 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
         for (j = 0; j < ACT_IN; j++)
             s += (mem_i64)EXW(act_cur,i,j) * (mem_i64)feat[j] / 65536;
         for (k = 0; k < act_nunit; k++)
-            s += (mem_i64)act_ua[k] * (mem_i64)act_h[k] / 65536;
+            s += (mem_i64)EUA(i,k) * (mem_i64)act_h[k] / 65536;
         for (k = 0; k < act_naug; k++)
             s += (mem_i64)AWV(k,i) * (mem_i64)act_af[k] / 65536;
         last_eps[i] = (act_tgt_n == act_nout) ? 0 : act_noise();
@@ -906,6 +935,26 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
                     else if (v < -ACT_CAP)
                         v = -ACT_CAP;
                     EXW(act_cur,i,j) = (mem_fx)v;
+                }
+            }
+            /*
+             * 基的系数也照着误差学。这一层是弯的：同一个 φ_k，第一维可以
+             * 用它往上、第二维用它往下，不然所有维只能朝同一个方向弯。
+             */
+            for (k = 0; k < act_nunit; k++) {
+                mem_i64 da;
+
+                da = err * (mem_i64)act_h[k] * ACT_TLA / 4294967296LL;
+                if (da == 0)
+                    continue;
+                {
+                    mem_i64 v = (mem_i64)EUA(i,k) + da;
+
+                    if (v > ACT_UCAP)
+                        v = ACT_UCAP;
+                    else if (v < -ACT_UCAP)
+                        v = -ACT_UCAP;
+                    EUA(i,k) = (mem_fx)v;
                 }
             }
         }
@@ -1243,11 +1292,19 @@ static void act_settle(mem_i64 r, mem_fx v, mem_fx vnext, mem_u32 use_td)
             da = -300;
         if (da == 0)
             continue;
-        act_ua[k] += (mem_fx)da;
-        if (act_ua[k] > ACT_UCAP)
-            act_ua[k] = ACT_UCAP;
-        else if (act_ua[k] < -ACT_UCAP)
-            act_ua[k] = -ACT_UCAP;
+        /*
+         * 奖励只有一个数，分不出哪一维该背多少，所以每个输出维等量推一下；
+         * 各自学到什么还是各自存。
+         */
+        for (i = 0; i < act_nout; i++) {
+            mem_i64 v = (mem_i64)EUA(i,k) + da;
+
+            if (v > ACT_UCAP)
+                v = ACT_UCAP;
+            else if (v < -ACT_UCAP)
+                v = -ACT_UCAP;
+            EUA(i,k) = (mem_fx)v;
+        }
     }
     act_count++;
 }
@@ -1289,7 +1346,7 @@ mem_u32 act_units(void)
 /* 每个基的系数，诊断用：看它到底学到了东西还是原地躺着。 */
 mem_fx act_unit_a(mem_u32 k)
 {
-    return k < ACT_UNIT_MAX ? act_ua[k] : 0;
+    return k < ACT_UNIT_MAX ? EUA(0,k) : 0;
 }
 
 /* 耦合项的开关与诊断。0 个就是纯线性头，用来做对照。 */

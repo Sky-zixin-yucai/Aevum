@@ -1,8 +1,12 @@
 /*
  * 抽象数据的最小拟合测试：不需要车、不需要场景、不需要文本。
- * 输入是一条 17 维的随机向量，目标是它经过一个固定的 4×17 矩阵之后
- * 落在 ±1 范围内的四个数。训练就是 act_step 加 act_set_target——
- * 看误差能不能自己降下来。
+ * 输入是一条 17 维随机向量，目标是它经过一个固定的 4×17 矩阵、再落进
+ * ±1 范围内的四个数。训练就是 act_step 加 act_set_target——看误差能不能
+ * 自己降下来。
+ *
+ * 用法：fit_test [基数量] [非线性 0/1]
+ * 基数量 0 是纯线性头；给 4 就是"共享基 + 每维系数"那一版。
+ * 非线性那档在目标里加了一个平方项，线性头结构上拟合不了。
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,7 +21,36 @@ static int rnd(void)
     return (int)((s >> 16) & 0x7fffu) - 16384;
 }
 
-int main(void)
+static long clamp1(long v)
+{
+    if (v > 65536)
+        return 65536;
+    if (v < -65536)
+        return -65536;
+    return v;
+}
+
+static void make_tgt(const mem_fx *x, const mem_fx w[8][ACT_IN],
+                     mem_fx *t, unsigned dim, int nonlin)
+{
+    unsigned int i;
+    unsigned int j;
+
+    for (i = 0; i < dim; i++) {
+        long v = 0;
+
+        for (j = 0; j < ACT_IN; j++)
+            v += (long)w[i][j] * (long)x[j] / 65536;
+        v = clamp1(v);
+        if (nonlin) {
+            /* 纯二次：线性头结构上拟合不了，只有弯折那层能接。 */
+            v = clamp1(v * (v < 0 ? -v : v) / 65536);
+        }
+        t[i] = (mem_fx)v;
+    }
+}
+
+int main(int argc, char **argv)
 {
     static mem_fx x[ACT_IN];
     static mem_fx tgt[8];
@@ -26,6 +59,8 @@ int main(void)
     static mem_fx yt[16][8];
     unsigned int q;
     unsigned int dim = 4u;
+    unsigned int units = argc > 1 ? (unsigned int)atoi(argv[1]) : 0u;
+    int nonlin = argc > 2 ? atoi(argv[2]) : 0;
     unsigned int i;
     unsigned int j;
     unsigned int t;
@@ -37,6 +72,7 @@ int main(void)
         printf("set_width failed\n");
         return 1;
     }
+    act_set_units(units);
     for (i = 0; i < dim; i++)
         for (j = 0; j < ACT_IN; j++)
             w[i][j] = (mem_fx)(rnd() * 2);
@@ -44,18 +80,9 @@ int main(void)
     for (q = 0; q < 16u; q++) {
         for (j = 0; j < ACT_IN; j++)
             xt[q][j] = (mem_fx)rnd();
-        for (i = 0; i < dim; i++) {
-            long v = 0;
-
-            for (j = 0; j < ACT_IN; j++)
-                v += (long)w[i][j] * (long)xt[q][j] / 65536;
-            if (v > 65536)
-                v = 65536;
-            else if (v < -65536)
-                v = -65536;
-            yt[q][i] = (mem_fx)v;
-        }
+        make_tgt(xt[q], w, yt[q], dim, nonlin);
     }
+    printf("units %u  nonlin %d\n", units, nonlin);
 
     for (t = 0; t < 40000u; t++) {
         struct act_out out;
@@ -64,17 +91,7 @@ int main(void)
 
         for (j = 0; j < ACT_IN; j++)
             x[j] = (mem_fx)rnd();
-        for (i = 0; i < dim; i++) {
-            long v = 0;
-
-            for (j = 0; j < ACT_IN; j++)
-                v += (long)w[i][j] * (long)x[j] / 65536;
-            if (v > 65536)
-                v = 65536;
-            else if (v < -65536)
-                v = -65536;
-            tgt[i] = (mem_fx)v;
-        }
+        make_tgt(x, w, tgt, dim, nonlin);
         act_set_target(tgt, dim);
         act_step(x, &out);
         y = act_out_vec();
@@ -86,7 +103,7 @@ int main(void)
         if (t == 99u)
             err0 = e;
         err1 = e;
-        if (t % 2000u == 1999u) {
+        if (t % 4000u == 3999u) {
             long te = 0;
 
             for (q = 0; q < 16u; q++) {
@@ -104,7 +121,7 @@ int main(void)
             printf("step %6u  train %8ld  test %8ld\n", t + 1u, e, te / 16);
         }
     }
-    printf("first100 %ld  last %ld  ratio %.3f\n",
+    for (j = 0; j < 4u; j++) printf("a[%u]=%d ", j, act_unit_a(j)); printf("\n"); printf("first100 %ld  last %ld  ratio %.3f\n",
            err0, err1, err0 ? (double)err1 / (double)err0 : 0.0);
     return 0;
 }
