@@ -29,7 +29,7 @@ struct act_out {
 void act_init(void);
 
 /* 吃一拍特征，给一拍动作；同时记下这一拍加过的探索噪声，供下一拍结算。 */
-void act_step(const mem_fx feat[ACT_IN], struct act_out *out);
+void act_step(const mem_fx *feat, struct act_out *out);
 
 /*
  * 奖励结算：优势 = 本拍奖励 - 该状态的价值 V(s)，再乘资格迹更新权重。
@@ -53,6 +53,13 @@ mem_fx *act_b(void);
 mem_u32 act_experts(void);
 /* 输出端宽度：车是 2，换任务就换它。加宽那一步输出一位不变。 */
 mem_u32 act_width(void);
+/* 输入维数：车是 17，换数据就换它。加宽时旧维原样搬、新维为零。 */
+mem_u32 act_nin_of(void);
+int act_set_in(mem_u32 n);
+/* 整模型存取：一块字节，调用方自己写文件。 */
+mem_u32 act_blob_size(void);
+mem_u32 act_blob_get(void *out, mem_u32 cap);
+int act_blob_set(const void *in, mem_u32 n);
 int act_set_width(mem_u32 n);
 /* 目标入口：给了目标，这一拍就按误差改；不给就走原来的奖励路径。 */
 void act_set_target(const mem_fx *tgt, mem_u32 n);

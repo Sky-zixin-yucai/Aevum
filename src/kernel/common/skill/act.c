@@ -51,14 +51,15 @@ static const mem_fx act_w0[ACT_OUT][ACT_IN] = {
          */
         { 0, 39322, 0, 0, 19661, 0, 0, 0, 0, 0, 0, 32768, 0, 0, 0 },
         { 49152, 0, 0, 0, 0, 0, 0, 0, 0, -22938, 0, 0, 0, 0, 0 }
-};static mem_fx *act_exw;        /* cap * nout * ACT_IN */
+};static mem_fx *act_exw;        /* cap * nout * act_nin */
 static mem_fx *act_exb;        /* cap * nout */
 static mem_u32 act_nout = ACT_OUT; /* 输出维数。车是 2；换任务就换它，不动结构。 */
+static mem_u32 act_nin = ACT_IN;   /* 输入维数。车是 17；换数据就换它，不动结构。 */
 static mem_u32 act_cap;        /* 已经分配了几个专家的位置 */
 static mem_u32 act_nexp = 1u;  /* 活着的专家数 */
 static int act_route = 0;      /* 局面路由：按原型就近认领，默认关 */
 static int act_route_init = 0; /* 原型还没贴到数据上 */
-static mem_fx (*act_proto)[ACT_IN];
+static mem_fx *act_proto;
 static mem_u32 *act_rcnt;
 static mem_u32 act_rtick = 0;
 static mem_i64 act_last_split = 0;
@@ -98,7 +99,7 @@ static mem_u32 act_split_cool = ACT_SPLIT_COOL;
  */
 #define ACT_SPLIT_Q (-131)
 #define ACT_SPLIT_KNOCK 1638   /* 新专家初始偏置，先让它被选中接手 */
-static mem_fx (*act_gw)[ACT_IN];
+static mem_fx *act_gw;
 static mem_fx *act_gb;
 static mem_fx *act_q;   /* 被选中时的优势均值，定点 */
 static mem_u32 *act_touch;
@@ -128,7 +129,7 @@ static mem_u32 act_win;
 #define ACT_ULR 3277           /* 0.05：a 从零起步，比主权重快一点才起得来 */
 #define ACT_UCAP 65536         /* a 最多到 1.0，再多就把线性头盖住了 */
 #define ACT_ZCAP 262144        /* z 到 ±4.0 之后 φ 基本饱和，别让它继续涨 */
-static mem_fx *act_uw;         /* act_ucap * ACT_IN */
+static mem_fx *act_uw;         /* act_ucap * act_nin */
 static mem_fx *act_ub;         /* act_ucap */
 /*
  * 共享基的系数：基函数 uw 是全专家共用的一套，但系数按输出维分开——
@@ -146,7 +147,7 @@ static mem_u32 act_ucap;       /* 分配了几个 */
  * 出现，新基就朝哪一维弯。
  */
 #define ACT_UL_WIN 512
-static mem_i64 *act_ul_corr;   /* nout*ACT_IN */
+static mem_i64 *act_ul_corr;   /* nout*act_nin */
 static mem_i64 *act_ul_e;      /* nout */
 static mem_i64 act_ul_err;
 static mem_i64 act_ul_best;
@@ -160,14 +161,14 @@ static mem_u32 act_ul_stall;
 #define ACT_UTRIAL_NONE 0xffffffffu
 static mem_u32 act_utrial;
 static mem_u32 act_ut_win;
-static mem_i64 *act_bsum;   /* nout*ACT_IN：一批里攒下的 err*feat */
+static mem_i64 *act_bsum;   /* nout*act_nin：一批里攒下的 err*feat */
 static mem_u32 act_bn;
 static mem_u32 act_batch = 1u;
 static mem_i64 act_ut_base;
 /* 自动长基默认关：结构通,numeric 上还没换来效果,不能默认开。 */
 static int act_ugrow;
 
-#define UW(k,j) act_uw[(size_t)(k) * ACT_IN + (size_t)(j)]
+#define UW(k,j) act_uw[(size_t)(k) * act_nin + (size_t)(j)]
 
 /*
  * 交互项。线性头的权重是常数，它表达不了"前方越窄，转向越该听目标的"
@@ -198,10 +199,10 @@ static mem_u32 act_naug;
 #define ACT_META_DOWN 1        /* 吃了亏：往回退一点 */
 #define ACT_META_EVENT 8192    /* |adv| 超过这个才算"有事发生"，普通拍不算 */
 #define ACT_META_TRACE 8192    /* 只有真被推过的参数才记账 */
-static mem_u32 *act_m;   /* cap * nout * ACT_IN，成熟度 */
+static mem_u32 *act_m;   /* cap * nout * act_nin，成熟度 */
 static mem_u32 act_meta;
 
-static mem_fx last_feat[ACT_IN];
+static mem_fx *last_feat;
 static mem_fx *last_eps; /* nout */
 static mem_fx *act_ybuf; /* nout：这一拍的输出，宽了也放得下 */
 /*
@@ -221,21 +222,21 @@ static mem_u32 act_tgt_n;
  * 奖励不是每拍都有，到点的 +0.25 和撞树的 -0.25 都只能记在迹上，
  * 等它们发生的时候再回头找那几拍的动作算账。这就是 TD(λ) 的 λ。
  */
-static mem_fx *act_trace;   /* cap * nout * ACT_IN */
+static mem_fx *act_trace;   /* cap * nout * act_nin */
 /*
  * 状态价值 V(s) = vw·feat + vb。它不产生动作，只回答"站在这个位置上，
  * 接下来大概能拿多少奖励"。actor 拿 r - V(s) 当优势，比减一个全局均值
  * 准得多：靠近目标时 V 本来就高，这时候拿到同样的奖励不算功劳；朝空处
  * 走时 V 低，稍微靠近一点就是正优势。
  */
-static mem_fx act_vw[ACT_IN];
+static mem_fx *act_vw;
 static mem_fx act_vb;
 static mem_fx last_v;
 /*
  * 待结算的那一拍：奖励先存着，等下一拍的 V(s') 出来才知道它值多少。
  * 不这么做，撞车的价格只能靠常数——常数没看见"这段路本来就到此为止"。
  */
-static mem_fx act_pend_feat[ACT_IN];
+static mem_fx *act_pend_feat;
 static mem_fx act_pend_v;
 static mem_i64 act_pend_r;
 static mem_u32 act_pend;
@@ -249,11 +250,16 @@ static mem_u32 act_seed = 20261206u;
  * 输出端所有二维表都摊成一维，stride 用运行时的 act_nout。这样一个专家
  * 能有任意多个输出维：车是 2，字表是几百，代码一行不用改。
  */
-#define EXW(e,i,j) act_exw[(((mem_u32)(e) * act_nout) + (mem_u32)(i)) * ACT_IN + (mem_u32)(j)]
+#define EXW(e,i,j) act_exw[(((mem_u32)(e) * act_nout) + (mem_u32)(i)) * act_nin + (mem_u32)(j)]
 #define EXB(e,i)   act_exb[((mem_u32)(e) * act_nout) + (mem_u32)(i)]
-#define TRC(e,i,j) act_trace[(((mem_u32)(e) * act_nout) + (mem_u32)(i)) * ACT_IN + (mem_u32)(j)]
+#define TRC(e,i,j) act_trace[(((mem_u32)(e) * act_nout) + (mem_u32)(i)) * act_nin + (mem_u32)(j)]
 #define EUA(i,k) act_eua[((size_t)(i)) * act_ucap + (size_t)(k)]
-#define MET(i,j)   act_m[(mem_u32)(i) * ACT_IN + (mem_u32)(j)]
+#define MET(i,j)   act_m[(mem_u32)(i) * act_nin + (mem_u32)(j)]
+#define PROTO(e,j) act_proto[(size_t)(e) * act_nin + (size_t)(j)]
+#define GW(e,j)    act_gw[(size_t)(e) * act_nin + (size_t)(j)]
+#define VW(j)      act_vw[(size_t)(j)]
+#define PF(j)      act_pend_feat[(size_t)(j)]
+#define LF(j)      last_feat[(size_t)(j)]
 #define AWV(k,i)   act_aw[(mem_u32)(k) * act_nout + (mem_u32)(i)]
 #define ATV(k,i)   act_at[(mem_u32)(k) * act_nout + (mem_u32)(i)]
 
@@ -285,9 +291,26 @@ static mem_fx act_clamp1(mem_i64 v)
  * 止境是内存分配失败，那是物理的，不是谁设的帽子。每个数组单独扩，
  * 任何一个失败就整次放弃，旧指针旧数据原样不动。
  */
+static void act_zero(void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        q[i] = 0;
+}
+
+/*
+ * 专家表按需长：从八起步，装满了翻倍。没有"最多几个"的常数——唯一的
+ * 止境是内存分配失败，那是物理的，不是谁设的帽子。每个数组单独扩，
+ * 任何一个失败就整次放弃，旧指针旧数据原样不动。
+ * 新长出来的那几格一律清零：分配器给的旧内容是上一轮的残留，不是状态。
+ */
 static int act_grow(mem_u32 need)
 {
     mem_u32 cap;
+    mem_u32 old = act_cap;
+    mem_u32 add;
     void *p;
 
     if (need <= act_cap)
@@ -298,62 +321,91 @@ static int act_grow(mem_u32 need)
             return 0;
         cap *= 2u;
     }
-    p = realloc(act_exw, (size_t)cap * act_nout * ACT_IN * sizeof(mem_fx));
+    add = cap - old;
+    p = realloc(act_exw, (size_t)cap * act_nout * act_nin * sizeof(mem_fx));
     if (!p)
         return 0;
     act_exw = p;
-    p = realloc(act_trace, (size_t)cap * act_nout * ACT_IN * sizeof(mem_fx));
+    act_zero((char *)act_exw + (size_t)old * act_nout * act_nin * sizeof(mem_fx),
+             (size_t)add * act_nout * act_nin * sizeof(mem_fx));
+    p = realloc(act_trace, (size_t)cap * act_nout * act_nin * sizeof(mem_fx));
     if (!p)
         return 0;
     act_trace = p;
+    act_zero((char *)act_trace + (size_t)old * act_nout * act_nin * sizeof(mem_fx),
+             (size_t)add * act_nout * act_nin * sizeof(mem_fx));
     p = realloc(act_exb, (size_t)cap * act_nout * sizeof(mem_fx));
     if (!p)
         return 0;
     act_exb = p;
-    p = realloc(act_gw, (size_t)cap * sizeof *act_gw);
+    act_zero((char *)act_exb + (size_t)old * act_nout * sizeof(mem_fx),
+             (size_t)add * act_nout * sizeof(mem_fx));
+    p = realloc(act_gw, (size_t)cap * act_nin * sizeof(mem_fx));
     if (!p)
         return 0;
     act_gw = p;
+    act_zero((char *)act_gw + (size_t)old * act_nin * sizeof(mem_fx),
+             (size_t)add * act_nin * sizeof(mem_fx));
     p = realloc(act_gb, (size_t)cap * sizeof *act_gb);
     if (!p)
         return 0;
     act_gb = p;
-    p = realloc(act_proto, (size_t)cap * sizeof *act_proto);
+    act_zero((char *)act_gb + (size_t)old * sizeof(mem_fx),
+             (size_t)add * sizeof(mem_fx));
+    p = realloc(act_proto, (size_t)cap * act_nin * sizeof(mem_fx));
     if (!p)
         return 0;
     act_proto = p;
+    act_zero((char *)act_proto + (size_t)old * act_nin * sizeof(mem_fx),
+             (size_t)add * act_nin * sizeof(mem_fx));
     p = realloc(act_q, (size_t)cap * sizeof *act_q);
     if (!p)
         return 0;
     act_q = p;
+    act_zero((char *)act_q + (size_t)old * sizeof(mem_fx),
+             (size_t)add * sizeof(mem_fx));
     p = realloc(act_touch, (size_t)cap * sizeof *act_touch);
     if (!p)
         return 0;
     act_touch = p;
+    act_zero((char *)act_touch + (size_t)old * sizeof(mem_u32),
+             (size_t)add * sizeof(mem_u32));
     p = realloc(act_bad, (size_t)cap * sizeof *act_bad);
     if (!p)
         return 0;
     act_bad = p;
+    act_zero((char *)act_bad + (size_t)old * sizeof(mem_u32),
+             (size_t)add * sizeof(mem_u32));
     p = realloc(act_ok, (size_t)cap * sizeof *act_ok);
     if (!p)
         return 0;
     act_ok = p;
+    act_zero((char *)act_ok + (size_t)old * sizeof(mem_u32),
+             (size_t)add * sizeof(mem_u32));
     p = realloc(act_fail, (size_t)cap * sizeof *act_fail);
     if (!p)
         return 0;
     act_fail = p;
+    act_zero((char *)act_fail + (size_t)old * sizeof(mem_u32),
+             (size_t)add * sizeof(mem_u32));
     p = realloc(act_rcnt, (size_t)cap * sizeof *act_rcnt);
     if (!p)
         return 0;
     act_rcnt = p;
+    act_zero((char *)act_rcnt + (size_t)old * sizeof(mem_u32),
+             (size_t)add * sizeof(mem_u32));
     p = realloc(act_hit, (size_t)cap * sizeof *act_hit);
     if (!p)
         return 0;
     act_hit = p;
+    act_zero((char *)act_hit + (size_t)old * sizeof(mem_u32),
+             (size_t)add * sizeof(mem_u32));
     p = realloc(act_birth, (size_t)cap * sizeof *act_birth);
     if (!p)
         return 0;
     act_birth = p;
+    act_zero((char *)act_birth + (size_t)old * sizeof(mem_u32),
+             (size_t)add * sizeof(mem_u32));
     p = realloc(act_aw, (size_t)ACT_AUG * act_nout * sizeof(mem_fx));
     if (!p)
         return 0;
@@ -362,7 +414,7 @@ static int act_grow(mem_u32 need)
     if (!p)
         return 0;
     act_at = p;
-    p = realloc(act_m, (size_t)act_nout * ACT_IN * sizeof(mem_u32));
+    p = realloc(act_m, (size_t)act_nout * act_nin * sizeof(mem_u32));
     if (!p)
         return 0;
     act_m = p;
@@ -374,11 +426,11 @@ static int act_grow(mem_u32 need)
     if (!p)
         return 0;
     act_ybuf = p;
-    p = realloc(act_bsum, (size_t)act_nout * ACT_IN * sizeof(mem_i64));
+    p = realloc(act_bsum, (size_t)act_nout * act_nin * sizeof(mem_i64));
     if (!p)
         return 0;
     act_bsum = p;
-    p = realloc(act_ul_corr, (size_t)act_nout * ACT_IN * sizeof(mem_i64));
+    p = realloc(act_ul_corr, (size_t)act_nout * act_nin * sizeof(mem_i64));
     if (!p)
         return 0;
     act_ul_corr = p;
@@ -386,6 +438,18 @@ static int act_grow(mem_u32 need)
     if (!p)
         return 0;
     act_ul_e = p;
+    p = realloc(last_feat, (size_t)act_nin * sizeof(mem_fx));
+    if (!p)
+        return 0;
+    last_feat = p;
+    p = realloc(act_vw, (size_t)act_nin * sizeof(mem_fx));
+    if (!p)
+        return 0;
+    act_vw = p;
+    p = realloc(act_pend_feat, (size_t)act_nin * sizeof(mem_fx));
+    if (!p)
+        return 0;
+    act_pend_feat = p;
     p = realloc(act_eua, (size_t)act_nout *
                               (act_ucap ? act_ucap : ACT_UNIT_SEED) * sizeof(mem_fx));
     if (!p)
@@ -394,11 +458,6 @@ static int act_grow(mem_u32 need)
     act_cap = cap;
     return 1;
 }
-
-/*
- * 基表按需长：跟专家表一个写法，cap 翻倍 realloc，逐数组独立，任一失败
- * 整次放弃。这里不设上限——长到多大由还降不降得动决定。
- */
 static int act_unit_grow(mem_u32 need)
 {
     mem_u32 cap = act_ucap ? act_ucap : ACT_UNIT_SEED;
@@ -413,7 +472,7 @@ static int act_unit_grow(mem_u32 need)
         return 1;
     while (cap < need)
         cap *= 2;
-    p = realloc(act_uw, (size_t)cap * ACT_IN * sizeof(mem_fx));
+    p = realloc(act_uw, (size_t)cap * act_nin * sizeof(mem_fx));
     if (!p)
         return 0;
     act_uw = p;
@@ -447,7 +506,7 @@ static int act_unit_grow(mem_u32 need)
         act_ub[k] = 0;
         act_h[k] = 0;
         act_ut[k] = 0;
-        for (j = 0; j < ACT_IN; j++) {
+        for (j = 0; j < act_nin; j++) {
             u = u * 1103515245u + 12345u;
             UW(k,j) = (mem_fx)((mem_i32)((u >> 16) & 0x7fffu) % 16385 - 8192);
         }
@@ -475,8 +534,8 @@ static int act_unit_birth(void)
             be = act_ul_e[i];
             bi = i;
         }
-    for (j = 0; j < ACT_IN; j++) {
-        mem_i64 c = act_ul_corr[(size_t)bi * ACT_IN + j];
+    for (j = 0; j < act_nin; j++) {
+        mem_i64 c = act_ul_corr[(size_t)bi * act_nin + j];
 
         if (c < 0)
             c = -c;
@@ -489,8 +548,8 @@ static int act_unit_birth(void)
      * 放到 1.0 满刻度：z 才会进 φ 的弯折段。放小了不起作用——z 落在
      * ±0.1 附近时 φ 几乎是直的，等于又加了一条线性维。
      */
-    for (j = 0; j < ACT_IN; j++)
-        UW(act_nunit,j) = (mem_fx)(act_ul_corr[(size_t)bi * ACT_IN + j] * 65536 / m);
+    for (j = 0; j < act_nin; j++)
+        UW(act_nunit,j) = (mem_fx)(act_ul_corr[(size_t)bi * act_nin + j] * 65536 / m);
     act_ub[act_nunit] = 0;
     act_h[act_nunit] = 0;
     act_ut[act_nunit] = 0;
@@ -535,12 +594,12 @@ int act_set_width(mem_u32 n)
     if (n == old)
         return 1;
     cap = act_cap;
-    ne = (mem_fx *)calloc((size_t)cap * n * ACT_IN, sizeof(mem_fx));
-    nt = (mem_fx *)calloc((size_t)cap * n * ACT_IN, sizeof(mem_fx));
+    ne = (mem_fx *)calloc((size_t)cap * n * act_nin, sizeof(mem_fx));
+    nt = (mem_fx *)calloc((size_t)cap * n * act_nin, sizeof(mem_fx));
     nb = (mem_fx *)calloc((size_t)cap * n, sizeof(mem_fx));
     na = (mem_fx *)calloc((size_t)ACT_AUG * n, sizeof(mem_fx));
     nat = (mem_fx *)calloc((size_t)ACT_AUG * n, sizeof(mem_fx));
-    nm = (mem_u32 *)calloc((size_t)n * ACT_IN, sizeof(mem_u32));
+    nm = (mem_u32 *)calloc((size_t)n * act_nin, sizeof(mem_u32));
     if (!ne || !nt || !nb || !na || !nat || !nm) {
         if (ne)
             free(ne);
@@ -559,13 +618,13 @@ int act_set_width(mem_u32 n)
     for (e = 0; e < cap; e++) {
         for (i = 0; i < n && i < old; i++) {
             nb[(size_t)e * n + i] = EXB(e,i);
-            for (j = 0; j < ACT_IN; j++)
-                ne[((size_t)e * n + i) * ACT_IN + j] = EXW(e,i,j);
+            for (j = 0; j < act_nin; j++)
+                ne[((size_t)e * n + i) * act_nin + j] = EXW(e,i,j);
         }
     }
     for (i = 0; i < n && i < old; i++) {
-        for (j = 0; j < ACT_IN; j++)
-            nm[(size_t)i * ACT_IN + j] = MET(i,j);
+        for (j = 0; j < act_nin; j++)
+            nm[(size_t)i * act_nin + j] = MET(i,j);
         for (k = 0; k < ACT_AUG; k++) {
             na[(size_t)k * n + i] = AWV(k,i);
             nat[(size_t)k * n + i] = ATV(k,i);
@@ -619,7 +678,7 @@ int act_set_width(mem_u32 n)
     }
     {
         /* 残差统计也是按输出维摊的，维数一变就得跟着重建。 */
-        mem_i64 *nc = (mem_i64 *)calloc((size_t)n * ACT_IN, sizeof(mem_i64));
+        mem_i64 *nc = (mem_i64 *)calloc((size_t)n * act_nin, sizeof(mem_i64));
         mem_i64 *nb2 = (mem_i64 *)calloc((size_t)n, sizeof(mem_i64));
 
         if (!nc || !nb2) {
@@ -631,11 +690,11 @@ int act_set_width(mem_u32 n)
         if (act_ul_corr && act_ul_e)
             for (i = 0; i < n && i < old; i++) {
                 nb2[i] = act_ul_e[i];
-                for (j = 0; j < ACT_IN; j++)
-                    nc[(size_t)i * ACT_IN + j] = act_ul_corr[(size_t)i * ACT_IN + j];
+                for (j = 0; j < act_nin; j++)
+                    nc[(size_t)i * act_nin + j] = act_ul_corr[(size_t)i * act_nin + j];
             }
         {
-            mem_i64 *nb3 = (mem_i64 *)calloc((size_t)n * ACT_IN, sizeof(mem_i64));
+            mem_i64 *nb3 = (mem_i64 *)calloc((size_t)n * act_nin, sizeof(mem_i64));
 
             if (!nb3) {
                 free(nc); free(nb2);
@@ -644,8 +703,8 @@ int act_set_width(mem_u32 n)
             }
             if (act_bsum)
                 for (i = 0; i < n && i < old; i++)
-                    for (j = 0; j < ACT_IN; j++)
-                        nb3[(size_t)i * ACT_IN + j] = act_bsum[(size_t)i * ACT_IN + j];
+                    for (j = 0; j < act_nin; j++)
+                        nb3[(size_t)i * act_nin + j] = act_bsum[(size_t)i * act_nin + j];
             free(act_bsum);
             act_bsum = nb3;
         }
@@ -658,6 +717,135 @@ int act_set_width(mem_u32 n)
     return 1;
 }
 
+/*
+ * 换输入维数：所有带输入 stride 的表整块重建，旧维原样搬过去，新维为零。
+ * 跟换输出宽度同一条规矩——加维那一下旧维输出不变，多出来的几维自己学。
+ * 迹和窗口统计不搬：那是按旧 stride 记的账，搬过去是错位。
+ */
+mem_u32 act_nin_of(void)
+{
+    return act_nin;
+}
+
+int act_set_in(mem_u32 n)
+{
+    mem_u32 old = act_nin;
+    mem_u32 cap;
+    mem_u32 ucap;
+    mem_u32 e;
+    mem_u32 i;
+    mem_u32 j;
+    mem_u32 k;
+    mem_fx *ne;
+    mem_fx *nt;
+    mem_fx *ng;
+    mem_fx *npr;
+    mem_fx *nw;
+    mem_fx *nl;
+    mem_fx *nv;
+    mem_fx *np;
+    mem_u32 *nm;
+    mem_i64 *nc;
+    mem_i64 *nb2;
+    mem_i64 *nb3;
+
+    if (n == 0u)
+        return 0;
+    if (n == act_nin)
+        return 1;
+    if (!act_grow(act_cap ? act_cap : 8u))
+        return 0;
+    if (!act_unit_grow(act_ucap ? act_ucap : ACT_UNIT_SEED))
+        return 0;
+    cap = act_cap;
+    ucap = act_ucap;
+    ne = (mem_fx *)calloc((size_t)cap * act_nout * n, sizeof(mem_fx));
+    nt = (mem_fx *)calloc((size_t)cap * act_nout * n, sizeof(mem_fx));
+    ng = (mem_fx *)calloc((size_t)cap * n, sizeof(mem_fx));
+    npr = (mem_fx *)calloc((size_t)cap * n, sizeof(mem_fx));
+    nw = (mem_fx *)calloc((size_t)ucap * n, sizeof(mem_fx));
+    nl = (mem_fx *)calloc(n, sizeof(mem_fx));
+    nv = (mem_fx *)calloc(n, sizeof(mem_fx));
+    np = (mem_fx *)calloc(n, sizeof(mem_fx));
+    nm = (mem_u32 *)calloc((size_t)act_nout * n, sizeof(mem_u32));
+    nc = (mem_i64 *)calloc((size_t)act_nout * n, sizeof(mem_i64));
+    nb2 = (mem_i64 *)calloc(act_nout ? act_nout : 1u, sizeof(mem_i64));
+    nb3 = (mem_i64 *)calloc((size_t)act_nout * n, sizeof(mem_i64));
+    if (!ne || !nt || !ng || !npr || !nw || !nl || !nv || !np || !nm || !nc ||
+        !nb2 || !nb3) {
+        free(ne);
+        free(nt);
+        free(ng);
+        free(npr);
+        free(nw);
+        free(nl);
+        free(nv);
+        free(np);
+        free(nm);
+        free(nc);
+        free(nb2);
+        free(nb3);
+        return 0;
+    }
+    for (e = 0; e < cap; e++) {
+        for (i = 0; i < act_nout; i++)
+            for (j = 0; j < old; j++)
+                ne[((size_t)e * act_nout + i) * n + j] = EXW(e,i,j);
+        for (j = 0; j < old; j++) {
+            ng[(size_t)e * n + j] = GW(e,j);
+            npr[(size_t)e * n + j] = PROTO(e,j);
+        }
+    }
+    for (i = 0; i < act_nout; i++)
+        for (j = 0; j < old; j++)
+            nm[(size_t)i * n + j] = MET(i,j);
+    for (k = 0; k < ucap; k++) {
+        mem_u32 u = k * 7919u + 3u;
+
+        for (j = 0; j < n; j++) {
+            if (j < old)
+                nw[(size_t)k * n + j] = act_uw[(size_t)k * old + j];
+            else {
+                u = u * 1103515245u + 12345u;
+                nw[(size_t)k * n + j] =
+                    (mem_fx)((mem_i32)((u >> 16) & 0x7fffu) % 16385 - 8192);
+            }
+        }
+    }
+    for (j = 0; j < old; j++) {
+        nl[j] = last_feat[j];
+        nv[j] = act_vw[j];
+        np[j] = act_pend_feat[j];
+    }
+    for (i = 0; i < act_nout; i++)
+        nb2[i] = act_ul_e[i];
+    free(act_exw);
+    free(act_trace);
+    free(act_gw);
+    free(act_proto);
+    free(act_uw);
+    free(last_feat);
+    free(act_vw);
+    free(act_pend_feat);
+    free(act_m);
+    free(act_ul_corr);
+    free(act_ul_e);
+    free(act_bsum);
+    act_exw = ne;
+    act_trace = nt;
+    act_gw = ng;
+    act_proto = npr;
+    act_uw = nw;
+    last_feat = nl;
+    act_vw = nv;
+    act_pend_feat = np;
+    act_m = nm;
+    act_ul_corr = nc;
+    act_ul_e = nb2;
+    act_bsum = nb3;
+    act_nin = n;
+    return 1;
+}
 void act_init(void)
 {    unsigned int i;
     unsigned int j;
@@ -668,16 +856,16 @@ void act_init(void)
     for (k = 0; k < act_cap; k++) {
         for (i = 0; i < act_nout; i++) {
             EXB(k,i) = 0;
-            for (j = 0; j < ACT_IN; j++) {
+            for (j = 0; j < act_nin; j++) {
                 TRC(k,i,j) = 0;
                 EXW(k,i,j) = 0;
                 MET(i,j) = 0;
             }
         }
-        for (j = 0; j < ACT_IN; j++)
-            act_gw[k][j] = 0;
-        for (j = 0; j < ACT_IN; j++)
-            act_proto[k][j] = 0;
+        for (j = 0; j < act_nin; j++)
+            GW(k,j) = 0;
+        for (j = 0; j < act_nin; j++)
+            PROTO(k,j) = 0;
         act_rcnt[k] = 0;
         act_ok[k] = 0;
         act_fail[k] = 0;
@@ -690,8 +878,8 @@ void act_init(void)
     }
     /* 0 号是生来就有的那个，其余专家都是后来分裂出来的。 */
     for (i = 0; i < act_nout; i++)
-        for (j = 0; j < ACT_IN; j++)
-            EXW(0,i,j) = act_w0[i][j];
+        for (j = 0; j < act_nin; j++)
+            EXW(0,i,j) = j < ACT_IN ? act_w0[i][j] : 0;
     act_wtick = 0;
     act_hold = 0;
     act_win = 0;
@@ -713,7 +901,7 @@ void act_init(void)
             EUA(i,k) = 0;
         act_h[k] = 0;
         act_ut[k] = 0;
-        for (j = 0; j < ACT_IN; j++) {
+        for (j = 0; j < act_nin; j++) {
             u = u * 1103515245u + 12345u;
             UW(k,j) = (mem_fx)((mem_i32)((u >> 16) & 0x7fffu) % 16385 - 8192);
         }
@@ -728,11 +916,11 @@ void act_init(void)
     act_ut_base = 0;
     act_bn = 0;
     for (i = 0; i < act_nout; i++) {
-        for (j = 0; j < ACT_IN; j++)
-            act_bsum[(size_t)i * ACT_IN + j] = 0;
+        for (j = 0; j < act_nin; j++)
+            act_bsum[(size_t)i * act_nin + j] = 0;
         act_ul_e[i] = 0;
-        for (j = 0; j < ACT_IN; j++)
-            act_ul_corr[(size_t)i * ACT_IN + j] = 0;
+        for (j = 0; j < act_nin; j++)
+            act_ul_corr[(size_t)i * act_nin + j] = 0;
     }
     for (k = 0; k < ACT_AUG; k++) {
         act_af[k] = 0;
@@ -743,11 +931,14 @@ void act_init(void)
     }
     act_naug = 0u;
     for (i = 0; i < act_nout; i++)
-        for (j = 0; j < ACT_IN; j++)
+        for (j = 0; j < act_nin; j++)
             MET(i,j) = 0;
     act_nexp = 1u;
-    for (j = 0; j < ACT_IN; j++)
+    for (j = 0; j < act_nin; j++) {
         act_vw[j] = 0;
+        last_feat[j] = 0;
+        act_pend_feat[j] = 0;
+    }
     act_vb = 0;
     last_v = 0;
     act_ready = 0;
@@ -755,17 +946,17 @@ void act_init(void)
     /* seed 不在这里重置：命令行可能在 init 前后设，重置会把它吃掉。 */
 }
 
-static mem_i64 act_score(mem_u32 e, const mem_fx feat[ACT_IN])
+static mem_i64 act_score(mem_u32 e, const mem_fx *feat)
 {
     mem_i64 s = act_gb[e];
     unsigned int j;
 
-    for (j = 0; j < ACT_IN; j++)
-        s += (mem_i64)act_gw[e][j] * (mem_i64)feat[j] / 65536;
+    for (j = 0; j < act_nin; j++)
+        s += (mem_i64)GW(e,j) * (mem_i64)feat[j] / 65536;
     return s;
 }
 
-static void act_select(const mem_fx feat[ACT_IN])
+static void act_select(const mem_fx *feat)
 {
     mem_u32 e;
     mem_u32 best = 0;
@@ -783,8 +974,8 @@ static void act_select(const mem_fx feat[ACT_IN])
         for (e = 0; e < act_nexp; e++) {
             mem_i64 d = 0;
 
-            for (j2 = 0; j2 < ACT_IN; j2++) {
-                mem_i64 df = (mem_i64)feat[j2] - (mem_i64)act_proto[e][j2];
+            for (j2 = 0; j2 < act_nin; j2++) {
+                mem_i64 df = (mem_i64)feat[j2] - (mem_i64)PROTO(e,j2);
 
                 d += df * df;
             }
@@ -837,36 +1028,36 @@ static void act_split_from(mem_u32 src)
         return;
     for (i = 0; i < act_nout; i++) {
         EXB(e,i) = EXB(src,i);
-        for (j = 0; j < ACT_IN; j++) {
+        for (j = 0; j < act_nin; j++) {
             EXW(e,i,j) = EXW(src,i,j);
             TRC(e,i,j) = 0;
         }
     }
-    for (j = 0; j < ACT_IN; j++)
-        act_gw[e][j] = act_gw[src][j];
+    for (j = 0; j < act_nin; j++)
+        GW(e,j) = GW(src,j);
     /*
      * 原型也要分家：复制父代的那份，再沿"目标偏哪边""左右谁更空"推开。
      * 推的不是权重是位置，所以分出来的新专家立刻在特征空间里占住一片，
      * 样本才会真的流过去——这正是老门控卡住的地方。
      */
-    for (j = 0; j < ACT_IN; j++)
-        act_proto[e][j] = act_proto[src][j];
+    for (j = 0; j < act_nin; j++)
+        PROTO(e,j) = PROTO(src,j);
     /*
      * 往不同方向推，别都推同一边：强制预分裂时三兄弟都从 0 号复制，推
      * 的方向一样就等于三个重影，按距离选永远只选第一个，后面两个饿死。
      */
     switch (e % 4u) {
     case 1u:
-        act_proto[e][3] -= 13107;
+        PROTO(e,3) -= 13107;
         break;
     case 2u:
-        act_proto[e][5] += 13107;
+        PROTO(e,5) += 13107;
         break;
     case 3u:
-        act_proto[e][4] -= 13107;
+        PROTO(e,4) -= 13107;
         break;
     default:
-        act_proto[e][1] += 13107;
+        PROTO(e,1) += 13107;
         break;
     }
     act_rcnt[e] = 0;
@@ -876,9 +1067,9 @@ static void act_split_from(mem_u32 src)
      * 一直占着，新的那个永远拿不到梯度。给方向感和左右净空这几路各推
      * 一点，让它在某些局面上先占优，剩下的交给奖励。
      */
-    act_gw[e][1] += 1311;
-    act_gw[e][3] -= 1311;
-    act_gw[e][5] += 1311;
+    GW(e,1) += 1311;
+    GW(e,3) -= 1311;
+    GW(e,5) += 1311;
     act_q[e] = 0;
     act_touch[e] = 0;
     act_bad[e] = 0;
@@ -911,7 +1102,7 @@ static void act_drop(mem_u32 e)
     last = act_nexp - 1u;
     if (e != last) {
         for (i = 0; i < act_nout; i++) {
-            for (j = 0; j < ACT_IN; j++) {
+            for (j = 0; j < act_nin; j++) {
                 t = EXW(e,i,j);
                 EXW(e,i,j) = EXW(last,i,j);
                 EXW(last,i,j) = t;
@@ -923,13 +1114,13 @@ static void act_drop(mem_u32 e)
             EXB(e,i) = EXB(last,i);
             EXB(last,i) = t;
         }
-        for (j = 0; j < ACT_IN; j++) {
-            t = act_gw[e][j];
-            act_gw[e][j] = act_gw[last][j];
-            act_gw[last][j] = t;
-            t = act_proto[e][j];
-            act_proto[e][j] = act_proto[last][j];
-            act_proto[last][j] = t;
+        for (j = 0; j < act_nin; j++) {
+            t = GW(e,j);
+            GW(e,j) = GW(last,j);
+            GW(last,j) = t;
+            t = PROTO(e,j);
+            PROTO(e,j) = PROTO(last,j);
+            PROTO(last,j) = t;
         }
         t = act_gb[e]; act_gb[e] = act_gb[last]; act_gb[last] = t;
         t = act_q[e]; act_q[e] = act_q[last]; act_q[last] = t;
@@ -951,7 +1142,7 @@ static void act_drop(mem_u32 e)
 /* 结算一拍。定义在 act_credit 后面，act_step 先要它，得先声明。 */
 static void act_settle(mem_i64 r, mem_fx v, mem_fx vnext, mem_u32 use_td);
 
-void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
+void act_step(const mem_fx *feat, struct act_out *out)
 {
     unsigned int i;
     unsigned int j;
@@ -963,7 +1154,7 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
      * 必须排在 act_select 前面——上一拍的专家号、迹、特征都还指着它。
      */
     vnew = act_vb;
-    for (j = 0; j < ACT_IN; j++)
+    for (j = 0; j < act_nin; j++)
         vnew += (mem_i64)act_vw[j] * (mem_i64)feat[j] / 65536;
     if (vnew > ACT_VCAP)
         vnew = ACT_VCAP;
@@ -990,8 +1181,8 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
         mem_u32 e0;
 
         for (e0 = 0; e0 < act_nexp; e0++) {
-            for (j = 0; j < ACT_IN; j++)
-                act_proto[e0][j] += feat[j];
+            for (j = 0; j < act_nin; j++)
+                PROTO(e0,j) += feat[j];
         }
         act_route_init = 1;
     }
@@ -1001,10 +1192,10 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
      * 挪八分之一。这是竞争学习的滑动平均，不动动作头，也不碰门控。
      */
     if (act_route) {
-        for (j = 0; j < ACT_IN; j++) {
-            mem_i64 d = (mem_i64)feat[j] - (mem_i64)act_proto[act_cur][j];
+        for (j = 0; j < act_nin; j++) {
+            mem_i64 d = (mem_i64)feat[j] - (mem_i64)PROTO(act_cur,j);
 
-            act_proto[act_cur][j] += (mem_fx)(d / 8);
+            PROTO(act_cur,j) += (mem_fx)(d / 8);
         }
         if (act_rcnt[act_cur] != 0xffffffffu)
             act_rcnt[act_cur]++;
@@ -1026,8 +1217,8 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
                 }
             }
             if (lo < act_nexp) {
-                for (j = 0; j < ACT_IN; j++)
-                    act_proto[lo][j] = feat[j];
+                for (j = 0; j < act_nin; j++)
+                    PROTO(lo,j) = feat[j];
                 act_rcnt[lo] = 1;
             }
         }
@@ -1071,7 +1262,7 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
         mem_i64 z = act_ub[k];
         mem_i64 az;
 
-        for (j = 0; j < ACT_IN; j++)
+        for (j = 0; j < act_nin; j++)
             z += (mem_i64)UW(k,j) * (mem_i64)feat[j] / 65536;
         if (z > ACT_ZCAP)
             z = ACT_ZCAP;
@@ -1084,7 +1275,7 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
     for (i = 0; i < act_nout; i++) {
         mem_i64 s = EXB(act_cur,i);
 
-        for (j = 0; j < ACT_IN; j++)
+        for (j = 0; j < act_nin; j++)
             s += (mem_i64)EXW(act_cur,i,j) * (mem_i64)feat[j] / 65536;
         for (k = 0; k < act_nunit; k++)
             s += (mem_i64)EUA(i,k) * (mem_i64)act_h[k] / 65536;
@@ -1094,7 +1285,7 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
         y[i] = act_clamp1(s + (mem_i64)last_eps[i]);
     }
     last_v = (mem_fx)vnew;
-    for (j = 0; j < ACT_IN; j++) {
+    for (j = 0; j < act_nin; j++) {
         last_feat[j] = feat[j];
         act_pend_feat[j] = feat[j];
     }
@@ -1122,15 +1313,15 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
 
                 act_ul_err += ae;
                 act_ul_e[i] += ae;
-                for (j = 0; j < ACT_IN; j++) {
-                    mem_i64 c = act_ul_corr[(size_t)i * ACT_IN + j] +
+                for (j = 0; j < act_nin; j++) {
+                    mem_i64 c = act_ul_corr[(size_t)i * act_nin + j] +
                                 err * (mem_i64)feat[j] / 65536;
 
                     if (c > 1073741824LL)
                         c = 1073741824LL;
                     else if (c < -1073741824LL)
                         c = -1073741824LL;
-                    act_ul_corr[(size_t)i * ACT_IN + j] = c;
+                    act_ul_corr[(size_t)i * act_nin + j] = c;
                 }
             }
             if (err == 0)
@@ -1140,7 +1331,7 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
                 continue;
             if (act_utrial == ACT_UTRIAL_NONE) {
             if (act_batch <= 1u) {
-            for (j = 0; j < ACT_IN; j++) {
+            for (j = 0; j < act_nin; j++) {
                 mem_i64 dw;
 
                 /* 先乘后除：小误差单独除两次 65536 会直接截成 0。 */
@@ -1158,8 +1349,8 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
                 }
             }
             } else {
-                for (j = 0; j < ACT_IN; j++)
-                    act_bsum[(size_t)i * ACT_IN + j] += err * (mem_i64)feat[j];
+                for (j = 0; j < act_nin; j++)
+                    act_bsum[(size_t)i * act_nin + j] += err * (mem_i64)feat[j];
             }
             }
             /*
@@ -1196,11 +1387,11 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
             act_bn++;
             if (act_bn >= act_batch) {
                 for (i = 0; i < act_nout; i++)
-                    for (j = 0; j < ACT_IN; j++) {
-                        mem_i64 g = act_bsum[(size_t)i * ACT_IN + j] / (mem_i64)act_bn;
+                    for (j = 0; j < act_nin; j++) {
+                        mem_i64 g = act_bsum[(size_t)i * act_nin + j] / (mem_i64)act_bn;
                         mem_i64 dw;
 
-                        act_bsum[(size_t)i * ACT_IN + j] = 0;
+                        act_bsum[(size_t)i * act_nin + j] = 0;
                         dw = g * ACT_TLR / 4294967296LL;
                         if (dw == 0)
                             continue;
@@ -1257,8 +1448,8 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
             act_ul_n = 0;
             for (i = 0; i < act_nout; i++) {
                 act_ul_e[i] = 0;
-                for (j = 0; j < ACT_IN; j++)
-                    act_ul_corr[(size_t)i * ACT_IN + j] = 0;
+                for (j = 0; j < act_nin; j++)
+                    act_ul_corr[(size_t)i * act_nin + j] = 0;
             }
         }
     }
@@ -1306,7 +1497,7 @@ void act_credit(mem_fx reward)
      */
     if (act_ready) {
         for (i = 0; i < act_nout; i++) {
-            for (j = 0; j < ACT_IN; j++) {
+            for (j = 0; j < act_nin; j++) {
                 mem_i64 t = (mem_i64)TRC(act_cur,i,j) * ACT_TRACE_DECAY / 65536;
 
                 t += (mem_i64)last_eps[i] * (mem_i64)last_feat[j] / 65536;
@@ -1393,7 +1584,7 @@ static void act_settle(mem_i64 r, mem_fx v, mem_fx vnext, mem_u32 use_td)
     {
         mem_i64 dv = (mem_i64)adv * ACT_VLR / 65536;
 
-        for (j = 0; j < ACT_IN; j++) {
+        for (j = 0; j < act_nin; j++) {
             mem_i64 dwv = (mem_i64)adv * (mem_i64)act_pend_feat[j] / 65536;
 
             dwv = dwv * ACT_VLR / 65536;
@@ -1428,7 +1619,7 @@ static void act_settle(mem_i64 r, mem_fx v, mem_fx vnext, mem_u32 use_td)
     if (act_nexp > 1u && adv != 0) {
         mem_u32 e;
 
-        for (j = 0; j < ACT_IN; j++) {
+        for (j = 0; j < act_nin; j++) {
             mem_i64 dw = (mem_i64)adv * (mem_i64)last_feat[j] / 65536;
 
             dw = dw * ACT_GATE_LR / 65536;
@@ -1438,22 +1629,22 @@ static void act_settle(mem_i64 r, mem_fx v, mem_fx vnext, mem_u32 use_td)
                 dw = -200;
             if (dw == 0)
                 continue;
-            act_gw[act_cur][j] += (mem_fx)dw;
-            if (act_gw[act_cur][j] > ACT_CAP)
-                act_gw[act_cur][j] = ACT_CAP;
-            else if (act_gw[act_cur][j] < -ACT_CAP)
-                act_gw[act_cur][j] = -ACT_CAP;
+            GW(act_cur,j) += (mem_fx)dw;
+            if (GW(act_cur,j) > ACT_CAP)
+                GW(act_cur,j) = ACT_CAP;
+            else if (GW(act_cur,j) < -ACT_CAP)
+                GW(act_cur,j) = -ACT_CAP;
             for (e = 0; e < act_nexp; e++) {
                 mem_i64 nw;
 
                 if (e == act_cur)
                     continue;
                 nw = dw * ACT_GATE_NEG / 65536;
-                act_gw[e][j] -= (mem_fx)nw;
-                if (act_gw[e][j] > ACT_CAP)
-                    act_gw[e][j] = ACT_CAP;
-                else if (act_gw[e][j] < -ACT_CAP)
-                    act_gw[e][j] = -ACT_CAP;
+                GW(e,j) -= (mem_fx)nw;
+                if (GW(e,j) > ACT_CAP)
+                    GW(e,j) = ACT_CAP;
+                else if (GW(e,j) < -ACT_CAP)
+                    GW(e,j) = -ACT_CAP;
             }
         }
     }
@@ -1495,7 +1686,7 @@ static void act_settle(mem_i64 r, mem_fx v, mem_fx vnext, mem_u32 use_td)
         return;
 
     for (i = 0; i < act_nout; i++) {
-        for (j = 0; j < ACT_IN; j++) {
+        for (j = 0; j < act_nin; j++) {
             mem_i64 lr = (mem_i64)ACT_LR * ACT_LR_HORIZON /
                          (ACT_LR_HORIZON + (mem_i64)act_count);
             mem_i64 tr = (mem_i64)TRC(act_cur,i,j);
@@ -1746,12 +1937,12 @@ void act_note_outcome(mem_u32 ok)
 }
 
 /*
- * 一位专家摊平之后有几个数：两路动作各 ACT_IN 个权重、两个偏置、
+ * 一位专家摊平之后有几个数：两路动作各 act_nin 个权重、两个偏置、
  * 一份原型、一份门控、门控偏置，外加计数、质量、命中次数四个整数。
  */
 mem_u32 act_expert_rec(void)
 {
-    return ACT_OUT * ACT_IN + ACT_OUT + ACT_IN * 2u + 5u;
+    return act_nout * act_nin + act_nout + act_nin * 2u + 5u;
 }
 
 mem_u32 act_export(mem_fx *out, mem_u32 cap)
@@ -1763,7 +1954,7 @@ mem_u32 act_export(mem_fx *out, mem_u32 cap)
 
     for (e = 0; e < act_nexp; e++) {
         for (i = 0; i < act_nout; i++) {
-            for (j = 0; j < ACT_IN; j++) {
+            for (j = 0; j < act_nin; j++) {
                 if (k < cap)
                     out[k] = EXW(e,i,j);
                 k++;
@@ -1772,14 +1963,14 @@ mem_u32 act_export(mem_fx *out, mem_u32 cap)
                 out[k] = EXB(e,i);
             k++;
         }
-        for (j = 0; j < ACT_IN; j++) {
+        for (j = 0; j < act_nin; j++) {
             if (k < cap)
-                out[k] = act_proto[e][j];
+                out[k] = PROTO(e,j);
             k++;
         }
-        for (j = 0; j < ACT_IN; j++) {
+        for (j = 0; j < act_nin; j++) {
             if (k < cap)
-                out[k] = act_gw[e][j];
+                out[k] = GW(e,j);
             k++;
         }
         if (k < cap)
@@ -1815,7 +2006,7 @@ mem_u32 act_import(const mem_fx *in, mem_u32 n)
         unsigned int j;
 
         for (i = 0; i < act_nout; i++) {
-            for (j = 0; j < ACT_IN; j++) {
+            for (j = 0; j < act_nin; j++) {
                 EXW(e,i,j) = in[k];
                 TRC(e,i,j) = 0;
                 k++;
@@ -1823,12 +2014,12 @@ mem_u32 act_import(const mem_fx *in, mem_u32 n)
             EXB(e,i) = in[k];
             k++;
         }
-        for (j = 0; j < ACT_IN; j++) {
-            act_proto[e][j] = in[k];
+        for (j = 0; j < act_nin; j++) {
+            PROTO(e,j) = in[k];
             k++;
         }
-        for (j = 0; j < ACT_IN; j++) {
-            act_gw[e][j] = in[k];
+        for (j = 0; j < act_nin; j++) {
+            GW(e,j) = in[k];
             k++;
         }
         act_gb[e] = in[k];
@@ -1859,7 +2050,7 @@ mem_u32 act_import(const mem_fx *in, mem_u32 n)
 
 mem_u32 act_mature(mem_u32 i, mem_u32 j)
 {
-    if (i >= act_nout || j >= ACT_IN)
+    if (i >= act_nout || j >= act_nin)
         return 0;
     return MET(i,j);
 }
@@ -1905,3 +2096,332 @@ void act_seed_set(mem_u32 s)
 
 
 
+
+/*
+ * 整模型存取：全部状态摊成一块字节，调用方自己写文件。
+ * act.c 里不出现任何路径，也不 include 任何 I/O——内核侧照旧只调内存。
+ * 一个模型训到底，靠的就是这块：断开、再来，从这一块接着往前。
+ */
+struct act_blob_hdr {
+    char magic[8];
+    mem_u32 nin;
+    mem_u32 nout;
+    mem_u32 cap;
+    mem_u32 nexp;
+    mem_u32 nunit;
+    mem_u32 ucap;
+    mem_u32 naug;
+    mem_u32 count;
+    mem_u32 seed;
+    mem_u32 meta;
+    mem_u32 route;
+    mem_u32 batch;
+    mem_u32 utrial;
+    mem_u32 ul_n;
+    mem_u32 ul_stall;
+    mem_u32 bn;
+    mem_fx vb;
+    mem_i64 ul_err;
+    mem_i64 ul_best;
+    mem_i64 ut_base;
+};
+
+static size_t act_blob_calc(void)
+{
+    size_t n = sizeof(struct act_blob_hdr);
+
+    n += (size_t)act_cap * act_nout * act_nin * sizeof(mem_fx);
+    n += (size_t)act_cap * act_nout * sizeof(mem_fx);
+    n += (size_t)act_cap * act_nin * sizeof(mem_fx);
+    n += (size_t)act_cap * sizeof(mem_fx);
+    n += (size_t)act_cap * act_nin * sizeof(mem_fx);
+    n += (size_t)act_cap * sizeof(mem_fx);
+    n += (size_t)act_cap * sizeof(mem_u32) * 7u;
+    n += (size_t)act_ucap * act_nin * sizeof(mem_fx);
+    n += (size_t)act_ucap * sizeof(mem_fx) * 3u;
+    n += (size_t)act_nout * act_ucap * sizeof(mem_fx);
+    n += (size_t)act_nout * act_nin * sizeof(mem_u32);
+    n += (size_t)act_nin * sizeof(mem_fx);
+    n += (size_t)ACT_AUG * act_nout * sizeof(mem_fx) * 2u;
+    return n;
+}
+
+static void act_blob_put(void *dst, size_t *off, const void *src, size_t n)
+{
+    unsigned char *d = (unsigned char *)dst + *off;
+    const unsigned char *s = (const unsigned char *)src;
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        d[i] = s[i];
+    *off += n;
+}
+
+static int act_blob_take(const void *src, size_t *off, void *dst, size_t n)
+{
+    const unsigned char *s = (const unsigned char *)src + *off;
+    unsigned char *d = (unsigned char *)dst;
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        d[i] = s[i];
+    *off += n;
+    return 1;
+}
+
+mem_u32 act_blob_size(void)
+{
+    return (mem_u32)act_blob_calc();
+}
+
+mem_u32 act_blob_get(void *out, mem_u32 cap)
+{
+    struct act_blob_hdr h;
+    size_t off = 0;
+    size_t need = act_blob_calc();
+    size_t a;
+
+    if (!out || (size_t)cap < need)
+        return 0;
+    {
+        unsigned char *z = (unsigned char *)&h;
+        size_t t;
+
+        for (t = 0; t < sizeof h; t++)
+            z[t] = 0;
+    }
+    h.magic[0] = 'A'; h.magic[1] = 'E'; h.magic[2] = 'V'; h.magic[3] = 'A';
+    h.magic[4] = 'C'; h.magic[5] = 'T'; h.magic[6] = 'M'; h.magic[7] = '1';
+    h.nin = act_nin;
+    h.nout = act_nout;
+    h.cap = act_cap;
+    h.nexp = act_nexp;
+    h.nunit = act_nunit;
+    h.ucap = act_ucap;
+    h.naug = act_naug;
+    h.count = act_count;
+    h.seed = act_seed;
+    h.meta = act_meta;
+    h.route = (mem_u32)act_route;
+    h.batch = act_batch;
+    h.utrial = act_utrial;
+    h.ul_n = act_ul_n;
+    h.ul_stall = act_ul_stall;
+    h.bn = act_bn;
+    h.vb = act_vb;
+    h.ul_err = act_ul_err;
+    h.ul_best = act_ul_best;
+    h.ut_base = act_ut_base;
+    act_blob_put(out, &off, &h, sizeof h);
+    a = (size_t)act_cap * act_nout * act_nin * sizeof(mem_fx);
+    act_blob_put(out, &off, act_exw, a);
+    act_blob_put(out, &off, act_exb, (size_t)act_cap * act_nout * sizeof(mem_fx));
+    act_blob_put(out, &off, act_gw, (size_t)act_cap * act_nin * sizeof(mem_fx));
+    act_blob_put(out, &off, act_gb, (size_t)act_cap * sizeof(mem_fx));
+    act_blob_put(out, &off, act_proto, (size_t)act_cap * act_nin * sizeof(mem_fx));
+    act_blob_put(out, &off, act_q, (size_t)act_cap * sizeof(mem_fx));
+    act_blob_put(out, &off, act_touch, (size_t)act_cap * sizeof(mem_u32));
+    act_blob_put(out, &off, act_bad, (size_t)act_cap * sizeof(mem_u32));
+    act_blob_put(out, &off, act_ok, (size_t)act_cap * sizeof(mem_u32));
+    act_blob_put(out, &off, act_fail, (size_t)act_cap * sizeof(mem_u32));
+    act_blob_put(out, &off, act_rcnt, (size_t)act_cap * sizeof(mem_u32));
+    act_blob_put(out, &off, act_hit, (size_t)act_cap * sizeof(mem_u32));
+    act_blob_put(out, &off, act_birth, (size_t)act_cap * sizeof(mem_u32));
+    act_blob_put(out, &off, act_uw, (size_t)act_ucap * act_nin * sizeof(mem_fx));
+    act_blob_put(out, &off, act_ub, (size_t)act_ucap * sizeof(mem_fx));
+    act_blob_put(out, &off, act_h, (size_t)act_ucap * sizeof(mem_fx));
+    act_blob_put(out, &off, act_ut, (size_t)act_ucap * sizeof(mem_fx));
+    act_blob_put(out, &off, act_eua, (size_t)act_nout * act_ucap * sizeof(mem_fx));
+    act_blob_put(out, &off, act_m, (size_t)act_nout * act_nin * sizeof(mem_u32));
+    act_blob_put(out, &off, act_vw, (size_t)act_nin * sizeof(mem_fx));
+    act_blob_put(out, &off, act_aw, (size_t)ACT_AUG * act_nout * sizeof(mem_fx));
+    act_blob_put(out, &off, act_at, (size_t)ACT_AUG * act_nout * sizeof(mem_fx));
+    return (mem_u32)off;
+}
+
+/*
+ * 从一块字节恢复。维度跟盘上不一样就先改维度再灌——所以同一个模型文件，
+ * 换了大维度读进来，旧的那部分接着用，新的那几维从零开始学。
+ */
+/* 文件里那块字节有多大，按它自己记的维度算，不能按当前表的维度算。 */
+static size_t act_blob_need(const struct act_blob_hdr *h)
+{
+    size_t s = sizeof *h;
+
+    s += (size_t)h->cap * h->nout * h->nin * sizeof(mem_fx);
+    s += (size_t)h->cap * h->nout * sizeof(mem_fx);
+    s += (size_t)h->cap * h->nin * sizeof(mem_fx);
+    s += (size_t)h->cap * sizeof(mem_fx);
+    s += (size_t)h->cap * h->nin * sizeof(mem_fx);
+    s += (size_t)h->cap * sizeof(mem_fx);
+    s += (size_t)h->cap * sizeof(mem_u32) * 7u;
+    s += (size_t)h->ucap * h->nin * sizeof(mem_fx);
+    s += (size_t)h->ucap * sizeof(mem_fx) * 3u;
+    s += (size_t)h->nout * h->ucap * sizeof(mem_fx);
+    s += (size_t)h->nout * h->nin * sizeof(mem_u32);
+    s += (size_t)h->nin * sizeof(mem_fx);
+    s += (size_t)ACT_AUG * h->nout * sizeof(mem_fx) * 2u;
+    return s;
+}
+
+/*
+ * 从一块字节恢复。维度跟盘上不一样就先改维度再灌——同一个模型文件换了大
+ * 维度读进来，旧的那部分接着用，新的那几维从零开始学。
+ * 逐格搬，不整块拷：盘上的行宽是它自己的 nin/nout，跟当前表不一定一样。
+ */
+int act_blob_set(const void *in, mem_u32 n)
+{
+    struct act_blob_hdr h;
+    size_t off = 0;
+    mem_u32 e;
+    mem_u32 i;
+    mem_u32 j;
+    mem_u32 k;
+    mem_fx v;
+    mem_u32 u;
+
+    if (!in || n < sizeof h)
+        return 0;
+    act_blob_take(in, &off, &h, sizeof h);
+    if (h.magic[0] != 'A' || h.magic[1] != 'E' || h.magic[2] != 'V' ||
+        h.magic[3] != 'A' || h.magic[4] != 'C' || h.magic[5] != 'T' ||
+        h.magic[6] != 'M' || h.magic[7] != '1')
+        return 0;
+    if (h.nin == 0u || h.nout == 0u || h.cap == 0u || h.ucap == 0u)
+        return 0;
+    if (act_blob_need(&h) > (size_t)n)
+        return 0;
+    if (act_cap == 0u && !act_grow(8u))
+        return 0;
+    if (h.nout != act_nout && !act_set_width(h.nout))
+        return 0;
+    if (h.nin != act_nin && !act_set_in(h.nin))
+        return 0;
+    if (!act_grow(h.cap) || !act_unit_grow(h.ucap))
+        return 0;
+
+    for (e = 0; e < h.cap; e++) {
+        for (i = 0; i < h.nout; i++) {
+            for (j = 0; j < h.nin; j++) {
+                act_blob_take(in, &off, &v, sizeof v);
+                if (e < act_cap && i < act_nout && j < act_nin)
+                    EXW(e,i,j) = v;
+            }
+            act_blob_take(in, &off, &v, sizeof v);
+            if (e < act_cap && i < act_nout)
+                EXB(e,i) = v;
+        }
+        for (j = 0; j < h.nin; j++) {
+            act_blob_take(in, &off, &v, sizeof v);
+            if (e < act_cap && j < act_nin)
+                GW(e,j) = v;
+        }
+        act_blob_take(in, &off, &v, sizeof v);
+        if (e < act_cap)
+            act_gb[e] = v;
+        for (j = 0; j < h.nin; j++) {
+            act_blob_take(in, &off, &v, sizeof v);
+            if (e < act_cap && j < act_nin)
+                PROTO(e,j) = v;
+        }
+        act_blob_take(in, &off, &v, sizeof v);
+        if (e < act_cap)
+            act_q[e] = v;
+        act_blob_take(in, &off, &u, sizeof u);
+        if (e < act_cap)
+            act_touch[e] = u;
+        act_blob_take(in, &off, &u, sizeof u);
+        if (e < act_cap)
+            act_bad[e] = u;
+        act_blob_take(in, &off, &u, sizeof u);
+        if (e < act_cap)
+            act_ok[e] = u;
+        act_blob_take(in, &off, &u, sizeof u);
+        if (e < act_cap)
+            act_fail[e] = u;
+        act_blob_take(in, &off, &u, sizeof u);
+        if (e < act_cap)
+            act_rcnt[e] = u;
+        act_blob_take(in, &off, &u, sizeof u);
+        if (e < act_cap)
+            act_hit[e] = u;
+        act_blob_take(in, &off, &u, sizeof u);
+        if (e < act_cap)
+            act_birth[e] = u;
+    }
+    for (k = 0; k < h.ucap; k++) {
+        for (j = 0; j < h.nin; j++) {
+            act_blob_take(in, &off, &v, sizeof v);
+            if (k < act_ucap && j < act_nin)
+                act_uw[(size_t)k * act_nin + j] = v;
+        }
+    }
+    for (k = 0; k < h.ucap; k++) {
+        act_blob_take(in, &off, &v, sizeof v);
+        if (k < act_ucap)
+            act_ub[k] = v;
+    }
+    for (k = 0; k < h.ucap; k++) {
+        act_blob_take(in, &off, &v, sizeof v);
+        if (k < act_ucap)
+            act_h[k] = v;
+    }
+    for (k = 0; k < h.ucap; k++) {
+        act_blob_take(in, &off, &v, sizeof v);
+        if (k < act_ucap)
+            act_ut[k] = v;
+    }
+    for (i = 0; i < h.nout; i++)
+        for (k = 0; k < h.ucap; k++) {
+            act_blob_take(in, &off, &v, sizeof v);
+            if (i < act_nout && k < act_ucap)
+                EUA(i,k) = v;
+        }
+    for (i = 0; i < h.nout; i++)
+        for (j = 0; j < h.nin; j++) {
+            act_blob_take(in, &off, &u, sizeof u);
+            if (i < act_nout && j < act_nin)
+                MET(i,j) = u;
+        }
+    for (j = 0; j < h.nin; j++) {
+        act_blob_take(in, &off, &v, sizeof v);
+        if (j < act_nin)
+            act_vw[j] = v;
+    }
+    for (k = 0; k < ACT_AUG; k++)
+        for (i = 0; i < h.nout; i++) {
+            act_blob_take(in, &off, &v, sizeof v);
+            if (i < act_nout)
+                AWV(k,i) = v;
+        }
+    for (k = 0; k < ACT_AUG; k++)
+        for (i = 0; i < h.nout; i++) {
+            act_blob_take(in, &off, &v, sizeof v);
+            if (i < act_nout)
+                ATV(k,i) = v;
+        }
+    act_nexp = h.nexp <= act_cap ? h.nexp : act_cap;
+    if (act_nexp == 0u)
+        act_nexp = 1u;
+    act_nunit = h.nunit <= act_ucap ? h.nunit : act_ucap;
+    act_naug = h.naug <= ACT_AUG ? h.naug : ACT_AUG;
+    act_count = h.count;
+    act_seed = h.seed;
+    act_meta = h.meta;
+    act_route = (int)h.route;
+    act_batch = h.batch ? h.batch : 1u;
+    act_utrial = h.utrial;
+    act_ul_n = h.ul_n;
+    act_ul_stall = h.ul_stall;
+    act_bn = h.bn;
+    act_vb = h.vb;
+    act_ul_err = h.ul_err;
+    act_ul_best = h.ul_best;
+    act_ut_base = h.ut_base;
+    act_route_init = 1;
+    act_cur = 0;
+    act_win = 0;
+    act_hold = 0;
+    act_ready = 0;
+    return 1;
+}
