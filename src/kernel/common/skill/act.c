@@ -152,6 +152,15 @@ static mem_i64 act_ul_err;
 static mem_i64 act_ul_best;
 static mem_u32 act_ul_n;
 static mem_u32 act_ul_stall;
+/*
+ * 试用期。新基不是长出来就算数：旧系数全冻结，只让这一个学；几个窗口
+ * 压不下误差就删掉，状态回到长它之前。压下去了才转正、旧账重新开动。
+ * 跟专家的试用期同一条规矩——新生儿先证明自己，再进主权重。
+ */
+#define ACT_UTRIAL_NONE 0xffffffffu
+static mem_u32 act_utrial;
+static mem_u32 act_ut_win;
+static mem_i64 act_ut_base;
 /* 自动长基默认关：结构通,numeric 上还没换来效果,不能默认开。 */
 static int act_ugrow;
 
@@ -443,7 +452,7 @@ static int act_unit_grow(mem_u32 need)
  * 按窗口里攒下的残差方向长一个新基。系数为零，加进去那一刻输出不变。
  * 不对准残差的话，新基就是又掷一次骰子，长一千个也不解决问题。
  */
-static void act_unit_birth(void)
+static int act_unit_birth(void)
 {
     mem_u32 bi = 0;
     mem_u32 i;
@@ -452,7 +461,7 @@ static void act_unit_birth(void)
     mem_i64 m = 0;
 
     if (!act_unit_grow(act_nunit + 1u))
-        return;
+        return 0;
     /* 残差最大的那一维先解决；方向一套共用，一维一维来。 */
     for (i = 0; i < act_nout; i++)
         if (act_ul_e[i] > be) {
@@ -468,7 +477,7 @@ static void act_unit_birth(void)
             m = c;
     }
     if (m == 0)
-        return; /* 残差和哪一维输入都不相关，这个方向长不出东西 */
+        return 0; /* 残差和哪一维输入都不相关，这个方向长不出东西 */
     /*
      * 放到 1.0 满刻度：z 才会进 φ 的弯折段。放小了不起作用——z 落在
      * ±0.1 附近时 φ 几乎是直的，等于又加了一条线性维。
@@ -481,6 +490,7 @@ static void act_unit_birth(void)
     for (i = 0; i < act_nout; i++)
         EUA(i, act_nunit) = 0;
     act_nunit++;
+    return 1;
 }
 
 mem_u32 act_width(void)
@@ -691,6 +701,9 @@ void act_init(void)
     act_ul_best = 0;
     act_ul_n = 0;
     act_ul_stall = 0;
+    act_utrial = ACT_UTRIAL_NONE;
+    act_ut_win = 0;
+    act_ut_base = 0;
     for (i = 0; i < act_nout; i++) {
         act_ul_e[i] = 0;
         for (j = 0; j < ACT_IN; j++)
@@ -1100,6 +1113,7 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
             /* 已经顶在范围边上还往同一边推，就是追一个够不着的数，不学。 */
             if ((y[i] >= 65536 && err > 0) || (y[i] <= -65536 && err < 0))
                 continue;
+            if (act_utrial == ACT_UTRIAL_NONE) {
             for (j = 0; j < ACT_IN; j++) {
                 mem_i64 dw;
 
@@ -1117,11 +1131,16 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
                     EXW(act_cur,i,j) = (mem_fx)v;
                 }
             }
+            }
             /*
              * 基的系数也照着误差学。这一层是弯的：同一个 φ_k，第一维可以
              * 用它往上、第二维用它往下，不然所有维只能朝同一个方向弯。
              */
-            for (k = 0; k < act_nunit; k++) {
+            {
+            mem_u32 k0 = act_utrial == ACT_UTRIAL_NONE ? 0u : act_utrial;
+            mem_u32 k1 = act_utrial == ACT_UTRIAL_NONE ? act_nunit : act_utrial + 1u;
+
+            for (k = k0; k < k1; k++) {
                 mem_i64 da;
 
                 da = err * (mem_i64)act_h[k] * ACT_TLA / 4294967296LL;
@@ -1137,20 +1156,43 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
                     EUA(i,k) = (mem_fx)v;
                 }
             }
+            }
         }
         act_ul_n++;
         if (act_ul_n >= ACT_UL_WIN) {
             mem_i64 mean = act_ul_err / (mem_i64)act_ul_n;
 
-            if (act_ul_best == 0 || mean < act_ul_best) {
-                act_ul_best = mean;
-                act_ul_stall = 0;
-            } else
-                act_ul_stall++;
-            if (act_ugrow && act_ul_stall >= 2u) {
-                act_unit_birth();
-                act_ul_stall = 0;
-                act_ul_best = mean;
+            if (act_utrial != ACT_UTRIAL_NONE) {
+                /*
+                 * 试用：只比"比长它之前低没低"。低了就转正，旧账重新开动；
+                 * 三个窗口都压不下去就删掉——删的是最后一个，前面的系数
+                 * 一直是冻结的，删完输出和试用前一模一样。
+                 */
+                act_ut_win++;
+                if (act_ut_base > 0 && mean * 100 < act_ut_base * 97) {
+                    act_utrial = ACT_UTRIAL_NONE;
+                    act_ul_best = mean;
+                } else if (act_ut_win >= 3u) {
+                    if (act_nunit > 0u) {
+                        act_nunit--;
+                        for (i = 0; i < act_nout; i++)
+                            EUA(i, act_nunit) = 0;
+                    }
+                    act_utrial = ACT_UTRIAL_NONE;
+                    act_ul_best = 0;
+                }
+            } else if (act_ugrow) {
+                if (act_ul_best == 0 || mean < act_ul_best) {
+                    act_ul_best = mean;
+                    act_ul_stall = 0;
+                } else
+                    act_ul_stall++;
+                if (act_ul_stall >= 2u && act_unit_birth()) {
+                    act_utrial = act_nunit - 1u;
+                    act_ut_base = mean;
+                    act_ut_win = 0;
+                    act_ul_stall = 0;
+                }
             }
             act_ul_err = 0;
             act_ul_n = 0;
@@ -1787,6 +1829,8 @@ void act_seed_set(mem_u32 s)
 {
     act_seed = s ? s : 1u;
 }
+
+
 
 
 
