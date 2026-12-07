@@ -22,6 +22,19 @@ static unsigned int *g_bu;   /* 单字次数 */
 static unsigned short *g_ids;
 static size_t g_n;
 
+static double g_w[4096];
+static unsigned char g_seen[4096];
+
+static unsigned int g_rng = 2463534242u;
+
+static double rnd01(void)
+{
+    g_rng ^= g_rng << 13;
+    g_rng ^= g_rng >> 17;
+    g_rng ^= g_rng << 5;
+    return (double)(g_rng >> 8) / 16777216.0;
+}
+
 static int load_vocab(const char *path)
 {
     FILE *f = fopen(path, "rb");
@@ -157,6 +170,7 @@ int main(int argc, char **argv)
     size_t skip = 61000000;
     unsigned int probe = 200;
     unsigned int gen = 0;
+    double temp = 0.0;
     tg *t;
     int i;
 
@@ -173,6 +187,8 @@ int main(int argc, char **argv)
             probe = (unsigned int)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--gen") && i + 1 < argc)
             gen = (unsigned int)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--temp") && i + 1 < argc)
+            temp = atof(argv[++i]);
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc)
             seed = (size_t)strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--prompt") && i + 1 < argc)
@@ -320,10 +336,41 @@ int main(int argc, char **argv)
                     }
                 }
             }
-            for (j = 0; j < len; j++)
-                tally[row[j]] = 0;
-            /* 最近十六个字里出现过的先让开，否则三字表一样会咬住一个短语打转。 */
-            if (bestn) {
+            /*
+             * 给温度就按计数采样，不给温度就走贪心。
+             * 贪心一旦踩进高频小段就没有回头路，每拍挑第一名必然重演；
+             * 采样把第二名让出来，环才断得掉。
+             */
+            if (temp > 0.0 && bestn) {
+                double tot = 0.0;
+                double r;
+                unsigned int pick = 0;
+
+                for (j = 0; j < len; j++) {
+                    unsigned int c = row[j];
+
+                    if (c < g_V && !g_seen[c] && tally[c]) {
+                        g_seen[c] = 1;
+                        g_w[c] = pow((double)tally[c], 1.0 / temp);
+                        tot += g_w[c];
+                    }
+                }
+                if (tot > 0.0) {
+                    r = rnd01() * tot;
+                    for (j = 0; j < len; j++) {
+                        unsigned int c = row[j];
+
+                        if (c >= g_V || !g_seen[c])
+                            continue;
+                        g_seen[c] = 0;
+                        r -= g_w[c];
+                        if (r <= 0.0 && !pick)
+                            pick = c;
+                    }
+                }
+                if (pick)
+                    bestc = pick;
+            } else if (bestn) {
                 unsigned int q;
                 int hitr = 0;
 
@@ -357,6 +404,8 @@ int main(int argc, char **argv)
                     }
                 }
             }
+            for (j = 0; j < len; j++)
+                tally[row[j]] = 0;
             if (!bestn) {
                 unsigned int c;
 
