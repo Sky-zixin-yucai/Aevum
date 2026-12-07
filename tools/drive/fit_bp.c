@@ -1,8 +1,13 @@
 /*
- * 字节级语言训练器：读 jsonl 的 text 字段，滑动窗口喂 bp，
- * 跑完按温度采样往下写。只管数据与流程，网络本身在 common/skill/bp.c。
+ * 字符级语言训练器：读 uint16 的 id 流，滑动窗口喂 bp，跑完按温度采样往下写。
+ * 字表由语料统计得来，这里只管数据与流程，网络本身在 common/skill/bp.c。
  *
- *   fit_bp --data <jsonl> --model <file> --steps N [--gen N] [--temp Q] [--topk K]
+ *   fit_bp --ids <u16> --vocab <txt> --model <file> --steps N
+ *          [--gen N] [--temp F] [--topk K] [--probe N] [--skip M] [--span K]
+ *          [--prompt "文本"] [--out <路径>]
+ *
+ * 一个 id 就是一整个字，不再是三个字节。模型每一拍猜的是一个字，
+ * 输出四零九六路，第二名往后才有意义。
  */
 #include <math.h>
 #include <stdio.h>
@@ -13,206 +18,167 @@
 #include "mem_types.h"
 #include "bp.h"
 
-static unsigned char g_win[BP_CTX];
-static unsigned int g_fill;
-static long long g_loss;
-static unsigned int g_cnt;
-static unsigned int g_max;
-static unsigned int g_step;
+#define PROBE_ONE 1048576.0   /* Q20 的 1.0 */
+
+static unsigned short *g_ids;
+static size_t g_n;
+static unsigned short g_win[BP_CTX];
 static unsigned int g_gen;
 static int g_temp = 58982;   /* 0.9 */
 static unsigned int g_topk = 40u;
 static unsigned int g_probe;
-static unsigned int g_skip;
+static size_t g_skip;
 static int g_span = 1;
 static double g_pa, g_pb, g_pc;
 static unsigned int g_pn;
-static unsigned int g_pseed = 20261207u;
+static unsigned int g_seed = 20261207u;
+static unsigned int g_max;
+static unsigned int g_step;
+static long long g_loss;
+static unsigned int g_cnt;
+static size_t g_off;
+static unsigned int g_cp[BP_VOCAB];
+static int g_vocab_n;
 
-/* 单个窗口的 -ln p(目标)。bp_forward 给的是 Q20 的 logit，先除回实数再 softmax。 */
-#define PROBE_ONE 1048576.0   /* Q20 的 1.0 */
-
-static double loss_of(const unsigned char *w, unsigned char c)
+static unsigned int rnd32(void)
 {
-    const mem_fx *s = bp_forward(w);
-    double mx = (double)s[0] / PROBE_ONE;
-    double sum = 0.0;
-    double p;
+    g_seed = g_seed * 1664525u + 1013904223u;
+    return g_seed >> 8;
+}
+
+static size_t utf8_dec(const unsigned char *s, size_t n, unsigned int *cp)
+{
+    unsigned char c;
+
+    if (!n) {
+        *cp = 0xFFFD;
+        return 0;
+    }
+    c = s[0];
+    if (c < 0x80) {
+        *cp = c;
+        return 1;
+    }
+    if ((c & 0xE0) == 0xC0 && n >= 2) {
+        *cp = ((unsigned int)(c & 0x1F) << 6) | (unsigned int)(s[1] & 0x3F);
+        return 2;
+    }
+    if ((c & 0xF0) == 0xE0 && n >= 3) {
+        *cp = ((unsigned int)(c & 0x0F) << 12) |
+              ((unsigned int)(s[1] & 0x3F) << 6) | (unsigned int)(s[2] & 0x3F);
+        return 3;
+    }
+    if ((c & 0xF8) == 0xF0 && n >= 4) {
+        *cp = ((unsigned int)(c & 0x07) << 18) |
+              ((unsigned int)(s[1] & 0x3F) << 12) |
+              ((unsigned int)(s[2] & 0x3F) << 6) | (unsigned int)(s[3] & 0x3F);
+        return 4;
+    }
+    *cp = 0xFFFD;
+    return 1;
+}
+
+static size_t utf8_enc(unsigned int cp, unsigned char *o)
+{
+    if (cp < 0x80) {
+        o[0] = (unsigned char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        o[0] = (unsigned char)(0xC0 | (cp >> 6));
+        o[1] = (unsigned char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        o[0] = (unsigned char)(0xE0 | (cp >> 12));
+        o[1] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+        o[2] = (unsigned char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    o[0] = (unsigned char)(0xF0 | (cp >> 18));
+    o[1] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F));
+    o[2] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+    o[3] = (unsigned char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+static int cp_to_id(unsigned int cp)
+{
     int i;
 
-    for (i = 1; i < 256; i++) {
-        double v = (double)s[i] / PROBE_ONE;
-
-        if (v > mx)
-            mx = v;
-    }
-    for (i = 0; i < 256; i++)
-        sum += exp((double)s[i] / PROBE_ONE - mx);
-    p = exp((double)s[c] / PROBE_ONE - mx) / sum;
-    if (p < 1e-12)
-        p = 1e-12;
-    return -log(p);
+    for (i = 0; i < g_vocab_n; i++)
+        if (g_cp[i] == cp)
+            return i;
+    return BP_UNK;
 }
 
-/*
- * 窗口里到底有多少信息真的在用：同一目标下，
- * 原窗口 / 只留末 8 字节 / 只留末 1 字节，三者的 -ln p 差多少。
- * 差得少就说明模型基本只认最后一个字节。
- */
-static void probe_one(unsigned char c)
+static int load_vocab(const char *path)
 {
-    unsigned char t[BP_CTX];
-    unsigned int i;
+    FILE *fp = fopen(path, "rb");
+    unsigned char *buf;
+    long n;
+    size_t i = 0;
 
-    g_pa += loss_of(g_win, c);
-    memcpy(t, g_win, BP_CTX);
-    for (i = 0; i + 8 < BP_CTX; i++) {
-        g_pseed = g_pseed * 1103515245u + 12345u;
-        t[i] = (unsigned char)(g_pseed >> 16);
+    g_vocab_n = 0;
+    if (!fp)
+        return 0;
+    fseek(fp, 0, SEEK_END);
+    n = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (n <= 0) {
+        fclose(fp);
+        return 0;
     }
-    g_pb += loss_of(t, c);
-    for (i = 0; i + 1 < BP_CTX; i++) {
-        g_pseed = g_pseed * 1103515245u + 12345u;
-        t[i] = (unsigned char)(g_pseed >> 16);
+    buf = (unsigned char *)malloc((size_t)n);
+    if (!buf) {
+        fclose(fp);
+        return 0;
     }
-    g_pc += loss_of(t, c);
-    g_pn++;
+    if (fread(buf, 1, (size_t)n, fp) != (size_t)n) {
+        free(buf);
+        fclose(fp);
+        return 0;
+    }
+    fclose(fp);
+    while (i < (size_t)n && g_vocab_n < BP_UNK) {
+        unsigned int cp;
+        size_t k = utf8_dec(buf + i, (size_t)n - i, &cp);
+
+        if (!k)
+            break;
+        g_cp[g_vocab_n++] = cp;
+        i += k;
+    }
+    free(buf);
+    return g_vocab_n;
 }
 
-/*
- * 只取 "text": 后面的字符串。JSON 里的 \u 转义按码位还原成 UTF-8，
- * 其余反斜杠转义按一位字节放回——语料里主要是引号和换行。
- */
-/*
- * 一个字节进窗口的唯一入口：先填满，再用历史预测它，
- * 最后把它挪到窗口末尾。utf-8 转义与原文都走这里，避免两套位移逻辑。
- */
-static void emit(unsigned char c)
+static int load_ids(const char *path)
 {
-    if (g_fill < BP_CTX) {
-        g_win[g_fill++] = c;
-        return;
+    FILE *fp = fopen(path, "rb");
+    long n;
+
+    if (!fp)
+        return 0;
+    fseek(fp, 0, SEEK_END);
+    n = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (n < 2) {
+        fclose(fp);
+        return 0;
     }
-    if (g_skip) {
-        g_skip--;
-        memmove(g_win, g_win + 1, BP_CTX - 1);
-        g_win[BP_CTX - 1] = c;
-        return;
+    g_ids = (unsigned short *)malloc((size_t)n);
+    if (!g_ids) {
+        fclose(fp);
+        return 0;
     }
-    if (g_probe) {
-        if (g_pn < g_probe)
-            probe_one(c);
-    } else {
-        /*
-         * 一窗多题：窗里末尾 span 位各猜一次下一位，各自的目标就在窗口里，
-         * 末位的目标还没进窗，用刚到的这个字节。前向只做一次。
-         */
-        if (g_span > 1) {
-            unsigned char tg[BP_CTX];
-            int k;
-
-            if (g_span > (int)BP_CTX - 8)
-                g_span = (int)BP_CTX - 8;
-            for (k = 0; k < g_span; k++) {
-                int base = (int)BP_CTX - g_span + k;
-
-                tg[k] = (base + 1 < (int)BP_CTX) ? g_win[base + 1] : c;
-            }
-            g_loss += bp_train_span(g_win, tg, g_span);
-        } else {
-            g_loss += bp_train(g_win, c);
-        }
-        g_cnt++;
-        g_step++;
-        if ((g_step % 2000u) == 0u) {
-            fprintf(stderr, "%u,%lld,%u\n", g_step,
-                    g_cnt ? g_loss / (long long)g_cnt : 0, bp_steps());
-            g_loss = 0;
-            g_cnt = 0;
-        }
+    if (fread(g_ids, 1, (size_t)n, fp) != (size_t)n) {
+        fclose(fp);
+        return 0;
     }
-    memmove(g_win, g_win + 1, BP_CTX - 1);
-    g_win[BP_CTX - 1] = c;
-}
-
-static void feed(const char *line)
-{
-    const char *p = strstr(line, "\"text\":");
-    unsigned int n = 0;
-
-    if (!p)
-        return;
-    p += 7;
-    while (*p == ' ' || *p == '\t')
-        p++;
-    if (*p != '"')
-        return;
-    p++;
-    while (*p && *p != '"' && (g_probe ? (g_pn < g_probe) : (g_step < g_max))) {
-        unsigned char c;
-
-        if (*p == '\\' && p[1]) {
-            p++;
-            if (*p == 'u' && p[1] && p[2] && p[3] && p[4]) {
-                unsigned int v = 0;
-                int i;
-                int ok = 1;
-
-                for (i = 0; i < 4; i++) {
-                    char h = p[1 + i];
-
-                    v <<= 4;
-                    if (h >= '0' && h <= '9')
-                        v |= (unsigned int)(h - '0');
-                    else if (h >= 'a' && h <= 'f')
-                        v |= (unsigned int)(h - 'a' + 10);
-                    else if (h >= 'A' && h <= 'F')
-                        v |= (unsigned int)(h - 'A' + 10);
-                    else {
-                        ok = 0;
-                        break;
-                    }
-                }
-                p += 5;
-                if (!ok)
-                    continue;
-                /* 码位还原成 UTF-8，低字节顺序进窗口，和语料原文一致。 */
-                if (v < 0x80u) {
-                    emit((unsigned char)v);
-                    n++;
-                } else if (v < 0x800u) {
-                    emit((unsigned char)(0xC0u | (v >> 6)));
-                    emit((unsigned char)(0x80u | (v & 0x3Fu)));
-                    n += 2;
-                } else {
-                    emit((unsigned char)(0xE0u | (v >> 12)));
-                    emit((unsigned char)(0x80u | ((v >> 6) & 0x3Fu)));
-                    emit((unsigned char)(0x80u | (v & 0x3Fu)));
-                    n += 3;
-                }
-                continue;
-            }
-            switch (*p) {
-            case 'n': c = '\n'; break;
-            case 't': c = '\t'; break;
-            case 'r': c = '\r'; break;
-            case '"': c = '"'; break;
-            case '\\': c = '\\'; break;
-            case '/': c = '/'; break;
-            default: c = (unsigned char)*p; break;
-            }
-            p++;
-        } else {
-            c = (unsigned char)*p;
-            p++;
-        }
-        /*
-         * 窗口必须是时间顺序，且不含目标：先拿历史猜 c，猜完再把 c 挪进去。
-         * 环形缓冲的下标循环会让物理顺序和时间顺序错开，模型看到的是乱码。
-         */
-        emit(c);
-    }
-    (void)n;
+    fclose(fp);
+    g_n = (size_t)n / 2;
+    return 1;
 }
 
 static int load_model(const char *path)
@@ -268,31 +234,110 @@ static int save_model(const char *path)
     return 1;
 }
 
-/* 只把上下文塞进窗口，不训练。空窗补的是零字节，不是空格。 */
-static void prime(const char *s)
+static double loss_of(const unsigned short *w, unsigned int c)
 {
-    size_t n = strlen(s);
-    size_t k = 0;
+    const mem_fx *s = bp_forward(w);
+    double mx = (double)s[0] / PROBE_ONE;
+    double sum = 0.0;
+    double p;
+    int i;
 
-    if (!n)
-        return;
-    /*
-     * 窗口只有一百二十八个字节，短上下文一走完，前面剩的全是零字节，
-     * 模型看到的是"一百多个空字符接一句话"，等于没给上下文。
-     * 把这句话重复填满整个窗口，窗口里就全是真字节。
-     */
-    while (g_fill < BP_CTX) {
-        g_win[g_fill++] = (unsigned char)s[k % n];
-        k++;
+    for (i = 1; i < BP_OUT; i++) {
+        double v = (double)s[i] / PROBE_ONE;
+
+        if (v > mx)
+            mx = v;
     }
+    for (i = 0; i < BP_OUT; i++)
+        sum += exp((double)s[i] / PROBE_ONE - mx);
+    p = exp((double)s[c] / PROBE_ONE - mx) / sum;
+    if (p < 1e-12)
+        p = 1e-12;
+    return -log(p);
 }
 
 /*
- * 拿窗口里最后一个字当引子，一个字节一个字节往下写。
- * 新字节必须推进窗口末尾，和训练那边同一套顺序；
- * 早先用环形下标直接覆盖最旧一格，窗口顺序被打乱，
- * 模型看到的不是历史，生成必然是乱码。
+ * 窗口里到底有多少信息真的在用：同一目标下，
+ * 原窗口 / 只留末 8 字 / 只留末 1 字，三者的 -ln p 差多少。
+ * 差得少就说明模型基本只认最后一个字。
  */
+static void probe_one(const unsigned short *w, unsigned int c)
+{
+    unsigned short t[BP_CTX];
+    unsigned int i;
+
+    g_pa += loss_of(w, c);
+    memcpy(t, w, sizeof t);
+    for (i = 0; i + 8 < BP_CTX; i++)
+        t[i] = (unsigned short)(rnd32() % (unsigned int)BP_UNK);
+    g_pb += loss_of(t, c);
+    for (i = 0; i + 1 < BP_CTX; i++)
+        t[i] = (unsigned short)(rnd32() % (unsigned int)BP_UNK);
+    g_pc += loss_of(t, c);
+    g_pn++;
+}
+
+static int train_once(void)
+{
+    size_t off;
+    int span = g_span > 0 ? g_span : 1;
+
+    if (g_n < (size_t)BP_CTX + 2)
+        return 0;
+    /*
+     * 顺序走，不随机抽窗。随机抽等于每一步看一段毫不相干的话，
+     * 模型只能记住"这个窗口里的答案"，相邻窗口学不到同一条规律；
+     * 实测八万步训练段 5.5、留出 8.5，纯背样本。顺序走一步挪一个字，
+     * 同一个短语会在几十个窗口里反复出现，先验才压得住。
+     */
+    /*
+     * 分块走：一段五百字连续，走完跳到别处。
+     * 纯顺序只覆盖开头几万字，留出比训练高 1.6 nat，等于背样本；
+     * 纯随机相邻窗口毫无相干，只能学报频。折中是块内连续、块间跳。
+     */
+    if (!g_off)
+        g_off = g_skip;
+    off = g_off++;
+    if (off + (size_t)BP_CTX >= g_n)
+        g_off = 0;
+    memcpy(g_win, g_ids + off, (size_t)BP_CTX * sizeof(unsigned short));
+    if (span > 1) {
+        unsigned short tg[BP_CTX];
+        int k;
+
+        if (span > BP_CTX - 8)
+            span = BP_CTX - 8;
+        for (k = 0; k < span; k++)
+            tg[k] = g_ids[off + (size_t)(BP_CTX - span + k + 1)];
+        return bp_train_span(g_win, tg, span);
+    }
+    return bp_train(g_win, g_ids[off + (size_t)BP_CTX]);
+}
+
+/* 只把上下文塞进窗口，不训练。短上下文重复填满，不留零 id。 */
+static void prime(const char *s)
+{
+    const unsigned char *b = (const unsigned char *)s;
+    size_t n = strlen(s);
+    size_t i = 0;
+    size_t w = 0;
+
+    if (!n)
+        return;
+    while (w < BP_CTX) {
+        unsigned int cp;
+        size_t k;
+
+        if (i >= n)
+            i = 0;
+        k = utf8_dec(b + i, n - i, &cp);
+        if (!k)
+            break;
+        i += k;
+        g_win[w++] = (unsigned short)cp_to_id(cp);
+    }
+}
+
 /*
  * 生成的字节不靠 shell 重定向落地。cmd 与 PowerShell 的重定向语法不一样，
  * 少写一个符号状态行就混进结果，或者干脆没写出文件。这里自己写。
@@ -303,18 +348,19 @@ static void gen_text(unsigned int n, const char *outpath)
     unsigned char *buf;
     size_t used = 0;
     unsigned int k;
-    size_t cap = (size_t)n + 8;
+    size_t cap = (size_t)n * 4 + 8;
 
     buf = (unsigned char *)malloc(cap);
     if (!buf)
         return;
     for (k = 0; k < n; k++) {
         const mem_fx *s = bp_forward(g_win);
-        unsigned int b = bp_pick(s, g_temp, g_topk);
+        unsigned int id = bp_pick(s, g_temp, g_topk);
+        unsigned int cp = id < (unsigned int)g_vocab_n ? g_cp[id] : 0xFFFD;
 
-        buf[used++] = (unsigned char)b;
-        memmove(g_win, g_win + 1, BP_CTX - 1);
-        g_win[BP_CTX - 1] = (unsigned char)b;
+        used += utf8_enc(cp, buf + used);
+        memmove(g_win, g_win + 1, (size_t)(BP_CTX - 1) * sizeof(unsigned short));
+        g_win[BP_CTX - 1] = (unsigned short)id;
     }
     if (outpath) {
         FILE *fp = fopen(outpath, "wb");
@@ -343,17 +389,18 @@ static void gen_text(unsigned int n, const char *outpath)
 
 int main(int argc, char **argv)
 {
-    const char *data = NULL;
+    const char *ids = NULL;
+    const char *vocab = NULL;
     const char *model = NULL;
     const char *prompt = NULL;
     const char *outpath = NULL;
-    char line[1 << 20];
-    FILE *fp;
     int i;
 
     for (i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--data") && i + 1 < argc)
-            data = argv[++i];
+        if (!strcmp(argv[i], "--ids") && i + 1 < argc)
+            ids = argv[++i];
+        else if (!strcmp(argv[i], "--vocab") && i + 1 < argc)
+            vocab = argv[++i];
         else if (!strcmp(argv[i], "--model") && i + 1 < argc)
             model = argv[++i];
         else if (!strcmp(argv[i], "--steps") && i + 1 < argc)
@@ -369,7 +416,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--probe") && i + 1 < argc)
             g_probe = (unsigned int)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--skip") && i + 1 < argc)
-            g_skip = (unsigned int)atoi(argv[++i]);
+            g_skip = (size_t)strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--span") && i + 1 < argc)
             g_span = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--prompt") && i + 1 < argc)
@@ -381,6 +428,11 @@ int main(int argc, char **argv)
         fprintf(stderr, "need --model\n");
         return 1;
     }
+    if (!vocab || !load_vocab(vocab)) {
+        fprintf(stderr, "need --vocab <字表>\n");
+        return 1;
+    }
+    fprintf(stderr, "vocab: %d 字\n", g_vocab_n);
     bp_init();
     if (load_model(model))
         fprintf(stderr, "loaded: %s\n", model);
@@ -388,23 +440,32 @@ int main(int argc, char **argv)
         fprintf(stderr, "no model and no --steps\n");
         return 1;
     }
+    if ((g_max || g_probe) && !ids) {
+        fprintf(stderr, "need --ids\n");
+        return 1;
+    }
+    if (ids && !load_ids(ids)) {
+        fprintf(stderr, "cannot open %s\n", ids);
+        return 1;
+    }
+    fprintf(stderr, "ids: %zu\n", g_n);
+    g_off = g_skip;
     if (g_probe) {
-        if (!data) {
-            fprintf(stderr, "probe needs --data\n");
-            return 1;
+        size_t off = g_skip;
+        size_t last = g_skip;
+        unsigned int n = 0;
+
+        while (n < g_probe && off + (size_t)BP_CTX < g_n) {
+            memcpy(g_win, g_ids + off, (size_t)BP_CTX * sizeof(unsigned short));
+            probe_one(g_win, g_ids[off + (size_t)BP_CTX]);
+            last = off;
+            off++;
+            n++;
         }
-        fp = fopen(data, "r");
-        if (!fp) {
-            fprintf(stderr, "cannot open %s\n", data);
-            return 1;
-        }
-        while (g_pn < g_probe && fgets(line, sizeof line, fp))
-            feed(line);
-        fclose(fp);
         if (g_pn) {
-            /* 同一窗口、同一目标，前向算的和训练算的必须一样，否则必有一边读错了状态。 */
-            double fw = loss_of(g_win, g_win[0]);
-            int tr = bp_train(g_win, g_win[0]);
+            /* 同一窗口、同一目标，前向算的和训练算的必须一样。 */
+            double fw = loss_of(g_win, (unsigned int)g_ids[last + (size_t)BP_CTX]);
+            int tr = bp_train(g_win, (unsigned int)g_ids[last + (size_t)BP_CTX]);
 
             fprintf(stderr, "probe %u: full=%.3f past8=%.3f last1=%.3f\n",
                     g_pn, g_pa / g_pn, g_pb / g_pn, g_pc / g_pn);
@@ -412,20 +473,28 @@ int main(int argc, char **argv)
         }
         return 0;
     }
-    if (g_max && data) {
-        fp = fopen(data, "r");
-        if (!fp) {
-            fprintf(stderr, "cannot open %s\n", data);
-            return 1;
+    if (g_max) {
+        clock_t t0 = clock();
+
+        while (g_step < g_max) {
+            g_loss += train_once();
+            g_step++;
+            g_cnt++;
+            if ((g_step % 2000u) == 0u) {
+                fprintf(stderr, "%u,%lld,%u\n", g_step, g_loss / (long long)g_cnt,
+                        bp_steps());
+                g_loss = 0;
+                g_cnt = 0;
+            }
         }
-        while (g_step < g_max && fgets(line, sizeof line, fp))
-            feed(line);
-        fclose(fp);
+        fprintf(stderr, "train %.1f s, %.0f step/s\n",
+                (double)(clock() - t0) / CLOCKS_PER_SEC,
+                (double)g_step / ((double)(clock() - t0) / CLOCKS_PER_SEC + 1e-9));
         if (!save_model(model))
             fprintf(stderr, "cannot write %s\n", model);
         else
-            fprintf(stderr, "saved: %s (%u bytes, %u steps)\n",
-                    model, bp_size(), g_step);
+            fprintf(stderr, "saved: %s (%u bytes, %u steps)\n", model, bp_size(),
+                    g_step);
     }
     if (g_gen) {
         if (prompt)

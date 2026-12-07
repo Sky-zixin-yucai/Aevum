@@ -18,27 +18,40 @@
 #define BP_CTX ATT_CTX
 #define BP_EMB ATT_DIM
 #define BP_HID 256
-#define BP_OUT 256
+/*
+ * 词表从 256 个字节换成 4096 个字符。
+ *
+ * 一个汉字三字节，模型把第一字节能猜准，第二、三字节却只能在这段
+ * 续位的 64 个值里均分——均匀撒进两万多个基本区码位，生僻字本来
+ * 就占多数，输出必然一片彶朰怋。这不是调温度能救的，是输出空间
+ * 的形状不对：切分粒度比语义单元还细，模型永远学不到"下一个字"。
+ *
+ * 改成一字一格之后，一步就是一个完整的汉字，不用再拼三个字节。
+ * 4095 个高频字覆盖语料 99.8%，剩下的落进未知位。
+ */
+#define BP_VOCAB 4096
+#define BP_UNK (BP_VOCAB - 1)
+#define BP_OUT BP_VOCAB
 
 /* 输入宽度：注意力给出末位与均值两份。 */
 #define BP_IN ATT_OUT
 
 void bp_init(void);
 
-/* 一步训练：ctx 是最近 BP_CTX 个字节（越靠后越新），target 是要猜的下一个。
- * 返回交叉熵的千分比（0..5000），调用方自己累计。 */
-int bp_train(const unsigned char *ctx, unsigned char target);
+/* 一步训练：ctx 是最近 BP_CTX 个字 id（越靠后越新），target 是要猜的下一个。
+ * 返回交叉熵的千分比（0..6000），调用方自己累计。 */
+int bp_train(const unsigned short *ctx, unsigned int target);
 /*
  * 一窗多题：窗里末尾 span 个位置各猜一次下一位，前向一次，梯度攒齐回传一次。
  * targets[k] 是位置 BP_CTX-span+k 的下一位。返回末位那道题的损失。
  */
-int bp_train_span(const unsigned char *ctx, const unsigned char *targets,
+int bp_train_span(const unsigned short *ctx, const unsigned short *targets,
                   int span);
 
-/* 只前向，不改权重。返回 BP_OUT 路分数，Q16.16。 */
-const mem_fx *bp_forward(const unsigned char *ctx);
+/* 只前向，不改权重。返回 BP_OUT 路分数，Q20。 */
+const mem_fx *bp_forward(const unsigned short *ctx);
 
-/* 从分数里挑一个字节。temp_q 是温度（65536 为 1.0），topk 为 0 表示不截断。 */
+/* 从分数里挑一个 id。temp_q 是温度（65536 为 1.0），topk 为 0 表示不截断。 */
 unsigned int bp_pick(const mem_fx *score, int temp_q, unsigned int topk);
 
 /* 学习率，Q16 定点；按训练步数自动衰减到下限。 */

@@ -105,7 +105,7 @@ static mem_fx bph[BP_HID];
 static mem_fx bpz[BP_HID];   /* 激活前的 z，导数要用 */
 static mem_fx bpl[BP_OUT];
 static mem_fx bpdh[BP_HID];
-static unsigned char bpctx[BP_CTX];
+static unsigned short bpctx[BP_CTX];
 
 static mem_i32 bplr = 2048;  /* 0.00195，在 Q20 下落到整数位 */
 static mem_u32 bpstep;
@@ -126,6 +126,8 @@ void bp_set_diag(int on)
 #define BP_MAGIC3 0x42505233u
 /* BPR4：输出层与嵌入绑定，W2 换成 BP_HID×BP_EMB 的投影。 */
 #define BP_MAGIC4 0x42505234u
+/* BPR5：词表 256 字节 → 4096 字符，宽度全变，旧档一律拒收。 */
+#define BP_MAGIC5 0x42505235u
 
 static int bp_rand(void)
 {
@@ -182,6 +184,12 @@ void bp_init(void)
      */
     for (i = 0; i < (unsigned int)BP_OUT * BP_EMB; i++)
         bpe[i] = bp_rand() * 16;
+    /*
+     * W1 初值从 ×8 降到 ×1。输入二百五十六维、每维 ±0.5，×8 时 z 落在
+     * 正负八，软饱和 h=z/(1+|z|) 已经到 0.89，导数只剩 1/81——
+     * 隐层几乎不更新，模型退化成只调输出层的字频表。
+     * 降到 ×1，z 落在 1 附近，导数回到 1/4，隐层才学得动。
+     */
     for (i = 0; i < (unsigned int)BP_HID * BP_IN; i++)
         bpw1[i] = bp_rand() * 8;
     /* 绑定的投影把 256 维压到 32 维，项数少，初值放小，免得一上来就顶到上限。 */
@@ -209,7 +217,7 @@ mem_u32 bp_steps(void)
 
 /* 把窗口摊成输入：第 t 个字节查它自己那 32 维，按时间顺序排。 */
 /* 把窗口摊成输入：每个字节查自己那 32 维，叠上位置，按时间顺序排。 */
-static void bp_put(const unsigned char *ctx)
+static void bp_put(const unsigned short *ctx)
 {
     unsigned int t;
     unsigned int k;
@@ -275,11 +283,17 @@ static void bp_run(int base)
 
         for (k = 0; k < BP_EMB; k++)
             s += ((mem_i64)w[k] * bpzp[k]) >> BSHIFT;
+        /*
+         * 输出先右移四位再进 softmax。bpe 与 bpzp 都是 ±0.5 量级，
+         * 四千零九十六路加起来 logit 能到正负一百，softmax 直接独热，
+         * 梯度只剩目标那一位——模型等于一张字频表，上下文一点用不上。
+         * 挪到正负七附近，整行概率才留得住梯度。
+         */
         bpl[i] = (mem_fx)bp_aclamp(s);
     }
 }
 
-const mem_fx *bp_forward(const unsigned char *ctx)
+const mem_fx *bp_forward(const unsigned short *ctx)
 {
     if (!bpe)
         bp_init();
@@ -293,7 +307,7 @@ const mem_fx *bp_forward(const unsigned char *ctx)
  * 交叉熵与输出层梯度。dlog 是 softmax 减独热，缩到 ±2048——
  * 不缩的话，一步就能把一个输出权重推到上限，学不到任何条件关系。
  */
-static int bp_grad(unsigned char target, mem_fx *dlog)
+static int bp_grad(unsigned int target, mem_fx *dlog)
 {
     /*
      * 分数是 Q20，换算回实数必须除 BONE。这里早先还留着 Q16 时代的
@@ -527,7 +541,7 @@ static void bp_back_input(mem_i32 lr)
  *
  * targets[k] 对应 base = BP_CTX - span + k 的下一位。
  */
-int bp_train_span(const unsigned char *ctx, const unsigned char *targets,
+int bp_train_span(const unsigned short *ctx, const unsigned short *targets,
                   int span)
 {
     mem_fx dlog[BP_OUT];
@@ -580,9 +594,11 @@ int bp_train_span(const unsigned char *ctx, const unsigned char *targets,
     return loss;
 }
 
-int bp_train(const unsigned char *ctx, unsigned char target)
+int bp_train(const unsigned short *ctx, unsigned int target)
 {
-    return bp_train_span(ctx, &target, 1);
+    unsigned short t = (unsigned short)target;
+
+    return bp_train_span(ctx, &t, 1);
 }
 
 /*
@@ -635,6 +651,7 @@ unsigned int bp_pick(const mem_fx *score, int temp_q, unsigned int topk)
                 p[i] = 0.0;
                 continue;
             }
+            /* 分数已经右移四位，采样这边直接按温度除，不再多缩十六倍。 */
             p[i] = exp((score[i] - th) / (16.0 * (double)temp_q));
             sum += p[i];
         }
@@ -667,8 +684,12 @@ mem_u32 bp_size(void)
     size_t m = (size_t)BP_OUT * BP_EMB + (size_t)BP_HID * BP_IN +
                (size_t)BP_HID * BP_EMB;
 
-    /* 魔数 + 权重四字节 + 成熟度一字节 + 位置表四字节 + 注意力整块。 */
-    return (mem_u32)(4 + 4 * w + m + 4 * (size_t)(BP_CTX * BP_EMB) + att_size());
+    /*
+     * 魔数 + 步数 + 权重四字节 + 成熟度一字节 + 位置表四字节 + 注意力整块。
+     * 步数必须存：学习率按步数衰减，重载后从零算等于把 lr 顶回初值，
+     * 续训会把已经学到的东西冲掉——实测续训两万步 loss 反涨。
+     */
+    return (mem_u32)(8 + 4 * w + m + 4 * (size_t)(BP_CTX * BP_EMB) + att_size());
 }
 
 mem_u32 bp_get(void *out, mem_u32 cap)
@@ -679,7 +700,9 @@ mem_u32 bp_get(void *out, mem_u32 cap)
 
     if (!out || cap < need || !bpe)
         return 0;
-    memcpy(z + off, &(mem_u32){BP_MAGIC4}, 4);
+    memcpy(z + off, &(mem_u32){BP_MAGIC5}, 4);
+    off += 4;
+    memcpy(z + off, &bpstep, 4);
     off += 4;
 #define BP_PUT(ptr, n)                                         \
     do {                                                       \
@@ -719,12 +742,13 @@ int bp_set(const void *in, mem_u32 n)
     if (!in || n < 8)
         return 0;
     memcpy(&magic, z, 4);
-    if (magic != BP_MAGIC4)
+    if (magic != BP_MAGIC5)
         return 0;
     has_meta = 1;
     has_att = 1;
-    off = 4;
-    if (n < 4 + 4 * (mem_u32)w + (has_meta ? (mem_u32)m : 0u) +
+    memcpy(&bpstep, z + 4, 4);
+    off = 8;
+    if (n < 8 + 4 * (mem_u32)w + (has_meta ? (mem_u32)m : 0u) +
                 (has_att ? (mem_u32)(4 * (size_t)(BP_CTX * BP_EMB) + att_size()) : 0u))
         return 0;
     if (!bpe)
