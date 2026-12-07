@@ -112,12 +112,18 @@ static mem_u32 bpstep;
 static mem_u32 bprnd = 20261207u;
 static int bpdiag;
 static int bp_noatt;
+static mem_i32 bp_lrfix;   /* 非零时学习率不再衰减，诊断用 */
 static mem_fx bpdx[BP_CTX * BP_EMB];
 
 /* 外部加法偏置，和权重一起不过盘：它由调用方每次重算，不进模型档。 */
 static void (*bp_biasfn)(const unsigned short *ctx, int base, mem_fx *out);
 static mem_fx bpbias[BP_OUT];
 static double bp_oscale = 1.0;
+
+void bp_set_lrfix(mem_fx lr)
+{
+    bp_lrfix = (mem_i32)lr;
+}
 
 void bp_set_oscale(double s)
 {
@@ -621,9 +627,13 @@ int bp_train_span(const unsigned short *ctx, const unsigned short *targets,
      * 一百二十八，后四万步几乎等于没训；字符级表大，本来就需要更长的
      * 有效步长区间。
      */
-    bplr = (mem_i32)(2048 / (1 + (mem_i64)bpstep / 40000));
-    if (bplr < 256)
-        bplr = 256;
+    if (bp_lrfix > 0) {
+        bplr = bp_lrfix;
+    } else {
+        bplr = (mem_i32)(2048 / (1 + (mem_i64)bpstep / 40000));
+        if (bplr < 256)
+            bplr = 256;
+    }
     /*
      * 一窗多题按题数摊学习率，而不是摊梯度。
      * 这里的更新是 Adam 归一化过的，位移恒等于 lr、跟梯度大小无关——
@@ -685,9 +695,13 @@ int bp_train_soft(const unsigned short *ctx, const double *tgt)
 
     if (!bpe)
         bp_init();
-    bplr = (mem_i32)(2048 / (1 + (mem_i64)bpstep / 40000));
-    if (bplr < 256)
-        bplr = 256;
+    if (bp_lrfix > 0) {
+        bplr = bp_lrfix;
+    } else {
+        bplr = (mem_i32)(2048 / (1 + (mem_i64)bpstep / 40000));
+        if (bplr < 256)
+            bplr = 256;
+    }
     att_set_lr(bplr);
     bp_put(ctx);
     if (bp_noatt) {

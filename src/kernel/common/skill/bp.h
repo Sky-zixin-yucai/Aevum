@@ -77,6 +77,9 @@ void bp_set_bias(void (*fn)(const unsigned short *ctx, int base, mem_fx *out));
 /* 网络这一路的份量，1.0 是不动；调小就是让外部偏置说话。 */
 void bp_set_oscale(double s);
 
+/* 诊断用：给非零值就锁住学习率，不再按步数衰减。 */
+void bp_set_lrfix(mem_fx lr);
+
 /* 整模型存取：一块字节，调用方自己写文件。 */
 mem_u32 bp_size(void);
 mem_u32 bp_get(void *out, mem_u32 cap);
