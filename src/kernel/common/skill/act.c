@@ -22,27 +22,40 @@
  */
 #define ACT_LR_HORIZON 3000
 
-static mem_fx act_weight[ACT_OUT][ACT_IN] = {
-    /*
-     * throttle 看两路：正前净空给前进，目标方位余弦给倒档。feat[1] = cos(rel)，
-     * 目标在正后方时是 -1，这一项让"倒车"从第一拍就是一个可用技能，而不是
-     * 等 REINFORCE 从零学。退多少、退不退，仍由这一层自己调。
-     *
-     * 两项必须同号且倒档那项更大：原来这一格写成 -16384，cos(rel) = -1 时
-     * 反算成 +0.25，目标在背后反而油门更大，五个种子跑三千拍一次都没退过。
-     * 现在 +0.6 对 net 0.3，正前方约 0.9，正后方约 -0.3。
-     * steer: 朝目标打，最近那棵树在哪边就往另一边让。
-     */
-    /*
-     * 后四路是记忆：上一拍的油门、上一拍的方向、上一拍的速度、连着贴住
-     * 几拍。前十一路上全是"现在是什么样"，它看不见自己刚在干什么——退
-     * 半米就翻回油门、刚撞上又顶上，都是因为没有这一段。这四路给零权重
-     * 起步，让奖励自己决定要不要用。
-     */
-    { 0, 39322, 0, 0, 19661, 0, 0, 0, 0, 0, 0, 32768, 0, 0, 0 },
-    { 49152, 0, 0, 0, 0, 0, 0, 0, 0, -22938, 0, 0, 0, 0, 0 }
+/*
+ * 专家。一个专家就是一套 15→2 的线性头。初始只有一个，用满之后才分裂，
+ * 每拍只让门控挑中的那个出力——技能模块化、稀疏激活、按需生长是同一
+ * 件事的三面。
+ *
+ * 分裂沿用 memoria 的规矩：新专家先复制当前权重，所以分裂那一步输出
+ * 不变，是"函数保持"的，不会把已经调好的东西掀翻。
+ */
+#define ACT_EXP_MAX 4
+
+static mem_fx act_exw[ACT_EXP_MAX][ACT_OUT][ACT_IN] = {
+    {
+        /*
+         * throttle 看两路：正前净空给前进，目标方位余弦给倒档。feat[1] = cos(rel)，
+         * 目标在正后方时是 -1，这一项让"倒车"从第一拍就是一个可用技能，而不是
+         * 等 REINFORCE 从零学。退多少、退不退，仍由这一层自己调。
+         *
+         * 两项必须同号且倒档那项更大：原来这一格写成 -16384，cos(rel) = -1 时
+         * 反算成 +0.25，目标在背后反而油门更大，五个种子跑三千拍一次都没退过。
+         * 现在 +0.6 对 net 0.3，正前方约 0.9，正后方约 -0.3。
+         * steer: 朝目标打，最近那棵树在哪边就往另一边让。
+         *
+         * 后四路是记忆：上一拍的油门、上一拍的方向、上一拍的速度、连着贴住
+         * 几拍。前十一路上全是"现在是什么样"，它看不见自己刚在干什么——退
+         * 半米就翻回油门、刚撞上又顶上，都是因为没有这一段。这四路给零权重
+         * 起步，让奖励自己决定要不要用。
+         */
+        { 0, 39322, 0, 0, 19661, 0, 0, 0, 0, 0, 0, 32768, 0, 0, 0 },
+        { 49152, 0, 0, 0, 0, 0, 0, 0, 0, -22938, 0, 0, 0, 0, 0 }
+    }
 };
-static mem_fx act_bias[ACT_OUT];
+static mem_fx act_exb[ACT_EXP_MAX][ACT_OUT];
+static mem_u32 act_nexp = 1u;  /* 活着的专家数 */
+static mem_u32 act_cur;        /* 这一拍被门控选中的那个 */
 
 static mem_fx last_feat[ACT_IN];
 static mem_fx last_eps[ACT_OUT];
@@ -51,7 +64,7 @@ static mem_fx last_eps[ACT_OUT];
  * 奖励不是每拍都有，到点的 +0.25 和撞树的 -0.25 都只能记在迹上，
  * 等它们发生的时候再回头找那几拍的动作算账。这就是 TD(λ) 的 λ。
  */
-static mem_fx act_trace[ACT_OUT][ACT_IN];
+static mem_fx act_trace[ACT_EXP_MAX][ACT_OUT][ACT_IN];
 /*
  * 状态价值 V(s) = vw·feat + vb。它不产生动作，只回答"站在这个位置上，
  * 接下来大概能拿多少奖励"。actor 拿 r - V(s) 当优势，比减一个全局均值
@@ -92,12 +105,17 @@ void act_init(void)
 {
     unsigned int i;
     unsigned int j;
+    unsigned int k;
 
-    for (i = 0; i < ACT_OUT; i++) {
-        act_bias[i] = 0;
-        for (j = 0; j < ACT_IN; j++)
-            act_trace[i][j] = 0;
+    for (k = 0; k < ACT_EXP_MAX; k++) {
+        for (i = 0; i < ACT_OUT; i++) {
+            act_exb[k][i] = 0;
+            for (j = 0; j < ACT_IN; j++)
+                act_trace[k][i][j] = 0;
+        }
     }
+    act_cur = 0;
+    act_nexp = 1u;
     for (j = 0; j < ACT_IN; j++)
         act_vw[j] = 0;
     act_vb = 0;
@@ -113,11 +131,16 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
     unsigned int j;
     mem_fx y[ACT_OUT];
 
+    /*
+     * 一个专家的时候不走门控，直接用它——这一步必须和改造前逐位一致，
+     * 否则接生长之前就已经把已经调好的策略改了。
+     */
+    act_cur = 0;
     for (i = 0; i < ACT_OUT; i++) {
-        mem_i64 s = act_bias[i];
+        mem_i64 s = act_exb[act_cur][i];
 
         for (j = 0; j < ACT_IN; j++)
-            s += (mem_i64)act_weight[i][j] * (mem_i64)feat[j] / 65536;
+            s += (mem_i64)act_exw[act_cur][i][j] * (mem_i64)feat[j] / 65536;
         last_eps[i] = act_noise();
         y[i] = act_clamp1(s + (mem_i64)last_eps[i]);
     }
@@ -153,14 +176,14 @@ void act_credit(mem_fx reward)
     if (act_ready) {
         for (i = 0; i < ACT_OUT; i++) {
             for (j = 0; j < ACT_IN; j++) {
-                mem_i64 t = (mem_i64)act_trace[i][j] * ACT_TRACE_DECAY / 65536;
+                mem_i64 t = (mem_i64)act_trace[act_cur][i][j] * ACT_TRACE_DECAY / 65536;
 
                 t += (mem_i64)last_eps[i] * (mem_i64)last_feat[j] / 65536;
                 if (t > ACT_TRACE_CAP)
                     t = ACT_TRACE_CAP;
                 else if (t < -ACT_TRACE_CAP)
                     t = -ACT_TRACE_CAP;
-                act_trace[i][j] = (mem_fx)t;
+                act_trace[act_cur][i][j] = (mem_fx)t;
             }
         }
         act_ready = 0;
@@ -215,7 +238,7 @@ void act_credit(mem_fx reward)
         for (j = 0; j < ACT_IN; j++) {
             mem_i64 lr = (mem_i64)ACT_LR * ACT_LR_HORIZON /
                          (ACT_LR_HORIZON + (mem_i64)act_count);
-            mem_i64 dw = (mem_i64)adv * (mem_i64)act_trace[i][j] / 65536;
+            mem_i64 dw = (mem_i64)adv * (mem_i64)act_trace[act_cur][i][j] / 65536;
 
             dw = dw * lr / 65536;
             /*
@@ -229,11 +252,11 @@ void act_credit(mem_fx reward)
                 dw = -500;
             if (dw == 0)
                 continue;
-            act_weight[i][j] += (mem_fx)dw;
-            if (act_weight[i][j] > ACT_CAP)
-                act_weight[i][j] = ACT_CAP;
-            else if (act_weight[i][j] < -ACT_CAP)
-                act_weight[i][j] = -ACT_CAP;
+            act_exw[act_cur][i][j] += (mem_fx)dw;
+            if (act_exw[act_cur][i][j] > ACT_CAP)
+                act_exw[act_cur][i][j] = ACT_CAP;
+            else if (act_exw[act_cur][i][j] < -ACT_CAP)
+                act_exw[act_cur][i][j] = -ACT_CAP;
         }
     }
     act_count++;
@@ -246,12 +269,12 @@ mem_u32 act_steps(void)
 
 mem_fx *act_w(void)
 {
-    return &act_weight[0][0];
+    return &act_exw[act_cur][0][0];
 }
 
 mem_fx *act_b(void)
 {
-    return act_bias;
+    return act_exb[act_cur];
 }
 
 mem_fx *act_v(void)
