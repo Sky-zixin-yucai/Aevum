@@ -1,0 +1,648 @@
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <math.h>
+
+#include "bp.h"
+
+/*
+ * 定点前馈：嵌入查表 → 隐藏 → 输出，误差逐层回传。
+ *
+ * 为什么敢自己写：整条链只有三处乘法，前向一次 26 万次乘加，反向同量级，
+ * 单核每秒两千万拍，跑一个核就够。算力不是瓶颈，参数怎么摆才是。
+ *
+ * softmax 与激活导数用 double 算。每拍只有几百次，占不到千分之一；
+ * 而定点做指数要先造一张表，表本身又是新的常数来源，不划算。
+ */
+/*
+ * 精度用 Q20，不是 act 那套 Q16。Q16 在 0.03 量级的权重上只剩三位有效小数，
+ * 每步梯度右移十六位直接归零，看起来"不学"其实是精度不够。
+ * Q20 下同样的步长还能落到个位，代价只是乘法中间值要在 64 位里走。
+ */
+#define BSHIFT 20
+#define BONE (1 << BSHIFT)
+/*
+ * 权重上限 ±0.5。给到 ±8 时 256 项求和能把分数推到几百，softmax 饱和；
+ * 收到 ±0.1 又一动就顶到上限，所有类拉平。中间这一段才留得住梯度。
+ */
+/*
+ * 两个上限分开。权重给 4.0，够摆出有区分度的方向；激活给 64，
+ * 只是防溢出——真正管住激活的是软饱和，不是这里。
+ * 早先两者共用一个 0.5，等于把每一层都压在天花板下，softmax 永远均匀。
+ */
+#define BP_WCLAMP ((mem_i64)4 * BONE)
+#define BP_ACLAMP ((mem_i64)64 * BONE)
+/*
+ * 嵌入和位置单独收窄。它们带着残差直通输出，梯度方向长期同号，
+ * 给 4.0 就会一路顶到顶；顶住以后输入向量尺度统一，注意力分数被
+ * 推到 ±90，softmax 变独热，只剩一个位置可看，这一层就白加了。
+ */
+#define BP_ECLAMP (BONE)
+#define BP_PCLAMP (BONE / 2)
+
+static mem_fx *bpe;    /* BP_OUT × BP_EMB，每个字一个向量 */
+static mem_fx *bpw1;   /* BP_HID × BP_IN */
+static mem_fx *bpb1;   /* BP_HID */
+static mem_fx *bpw2;   /* BP_OUT × BP_HID */
+static mem_fx *bpb2;   /* BP_OUT */
+/* 成熟度：每个权重一个字节，和 act 同一套账。 */
+static unsigned char *bpme;
+static unsigned char *bpm1;
+static unsigned char *bpm2;
+/*
+ * 一阶动量。梯度不是每一步都可信——同一个权重在不同样本上被推向
+ * 相反方向是常态，纯 SGD 就这么互相抵消掉了。存一份指数平均，
+ * 方向稳定的那部分才会累积起来。
+ */
+/*
+ * 二阶矩。一阶只管"往哪走"，管不了"走多远"——梯度大的地方该收步，
+ * 梯度小的地方该迈大。按梯度平方的移动平均开方来分步长，这就是 Adam
+ * 的后半截。这里用 double 只因为开方在定点上要额外一张近似表，
+ * 每步三十多万次开方，double 也就是一毫秒，不值得为它再造一套常数。
+ */
+static double *bpam1;
+static double *bpam2;
+static double *bpame;
+static double *bpav1;
+static double *bpav2;
+static double *bpave;
+
+/* 一步 Adam：返回 Q20 位移（未乘成熟度）。 */
+static mem_i64 bp_adam(double *m, double *v, mem_i64 grad, mem_i32 lr)
+{
+    double g = (double)grad / (double)BONE;
+
+    if (g > 64.0)
+        g = 64.0;
+    else if (g < -64.0)
+        g = -64.0;
+    *m = *m * 0.9 + g * 0.1;
+    *v = *v * 0.999 + g * g * 0.001;
+    return (mem_i64)((*m / (sqrt(*v) + 1e-6)) * (double)lr);
+}
+
+#define BP_META_CAP 160
+#define BP_META_FLOOR 32
+#define BP_META_EVENT 0.10   /* 对数概率比基线高这么多才算"有进展" */
+
+static double bp_avg_logp = -5.545;
+static double bp_adv;
+
+static mem_fx bpxw[BP_CTX * BP_EMB];  /* 嵌入叠加位置后的窗口 */
+static mem_fx bppos[BP_CTX * BP_EMB]; /* 位置表，和权重一起训 */
+static mem_fx bpdin[BP_IN];           /* 注意力输出的梯度 */
+static mem_fx bpx[BP_IN];
+static mem_fx bph[BP_HID];
+static mem_fx bpz[BP_HID];   /* 激活前的 z，导数要用 */
+static mem_fx bpl[BP_OUT];
+static mem_fx bpdh[BP_HID];
+static unsigned char bpctx[BP_CTX];
+
+static mem_i32 bplr = 2048;  /* 0.00195，在 Q20 下落到整数位 */
+static mem_u32 bpstep;
+static mem_u32 bprnd = 20261207u;
+static int bpdiag;
+
+void bp_set_diag(int on)
+{
+    bpdiag = on;
+}
+
+/*
+ * 三个版本：BPR1 只有权重，BPR2 加了成熟度，BPR3 又加了位置表和注意力。
+ * 读旧版本照旧能跑，新的部分按初值走。
+ */
+#define BP_MAGIC 0x42505231u
+#define BP_MAGIC2 0x42505232u
+#define BP_MAGIC3 0x42505233u
+
+static int bp_rand(void)
+{
+    bprnd = bprnd * 1664525u + 1013904223u;
+    return (int)(bprnd >> 16) - 32768;
+}
+
+static int bp_wclamp(mem_i64 v)
+{
+    if (v > BP_WCLAMP)
+        return (int)BP_WCLAMP;
+    if (v < -BP_WCLAMP)
+        return (int)-BP_WCLAMP;
+    return (int)v;
+}
+
+static int bp_aclamp(mem_i64 v)
+{
+    if (v > BP_ACLAMP)
+        return (int)BP_ACLAMP;
+    if (v < -BP_ACLAMP)
+        return (int)-BP_ACLAMP;
+    return (int)v;
+}
+
+void bp_init(void)
+{
+    unsigned int i;
+
+    if (bpe)
+        return;
+    bpe = (mem_fx *)calloc((size_t)BP_OUT * BP_EMB, sizeof(mem_fx));
+    bpw1 = (mem_fx *)calloc((size_t)BP_HID * BP_IN, sizeof(mem_fx));
+    bpb1 = (mem_fx *)calloc(BP_HID, sizeof(mem_fx));
+    bpw2 = (mem_fx *)calloc((size_t)BP_OUT * BP_HID, sizeof(mem_fx));
+    bpb2 = (mem_fx *)calloc(BP_OUT, sizeof(mem_fx));
+    bpme = (unsigned char *)calloc((size_t)BP_OUT * BP_EMB, 1);
+    bpm1 = (unsigned char *)calloc((size_t)BP_HID * BP_IN, 1);
+    bpm2 = (unsigned char *)calloc((size_t)BP_OUT * BP_HID, 1);
+    bpame = (double *)calloc((size_t)BP_OUT * BP_EMB, sizeof(double));
+    bpam1 = (double *)calloc((size_t)BP_HID * BP_IN, sizeof(double));
+    bpam2 = (double *)calloc((size_t)BP_OUT * BP_HID, sizeof(double));
+    bpave = (double *)calloc((size_t)BP_OUT * BP_EMB, sizeof(double));
+    bpav1 = (double *)calloc((size_t)BP_HID * BP_IN, sizeof(double));
+    bpav2 = (double *)calloc((size_t)BP_OUT * BP_HID, sizeof(double));
+    if (!bpe || !bpw1 || !bpb1 || !bpw2 || !bpb2 || !bpme || !bpm1 || !bpm2 ||
+        !bpame || !bpam1 || !bpam2 ||
+        !bpave || !bpav1 || !bpav2)
+        return;
+    /*
+     * 输入现在是 64 维（注意力给出末位与均值），不是原来那个 1024 维拼接。
+     * 累加项少了四倍，同样的随机权重叠出来的分数也小四倍，所以初值要相应抬高：
+     * 嵌入 ±0.5，位置 ±0.125，隐藏层 ±0.25。这样 softmax 第一步就有区分度，
+     * 又不会一上来就锁死。
+     */
+    for (i = 0; i < (unsigned int)BP_OUT * BP_EMB; i++)
+        bpe[i] = bp_rand() * 16;
+    for (i = 0; i < (unsigned int)BP_HID * BP_IN; i++)
+        bpw1[i] = bp_rand() * 8;
+    for (i = 0; i < (unsigned int)BP_OUT * BP_HID; i++)
+        bpw2[i] = bp_rand() * 8;
+    /*
+     * 位置表给得很小：它只负责把"第几个字节"标出来，不该抢嵌入的活。
+     * 给大了等于每个位置自带一个强偏置，注意力还没学就先被位置决定。
+     */
+    for (i = 0; i < (unsigned int)BP_CTX * BP_EMB; i++)
+        bppos[i] = bp_rand() * 4;
+    att_init();
+    bpstep = 0;
+}
+
+void bp_set_lr(mem_fx lr)
+{
+    bplr = lr > 0 ? lr : 0;
+}
+
+mem_u32 bp_steps(void)
+{
+    return bpstep;
+}
+
+/* 把窗口摊成输入：第 t 个字节查它自己那 32 维，按时间顺序排。 */
+/* 把窗口摊成输入：每个字节查自己那 32 维，叠上位置，按时间顺序排。 */
+static void bp_put(const unsigned char *ctx)
+{
+    unsigned int t;
+    unsigned int k;
+
+    for (t = 0; t < BP_CTX; t++) {
+        const mem_fx *row = &bpe[(size_t)ctx[t] * BP_EMB];
+        mem_fx *dst = &bpxw[(size_t)t * BP_EMB];
+
+        bpctx[t] = ctx[t];
+        for (k = 0; k < BP_EMB; k++)
+            dst[k] = (mem_fx)bp_aclamp((mem_i64)row[k] +
+                                       bppos[(size_t)t * BP_EMB + k]);
+    }
+}
+
+static void bp_run(void)
+{
+    unsigned int u;
+    unsigned int i;
+
+    att_forward(bpxw);
+    memcpy(bpx, att_out(), sizeof(mem_fx) * BP_IN);
+    for (u = 0; u < BP_HID; u++) {
+        mem_i64 z = bpb1[u];
+        const mem_fx *w = &bpw1[(size_t)u * BP_IN];
+
+        for (i = 0; i < BP_IN; i++)
+            z += ((mem_i64)w[i] * bpx[i]) >> BSHIFT;
+        bpz[u] = (mem_fx)bp_aclamp(z);
+        {
+            mem_i64 a = bpz[u] < 0 ? -(mem_i64)bpz[u] : (mem_i64)bpz[u];
+
+            bph[u] = (mem_fx)((mem_i64)bpz[u] * BONE / (BONE + a));
+        }
+    }
+    for (i = 0; i < BP_OUT; i++) {
+        mem_i64 s = bpb2[i];
+        const mem_fx *w = &bpw2[(size_t)i * BP_HID];
+
+        for (u = 0; u < BP_HID; u++)
+            s += ((mem_i64)w[u] * bph[u]) >> BSHIFT;
+        bpl[i] = (mem_fx)bp_aclamp(s);
+    }
+}
+
+const mem_fx *bp_forward(const unsigned char *ctx)
+{
+    if (!bpe)
+        bp_init();
+    bp_put(ctx);
+    bp_run();
+    return bpl;
+}
+
+/*
+ * 交叉熵与输出层梯度。dlog 是 softmax 减独热，缩到 ±2048——
+ * 不缩的话，一步就能把一个输出权重推到上限，学不到任何条件关系。
+ */
+static int bp_grad(unsigned char target, mem_fx *dlog)
+{
+    /*
+     * 分数是 Q20，换算回实数必须除 BONE。这里早先还留着 Q16 时代的
+     * 65536，等于把温度缩小十六倍，softmax 只认第一名，其余全被压死，
+     * 生成必然锁进重复串。
+     */
+    double mx = bpl[0] / (double)BONE;
+    double sum = 0.0;
+    double p[BP_OUT];
+    unsigned int i;
+    int loss;
+
+    for (i = 1; i < BP_OUT; i++) {
+        double v = bpl[i] / (double)BONE;
+
+        if (v > mx)
+            mx = v;
+    }
+    for (i = 0; i < BP_OUT; i++) {
+        p[i] = exp(bpl[i] / (double)BONE - mx);
+        sum += p[i];
+    }
+    for (i = 0; i < BP_OUT; i++)
+        p[i] /= sum;
+    loss = (int)(-log(p[target] > 1e-12 ? p[target] : 1e-12) * 1000.0);
+    if (loss > 6000)
+        loss = 6000;
+    /*
+     * 存的是负梯度：交叉熵对分数的导数是 p - 独热，权重要沿它的反方向走。
+     * 直接存 (独热 - p)，后面就统一做加法，少一处容易搞反的减号。
+     * 放大到 ±32768 是为了在 Q20 下还能占住整数位。
+     */
+    for (i = 0; i < BP_OUT; i++)
+        dlog[i] = (mem_fx)(((i == target ? 1.0 : 0.0) - p[i]) * 32768.0);
+    /*
+     * 这一拍比基线好还是差，就是成熟度的账。基线跟得慢（千分之二），
+     * 跟快了等于每一步都和自己比，adv 永远是零。
+     */
+    {
+        double lp = log(p[target] > 1e-12 ? p[target] : 1e-12);
+
+        bp_adv = lp - bp_avg_logp;
+        bp_avg_logp += bp_adv * 0.002;
+    }
+    return loss;
+}
+
+/*
+ * 记账：只有这一步真把权重推动了，而且确实比基线好（或差），才动它的 m。
+ * 普通样本的概率变化只有百分之几，让它们来定权重终身，等于噪声在记账。
+ */
+static void bp_touch(unsigned char *m, mem_i64 d)
+{
+    if (d == 0)
+        return;
+    if (bp_adv > BP_META_EVENT) {
+        if (*m < BP_META_CAP - 1)
+            (*m)++;
+        else
+            *m = BP_META_CAP;
+    } else if (bp_adv < -BP_META_EVENT) {
+        if (*m > 1)
+            (*m)--;
+        else
+            *m = 0;
+    }
+}
+
+static mem_i64 bp_lim(unsigned char m)
+{
+    mem_i64 lim = (mem_i64)(255u - m);
+
+    return lim < BP_META_FLOOR ? BP_META_FLOOR : lim;
+}
+
+/*
+ * 反向一趟。顺序不能换：隐藏层误差与输入误差都得用旧权重算，
+ * 算完才动权重——先更新后回传，等于拿新参数去解释旧输出。
+ */
+static void bp_back(mem_fx *dlog)
+{
+    unsigned int u;
+    unsigned int i;
+    unsigned int t;
+    unsigned int k;
+    mem_i32 lr = bplr;
+    const mem_fx *dwin;
+
+    for (u = 0; u < BP_HID; u++) {
+        mem_i64 s = 0;
+
+        for (i = 0; i < BP_OUT; i++)
+            s += (mem_i64)bpw2[(size_t)i * BP_HID + u] * dlog[i];
+        bpdh[u] = (mem_fx)bp_aclamp(s >> BSHIFT);
+    }
+    for (u = 0; u < BP_HID; u++) {
+        mem_i64 a = bpz[u] < 0 ? -(mem_i64)bpz[u] : (mem_i64)bpz[u];
+        double q = 1.0 + (double)a / (double)BONE;
+
+        bpdh[u] = (mem_fx)(bpdh[u] / (q * q));
+    }
+    for (i = 0; i < BP_OUT; i++) {
+        mem_fx *w = &bpw2[(size_t)i * BP_HID];
+        unsigned char *mw = &bpm2[(size_t)i * BP_HID];
+
+        for (u = 0; u < BP_HID; u++) {
+            mem_i64 grad = ((mem_i64)bph[u] * dlog[i]) >> BSHIFT;
+            mem_i64 d = bp_adam(&bpam2[(size_t)i * BP_HID + u],
+                                &bpav2[(size_t)i * BP_HID + u], grad, lr) *
+                        bp_lim(mw[u]) / 255;
+            {
+                mem_i64 v = (mem_i64)w[u] + d;
+
+                w[u] = (mem_fx)bp_wclamp(v);
+                bp_touch(&mw[u], d);
+            }
+        }
+        {
+            mem_i64 v = (mem_i64)bpb2[i] + (((mem_i64)dlog[i] * lr) >> BSHIFT);
+
+            bpb2[i] = (mem_fx)bp_wclamp(v);
+        }
+    }
+    /*
+     * 隐藏层往回：一边更新 W1，一边攒出"注意力输出该往哪调"。
+     * 用更新前的权重算输入梯度，否则等于拿新参数解释旧输出。
+     */
+    memset(bpdin, 0, sizeof bpdin);
+    for (u = 0; u < BP_HID; u++) {
+        mem_fx *w = &bpw1[(size_t)u * BP_IN];
+        unsigned char *mw = &bpm1[(size_t)u * BP_IN];
+
+        for (i = 0; i < BP_IN; i++) {
+            mem_i64 grad = ((mem_i64)bpx[i] * bpdh[u]) >> BSHIFT;
+            mem_i64 d = bp_adam(&bpam1[(size_t)u * BP_IN + i],
+                                &bpav1[(size_t)u * BP_IN + i], grad, lr) *
+                        bp_lim(mw[i]) / 255;
+            {
+                mem_i64 v = (mem_i64)w[i] + d;
+
+                bpdin[i] = (mem_fx)bp_aclamp((mem_i64)bpdin[i] +
+                                             (((mem_i64)w[i] * bpdh[u]) >> BSHIFT));
+                w[i] = (mem_fx)bp_wclamp(v);
+                bp_touch(&mw[i], d);
+            }
+        }
+        {
+            mem_i64 v = (mem_i64)bpb1[u] + (((mem_i64)bpdh[u] * lr) >> BSHIFT);
+
+            bpb1[u] = (mem_fx)bp_wclamp(v);
+        }
+    }
+    /*
+     * 梯度过注意力回到窗口：每个位置拿回自己那份，嵌入和位置各自承担。
+     * 位置表没有成熟度——它每个位置只被访问一次，记账没有意义。
+     */
+    att_backward(bpdin);
+    dwin = att_dx();
+    for (t = 0; t < BP_CTX; t++) {
+        mem_fx *row = &bpe[(size_t)bpctx[t] * BP_EMB];
+        unsigned char *mrow = &bpme[(size_t)bpctx[t] * BP_EMB];
+
+        for (k = 0; k < BP_EMB; k++) {
+            mem_i64 gw = dwin[(size_t)t * BP_EMB + k];
+            mem_i64 step = bp_adam(&bpame[(size_t)bpctx[t] * BP_EMB + k],
+                                   &bpave[(size_t)bpctx[t] * BP_EMB + k], gw, lr);
+            mem_i64 d = step * bp_lim(mrow[k]) / 255;
+            mem_i64 v = (mem_i64)row[k] + d;
+            mem_i64 p = (mem_i64)bppos[(size_t)t * BP_EMB + k] + step;
+            if (v > BP_ECLAMP)
+                v = BP_ECLAMP;
+            else if (v < -BP_ECLAMP)
+                v = -BP_ECLAMP;
+            if (p > BP_PCLAMP)
+                p = BP_PCLAMP;
+            else if (p < -BP_PCLAMP)
+                p = -BP_PCLAMP;
+            row[k] = (mem_fx)v;
+            bppos[(size_t)t * BP_EMB + k] = (mem_fx)p;
+            bp_touch(&mrow[k], d);
+        }
+    }
+}
+
+int bp_train(const unsigned char *ctx, unsigned char target)
+{
+    mem_fx dlog[BP_OUT];
+    int loss;
+
+    if (!bpe)
+        bp_init();
+    /*
+     * 学习率随步数衰减。定标是 Q20：lr 取 2048 时，一步位移落在 1 上下，
+     * 右移直接截成 0 或 1，二十万步累计还不到初值的百分之一，权重等于
+     * 没训。给到 32768，单步能走几十个单位，再慢慢收到 2048。
+     */
+    bplr = (mem_i32)(1024 / (1 + (mem_i64)bpstep / 8000));
+    if (bplr < 128)
+        bplr = 128;
+    att_set_lr(bplr);
+    bp_put(ctx);
+    bp_run();
+    loss = bp_grad(target, dlog);
+    if (bpdiag && bpstep < 8u)
+        fprintf(stderr,
+                "s%u loss %d | t %u | logit0..2 %d %d %d | h0 %d | w2_00 %d | w1_00 %d | e %d %d\n",
+                bpstep, loss, target, bpl[0], bpl[1], bpl[2], bph[0],
+                bpw2[0], bpw1[0], bpe[0], bpe[1]);
+    bp_back(dlog);
+    bpstep++;
+    return loss;
+}
+
+/*
+ * 采样。贪心在字节级必然踩进两三个字的小环，跳出环靠的不是更大模型，
+ * 是别每次都取第一名。温度与 top-k 都在这里，训练那边不用管。
+ */
+unsigned int bp_pick(const mem_fx *score, int temp_q, unsigned int topk)
+{
+    double p[BP_OUT];
+    double sum = 0.0;
+    double r;
+    unsigned int i;
+    unsigned int keep = BP_OUT;
+
+    if (temp_q <= 0)
+        temp_q = 65536;
+    if (topk > 0 && topk < BP_OUT)
+        keep = topk;
+    /* 取前 keep 名：分数过一遍，找第 keep 大的阈值。类只有 256，直接排。 */
+    {
+        mem_fx th = (mem_fx)-BP_ACLAMP;
+
+        if (keep < BP_OUT) {
+            mem_fx tmp[BP_OUT];
+
+            memcpy(tmp, score, sizeof tmp);
+            for (i = 0; i < keep; i++) {
+                unsigned int j;
+                unsigned int best = i;
+
+                for (j = i + 1; j < BP_OUT; j++)
+                    if (tmp[j] > tmp[best])
+                        best = j;
+                {
+                    mem_fx s = tmp[i];
+
+                    tmp[i] = tmp[best];
+                    tmp[best] = s;
+                }
+            }
+            th = tmp[keep - 1];
+        }
+        /*
+         * 分数是 Q20，温度是 Q16 的倍数，两套定标差 16 倍。
+         * 早先直接按 Q16 除，等于把 logit 放大十六倍，采样退化成贪心，
+         * 一路只会挑第一名，生成锁死在一个字节上。
+         */
+        for (i = 0; i < BP_OUT; i++) {
+            if (keep < BP_OUT && score[i] < th) {
+                p[i] = 0.0;
+                continue;
+            }
+            p[i] = exp((score[i] - th) / (16.0 * (double)temp_q));
+            sum += p[i];
+        }
+        if (sum <= 0.0) {
+            unsigned int best = 0;
+
+            for (i = 1; i < BP_OUT; i++)
+                if (score[i] > score[best])
+                    best = i;
+            return best;
+        }
+        bprnd = bprnd * 1664525u + 1013904223u;
+        r = (double)((bprnd >> 8) & 0xffffu) / 65536.0 * sum;
+        for (i = 0; i < BP_OUT; i++) {
+            if (p[i] <= 0.0)
+                continue;
+            r -= p[i];
+            if (r <= 0.0)
+                return i;
+        }
+    }
+    return 0u;
+}
+
+mem_u32 bp_size(void)
+{
+    size_t w = (size_t)BP_OUT * BP_EMB + (size_t)BP_HID * BP_IN + BP_HID +
+               (size_t)BP_OUT * BP_HID + BP_OUT;
+    /* 成熟度只跟着三张带梯度的表走，b1/b2 没有，不能算进 w。 */
+    size_t m = (size_t)BP_OUT * BP_EMB + (size_t)BP_HID * BP_IN +
+               (size_t)BP_OUT * BP_HID;
+
+    /* 魔数 + 权重四字节 + 成熟度一字节 + 位置表四字节 + 注意力整块。 */
+    return (mem_u32)(4 + 4 * w + m + 4 * (size_t)(BP_CTX * BP_EMB) + att_size());
+}
+
+mem_u32 bp_get(void *out, mem_u32 cap)
+{
+    unsigned char *z = (unsigned char *)out;
+    mem_u32 need = bp_size();
+    mem_u32 off = 0;
+
+    if (!out || cap < need || !bpe)
+        return 0;
+    memcpy(z + off, &(mem_u32){BP_MAGIC3}, 4);
+    off += 4;
+#define BP_PUT(ptr, n)                                         \
+    do {                                                       \
+        memcpy(z + off, (ptr), (size_t)(n) * sizeof(mem_fx));  \
+        off += (size_t)(n) * sizeof(mem_fx);                   \
+    } while (0)
+    BP_PUT(bpe, (size_t)BP_OUT * BP_EMB);
+    BP_PUT(bpw1, (size_t)BP_HID * BP_IN);
+    BP_PUT(bpb1, BP_HID);
+    BP_PUT(bpw2, (size_t)BP_OUT * BP_HID);
+    BP_PUT(bpb2, BP_OUT);
+#undef BP_PUT
+    memcpy(z + off, bpme, (size_t)BP_OUT * BP_EMB);
+    off += (mem_u32)((size_t)BP_OUT * BP_EMB);
+    memcpy(z + off, bpm1, (size_t)BP_HID * BP_IN);
+    off += (mem_u32)((size_t)BP_HID * BP_IN);
+    memcpy(z + off, bpm2, (size_t)BP_OUT * BP_HID);
+    off += (mem_u32)((size_t)BP_OUT * BP_HID);
+    memcpy(z + off, bppos, sizeof(mem_fx) * (size_t)(BP_CTX * BP_EMB));
+    off += (mem_u32)(sizeof(mem_fx) * (size_t)(BP_CTX * BP_EMB));
+    off += att_get(z + off, need - off);
+    return off;
+}
+
+int bp_set(const void *in, mem_u32 n)
+{
+    const unsigned char *z = (const unsigned char *)in;
+    mem_u32 off = 0;
+    mem_u32 magic;
+    size_t w = (size_t)BP_OUT * BP_EMB + (size_t)BP_HID * BP_IN + BP_HID +
+               (size_t)BP_OUT * BP_HID + BP_OUT;
+    size_t m = (size_t)BP_OUT * BP_EMB + (size_t)BP_HID * BP_IN +
+               (size_t)BP_OUT * BP_HID;
+    int has_meta;
+    int has_att;
+
+    if (!in || n < 8)
+        return 0;
+    memcpy(&magic, z, 4);
+    if (magic != BP_MAGIC && magic != BP_MAGIC2 && magic != BP_MAGIC3)
+        return 0;
+    has_meta = (magic != BP_MAGIC);
+    has_att = (magic == BP_MAGIC3);
+    off = 4;
+    if (n < 4 + 4 * (mem_u32)w + (has_meta ? (mem_u32)m : 0u) +
+                (has_att ? (mem_u32)(4 * (size_t)(BP_CTX * BP_EMB) + att_size()) : 0u))
+        return 0;
+    if (!bpe)
+        bp_init();
+#define BP_TAKE(ptr, cnt)                                       \
+    do {                                                        \
+        memcpy((ptr), z + off, (size_t)(cnt) * sizeof(mem_fx)); \
+        off += (size_t)(cnt) * sizeof(mem_fx);                  \
+    } while (0)
+    BP_TAKE(bpe, (size_t)BP_OUT * BP_EMB);
+    BP_TAKE(bpw1, (size_t)BP_HID * BP_IN);
+    BP_TAKE(bpb1, BP_HID);
+    BP_TAKE(bpw2, (size_t)BP_OUT * BP_HID);
+    BP_TAKE(bpb2, BP_OUT);
+#undef BP_TAKE
+    if (has_meta) {
+        memcpy(bpme, z + off, (size_t)BP_OUT * BP_EMB);
+        off += (mem_u32)((size_t)BP_OUT * BP_EMB);
+        memcpy(bpm1, z + off, (size_t)BP_HID * BP_IN);
+        off += (mem_u32)((size_t)BP_HID * BP_IN);
+        memcpy(bpm2, z + off, (size_t)BP_OUT * BP_HID);
+        off += (mem_u32)((size_t)BP_OUT * BP_HID);
+    } else {
+        /* 旧模型没有成熟度，按全零起步，就当每一步都在长。 */
+        memset(bpme, 0, (size_t)BP_OUT * BP_EMB);
+        memset(bpm1, 0, (size_t)BP_HID * BP_IN);
+        memset(bpm2, 0, (size_t)BP_OUT * BP_HID);
+    }
+    if (has_att) {
+        memcpy(bppos, z + off, sizeof(mem_fx) * (size_t)(BP_CTX * BP_EMB));
+        off += (mem_u32)(sizeof(mem_fx) * (size_t)(BP_CTX * BP_EMB));
+        att_set(z + off, n - off);
+    }
+    return 1;
+}
