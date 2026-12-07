@@ -42,6 +42,11 @@ void bp_init(void);
  * 返回交叉熵的千分比（0..6000），调用方自己累计。 */
 int bp_train(const unsigned short *ctx, unsigned int target);
 /*
+ * 蒸馏一步：目标是整条分布（已归一化），不是独热。
+ * 用来让网络去学计数表的形状，而不是只学"这一个字对"。
+ */
+int bp_train_soft(const unsigned short *ctx, const double *tgt);
+/*
  * 一窗多题：窗里末尾 span 个位置各猜一次下一位，前向一次，梯度攒齐回传一次。
  * targets[k] 是位置 BP_CTX-span+k 的下一位。返回末位那道题的损失。
  */

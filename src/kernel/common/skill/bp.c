@@ -667,6 +667,70 @@ int bp_train(const unsigned short *ctx, unsigned int target)
 }
 
 /*
+ * 蒸馏一步：目标不是独热，而是一整条分布（已归一化）。
+ *
+ * 独热只说"这个字对，其余全错"，梯度里只有一个正位；三元表知道
+ * "这几个字都接得上、那个更常见"，整条坡度密得多，一步能改到的东西
+ * 不止一个方向。表当老师，网络是唯一输出，两者不打架。
+ */
+int bp_train_soft(const unsigned short *ctx, const double *tgt)
+{
+    mem_fx dlog[BP_OUT];
+    double p[BP_OUT];
+    double mx;
+    double sum = 0.0;
+    double loss = 0.0;
+    unsigned int i;
+    int base = BP_CTX - 1;
+
+    if (!bpe)
+        bp_init();
+    bplr = (mem_i32)(2048 / (1 + (mem_i64)bpstep / 40000));
+    if (bplr < 256)
+        bplr = 256;
+    att_set_lr(bplr);
+    bp_put(ctx);
+    if (bp_noatt) {
+        memset(bpdx, 0, sizeof bpdx);
+    } else {
+        att_forward(bpxw);
+        att_dy_clear();
+    }
+    bp_run(base);
+
+    mx = bpl[0] / (double)BONE;
+    for (i = 1; i < BP_OUT; i++) {
+        double v = bpl[i] / (double)BONE;
+
+        if (v > mx)
+            mx = v;
+    }
+    for (i = 0; i < BP_OUT; i++) {
+        p[i] = exp(bpl[i] / (double)BONE - mx);
+        sum += p[i];
+    }
+    for (i = 0; i < BP_OUT; i++)
+        p[i] /= sum;
+
+    /*
+     * 目标分布大部分位置是二元的极小值，对损失贡献可以忽略；
+     * 只累加真正有份量的几项，否则每步两千次 log 比矩阵乘还贵。
+     */
+    for (i = 0; i < BP_OUT; i++)
+        if (tgt[i] > 1e-4)
+            loss -= tgt[i] * log(p[i] > 1e-12 ? p[i] : 1e-12);
+    for (i = 0; i < BP_OUT; i++)
+        dlog[i] = (mem_fx)((tgt[i] - p[i]) * 32768.0);
+
+    bp_back_head(base, dlog);
+    bp_back_input(bplr);
+    bpstep++;
+    if (loss > 6000.0)
+        loss = 6000.0;
+    return (int)(loss * 1000.0);
+}
+
+/*
  * 采样。贪心在字节级必然踩进两三个字的小环，跳出环靠的不是更大模型，
  * 是别每次都取第一名。温度与 top-k 都在这里，训练那边不用管。
  */
