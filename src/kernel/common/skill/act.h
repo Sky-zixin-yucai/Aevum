@@ -62,6 +62,7 @@ void act_grow_to(mem_u32 n);
 void act_set_units(mem_u32 n);
 mem_u32 act_units(void);mem_u32 act_unit_cap(void);
 void act_set_ugrow(int on);
+void act_set_batch(mem_u32 n);
 mem_fx act_unit_a(mem_u32 k);
 void act_set_aug(mem_u32 n);
 mem_u32 act_augs(void);
@@ -111,5 +112,6 @@ mem_fx act_noise_level(void);
 void act_seed_set(mem_u32 s);
 
 #endif
+
 
 

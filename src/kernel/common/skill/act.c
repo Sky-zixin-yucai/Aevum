@@ -160,6 +160,9 @@ static mem_u32 act_ul_stall;
 #define ACT_UTRIAL_NONE 0xffffffffu
 static mem_u32 act_utrial;
 static mem_u32 act_ut_win;
+static mem_i64 *act_bsum;   /* nout*ACT_IN：一批里攒下的 err*feat */
+static mem_u32 act_bn;
+static mem_u32 act_batch = 1u;
 static mem_i64 act_ut_base;
 /* 自动长基默认关：结构通,numeric 上还没换来效果,不能默认开。 */
 static int act_ugrow;
@@ -371,6 +374,10 @@ static int act_grow(mem_u32 need)
     if (!p)
         return 0;
     act_ybuf = p;
+    p = realloc(act_bsum, (size_t)act_nout * ACT_IN * sizeof(mem_i64));
+    if (!p)
+        return 0;
+    act_bsum = p;
     p = realloc(act_ul_corr, (size_t)act_nout * ACT_IN * sizeof(mem_i64));
     if (!p)
         return 0;
@@ -627,6 +634,21 @@ int act_set_width(mem_u32 n)
                 for (j = 0; j < ACT_IN; j++)
                     nc[(size_t)i * ACT_IN + j] = act_ul_corr[(size_t)i * ACT_IN + j];
             }
+        {
+            mem_i64 *nb3 = (mem_i64 *)calloc((size_t)n * ACT_IN, sizeof(mem_i64));
+
+            if (!nb3) {
+                free(nc); free(nb2);
+                act_nout = n;
+                return 0;
+            }
+            if (act_bsum)
+                for (i = 0; i < n && i < old; i++)
+                    for (j = 0; j < ACT_IN; j++)
+                        nb3[(size_t)i * ACT_IN + j] = act_bsum[(size_t)i * ACT_IN + j];
+            free(act_bsum);
+            act_bsum = nb3;
+        }
         free(act_ul_corr);
         free(act_ul_e);
         act_ul_corr = nc;
@@ -704,7 +726,10 @@ void act_init(void)
     act_utrial = ACT_UTRIAL_NONE;
     act_ut_win = 0;
     act_ut_base = 0;
+    act_bn = 0;
     for (i = 0; i < act_nout; i++) {
+        for (j = 0; j < ACT_IN; j++)
+            act_bsum[(size_t)i * ACT_IN + j] = 0;
         act_ul_e[i] = 0;
         for (j = 0; j < ACT_IN; j++)
             act_ul_corr[(size_t)i * ACT_IN + j] = 0;
@@ -1114,6 +1139,7 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
             if ((y[i] >= 65536 && err > 0) || (y[i] <= -65536 && err < 0))
                 continue;
             if (act_utrial == ACT_UTRIAL_NONE) {
+            if (act_batch <= 1u) {
             for (j = 0; j < ACT_IN; j++) {
                 mem_i64 dw;
 
@@ -1130,6 +1156,10 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
                         v = -ACT_CAP;
                     EXW(act_cur,i,j) = (mem_fx)v;
                 }
+            }
+            } else {
+                for (j = 0; j < ACT_IN; j++)
+                    act_bsum[(size_t)i * ACT_IN + j] += err * (mem_i64)feat[j];
             }
             }
             /*
@@ -1156,6 +1186,35 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
                     EUA(i,k) = (mem_fx)v;
                 }
             }
+            }
+        }
+        /*
+         * 一批攒够就按批平均推一次。单样本推一次，噪声大过信号；平均之后
+         * 步长还是同一个，方向清楚了。
+         */
+        if (act_batch > 1u && act_utrial == ACT_UTRIAL_NONE) {
+            act_bn++;
+            if (act_bn >= act_batch) {
+                for (i = 0; i < act_nout; i++)
+                    for (j = 0; j < ACT_IN; j++) {
+                        mem_i64 g = act_bsum[(size_t)i * ACT_IN + j] / (mem_i64)act_bn;
+                        mem_i64 dw;
+
+                        act_bsum[(size_t)i * ACT_IN + j] = 0;
+                        dw = g * ACT_TLR / 4294967296LL;
+                        if (dw == 0)
+                            continue;
+                        {
+                            mem_i64 v = (mem_i64)EXW(act_cur,i,j) + dw;
+
+                            if (v > ACT_CAP)
+                                v = ACT_CAP;
+                            else if (v < -ACT_CAP)
+                                v = -ACT_CAP;
+                            EXW(act_cur,i,j) = (mem_fx)v;
+                        }
+                    }
+                act_bn = 0;
             }
         }
         act_ul_n++;
@@ -1589,6 +1648,12 @@ mem_u32 act_units(void)
 }
 
 /* 每个基的系数，诊断用：看它到底学到了东西还是原地躺着。 */
+void act_set_batch(mem_u32 n)
+{
+    act_batch = n ? n : 1u;
+    act_bn = 0;
+}
+
 void act_set_ugrow(int on)
 {
     act_ugrow = on;
@@ -1829,6 +1894,10 @@ void act_seed_set(mem_u32 s)
 {
     act_seed = s ? s : 1u;
 }
+
+
+
+
 
 
 
