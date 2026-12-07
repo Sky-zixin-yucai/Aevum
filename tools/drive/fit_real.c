@@ -196,6 +196,9 @@ static int g_byte_mode;
 static unsigned int g_onehot;
 static int g_cls;
 static unsigned int g_cls_label;
+static const char *g_seedcar;
+static unsigned int g_gen;
+static int g_probe;
 static mem_fx g_tgt0;
 
 static void take_byte(void)
@@ -317,12 +320,125 @@ static void take_cls(void)
             te += (best == (unsigned int)g_ty[i]) ? 0 : 10000;
         }
         act_clear_label();
-        printf("%u,%lld,%lld,%u\n", g_steps_done,
-               g_train_cnt ? g_train_err / (long long)g_train_cnt : 0,
-               g_test_n ? te / (long long)g_test_n : 0, act_units());
-        fflush(stdout);
+        if (g_gen)
+            fprintf(stderr, "%u,%lld,%lld,%u\n", g_steps_done,
+                    g_train_cnt ? g_train_err / (long long)g_train_cnt : 0,
+                    g_test_n ? te / (long long)g_test_n : 0, act_units());
+        else {
+            printf("%u,%lld,%lld,%u\n", g_steps_done,
+                   g_train_cnt ? g_train_err / (long long)g_train_cnt : 0,
+                   g_test_n ? te / (long long)g_test_n : 0, act_units());
+            fflush(stdout);
+        }
         g_train_err = 0;
         g_train_cnt = 0;
+    }
+}
+
+/*
+ * 从小车权重起步：车那份 .act 是 36 个整数的纯文本（2 类 × 17 维 + 2 偏置），
+ * 直接读进来铺到当前输出的前两类、前十七维，其余留零。
+ * 车学的是"看见什么该怎么动"，和"看字节猜下一字节"不是同一个任务，
+ * 能带过来的只是同一套结构的起始姿态，不是知识。
+ */
+static int seed_car(const char *path)
+{
+    FILE *fp = fopen(path, "r");
+    long v[64];
+    int n = 0;
+    int k;
+    unsigned int i;
+    mem_fx *w;
+    mem_fx *b;
+
+    if (!fp) {
+        fprintf(stderr, "seedcar: cannot open %s\n", path);
+        return 0;
+    }
+    while (n < 64 && fscanf(fp, "%ld", &v[n]) == 1)
+        n++;
+    fclose(fp);
+    if (n < 36) {
+        fprintf(stderr, "seedcar: %s has %d numbers, need 36\n", path, n);
+        return 0;
+    }
+    w = act_w();
+    b = act_b();
+    for (k = 0; k < 2; k++) {
+        for (i = 0; i < 17u; i++)
+            w[(size_t)k * act_nin_of() + i] = (mem_fx)v[k * 17 + i];
+        b[k] = (mem_fx)v[34 + k];
+    }
+    fprintf(stderr, "seedcar: %s 的前 2 类 × 17 维已铺进输出层\n", path);
+    return 1;
+}
+
+/* 生成：拿最后 w 个字节当上下文，取分数最高的那一类，喂回去，接着猜。 */
+static void gen_text(unsigned int n)
+{
+    unsigned int w = g_onehot;
+    struct act_out out;
+    unsigned int i;
+    unsigned int j;
+    unsigned int k;
+
+    if (!w || !g_ring || !g_byte_mode) {
+        fprintf(stderr, "gen: needs --byte --onehot\n");
+        return;
+    }
+    for (k = 0; k < n; k++) {
+        const mem_fx *y;
+        unsigned int best = 0u;
+        unsigned char b;
+
+        for (i = 0; i < w; i++) {
+            unsigned int c = (unsigned int)g_ring[(g_ring_n - w + i) % w];
+            mem_fx *row = &g_cur[(size_t)i * 256u];
+
+            for (j = 0; j < 256u; j++)
+                row[j] = (mem_fx)(j == c ? 32768 : -32768);
+        }
+        act_clear_label();
+        act_step(g_cur, &out);
+        y = act_out_vec();
+        for (j = 1; j < act_width(); j++)
+            if (y[j] > y[best])
+                best = j;
+        b = (unsigned char)best;
+        fputc((int)b, stdout);
+        g_ring[g_ring_n % w] = (mem_fx)b;
+        g_ring_n++;
+    }
+    fflush(stdout);
+}
+
+/* 探针：拿存下来的前十六个窗口，看模型到底给每一类多少分。 */
+static void probe(void)
+{
+    unsigned int k;
+    unsigned int j;
+
+    for (k = 0; k < g_test_n && k < 16u; k++) {
+        const mem_fx *tx = &g_tx[(size_t)k * act_nin_of()];
+        struct act_out out;
+        const mem_fx *y;
+        unsigned int b = 0u;
+        mem_fx hi = 0;
+        mem_fx sec = 0;
+
+        act_clear_label();
+        act_step(tx, &out);
+        y = act_out_vec();
+        for (j = 1; j < act_width(); j++)
+            if (y[j] > y[b])
+                b = j;
+        hi = y[b];
+        for (j = 0; j < act_width(); j++)
+            if (j != b && y[j] > sec)
+                sec = y[j];
+        fprintf(stderr, "probe %2u argmax=0x%02X(%3u) hi=%ld sec=%ld truth=0x%02X %s\n",
+                k, b, b, (long)hi, (long)sec,
+                (unsigned int)g_ty[k], (b == (unsigned int)g_ty[k]) ? "ok" : "MISS");
     }
 }
 
@@ -342,10 +458,15 @@ static void on_byte_byte(unsigned char c){
     if (g_onehot) {
         unsigned int w = g_onehot;
 
-        g_ring[g_ring_n % w] = (mem_fx)c;
-        g_ring_n++;
-        if (g_ring_n <= w)
+        /*
+         * 目标是"下一个字节"，它绝不能出现在窗口里。先拿已读的历史拼窗口、
+         * 猜这一拍，猜完才把 c 推进 ring——顺序颠倒就成了抄窗口末位。
+         */
+        if (g_ring_n < w) {
+            g_ring[g_ring_n % w] = (mem_fx)c;
+            g_ring_n++;
             return;
+        }
         for (i = 0; i < w; i++) {
             unsigned int b = (unsigned int)g_ring[(g_ring_n - w + i) % w];
             unsigned int j;
@@ -360,6 +481,8 @@ static void on_byte_byte(unsigned char c){
             take_cls();
         else
             take_byte();
+        g_ring[g_ring_n % w] = (mem_fx)c;
+        g_ring_n++;
         return;
     }
     g_ring[g_ring_n % dim] = v;
@@ -550,6 +673,12 @@ int main(int argc, char **argv)
             g_onehot = (unsigned int)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cls"))
             g_cls = 1;
+        else if (!strcmp(argv[i], "--seedcar") && i + 1 < argc)
+            g_seedcar = argv[++i];
+        else if (!strcmp(argv[i], "--gen") && i + 1 < argc)
+            g_gen = (unsigned int)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--probe"))
+            g_probe = 1;
     }
     if (!path) {
         fprintf(stderr, "usage: fit_real --data <path> [--model <file>] "
@@ -588,6 +717,8 @@ int main(int argc, char **argv)
     act_set_batch(g_batch);
     if (g_cls)
         act_set_cls(1u);
+    if (g_seedcar)
+        seed_car(g_seedcar);
 
     dim = act_nin_of();
     g_prev = (mem_fx *)calloc(dim, sizeof(mem_fx));
@@ -604,8 +735,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "out of memory for dim %u\n", dim);
         return 1;
     }
-    printf("step,train,test,units\n");
-    fflush(stdout);
+    if (!g_gen) {
+        printf("step,train,test,units\n");
+        fflush(stdout);
+    }
     while (g_steps_done < g_max_steps && fgets(line, sizeof line, fp))
         feed_line(line, on_byte);
     fclose(fp);
@@ -615,5 +748,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "saved: %s (total %u steps)\n", g_model, act_steps());
     if (g_dump)
         dump_model(g_dump);
+    if (g_probe)
+        probe();
+    if (g_gen)
+        gen_text(g_gen);
     return 0;
 }
