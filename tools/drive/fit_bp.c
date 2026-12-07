@@ -293,19 +293,52 @@ static void prime(const char *s)
  * 早先用环形下标直接覆盖最旧一格，窗口顺序被打乱，
  * 模型看到的不是历史，生成必然是乱码。
  */
-static void gen_text(unsigned int n)
+/*
+ * 生成的字节不靠 shell 重定向落地。cmd 与 PowerShell 的重定向语法不一样，
+ * 少写一个符号状态行就混进结果，或者干脆没写出文件。这里自己写。
+ * 落 .txt 时带 BOM，记事本双击就能认成 UTF-8；落别的后缀就是裸字节。
+ */
+static void gen_text(unsigned int n, const char *outpath)
 {
+    unsigned char *buf;
+    size_t used = 0;
     unsigned int k;
+    size_t cap = (size_t)n + 8;
 
+    buf = (unsigned char *)malloc(cap);
+    if (!buf)
+        return;
     for (k = 0; k < n; k++) {
         const mem_fx *s = bp_forward(g_win);
         unsigned int b = bp_pick(s, g_temp, g_topk);
 
-        fputc((int)b, stdout);
+        buf[used++] = (unsigned char)b;
         memmove(g_win, g_win + 1, BP_CTX - 1);
         g_win[BP_CTX - 1] = (unsigned char)b;
     }
-    fflush(stdout);
+    if (outpath) {
+        FILE *fp = fopen(outpath, "wb");
+
+        if (fp) {
+            size_t len = strlen(outpath);
+            int txt = len > 4 && !strcmp(outpath + len - 4, ".txt");
+
+            if (txt) {
+                fputc(0xEF, fp);
+                fputc(0xBB, fp);
+                fputc(0xBF, fp);
+            }
+            fwrite(buf, 1, used, fp);
+            fclose(fp);
+            fprintf(stderr, "wrote: %s (%u bytes)\n", outpath, (unsigned int)used);
+        } else {
+            fprintf(stderr, "cannot write %s\n", outpath);
+        }
+    } else {
+        fwrite(buf, 1, used, stdout);
+        fflush(stdout);
+    }
+    free(buf);
 }
 
 int main(int argc, char **argv)
@@ -313,6 +346,7 @@ int main(int argc, char **argv)
     const char *data = NULL;
     const char *model = NULL;
     const char *prompt = NULL;
+    const char *outpath = NULL;
     char line[1 << 20];
     FILE *fp;
     int i;
@@ -340,6 +374,8 @@ int main(int argc, char **argv)
             g_span = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--prompt") && i + 1 < argc)
             prompt = argv[++i];
+        else if (!strcmp(argv[i], "--out") && i + 1 < argc)
+            outpath = argv[++i];
     }
     if (!model) {
         fprintf(stderr, "need --model\n");
@@ -394,7 +430,7 @@ int main(int argc, char **argv)
     if (g_gen) {
         if (prompt)
             prime(prompt);
-        gen_text(g_gen);
+        gen_text(g_gen, outpath);
     }
     return 0;
 }
