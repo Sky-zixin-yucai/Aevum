@@ -5,6 +5,8 @@
   <p><sub>MPL-2.0 · WebGL2 引擎 · 32 位 x86 内核 · RV32 Fortuna 内核 · 自造 RISC-V 机器</sub></p>
   <p><a href="README.md">English</a> · <b>简体中文</b></p>
   <p><a href="https://origintech.live/products/aevum?o=00dc650"><img src="https://origintech.live/badge.svg" width="200" height="44" alt="Featured on Origin Tech"></a></p>
+  <p><a href="https://atomgit.com/AevumArk/Aevum"><img src="https://atomgit.com/AevumArk/Aevum/star/new_badge.svg" height="44" alt="Aevum on AtomGit"></a></p>
+  <p><sub>国内托管在 <a href="https://atomgit.com/AevumArk/Aevum">AtomGit</a>，与 GitHub 同一份提交，国内访问更快。</sub></p>
 </div>
 
 <br>
@@ -374,7 +376,7 @@ make run-disk
 
 ## 许可
 
-代码是 **MPL-2.0**，见 [LICENSE](LICENSE)。行为准则见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)，参与开发见 [CONTRIBUTING.md](CONTRIBUTING.md)。仓库地址：`https://github.com/Sky-zixin-yucai/Aevum`，维护邮箱：`open@mrhua.cn`。
+代码是 **MPL-2.0**，见 [LICENSE](LICENSE)。行为准则见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)，参与开发见 [CONTRIBUTING.md](CONTRIBUTING.md)。仓库地址：`https://github.com/Sky-zixin-yucai/Aevum`，国内镜像：`https://atomgit.com/AevumArk/Aevum`，维护邮箱：`open@mrhua.cn`。
 
 角色模型、贴图和动作素材各自遵循原授权。代码许可证不覆盖这些资产。
 
