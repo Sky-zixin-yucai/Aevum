@@ -86,6 +86,14 @@ void bp_set_lrfix(mem_fx lr);
  */
 void bp_set_batch(int n);
 
+/*
+ * 一批样本并行跑：ctxs 是 n 段窗口首尾相接（每段 BP_CTX 个 id），
+ * targets 是各段的下一个字。返回这一批的损失累加（千分比）。
+ * 多线程编译时自动分流，单线程编译时就是普通的一批。
+ */
+int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
+                 int n);
+
 /* 整模型存取：一块字节，调用方自己写文件。 */
 mem_u32 bp_size(void);
 mem_u32 bp_get(void *out, mem_u32 cap);

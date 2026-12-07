@@ -38,6 +38,7 @@ static unsigned int g_topk = 40u;
 static unsigned int g_probe;
 static size_t g_skip;
 static int g_span = 1;
+static int g_par = 1;
 static double g_pa, g_pb, g_pc;
 static unsigned int g_pn;
 static unsigned int g_seed = 20261207u;
@@ -331,6 +332,37 @@ static int train_once(void)
     return bp_train(g_win, g_ids[off + (size_t)BP_CTX]);
 }
 
+/*
+ * 一批并行：攒 n 个连续窗口，交给 bp_train_par 一次跑完。
+ * 块内连续、块间跳的规则和单步那条一样，换了并行不该换取样方式。
+ */
+static unsigned short g_bctx[64 * BP_CTX];
+static unsigned short g_btg[64];
+
+static int train_batch(int n)
+{
+    int k;
+
+    if (n > 64)
+        n = 64;
+    for (k = 0; k < n; k++) {
+        size_t off;
+
+        if (!g_off || (g_step % 2000u) == 0u) {
+            size_t room = g_n - (size_t)BP_CTX - 1;
+
+            g_off = (size_t)(rnd32() % (unsigned int)(room ? room : 1));
+        }
+        off = g_off++;
+        if (off + (size_t)BP_CTX >= g_n)
+            g_off = 0;
+        memcpy(g_bctx + (size_t)k * BP_CTX, g_ids + off,
+               (size_t)BP_CTX * sizeof(unsigned short));
+        g_btg[k] = g_ids[off + (size_t)BP_CTX];
+    }
+    return bp_train_par(g_bctx, g_btg, n);
+}
+
 /* 只把上下文塞进窗口，不训练。短上下文重复填满，不留零 id。 */
 static void prime(const char *s)
 {
@@ -468,6 +500,8 @@ int main(int argc, char **argv)
             g_skip = (size_t)strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--span") && i + 1 < argc)
             g_span = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--par") && i + 1 < argc)
+            g_par = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc)
             bp_set_batch(atoi(argv[++i]));
         else if (!strcmp(argv[i], "--prompt") && i + 1 < argc)
@@ -558,15 +592,33 @@ int main(int argc, char **argv)
     if (g_max) {
         clock_t t0 = clock();
 
-        while (g_step < g_max) {
-            g_loss += train_once();
-            g_step++;
-            g_cnt++;
-            if ((g_step % 2000u) == 0u) {
-                fprintf(stderr, "%u,%lld,%u\n", g_step, g_loss / (long long)g_cnt,
-                        bp_steps());
-                g_loss = 0;
-                g_cnt = 0;
+        if (g_par > 1) {
+            while (g_step < g_max) {
+                unsigned int take = (unsigned int)g_par;
+
+                if (g_step + take > g_max)
+                    take = g_max - g_step;
+                g_loss += train_batch((int)take);
+                g_step += take;
+                g_cnt += take;
+                if (g_cnt >= 2000u) {
+                    fprintf(stderr, "%u,%lld,%u\n", g_step,
+                            g_loss / (long long)g_cnt, bp_steps());
+                    g_loss = 0;
+                    g_cnt = 0;
+                }
+            }
+        } else {
+            while (g_step < g_max) {
+                g_loss += train_once();
+                g_step++;
+                g_cnt++;
+                if ((g_step % 2000u) == 0u) {
+                    fprintf(stderr, "%u,%lld,%u\n", g_step,
+                            g_loss / (long long)g_cnt, bp_steps());
+                    g_loss = 0;
+                    g_cnt = 0;
+                }
             }
         }
         fprintf(stderr, "train %.1f s, %.0f step/s\n",

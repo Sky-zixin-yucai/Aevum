@@ -317,9 +317,10 @@ static void bp_run(int base)
     for (u = 0; u < BP_HID; u++) {
         mem_i64 z = bpb1[u];
         const mem_fx *w = &bpw1[(size_t)u * BP_IN];
+        unsigned int i2;
 
-        for (i = 0; i < BP_IN; i++)
-            z += ((mem_i64)w[i] * bpx[i]) >> BSHIFT;
+        for (i2 = 0; i2 < BP_IN; i2++)
+            z += ((mem_i64)w[i2] * bpx[i2]) >> BSHIFT;
         bpz[u] = (mem_fx)bp_aclamp(z);
         {
             mem_i64 a = bpz[u] < 0 ? -(mem_i64)bpz[u] : (mem_i64)bpz[u];
@@ -338,9 +339,10 @@ static void bp_run(int base)
     for (i = 0; i < BP_OUT; i++) {
         mem_i64 s = bpb2[i];
         const mem_fx *w = &bpe[(size_t)i * BP_EMB];
+        unsigned int k2;
 
-        for (k = 0; k < BP_EMB; k++)
-            s += ((mem_i64)w[k] * bpzp[k]) >> BSHIFT;
+        for (k2 = 0; k2 < BP_EMB; k2++)
+            s += ((mem_i64)w[k2] * bpzp[k2]) >> BSHIFT;
         /*
          * 输出先右移四位再进 softmax。bpe 与 bpzp 都是 ±0.5 量级，
          * 四千零九十六路加起来 logit 能到正负一百，softmax 直接独热，
@@ -762,6 +764,301 @@ static void bp_flush(void)
         bpgpos[i] = 0;
     }
     bp_batchn_now = 0;
+}
+
+/*
+ * ===== 按样本并行 =====
+ *
+ * 每步只有零点几毫秒，一行一个并行区，线程启停的开销正好把它吃回去，
+ * 十二个核跑出来还不如一个。换成按样本分：一批 n 个样本，每个线程从头到尾
+ * 跑完自己那几个，梯度记在自己账上，最后并到总账再走一步。一个并行区是
+ * n 个样本的活，开销摊到千分之几。
+ *
+ * 中间态必须每线程一份，否则两个线程同时写 bph 就互相覆盖。下面这一整套
+ * 用 threadprivate 复制，没有加锁、没有原子写，只有最后合并账时用原子加。
+ *
+ * 注意力暂时不走：att 的表和 dy 缓冲也是全局的，要一并线程化工作量翻倍，
+ * 而实测开不开它读数一样（6.740 对 6.740）。先把并行跑通，mult 再补。
+ */
+static mem_fx pbpxw[BP_CTX * BP_EMB];
+static mem_fx pbpx[BP_IN];
+static mem_fx pbph[BP_HID];
+static mem_fx pbpz[BP_HID];
+static mem_fx pbpl[BP_OUT];
+static mem_fx pbpdh[BP_HID];
+static mem_fx pbpdax[BP_CTX * BP_EMB];
+static mem_fx pbpzp[BP_EMB];
+static unsigned short pbpctx[BP_CTX];
+static mem_i64 pbpge[BP_OUT * BP_EMB];
+static mem_i64 pbpg1[BP_HID * BP_IN];
+static mem_i64 pbpgs[BP_HID * BP_EMB];
+static mem_i64 pbpga1[BP_HID];
+static mem_i64 pbpga2[BP_OUT];
+static mem_i64 pbpgpos[BP_CTX * BP_EMB];
+
+#pragma omp threadprivate(pbpxw, pbpx, pbph, pbpz, pbpl, pbpdh, pbpdax, \
+                          pbpzp, pbpctx, pbpge, pbpg1, pbpgs,     \
+                          pbpga1, pbpga2, pbpgpos)
+
+static void pp_put(const unsigned short *ctx)
+{
+    unsigned int t;
+    unsigned int k;
+
+    for (t = 0; t < BP_CTX; t++) {
+        const mem_fx *row = &bpe[(size_t)ctx[t] * BP_EMB];
+        mem_fx *dst = &pbpxw[(size_t)t * BP_EMB];
+
+        pbpctx[t] = ctx[t];
+        for (k = 0; k < BP_EMB; k++)
+            dst[k] = (mem_fx)bp_aclamp((mem_i64)row[k] +
+                                       bppos[(size_t)t * BP_EMB + k]);
+    }
+}
+
+static void pp_run(void)
+{
+    unsigned int u;
+    unsigned int i;
+    unsigned int k;
+    int base = BP_CTX - 1;
+
+    for (k = 0; k < (unsigned int)ATT_TAIL; k++) {
+        int t = base - (ATT_TAIL - 1) + (int)k;
+
+        for (i = 0; i < (unsigned int)BP_EMB; i++)
+            pbpx[k * BP_EMB + i] =
+                (t >= 0 && t < BP_CTX) ? pbpxw[(size_t)t * BP_EMB + i] : 0;
+    }
+    for (k = (unsigned int)ATT_TAIL * BP_EMB; k < (unsigned int)BP_IN; k++)
+        pbpx[k] = 0;
+    for (u = 0; u < BP_HID; u++) {
+        mem_i64 z = bpb1[u];
+        const mem_fx *w = &bpw1[(size_t)u * BP_IN];
+
+        for (i = 0; i < (unsigned int)BP_IN; i++)
+            z += ((mem_i64)w[i] * pbpx[i]) >> BSHIFT;
+        pbpz[u] = (mem_fx)bp_aclamp(z);
+        {
+            mem_i64 a = pbpz[u] < 0 ? -(mem_i64)pbpz[u] : (mem_i64)pbpz[u];
+
+            pbph[u] = (mem_fx)((mem_i64)pbpz[u] * BONE / (BONE + a));
+        }
+    }
+    for (k = 0; k < (unsigned int)BP_EMB; k++) {
+        mem_i64 s = 0;
+
+        for (u = 0; u < BP_HID; u++)
+            s += (mem_i64)bpwp[(size_t)u * BP_EMB + k] * pbph[u];
+        pbpzp[k] = (mem_fx)bp_aclamp(s >> BSHIFT);
+    }
+    for (i = 0; i < (unsigned int)BP_OUT; i++) {
+        mem_i64 s = bpb2[i];
+        const mem_fx *w = &bpe[(size_t)i * BP_EMB];
+
+        for (k = 0; k < (unsigned int)BP_EMB; k++)
+            s += ((mem_i64)w[k] * pbpzp[k]) >> BSHIFT;
+        pbpl[i] = (mem_fx)bp_aclamp(s);
+    }
+}
+
+static int pp_grad(unsigned int target, mem_fx *dlog, double *lp_out)
+{
+    double mx = pbpl[0] / (double)BONE;
+    double sum = 0.0;
+    double p[BP_OUT];
+    unsigned int i;
+    int loss;
+
+    for (i = 1; i < (unsigned int)BP_OUT; i++) {
+        double v = pbpl[i] / (double)BONE;
+
+        if (v > mx)
+            mx = v;
+    }
+    for (i = 0; i < (unsigned int)BP_OUT; i++) {
+        p[i] = exp(pbpl[i] / (double)BONE - mx);
+        sum += p[i];
+    }
+    for (i = 0; i < (unsigned int)BP_OUT; i++)
+        p[i] /= sum;
+    loss = (int)(-log(p[target] > 1e-12 ? p[target] : 1e-12) * 1000.0);
+    if (loss > 6000)
+        loss = 6000;
+    for (i = 0; i < (unsigned int)BP_OUT; i++)
+        dlog[i] = (mem_fx)(((i == target ? 1.0 : 0.0) - p[i]) * 32768.0);
+    *lp_out = log(p[target] > 1e-12 ? p[target] : 1e-12);
+    return loss;
+}
+
+static void pp_back(mem_fx *dlog)
+{
+    mem_fx dz[BP_EMB];
+    mem_fx din[BP_IN];
+    unsigned int u;
+    unsigned int i;
+    unsigned int k;
+
+    for (k = 0; k < (unsigned int)BP_EMB; k++) {
+        mem_i64 s = 0;
+
+        for (i = 0; i < (unsigned int)BP_OUT; i++)
+            s += (mem_i64)bpe[(size_t)i * BP_EMB + k] * dlog[i];
+        dz[k] = (mem_fx)bp_aclamp(s >> BSHIFT);
+    }
+    for (u = 0; u < BP_HID; u++) {
+        mem_i64 s = 0;
+
+        for (k = 0; k < (unsigned int)BP_EMB; k++)
+            s += (mem_i64)bpwp[(size_t)u * BP_EMB + k] * dz[k];
+        pbpdh[u] = (mem_fx)bp_aclamp(s >> BSHIFT);
+    }
+    for (u = 0; u < BP_HID; u++) {
+        mem_i64 a = pbpz[u] < 0 ? -(mem_i64)pbpz[u] : (mem_i64)pbpz[u];
+        double q = 1.0 + (double)a / (double)BONE;
+
+        pbpdh[u] = (mem_fx)(pbpdh[u] / (q * q));
+    }
+    for (i = 0; i < (unsigned int)BP_OUT; i++) {
+        for (k = 0; k < (unsigned int)BP_EMB; k++)
+            pbpge[(size_t)i * BP_EMB + k] +=
+                ((mem_i64)pbpzp[k] * dlog[i]) >> BSHIFT;
+        pbpga2[i] += dlog[i];
+    }
+    for (u = 0; u < BP_HID; u++) {
+        for (k = 0; k < (unsigned int)BP_EMB; k++)
+            pbpgs[(size_t)u * BP_EMB + k] +=
+                ((mem_i64)pbph[u] * dz[k]) >> BSHIFT;
+    }
+    memset(din, 0, sizeof din);
+    for (u = 0; u < BP_HID; u++) {
+        const mem_fx *w = &bpw1[(size_t)u * BP_IN];
+
+        for (i = 0; i < (unsigned int)BP_IN; i++) {
+            pbpg1[(size_t)u * BP_IN + i] += ((mem_i64)pbpx[i] * pbpdh[u]) >> BSHIFT;
+            din[i] = (mem_fx)bp_aclamp((mem_i64)din[i] +
+                                       (((mem_i64)w[i] * pbpdh[u]) >> BSHIFT));
+        }
+        pbpga1[u] += pbpdh[u];
+    }
+    {
+        int t0 = BP_CTX - 1 - (ATT_TAIL - 1);
+        int kk;
+
+        for (kk = 0; kk < ATT_TAIL; kk++) {
+            int tt = t0 + kk;
+            int d;
+
+            if (tt < 0 || tt >= BP_CTX)
+                continue;
+            for (d = 0; d < BP_EMB; d++)
+                pbpdax[(size_t)tt * BP_EMB + d] += din[kk * BP_EMB + d];
+        }
+    }
+}
+
+/*
+ * 一批 n 个样本并行跑完，梯度并账，再走一步。
+ * ctxs 是 n 段窗口首尾相接（每段 BP_CTX 个 id），targets 是对应的下一个字。
+ */
+int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
+                 int n)
+{
+    int loss_sum = 0;
+    int i;
+    unsigned int j;
+
+    if (!bpe)
+        bp_init();
+    if (n < 1)
+        return 0;
+    if (bp_lrfix > 0) {
+        bplr = bp_lrfix;
+    } else {
+        bplr = (mem_i32)(2048 / (1 + (mem_i64)bpstep / 40000));
+        if (bplr < 256)
+            bplr = 256;
+    }
+    att_set_lr(bplr);
+#pragma omp parallel reduction(+:loss_sum)
+    {
+#pragma omp for schedule(static)
+        for (i = 0; i < n; i++) {
+            const unsigned short *win = ctxs + (size_t)i * BP_CTX;
+            mem_fx dlog[BP_OUT];
+            double lp = 0.0;
+            unsigned int t;
+            unsigned int k;
+
+            memset(pbpdax, 0, sizeof pbpdax);
+            pp_put(win);
+            pp_run();
+            loss_sum += pp_grad((unsigned int)targets[i], dlog, &lp);
+            pp_back(dlog);
+            for (t = 0; t < (unsigned int)BP_CTX; t++)
+                for (k = 0; k < (unsigned int)BP_EMB; k++) {
+                    mem_i64 gw = pbpdax[(size_t)t * BP_EMB + k];
+
+                    pbpge[(size_t)pbpctx[t] * BP_EMB + k] += gw;
+                    pbpgpos[(size_t)t * BP_EMB + k] += gw;
+                }
+        }
+        /* 并账：各线程把自己的加到总账，随即清零，下一批从头记。 */
+#pragma omp for schedule(static)
+        for (j = 0; j < (unsigned int)BP_OUT * BP_EMB; j++) {
+            mem_i64 v = pbpge[j];
+
+            pbpge[j] = 0;
+#pragma omp atomic
+            bpge[j] += v;
+        }
+#pragma omp for schedule(static)
+        for (j = 0; j < (unsigned int)BP_HID * BP_IN; j++) {
+            mem_i64 v = pbpg1[j];
+
+            pbpg1[j] = 0;
+#pragma omp atomic
+            bpg1[j] += v;
+        }
+#pragma omp for schedule(static)
+        for (j = 0; j < (unsigned int)BP_HID * BP_EMB; j++) {
+            mem_i64 v = pbpgs[j];
+
+            pbpgs[j] = 0;
+#pragma omp atomic
+            bpgp[j] += v;
+        }
+#pragma omp for schedule(static)
+        for (j = 0; j < (unsigned int)BP_HID; j++) {
+            mem_i64 v = pbpga1[j];
+
+            pbpga1[j] = 0;
+#pragma omp atomic
+            bpga1[j] += v;
+        }
+#pragma omp for schedule(static)
+        for (j = 0; j < (unsigned int)BP_OUT; j++) {
+            mem_i64 v = pbpga2[j];
+
+            pbpga2[j] = 0;
+#pragma omp atomic
+            bpga2[j] += v;
+        }
+#pragma omp for schedule(static)
+        for (j = 0; j < (unsigned int)BP_CTX * BP_EMB; j++) {
+            mem_i64 v = pbpgpos[j];
+
+            pbpgpos[j] = 0;
+#pragma omp atomic
+            bpgpos[j] += v;
+        }
+    }
+    bp_batchn_now = n;
+    bp_flush();
+    /* 进度按样本数记，不按批记：学习率衰减的口径必须和串行那条一致，
+     * 否则同样的样本量下并行版还停在很高的步长上，读数不可比。 */
+    bpstep += (mem_u32)n;
+    return loss_sum;
 }
 
 /*
