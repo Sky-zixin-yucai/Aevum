@@ -12,6 +12,7 @@
 #define ACT_NOISE 6554    /* 0.10：加了才探索得到，太大车会抖 */
 #define ACT_CAP 131072    /* ±2.0：留出翻转余地，不许吃满 */
 #define ACT_TRACE_DECAY 58982 /* γλ = 0.90：一拍的奖励能追到前六拍的动作上 */
+#define ACT_GAMMA 58982       /* γ = 0.90：下一状态价值的折扣，和迹同一个数 */
 #define ACT_TRACE_CAP 196608  /* ±3.0：迹不许无限攒 */
 #define ACT_VLR 3277      /* 5/100：价值头学得比策略快一点，baseline 才跟得上 */
 #define ACT_VCAP 262144   /* ±4.0：价值就这个量级，不许再大 */
@@ -30,7 +31,6 @@
  * 分裂沿用 memoria 的规矩：新专家先复制当前权重，所以分裂那一步输出
  * 不变，是"函数保持"的，不会把已经调好的东西掀翻。
  */
-#define ACT_EXP_MAX 4
 
 static mem_fx act_exw[ACT_EXP_MAX][ACT_OUT][ACT_IN] = {
     {
@@ -55,6 +55,15 @@ static mem_fx act_exw[ACT_EXP_MAX][ACT_OUT][ACT_IN] = {
 };
 static mem_fx act_exb[ACT_EXP_MAX][ACT_OUT];
 static mem_u32 act_nexp = 1u;  /* 活着的专家数 */
+static int act_route = 0;      /* 局面路由：按原型就近认领，默认关 */
+static int act_route_init = 0; /* 原型还没贴到数据上 */
+static mem_fx act_proto[ACT_EXP_MAX][ACT_IN];
+static mem_u32 act_rcnt[ACT_EXP_MAX];
+static mem_u32 act_rtick = 0;
+static mem_i64 act_last_split = 0;
+static int act_sfail = 0;              /* 按成败分裂，默认关 */
+static mem_u32 act_ok[ACT_EXP_MAX];
+static mem_u32 act_fail[ACT_EXP_MAX];
 static mem_u32 act_cur;        /* 这一拍被门控选中的那个 */
 
 /*
@@ -74,17 +83,88 @@ static mem_u32 act_cur;        /* 这一拍被门控选中的那个 */
  * 头罩不住了，才长出第二个。阈值取得很保守——容量从来不是瓶颈，乱长
  * 只会把已经调好的东西拆散。
  */
-#define ACT_SPLIT_HOLD 400     /* 连续这么多拍负优势才考虑 */
+#define ACT_SPLIT_HOLD 400    /* 连续这么多拍负优势才考虑 */
+#define ACT_SPLIT_COOL 4000   /* 两次分裂之间至少隔这么多拍：两次之间得攒够样本，
+                               * 否则每个新专家只分到几百拍，学不动，数量长得越多越亏 */
+
+static mem_u32 act_split_hold = ACT_SPLIT_HOLD;
+static mem_u32 act_split_cool = ACT_SPLIT_COOL;
 #define ACT_SPLIT_MIN 600      /* 这个专家至少训过这么多拍 */
-#define ACT_SPLIT_Q (-1311)    /* 优势均值低于 -0.02 */
+/*
+ * 优势均值低于 -0.02。这个 -0.02 是"每拍收益"的刻度，不是 1.0 满值刻度：
+ * 每拍奖励是 prog * 6554，prog 封在 ±0.12，所以单拍优势最大才 786，
+ * 原来写的 -1311 比它可能取到的最负值还低，这个门永远打不开。
+ */
+#define ACT_SPLIT_Q (-131)
 #define ACT_SPLIT_KNOCK 1638   /* 新专家初始偏置，先让它被选中接手 */
 static mem_fx act_gw[ACT_EXP_MAX][ACT_IN];
 static mem_fx act_gb[ACT_EXP_MAX];
 static mem_fx act_q[ACT_EXP_MAX];   /* 被选中时的优势均值，定点 */
 static mem_u32 act_touch[ACT_EXP_MAX];
 static mem_u32 act_bad[ACT_EXP_MAX];
+/* 本轮窗口里每个专家被认领了几次，用来判断它是不是白占位置。 */
+static mem_u32 act_hit[ACT_EXP_MAX];
+/* 每个专家出生的拍数。刚分裂出来的专家在探索期本来就被选得少，不能
+ * 拿"最近没接过手"去判它——那是把新生儿当死人埋。 */
+static mem_u32 act_birth[ACT_EXP_MAX];
+static mem_u32 act_wtick;
+/* 修剪：四千拍一次都没接过手的专家真拿掉，位置留给下一次分裂。默认开——
+ * 这是生长的一环，数量靠它自己平衡，不靠人为设上限。 */
+static mem_u32 act_recycle = 1u;
 static mem_u32 act_hold;
 static mem_u32 act_win;
+
+/*
+ * 宽度：一个线性头表达不完的时候，先长一个非线性基，再长第二个——一次
+ * 一个，不是一次一层。每个基就是 φ(w·x) 这种固定的弯折，只有它的系数
+ * a 要学。a 从 0 起步，所以长出来的那一刻输出一位都不变，跟 memoria 的
+ * 加宽是同一个规矩。
+ *
+ * w 不学。随机固定的基照样能把曲面拧弯，而一学 w 就会和主权重抢梯度，
+ * 之前整层隐层输就输在这里：8 个 unit 一起动，车直接不走了。
+ */
+#define ACT_UNIT_MAX 4
+#define ACT_ULR 3277           /* 0.05：a 从零起步，比主权重快一点才起得来 */
+#define ACT_UCAP 65536         /* a 最多到 1.0，再多就把线性头盖住了 */
+#define ACT_ZCAP 262144        /* z 到 ±4.0 之后 φ 基本饱和，别让它继续涨 */
+static mem_fx act_uw[ACT_UNIT_MAX][ACT_IN];
+static mem_fx act_ub[ACT_UNIT_MAX];
+static mem_fx act_ua[ACT_UNIT_MAX];
+static mem_fx act_h[ACT_UNIT_MAX];
+static mem_fx act_ut[ACT_UNIT_MAX];   /* 基系数的迹，让小优势攒得起来 */
+static mem_u32 act_nunit;
+
+/*
+ * 交互项。线性头的权重是常数，它表达不了"前方越窄，转向越该听目标的"
+ * 这种条件关系——同一把舵在开阔地和树缝里用的是同一个系数。乘一对特征
+ * 就有了条件：左净空 × 目标方位，等于"左边拥挤时，目标在哪边就更重要"。
+ *
+ * 权重从零起步，所以加进来那一刻输出一位不变。这是一次只长一个参数
+ * 的同一种长法，只是方向不同：不是加弯折，是加耦合。
+ */
+#define ACT_AUG 4
+static mem_fx act_aw[ACT_AUG][ACT_OUT];
+static mem_fx act_af[ACT_AUG];
+static mem_fx act_at[ACT_AUG][ACT_OUT];
+static mem_u32 act_naug;
+
+/*
+ * 成熟度。每个权重配一个 0~255 的 m，更新量乘 (255-m)/255。它不是"冻结
+ * 一半参数"，是让用得久、吃过甜头的那几格自己变硬——没有谁去指定哪些
+ * 该保护。
+ *
+ * 长的方向也跟别处一样：新参数 m 从 0 起步，天然最软；主干那几格几千拍
+ * 跑下来自己就硬了。吃亏的地方会往回软一点，所以错的东西还改得动——
+ * 只硬不软就成了化石。
+ */
+#define ACT_META_CAP 160     /* 再硬也留三成可塑性，别把主干变成化石 */
+#define ACT_META_FLOOR 32      /* 最硬也留一点可塑性，别变成彻底不动 */
+#define ACT_META_UP 1          /* 占便宜：一次涨这么多 */
+#define ACT_META_DOWN 1        /* 吃了亏：往回退一点 */
+#define ACT_META_EVENT 8192    /* |adv| 超过这个才算"有事发生"，普通拍不算 */
+#define ACT_META_TRACE 8192    /* 只有真被推过的参数才记账 */
+static mem_u32 act_m[ACT_OUT][ACT_IN];
+static mem_u32 act_meta;
 
 static mem_fx last_feat[ACT_IN];
 static mem_fx last_eps[ACT_OUT];
@@ -103,6 +183,16 @@ static mem_fx act_trace[ACT_EXP_MAX][ACT_OUT][ACT_IN];
 static mem_fx act_vw[ACT_IN];
 static mem_fx act_vb;
 static mem_fx last_v;
+/*
+ * 待结算的那一拍：奖励先存着，等下一拍的 V(s') 出来才知道它值多少。
+ * 不这么做，撞车的价格只能靠常数——常数没看见"这段路本来就到此为止"。
+ */
+static mem_fx act_pend_feat[ACT_IN];
+static mem_fx act_pend_v;
+static mem_i64 act_pend_r;
+static mem_u32 act_pend;
+static mem_u32 act_term;
+static mem_u32 act_td;   /* 1：段末结算（TD）；0：一拍一结的老账 */
 static mem_u32 act_ready;
 static mem_u32 act_count;
 static mem_u32 act_seed = 20261206u;
@@ -144,14 +234,53 @@ void act_init(void)
         }
         for (j = 0; j < ACT_IN; j++)
             act_gw[k][j] = 0;
+        for (j = 0; j < ACT_IN; j++)
+            act_proto[k][j] = 0;
+        act_rcnt[k] = 0;
+        act_ok[k] = 0;
+        act_fail[k] = 0;
         act_gb[k] = 0;
         act_q[k] = 0;
         act_touch[k] = 0;
         act_bad[k] = 0;
+        act_hit[k] = 0;
+        act_birth[k] = 0;
     }
+    act_wtick = 0;
     act_hold = 0;
     act_win = 0;
     act_cur = 0;
+    act_route_init = 0;
+    act_last_split = 0;
+    /*
+     * 基函数：w 是固定的伪随机，同一台机器每次开机都一样，落盘只要存 a。
+     * ±0.125 这个幅度是按特征尺度挑的——十五路各 ±1 左右，乘起来 z 落在
+     * ±1 附近，正好是 φ 半饱和那一段，弯折最有效。
+     */
+    for (k = 0; k < ACT_UNIT_MAX; k++) {
+        mem_u32 u = k * 7919u + 3u;
+
+        act_ub[k] = 0;
+        act_ua[k] = 0;
+        act_h[k] = 0;
+        act_ut[k] = 0;
+        for (j = 0; j < ACT_IN; j++) {
+            u = u * 1103515245u + 12345u;
+            act_uw[k][j] = (mem_fx)((mem_i32)((u >> 16) & 0x7fffu) % 16385 - 8192);
+        }
+    }
+    act_nunit = 0u;
+    for (k = 0; k < ACT_AUG; k++) {
+        act_af[k] = 0;
+        for (i = 0; i < ACT_OUT; i++) {
+            act_aw[k][i] = 0;
+            act_at[k][i] = 0;
+        }
+    }
+    act_naug = 0u;
+    for (i = 0; i < ACT_OUT; i++)
+        for (j = 0; j < ACT_IN; j++)
+            act_m[i][j] = 0;
     act_nexp = 1u;
     for (j = 0; j < ACT_IN; j++)
         act_vw[j] = 0;
@@ -176,20 +305,40 @@ static void act_select(const mem_fx feat[ACT_IN])
 {
     mem_u32 e;
     mem_u32 best = 0;
-    mem_i64 bs;
+    mem_i64 bs = 0;
 
     if (act_nexp <= 1u) {
         act_cur = 0;
         act_win = 0;
         return;
     }
-    bs = act_score(0, feat);
-    for (e = 1; e < act_nexp; e++) {
-        mem_i64 s = act_score(e, feat);
+    if (act_route) {
+        mem_u32 j2;
+        mem_i64 bd = 0;
 
-        if (s > bs) {
-            bs = s;
-            best = e;
+        for (e = 0; e < act_nexp; e++) {
+            mem_i64 d = 0;
+
+            for (j2 = 0; j2 < ACT_IN; j2++) {
+                mem_i64 df = (mem_i64)feat[j2] - (mem_i64)act_proto[e][j2];
+
+                d += df * df;
+            }
+            if (e == 0u || d < bd) {
+                bd = d;
+                best = e;
+            }
+        }
+        (void)bs;
+    } else {
+        bs = act_score(0, feat);
+        for (e = 1; e < act_nexp; e++) {
+            mem_i64 s = act_score(e, feat);
+
+            if (s > bs) {
+                bs = s;
+                best = e;
+            }
         }
     }
     if (best == act_cur) {
@@ -231,6 +380,32 @@ static void act_split_from(mem_u32 src)
     }
     for (j = 0; j < ACT_IN; j++)
         act_gw[e][j] = act_gw[src][j];
+    /*
+     * 原型也要分家：复制父代的那份，再沿"目标偏哪边""左右谁更空"推开。
+     * 推的不是权重是位置，所以分出来的新专家立刻在特征空间里占住一片，
+     * 样本才会真的流过去——这正是老门控卡住的地方。
+     */
+    for (j = 0; j < ACT_IN; j++)
+        act_proto[e][j] = act_proto[src][j];
+    /*
+     * 往不同方向推，别都推同一边：强制预分裂时三兄弟都从 0 号复制，推
+     * 的方向一样就等于三个重影，按距离选永远只选第一个，后面两个饿死。
+     */
+    switch (e % 4u) {
+    case 1u:
+        act_proto[e][3] -= 13107;
+        break;
+    case 2u:
+        act_proto[e][5] += 13107;
+        break;
+    case 3u:
+        act_proto[e][4] -= 13107;
+        break;
+    default:
+        act_proto[e][1] += 13107;
+        break;
+    }
+    act_rcnt[e] = 0;
     act_gb[e] = act_gb[src] + ACT_SPLIT_KNOCK;
     /*
      * 两套权重一字不差就永远分不出谁管哪片：门控打分相同，先选中的那个
@@ -243,45 +418,225 @@ static void act_split_from(mem_u32 src)
     act_q[e] = 0;
     act_touch[e] = 0;
     act_bad[e] = 0;
+    act_ok[e] = 0;
+    act_fail[e] = 0;
+    act_hit[e] = 0;
+    act_birth[e] = act_count;
     act_bad[src] = 0;
     act_nexp = e + 1u;
     act_cur = e;
     act_hold = 0;
     act_win = e;
+    act_last_split = (mem_i64)act_count;
 }
+
+/*
+ * 把一个专家真正从表里拿掉：和最后一个换位，活着的数目减一。这是修剪，
+ * 不是"重置成别人的副本"——上次那样做过，被回收的专家会把还在学的东西
+ * 一起打回去，一万拍到点从 27.6 掉到 25.1。空出来的位置留给下一次分裂。
+ */
+static void act_drop(mem_u32 e)
+{
+    mem_u32 last;
+    mem_u32 i;
+    mem_u32 j;
+    mem_fx t;
+
+    if (e >= act_nexp || act_nexp <= 1u)
+        return;
+    last = act_nexp - 1u;
+    if (e != last) {
+        for (i = 0; i < ACT_OUT; i++) {
+            for (j = 0; j < ACT_IN; j++) {
+                t = act_exw[e][i][j];
+                act_exw[e][i][j] = act_exw[last][i][j];
+                act_exw[last][i][j] = t;
+                t = act_trace[e][i][j];
+                act_trace[e][i][j] = act_trace[last][i][j];
+                act_trace[last][i][j] = t;
+            }
+            t = act_exb[e][i];
+            act_exb[e][i] = act_exb[last][i];
+            act_exb[last][i] = t;
+        }
+        for (j = 0; j < ACT_IN; j++) {
+            t = act_gw[e][j];
+            act_gw[e][j] = act_gw[last][j];
+            act_gw[last][j] = t;
+            t = act_proto[e][j];
+            act_proto[e][j] = act_proto[last][j];
+            act_proto[last][j] = t;
+        }
+        t = act_gb[e]; act_gb[e] = act_gb[last]; act_gb[last] = t;
+        t = act_q[e]; act_q[e] = act_q[last]; act_q[last] = t;
+        {
+            mem_u32 u;
+
+            u = act_touch[e]; act_touch[e] = act_touch[last]; act_touch[last] = u;
+            u = act_bad[e]; act_bad[e] = act_bad[last]; act_bad[last] = u;
+            u = act_ok[e]; act_ok[e] = act_ok[last]; act_ok[last] = u;
+            u = act_fail[e]; act_fail[e] = act_fail[last]; act_fail[last] = u;
+            u = act_rcnt[e]; act_rcnt[e] = act_rcnt[last]; act_rcnt[last] = u;
+            u = act_hit[e]; act_hit[e] = act_hit[last]; act_hit[last] = u;
+            u = act_birth[e]; act_birth[e] = act_birth[last]; act_birth[last] = u;
+        }
+    }
+    act_nexp = last;
+}
+
+/* 结算一拍。定义在 act_credit 后面，act_step 先要它，得先声明。 */
+static void act_settle(mem_i64 r, mem_fx v, mem_fx vnext, mem_u32 use_td);
 
 void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
 {
     unsigned int i;
     unsigned int j;
+    unsigned int k;
     mem_fx y[ACT_OUT];
+    mem_i64 vnew;
+    /*
+     * 先把上一个状态结掉：现在才知道 V(s')，也才知道那段路是不是撞死了。
+     * 必须排在 act_select 前面——上一拍的专家号、迹、特征都还指着它。
+     */
+    vnew = act_vb;
+    for (j = 0; j < ACT_IN; j++)
+        vnew += (mem_i64)act_vw[j] * (mem_i64)feat[j] / 65536;
+    if (vnew > ACT_VCAP)
+        vnew = ACT_VCAP;
+    else if (vnew < -ACT_VCAP)
+        vnew = -ACT_VCAP;
+    if (act_td) {
+        /* 上一拍攒下的奖励，现在配着这一拍的 V(s') 一起结。 */
+        act_settle(act_pend_r, act_pend_v, act_term ? 0 : (mem_fx)vnew, 1u);
+        act_pend = 0;
+        act_pend_r = 0;
+    }
+    act_term = 0;
 
     /*
      * 一个专家的时候不走门控，直接用它——这一步必须和改造前逐位一致，
      * 否则接生长之前就已经把已经调好的策略改了。
      */
+    /*
+     * 第一个样本进来，把每个专家的原型都贴上去，只保留分裂时的相互偏移。
+     * 原型从零起步的话，离数据近的那个一开局就赢，赢一次就更近，另一个
+     * 永远拿不到样本——跑到最后就是"一个专家加三个摆设"。
+     */
+    if (act_route && !act_route_init) {
+        mem_u32 e0;
+
+        for (e0 = 0; e0 < act_nexp; e0++) {
+            for (j = 0; j < ACT_IN; j++)
+                act_proto[e0][j] += feat[j];
+        }
+        act_route_init = 1;
+    }
     act_select(feat);
+    /*
+     * 局面原型跟着走一步：认领了这一拍的专家，把自己的原型朝这个特征
+     * 挪八分之一。这是竞争学习的滑动平均，不动动作头，也不碰门控。
+     */
+    if (act_route) {
+        for (j = 0; j < ACT_IN; j++) {
+            mem_i64 d = (mem_i64)feat[j] - (mem_i64)act_proto[act_cur][j];
+
+            act_proto[act_cur][j] += (mem_fx)(d / 8);
+        }
+        if (act_rcnt[act_cur] != 0xffffffffu)
+            act_rcnt[act_cur]++;
+        if (act_hit[act_cur] != 0xffffffffu)
+            act_hit[act_cur]++;
+        /*
+         * 饿死的专家：推到当前局面上重新竞争。开局那一下推开的方向要是
+         * 正好没撞上数据，它一辈子拿不到样本，等于白占一个位置。
+         */
+        act_rtick++;
+        if (act_rtick >= 512u) {
+            mem_u32 e2;
+            mem_u32 lo = act_nexp;
+
+            for (e2 = 0; e2 < act_nexp; e2++) {
+                if (act_rcnt[e2] == 0u) {
+                    lo = e2;
+                    break;
+                }
+            }
+            if (lo < act_nexp) {
+                for (j = 0; j < ACT_IN; j++)
+                    act_proto[lo][j] = feat[j];
+                act_rcnt[lo] = 1;
+            }
+        }
+        /*
+         * 修剪：四千拍里一次都没接过手的那个，是真的白占位置——把它从表里
+         * 拿掉，位置留给下一次分裂。这是生长的一个环节，不是给数量设帽子：
+         * 有本事的就留着长，没本事的自己下去。
+         */
+        act_wtick++;
+        if (act_recycle && act_wtick >= 4096u) {
+            mem_u32 e3;
+            mem_u32 lo2 = act_nexp;
+            mem_u32 lh = 0xffffffffu;
+
+            for (e3 = 1u; e3 < act_nexp; e3++) {
+                /* 试用期：出生不足八千拍的先不判，让它在自己那摊局面上试。 */
+                if (act_count - act_birth[e3] < 8192u)
+                    continue;
+                if (e3 != act_cur && act_hit[e3] < lh) {
+                    lh = act_hit[e3];
+                    lo2 = e3;
+                }
+            }
+            if (lo2 < act_nexp && lh * 100u < 4096u * 1u && act_q[lo2] < 0)
+                act_drop(lo2);
+            act_wtick = 0;
+            for (e3 = 0; e3 < act_nexp; e3++)
+                act_hit[e3] = 0;
+        }
+    }
+    /*
+     * 四对耦合：左边挤不挤 × 目标偏哪边、右边挤不挤 × 目标偏哪边、
+     * 正前净空 × 目标偏左偏右、贴着树贴了多久 × 目标偏哪边。都在 ±1
+     * 量级，乘出来还是一个数，不加尺度。
+     */
+    act_af[0] = (mem_fx)((mem_i64)feat[3] * (mem_i64)feat[1] / 65536);
+    act_af[1] = (mem_fx)((mem_i64)feat[5] * (mem_i64)feat[1] / 65536);
+    act_af[2] = (mem_fx)((mem_i64)feat[4] * (mem_i64)feat[0] / 65536);
+    act_af[3] = (mem_fx)((mem_i64)feat[14] * (mem_i64)feat[1] / 65536);
+    for (k = 0; k < act_nunit; k++) {
+        mem_i64 z = act_ub[k];
+        mem_i64 az;
+
+        for (j = 0; j < ACT_IN; j++)
+            z += (mem_i64)act_uw[k][j] * (mem_i64)feat[j] / 65536;
+        if (z > ACT_ZCAP)
+            z = ACT_ZCAP;
+        else if (z < -ACT_ZCAP)
+            z = -ACT_ZCAP;
+        az = z < 0 ? -z : z;
+        /* 软饱和 z/(1+|z|)：不到 ±1，导数也处处不为零。 */
+        act_h[k] = (mem_fx)(z * 65536 / (65536 + az));
+    }
     for (i = 0; i < ACT_OUT; i++) {
         mem_i64 s = act_exb[act_cur][i];
 
         for (j = 0; j < ACT_IN; j++)
             s += (mem_i64)act_exw[act_cur][i][j] * (mem_i64)feat[j] / 65536;
+        for (k = 0; k < act_nunit; k++)
+            s += (mem_i64)act_ua[k] * (mem_i64)act_h[k] / 65536;
+        for (k = 0; k < act_naug; k++)
+            s += (mem_i64)act_aw[k][i] * (mem_i64)act_af[k] / 65536;
         last_eps[i] = act_noise();
         y[i] = act_clamp1(s + (mem_i64)last_eps[i]);
     }
-    {
-        mem_i64 v = act_vb;
-
-        for (j = 0; j < ACT_IN; j++)
-            v += (mem_i64)act_vw[j] * (mem_i64)feat[j] / 65536;
-        if (v > ACT_VCAP)
-            v = ACT_VCAP;
-        else if (v < -ACT_VCAP)
-            v = -ACT_VCAP;
-        last_v = (mem_fx)v;
-    }
-    for (j = 0; j < ACT_IN; j++)
+    last_v = (mem_fx)vnew;
+    for (j = 0; j < ACT_IN; j++) {
         last_feat[j] = feat[j];
+        act_pend_feat[j] = feat[j];
+    }
+    act_pend_v = (mem_fx)vnew;
+    act_pend_r = 0;
+    act_pend = 1;
     act_ready = 1;
 
     out->throttle = y[0];
@@ -292,7 +647,7 @@ void act_credit(mem_fx reward)
 {
     unsigned int i;
     unsigned int j;
-    mem_fx adv;
+    unsigned int k;
 
     /*
      * 新动作产生了，就把这一拍的 ε⊗feat 叠进迹。同一拍记第二次账时
@@ -311,26 +666,84 @@ void act_credit(mem_fx reward)
                 act_trace[act_cur][i][j] = (mem_fx)t;
             }
         }
+        for (k = 0; k < act_naug; k++) {
+            for (i = 0; i < ACT_OUT; i++) {
+                mem_i64 t = (mem_i64)act_at[k][i] * ACT_TRACE_DECAY / 65536;
+
+                t += (mem_i64)last_eps[i] * (mem_i64)act_af[k] / 65536;
+                if (t > ACT_TRACE_CAP)
+                    t = ACT_TRACE_CAP;
+                else if (t < -ACT_TRACE_CAP)
+                    t = -ACT_TRACE_CAP;
+                act_at[k][i] = (mem_fx)t;
+            }
+        }
         act_ready = 0;
     }
+    /*
+     * 开 TD 时只记账不结算：这一拍的奖励要等下一拍的 V(s') 出来才算得出
+     * 它到底是"比预期好"还是"这条路走不通"。同一拍记两次账（进度 + 到点、
+     * 进度 + 撞）并成一笔，不把同一个动作推两遍。
+     */
+    if (act_td) {
+        act_pend_r += (mem_i64)reward;
+        act_pend = 1;
+        return;
+    }
+    /* 老账：当场和这个状态的价值比，rew 再小也立刻落地。 */
+    act_settle((mem_i64)reward, last_v, 0, 0u);
+}
+
+/*
+ * 这一趟到头了。下一拍从起点重来，但结算撞车那一拍时不能拿新起点的价值
+ * 当 V(s')——终点后面没有路，剩下的价值是零。撞车的价格就落在这里。
+ */
+void act_episode_end(void)
+{
+    act_term = 1;
+}
+
+/*
+ * 开关。默认关：老账一拍一结，和 1df653e 逐位一致。开起来才延迟结算、
+ * 才认段末。跑分用 ACT_TD=1 拉开，对照同一套权重。
+ */
+void act_set_td(mem_u32 on)
+{
+    act_td = on != 0u;
+    act_pend = 0;
+    act_pend_r = 0;
+    act_term = 0;
+}
+
+static void act_settle(mem_i64 r, mem_fx v, mem_fx vnext, mem_u32 use_td)
+{
+    unsigned int i;
+    unsigned int j;
+    unsigned int k;
+    mem_fx adv;
+    mem_i64 d;
 
     /*
-     * 优势 = 实际拿到的奖励 - 这个状态本来就值多少。V 由下面的 critic
-     * 自己学，所以"因为快到目标了所以有进度"这件事不再算动作的功劳，
-     * 只有超出预期的部分才推权重。
+     * 结算一拍。开 TD 时用"拿到的 + 下一拍还值多少 − 这个状态原本值多少"，
+     * 撞死那拍的下一状态价值记 0，亏掉的是剩下整段路；关着时就是老账——
+     * 拿到的减状态价值，一拍一拍当场对。差别只有这一行。
      */
-    adv = reward - last_v;
-    if (adv > 16384)
-        adv = 16384;
-    else if (adv < -16384)
-        adv = -16384;
+    if (use_td)
+        d = (mem_i64)r + (mem_i64)ACT_GAMMA * (mem_i64)vnext / 65536 - (mem_i64)v;
+    else
+        d = (mem_i64)r - (mem_i64)v;
+    if (d > 16384)
+        d = 16384;
+    else if (d < -16384)
+        d = -16384;
+    adv = (mem_fx)d;
 
-    /* critic：把 V(last_feat) 拉向 reward。误差是 adv，梯度是特征本身。 */
+    /* critic：把 V(那一拍的状态) 拉向 TD 目标。误差是 d，梯度是那一拍的特征。 */
     {
         mem_i64 dv = (mem_i64)adv * ACT_VLR / 65536;
 
         for (j = 0; j < ACT_IN; j++) {
-            mem_i64 dwv = (mem_i64)adv * (mem_i64)last_feat[j] / 65536;
+            mem_i64 dwv = (mem_i64)adv * (mem_i64)act_pend_feat[j] / 65536;
 
             dwv = dwv * ACT_VLR / 65536;
             if (dwv > 500)
@@ -411,8 +824,20 @@ void act_credit(mem_fx reward)
         } else
             act_bad[act_cur] = 0;
         if (act_nexp < ACT_EXP_MAX && act_touch[act_cur] >= ACT_SPLIT_MIN &&
-            act_bad[act_cur] >= ACT_SPLIT_HOLD)
+            act_bad[act_cur] >= act_split_hold &&
+            act_count - act_last_split >= (mem_i64)act_split_cool)
             act_split_from(act_cur);
+        /*
+         * 绝对成败那条路：这位专家管过的趟里七成撞了，就是它罩不住这片。
+         * 八趟才判，免得两三次倒霉就分家。
+         */
+        if (act_sfail && act_nexp < ACT_EXP_MAX &&
+            act_count - act_last_split >= (mem_i64)act_split_cool) {
+            mem_u32 tot = act_ok[act_cur] + act_fail[act_cur];
+
+            if (tot >= 8u && act_fail[act_cur] * 100u >= tot * 70u)
+                act_split_from(act_cur);
+        }
     }
 
     if (adv == 0)
@@ -422,9 +847,35 @@ void act_credit(mem_fx reward)
         for (j = 0; j < ACT_IN; j++) {
             mem_i64 lr = (mem_i64)ACT_LR * ACT_LR_HORIZON /
                          (ACT_LR_HORIZON + (mem_i64)act_count);
-            mem_i64 dw = (mem_i64)adv * (mem_i64)act_trace[act_cur][i][j] / 65536;
+            mem_i64 tr = (mem_i64)act_trace[act_cur][i][j];
+            mem_i64 dw = (mem_i64)adv * tr / 65536;
 
             dw = dw * lr / 65536;
+            if (act_meta) {
+                mem_i64 lim = (mem_i64)(255u - act_m[i][j]);
+
+                if (lim < ACT_META_FLOOR)
+                    lim = ACT_META_FLOOR;
+                dw = dw * lim / 255;
+                /*
+                 * 记账：只有真被推过、而且这一拍确实有事（|adv| 够大）的
+                 * 参数才动 m。普通拍优势只有零点零几，让它们来改成熟度
+                 * 等于噪声在给权重定终身。
+                 */
+                if (tr > ACT_META_TRACE || tr < -ACT_META_TRACE) {
+                    if (adv > ACT_META_EVENT) {
+                        if (act_m[i][j] < ACT_META_CAP - ACT_META_UP)
+                            act_m[i][j] += ACT_META_UP;
+                        else
+                            act_m[i][j] = ACT_META_CAP;
+                    } else if (adv < -ACT_META_EVENT) {
+                        if (act_m[i][j] > ACT_META_DOWN)
+                            act_m[i][j] -= ACT_META_DOWN;
+                        else
+                            act_m[i][j] = 0u;
+                    }
+                }
+            }
             /*
              * 单步梯度裁剪。碰撞那一拍 rewards 是 ±16384，乘上攒了十拍的迹，
              * 一步就能把权重推到边界；权重一锁在 ACT_CAP，策略就再也回不来。
@@ -442,6 +893,62 @@ void act_credit(mem_fx reward)
             else if (act_exw[act_cur][i][j] < -ACT_CAP)
                 act_exw[act_cur][i][j] = -ACT_CAP;
         }
+    }
+    /*
+     * 耦合项的权重，和主权重同一套 lr 与迹，只是自变量换成乘积。
+     */
+    for (k = 0; k < act_naug; k++) {
+        /* 只给转向。耦合项一旦能碰油门，它第一件事就是把车开慢——
+           撞树的惩罚比进度奖励重得多，新自由度总是先用来躲罚。 */
+        for (i = 1; i < ACT_OUT; i++) {
+            /* 新参数不跟着主权重一起衰减：它是这几百拍才长出来的，
+               主权重那个计数早跑完了，拿同一个 lr 等于让它没时间学。 */
+            mem_i64 lr = ACT_LR;
+            mem_i64 dw = (mem_i64)adv * (mem_i64)act_at[k][i] / 65536;
+
+            dw = dw * lr / 65536;
+            if (dw > 500)
+                dw = 500;
+            else if (dw < -500)
+                dw = -500;
+            if (dw == 0)
+                continue;
+            act_aw[k][i] += (mem_fx)dw;
+            if (act_aw[k][i] > ACT_CAP)
+                act_aw[k][i] = ACT_CAP;
+            else if (act_aw[k][i] < -ACT_CAP)
+                act_aw[k][i] = -ACT_CAP;
+        }
+    }
+
+    /*
+     * 学每个基的系数。advantage 每拍只有零点零几，单拍乘上去基本被整数
+     * 除法抹平；给它一条自己的迹，方向一致的微小优势才能攒成一个可见
+     * 的步子。w 仍然不动。
+     */
+    for (k = 0; k < act_nunit; k++) {
+        mem_i64 ut = (mem_i64)act_ut[k] * ACT_TRACE_DECAY / 65536;
+        mem_i64 da;
+
+        ut += (mem_i64)adv * (mem_i64)act_h[k] / 65536;
+        if (ut > ACT_TRACE_CAP)
+            ut = ACT_TRACE_CAP;
+        else if (ut < -ACT_TRACE_CAP)
+            ut = -ACT_TRACE_CAP;
+        act_ut[k] = (mem_fx)ut;
+
+        da = ut * ACT_ULR / 65536;
+        if (da > 300)
+            da = 300;
+        else if (da < -300)
+            da = -300;
+        if (da == 0)
+            continue;
+        act_ua[k] += (mem_fx)da;
+        if (act_ua[k] > ACT_UCAP)
+            act_ua[k] = ACT_UCAP;
+        else if (act_ua[k] < -ACT_UCAP)
+            act_ua[k] = -ACT_UCAP;
     }
     act_count++;
 }
@@ -466,6 +973,217 @@ void act_grow_to(mem_u32 n)
 {
     while (act_nexp < n && act_nexp < ACT_EXP_MAX)
         act_split_from(0);
+}
+
+/* 宽度：直接指定用几个基。新基的系数从 0 起步，所以加宽的瞬间输出不变。 */
+void act_set_units(mem_u32 n)
+{
+    if (n <= ACT_UNIT_MAX)
+        act_nunit = n;
+}
+
+mem_u32 act_units(void)
+{
+    return act_nunit;
+}
+
+/* 每个基的系数，诊断用：看它到底学到了东西还是原地躺着。 */
+mem_fx act_unit_a(mem_u32 k)
+{
+    return k < ACT_UNIT_MAX ? act_ua[k] : 0;
+}
+
+/* 耦合项的开关与诊断。0 个就是纯线性头，用来做对照。 */
+void act_set_aug(mem_u32 n)
+{
+    if (n <= ACT_AUG)
+        act_naug = n;
+}
+
+mem_u32 act_augs(void)
+{
+    return act_naug;
+}
+
+mem_fx act_aug_w(mem_u32 k, mem_u32 i)
+{
+    if (k >= ACT_AUG || i >= ACT_OUT)
+        return 0;
+    return act_aw[k][i];
+}
+
+/* 成熟度开关与查询。关掉时与改造前逐位一致。 */
+void act_set_meta(mem_u32 on)
+{
+    act_meta = on ? 1u : 0u;
+}
+
+mem_u32 act_meta_on(void)
+{
+    return act_meta;
+}
+
+void act_set_route(mem_u32 on)
+{
+    act_route = on ? 1 : 0;
+}
+
+mem_u32 act_route_on(void)
+{
+    return (mem_u32)act_route;
+}
+
+mem_u32 act_route_cnt(mem_u32 e)
+{
+    if (e >= ACT_EXP_MAX)
+        return 0;
+    return act_rcnt[e];
+}
+
+void act_set_split_gate(mem_u32 hold, mem_u32 cool)
+{
+    act_split_hold = hold;
+    act_split_cool = cool;
+}
+
+void act_set_split_fail(mem_u32 on)
+{
+    act_sfail = on ? 1 : 0;
+}
+
+void act_set_recycle(mem_u32 on)
+{
+    act_recycle = on ? 1u : 0u;
+}
+
+void act_note_outcome(mem_u32 ok)
+{
+    if (act_cur >= ACT_EXP_MAX)
+        return;
+    if (ok) {
+        if (act_ok[act_cur] != 0xffffffffu)
+            act_ok[act_cur]++;
+    } else {
+        if (act_fail[act_cur] != 0xffffffffu)
+            act_fail[act_cur]++;
+    }
+}
+
+/*
+ * 一位专家摊平之后有几个数：两路动作各 ACT_IN 个权重、两个偏置、
+ * 一份原型、一份门控、门控偏置，外加计数、质量、命中次数四个整数。
+ */
+mem_u32 act_expert_rec(void)
+{
+    return ACT_OUT * ACT_IN + ACT_OUT + ACT_IN * 2u + 5u;
+}
+
+mem_u32 act_export(mem_fx *out, mem_u32 cap)
+{
+    mem_u32 e;
+    unsigned int i;
+    unsigned int j;
+    mem_u32 k = 0;
+
+    for (e = 0; e < act_nexp; e++) {
+        for (i = 0; i < ACT_OUT; i++) {
+            for (j = 0; j < ACT_IN; j++) {
+                if (k < cap)
+                    out[k] = act_exw[e][i][j];
+                k++;
+            }
+            if (k < cap)
+                out[k] = act_exb[e][i];
+            k++;
+        }
+        for (j = 0; j < ACT_IN; j++) {
+            if (k < cap)
+                out[k] = act_proto[e][j];
+            k++;
+        }
+        for (j = 0; j < ACT_IN; j++) {
+            if (k < cap)
+                out[k] = act_gw[e][j];
+            k++;
+        }
+        if (k < cap)
+            out[k] = act_gb[e];
+        k++;
+        if (k < cap)
+            out[k] = (mem_fx)act_rcnt[e];
+        k++;
+        if (k < cap)
+            out[k] = (mem_fx)act_touch[e];
+        k++;
+        if (k < cap)
+            out[k] = (mem_fx)act_bad[e];
+        k++;
+        if (k < cap)
+            out[k] = act_q[e];
+        k++;
+    }
+    return k;
+}
+
+mem_u32 act_import(const mem_fx *in, mem_u32 n)
+{
+    mem_u32 rec = act_expert_rec();
+    mem_u32 k = 0;
+    mem_u32 cnt = 0;
+
+    while (k + rec <= n && cnt < ACT_EXP_MAX) {
+        mem_u32 e = cnt;
+        unsigned int i;
+        unsigned int j;
+
+        for (i = 0; i < ACT_OUT; i++) {
+            for (j = 0; j < ACT_IN; j++) {
+                act_exw[e][i][j] = in[k];
+                act_trace[e][i][j] = 0;
+                k++;
+            }
+            act_exb[e][i] = in[k];
+            k++;
+        }
+        for (j = 0; j < ACT_IN; j++) {
+            act_proto[e][j] = in[k];
+            k++;
+        }
+        for (j = 0; j < ACT_IN; j++) {
+            act_gw[e][j] = in[k];
+            k++;
+        }
+        act_gb[e] = in[k];
+        k++;
+        act_rcnt[e] = (mem_u32)in[k];
+        k++;
+        act_touch[e] = (mem_u32)in[k];
+        k++;
+        act_bad[e] = (mem_u32)in[k];
+        k++;
+        act_q[e] = in[k];
+        k++;
+        cnt++;
+    }
+    if (cnt == 0u)
+        return 0;
+    act_nexp = cnt;
+    act_cur = 0;
+    act_win = 0;
+    act_hold = 0;
+    /*
+     * 原型是从盘上带回来的，已经在数据上；再拿第一拍特征去覆盖，等于
+     * 把分好的区抹平，所以这里直接把"已贴数据"标上。
+     */
+    act_route_init = 1;
+    return cnt;
+}
+
+mem_u32 act_mature(mem_u32 i, mem_u32 j)
+{
+    if (i >= ACT_OUT || j >= ACT_IN)
+        return 0;
+    return act_m[i][j];
 }
 
 mem_fx *act_w(void)

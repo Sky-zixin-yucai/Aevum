@@ -155,6 +155,10 @@ static mem_u32 forest_rand(void)
     return (g_seed >> 16) & 0x7fffu;
 }
 
+/* 树与树之间的最小净空。默认 2.6 是现在这套林子的留白；跑分可以调小，
+   把局面压得更挤，用来看"任务变难之后它还需不需要更多容量"。 */
+static double g_gap = 2.6;
+
 static void place_forest(void)
 {
     unsigned int tries;
@@ -181,7 +185,7 @@ static void place_forest(void)
             double orr = (double)obs[i].r / 65536.0;
             double dx = x - ox;
             double dz = z - oz;
-            if (sqrt(dx * dx + dz * dz) < r + orr + 2.6) {
+            if (sqrt(dx * dx + dz * dz) < r + orr + g_gap) {
                 ok = 0;
                 break;
             }
@@ -222,6 +226,7 @@ struct rig {
     mem_u32 hit_ep;        /* 碰撞段数：贴住磨二十拍只算一次 */
     mem_u32 run;           /* 当前这段贴住已经几拍 */
     mem_u32 run_max;       /* 最长的一段 */
+    mem_u32 dead;          /* 撞上了，这一趟结束 */
 };
 
 /* 挑一个车此刻够得着的目标：落在车头前半个扇面里、空地、还不贴边。
@@ -266,6 +271,8 @@ static char g_state[512];
 static int g_force_mood = -1;
 /* 动作头接管比例：0 全听 skill，1 全听动作头。 */
 static double g_act_mix = 0.0;
+/* 撞上就结束这一趟，不再按拍扣分。默认开：实测撞频率减半、到点与进度都涨。 */
+static int g_epi = 1;
 /* 上一拍的动作与速度。动作头原来只看当下，退半米就翻回油门。 */
 static mem_fx g_prev_thr = 0;
 static mem_fx g_prev_steer = 0;
@@ -365,9 +372,25 @@ static void state_save(const struct rig *g)
         fclose(f);
     }
 
+    /* 整张专家表：.act 只装得下当前那一个，增长出来的其余专家若不单独
+       存，重启就退回一位——可增长性就断在这儿。 */
+    snprintf(side, sizeof side, "%s.exps", g_state);
+    f = fopen(side, "w");
+    if (f) {
+        mem_fx tab[ACT_EXP_MAX * 128];
+        mem_u32 n = act_export(tab, (mem_u32)(sizeof tab / sizeof tab[0]));
+        mem_u32 rec = act_expert_rec();
+        unsigned int i;
+
+        fprintf(f, "%u\n", (unsigned int)act_experts());
+        for (i = 0; i < n; i++)
+            fprintf(f, "%d%c", (int)tab[i],
+                    (rec != 0u && (i + 1u) % rec == 0u) ? '\n' : ' ');
+        fclose(f);
+    }
+
     /* 价值头：11 个权重 + 1 个偏置。单独一份，不塞进 .act——
-       那边是全有或全无，多一个数旧权重就整个作废。 */
-    snprintf(side, sizeof side, "%s.v", g_state);
+       那边是全有或全无，多一个数旧权重就整个作废。 */    snprintf(side, sizeof side, "%s.v", g_state);
     f = fopen(side, "w");
     if (f) {
         mem_fx *vw = act_v();
@@ -493,6 +516,44 @@ static void state_load(struct rig *g)
                 w[i] = tmp[i];
             for (i = 0; i < ACT_OUT; i++)
                 b[i] = tmp[ACT_OUT * ACT_IN + i];
+        } else if (got == 34u) {
+            /*
+             * 上一档：十六特征、两行权重、两个偏置（只有正前一路"还有几
+             * 拍撞上"）。前十六列原位搬，第十七列从零起。
+             */
+            mem_fx *w = act_w();
+            mem_fx *b = act_b();
+            unsigned int j;
+
+            for (j = 0; j < 16u; j++) {
+                w[j] = tmp[j];
+                w[ACT_IN + j] = tmp[16u + j];
+            }
+            for (j = 16u; j < ACT_IN; j++) {
+                w[j] = 0;
+                w[ACT_IN + j] = 0;
+            }
+            b[0] = tmp[32];
+            b[1] = tmp[33];
+        } else if (got == 32u) {
+            /*
+             * 更早一档：十五特征、两行权重、两个偏置。前十五列原位搬，
+             * 后面那几路时间量从零起——顺序没动过，只往后加列。
+             */
+            mem_fx *w = act_w();
+            mem_fx *b = act_b();
+            unsigned int j;
+
+            for (j = 0; j < 15u; j++) {
+                w[j] = tmp[j];
+                w[ACT_IN + j] = tmp[15u + j];
+            }
+            for (j = 15u; j < ACT_IN; j++) {
+                w[j] = 0;
+                w[ACT_IN + j] = 0;
+            }
+            b[0] = tmp[30];
+            b[1] = tmp[31];
         } else if (got == 24u) {
             /*
              * 旧档：十一特征、两行权重、两个偏置。前十一列原样搬过去，
@@ -512,6 +573,27 @@ static void state_load(struct rig *g)
             }
             b[0] = tmp[22];
             b[1] = tmp[23];
+        }
+        fclose(f);
+    }
+
+    /* 整张专家表：有就整表还原，没有就停在 .act 那一位上，不报错。 */
+    snprintf(side, sizeof side, "%s.exps", g_state);
+    f = fopen(side, "r");
+    if (f) {
+        mem_fx tab[ACT_EXP_MAX * 128];
+        mem_u32 n = 0;
+        unsigned int decl = 0;
+        int v2;
+
+        if (fscanf(f, "%u", &decl) == 1) {
+            while (n < (mem_u32)(sizeof tab / sizeof tab[0]) &&
+                   fscanf(f, "%d", &v2) == 1) {
+                tab[n] = (mem_fx)v2;
+                n++;
+            }
+            if (n > 0u && decl > 0u)
+                act_import(tab, n);
         }
         fclose(f);
     }
@@ -538,6 +620,26 @@ static void state_load(struct rig *g)
             for (vi = 0; vi < ACT_IN; vi++)
                 vw[vi] = vtmp[vi];
             *vb = vtmp[ACT_IN];
+        } else if (vgot == 17u) {
+            /* 上一档：十六特征 + 偏置。左右净差那一路从零起。 */
+            mem_fx *vw = act_v();
+            mem_fx *vb = act_vbias();
+
+            for (vi = 0; vi < 16u; vi++)
+                vw[vi] = vtmp[vi];
+            for (vi = 16u; vi < ACT_IN; vi++)
+                vw[vi] = 0;
+            *vb = vtmp[16];
+        } else if (vgot == 16u) {
+            /* 更早一档：十五特征 + 偏置。时间那几路从零起。 */
+            mem_fx *vw = act_v();
+            mem_fx *vb = act_vbias();
+
+            for (vi = 0; vi < 15u; vi++)
+                vw[vi] = vtmp[vi];
+            for (vi = 15u; vi < ACT_IN; vi++)
+                vw[vi] = 0;
+            *vb = vtmp[15];
         } else if (vgot == 12u) {
             /* 旧档：十一特征 + 偏置。记忆那四路从零起。 */
             mem_fx *vw = act_v();
@@ -618,11 +720,50 @@ static void rig_init(struct rig *g)
     g->pose.z = 0;
     state_load(g);
     {
-        /* 跑分用：把专家数强制拉到 N，不经过"能力不足"的判断。 */
+        /* 跑分用：专家数与宽度都可以强制拉开，不经过"能力不足"的判断。 */
         const char *ex = getenv("ACT_EXP");
+        const char *un = getenv("ACT_UNIT");
+        const char *gp = getenv("ACT_GAP");
+        const char *ag = getenv("ACT_AUGN");
+        const char *rt = getenv("ACT_ROUTE");
+        const char *sh = getenv("ACT_SPLITH");
 
+        if (rt)
+            act_set_route((mem_u32)atoi(rt));
+        if (sh)
+            act_set_split_gate((mem_u32)atoi(sh),
+                               getenv("ACT_SPLITC") ? (mem_u32)atoi(getenv("ACT_SPLITC")) : 4000u);
+        if (getenv("ACT_SPLITF"))
+            act_set_split_fail((mem_u32)atoi(getenv("ACT_SPLITF")));
+        if (getenv("ACT_RECYCLE"))
+            act_set_recycle((mem_u32)atoi(getenv("ACT_RECYCLE")));
         if (ex)
             act_grow_to((mem_u32)atoi(ex));
+        if (un)
+            act_set_units((mem_u32)atoi(un));
+        if (gp)
+            g_gap = atof(gp);
+        if (ag)
+            act_set_aug((mem_u32)atoi(ag));
+        {
+            const char *mt = getenv("ACT_META");
+
+            if (mt)
+                act_set_meta((mem_u32)atoi(mt));
+        }
+        {
+            const char *ep = getenv("ACT_EPI");
+
+            if (ep)
+                g_epi = atoi(ep);
+        }
+        {
+            /* 段末结算：开着才按"下一拍还值多少"结算，撞死那拍认零。 */
+            const char *td = getenv("ACT_TD");
+
+            if (td)
+                act_set_td((mem_u32)atoi(td));
+        }
     }
     settle(g);
     /* 存档里那个目标早就没意义了，开机踩第一步就重挑，别让它按旧目标顶上去。 */
@@ -734,8 +875,10 @@ static void rig_step(struct rig *g, struct mem_report *rep)
         g->rewards++;
         g->rw_pulse = RW_PULSE;
         /* 这一拍真的加了扰动、也真的走到了，才让动作头记账。 */
-        if (g_act_mix > 0.0)
+        if (g_act_mix > 0.0) {
             act_credit((mem_fx)16384); /* 0.25 */
+            act_note_outcome(1u);
+        }
     }
     g->was_arrived = g->out.arrived;
 
@@ -767,6 +910,9 @@ static void rig_step(struct rig *g, struct mem_report *rep)
         double sh = sin(g->head);
         double cl_l = ray_clear(g->x, g->z, cos(g->head - 0.5236), sin(g->head - 0.5236), CLEAR_REACH);
         double cl_r = ray_clear(g->x, g->z, cos(g->head + 0.5236), sin(g->head + 0.5236), CLEAR_REACH);
+        /* 左右两路要看远一点：一米之内照不出"还来不来得及往那边让"。 */
+        double tl_l = ray_clear(g->x, g->z, cos(g->head - 0.5236), sin(g->head - 0.5236), 2.5);
+        double tl_r = ray_clear(g->x, g->z, cos(g->head + 0.5236), sin(g->head + 0.5236), 2.5);
         double nd = GOAL_FAR;
         double nlat = 0.0;
         unsigned int k;
@@ -810,6 +956,38 @@ static void rig_step(struct rig *g, struct mem_report *rep)
         feat[12] = g_prev_steer;
         feat[13] = (mem_fx)(clampd(g_prev_speed / VMAX, -1.0, 1.0) * 65536.0);
         feat[14] = (mem_fx)(clampd((double)g->run / 20.0, 0.0, 1.0) * 65536.0);
+        /*
+         * 还有几拍撞上。前面所有净空都是"此刻有多空"，可它跑得快，两秒
+         * 就拱进一米二——空的地方两拍后就不空了。这一路按时速把净空折算
+         * 成时间：速度越快、前面越窄，这个数越接近 1。有了它，"减速"
+         * 才第一次有账可算——不然每拍少挣零点零几，省下的那次撞看不出来。
+         */
+        {
+            double fm = (double)g->out.front / 65536.0 * CLEAR_REACH;
+            double step = (g->speed < 0.0 ? -g->speed : g->speed) * DT;
+            double side = step * 0.8660254; /* 左右射线偏三十度，按投影算接近 */
+            double dl, dr, ttc;
+
+            ttc = step > 1e-6 ? fm / step : 40.0;
+            if (ttc > 40.0)
+                ttc = 40.0;
+            feat[15] = (mem_fx)(clampd(1.0 - ttc / 40.0, 0.0, 1.0) * 65536.0);
+            /*
+             * 左边比右边更该躲。给左右各一路独立权重，学习规则只能分别学
+             * 两个数，"左边近"和"右边近"的样本量相当，梯度方向相反就互相
+             * 抵消，学不出"哪边更空"。直接把差值给它，一个权重就够了。
+             * 正值为右更危险——该往左让，负值反之。
+             */
+            ttc = side > 1e-6 ? tl_l * 2.5 / side : 40.0;
+            if (ttc > 40.0)
+                ttc = 40.0;
+            dl = 1.0 - ttc / 40.0;
+            ttc = side > 1e-6 ? tl_r * 2.5 / side : 40.0;
+            if (ttc > 40.0)
+                ttc = 40.0;
+            dr = 1.0 - ttc / 40.0;
+            feat[16] = (mem_fx)(clampd(dr - dl, -1.0, 1.0) * 65536.0);
+        }
         act_credit((mem_fx)(g->prog * 6554.0));
         act_step(feat, &ao);
         /*
@@ -943,8 +1121,24 @@ static void rig_step(struct rig *g, struct mem_report *rep)
      * 事，不该记十次。
      */
     if (hit) {
-        if (!g->touch && g_act_mix > 0.0)
-            act_credit((mem_fx)-16384); /* -0.25：刚才那个动作不对 */
+        if (!g->touch) {
+            if (g_epi) {
+                /*
+                 * 撞上就结束这一趟。这一笔 -0.25（写 -1.0，被 act.c 的
+                 * 优势封顶裁到 -0.25）是此刻的痛；撞之前那几拍由 TD 自己
+                 * 追——下一状态价值归零，前面的路才真值钱。两个一起才既
+                 * 有即时压力，又能把账摊回去。
+                 */
+                if (g_act_mix > 0.0) {
+                    act_credit((mem_fx)-65536); /* -1.0，实际被裁到 -0.25 */
+                    act_episode_end();
+                    act_note_outcome(0u);
+                }
+                g->dead = 1;
+            } else if (g_act_mix > 0.0) {
+                act_credit((mem_fx)-16384); /* -0.25：刚才那个动作不对 */
+            }
+        }
     }
     if (hit && !g->touch)
         g->hit_ep++;
@@ -973,6 +1167,39 @@ static void rig_step(struct rig *g, struct mem_report *rep)
                 mem_npc_mood_name(g->mood), (double)g->out.front,
                 (double)g->out.throttle, (double)g->out.steer,
                 (double)g->out.gain, g->rw_pulse);
+    }
+}
+
+/*
+ * 一趟撞死了，回起点重来。不给它"磨着继续开"的余地——那正是旧评分的
+ * 病灶：撞树只是让速度乘个系数，车照样能蹭过去，于是它学会了蹭。
+ * 现在从零开始，撞几次就有几条样本。
+ */
+static void reset_run(struct rig *g, double x0, double z0, double h0)
+{
+    double gx;
+    double gz;
+
+    g->x = x0;
+    g->z = z0;
+    g->head = h0;
+    g->speed = 0.0;
+    g->dead = 0;
+    g->touch = 0;
+    g->run = 0;
+    g->rw_pulse = 0;
+    memset(&g->avoid, 0, sizeof g->avoid);
+    memset(&g->out, 0, sizeof g->out);
+    g_prev_thr = 0;
+    g_prev_steer = 0;
+    g_prev_speed = 0.0;
+    g->pose.x = (mem_fx)(x0 * 65536.0);
+    g->pose.z = (mem_fx)(z0 * 65536.0);
+    g->pose.fx = (mem_fx)(cos(h0) * 65536.0);
+    g->pose.fz = (mem_fx)(sin(h0) * 65536.0);
+    if (pick_goal(g, &gx, &gz)) {
+        g->roam.tx = (mem_fx)(gx * 65536.0);
+        g->roam.tz = (mem_fx)(gz * 65536.0);
     }
 }
 
@@ -1075,17 +1302,18 @@ struct bench_row {
     unsigned rewards;
     double prog;
     double speed;
+    unsigned life;
 };
 
 static void bench_print(const struct bench_row *r, unsigned steps)
 {
-    printf("%u,%u,%.1f,%.1f,%.3f,%u,%u,%.1f,%u,%u,%.1f,%u,%u,%u,%.2f,%.2f\n",
+    printf("%u,%u,%.1f,%.1f,%.3f,%u,%u,%.1f,%u,%u,%.1f,%u,%u,%u,%.2f,%.2f,%u\n",
            r->seed, steps, r->path, r->net,
            r->path > 1e-6 ? r->net / r->path : 0.0,
            r->hits, r->hit_ep, r->hits && r->hit_ep ? (double)r->hits / (double)r->hit_ep : 0.0,
            r->run_max, r->outs, 100.0 * (double)r->back / (double)(steps ? steps : 1u),
            r->arrive, r->rest, r->rewards, r->prog,
-           (double)r->speed / (double)(steps ? steps : 1u));
+           (double)r->speed / (double)(steps ? steps : 1u), r->life);
 }
 
 static int run_bench(unsigned int seeds, unsigned int n)
@@ -1097,6 +1325,7 @@ static int run_bench(unsigned int seeds, unsigned int n)
     double sum_rev = 0, sum_arr = 0, sum_rest = 0, sum_rw = 0, sum_prog = 0;
     double sum_ep = 0, sum_run = 0;
     double sum_spd = 0;
+    double sum_life = 0;
 
     if (seeds == 0u)
         seeds = 5u;
@@ -1161,6 +1390,13 @@ static int run_bench(unsigned int seeds, unsigned int n)
         pz = g.z;
 
         for (i = 0; i < n; i++) {
+            if (g.dead) {
+                /* 上一拍撞死了：回起点重开，这一拍本身不算行驶时间。 */
+                reset_run(&g, 0.0, 0.0, 0.0);
+                px = g.x;
+                pz = g.z;
+                continue;
+            }
             rig_step(&g, &rep);
             mc[g.mood]++;
             r->prog += g.prog;
@@ -1181,6 +1417,7 @@ static int run_bench(unsigned int seeds, unsigned int n)
         r->seed = g_forest_seed;
         r->net = sqrt(g.x * g.x + g.z * g.z);
         r->hits = g.hits;
+        r->life = n / (g.hit_ep + 1u);
         r->hit_ep = g.hit_ep;
         r->run_max = g.run_max;
         r->outs = g.outs;
@@ -1194,8 +1431,36 @@ static int run_bench(unsigned int seeds, unsigned int n)
             fprintf(stderr, " %s=%.0f%%", mem_npc_mood_name(i),
                     100.0 * (double)mc[i] / (double)(n ? n : 1u));
         fprintf(stderr, "\n");
-        fprintf(stderr, "bench seed %u: experts %u\n", g_forest_seed,
-                act_experts());
+        fprintf(stderr, "bench seed %u: experts %u units %u a %.2f %.2f %.2f %.2f\n",
+                g_forest_seed, act_experts(), act_units(),
+                (double)act_unit_a(0) / 65536.0, (double)act_unit_a(1) / 65536.0,
+                (double)act_unit_a(2) / 65536.0, (double)act_unit_a(3) / 65536.0);
+        {
+            /* 跑分要验"长了能存住"：给个落点就把这一趟的权重写下去。 */
+            const char *dump = getenv("ACT_DUMP");
+
+            if (dump != NULL && dump[0] != 0) {
+                char bak[512];
+                unsigned int bi = 0;
+
+                while (bi + 1u < sizeof bak && g_state[bi] != 0) {
+                    bak[bi] = g_state[bi];
+                    bi++;
+                }
+                bak[bi] = 0;
+                snprintf(g_state, sizeof g_state, "%s", dump);
+                state_save(&g);
+                snprintf(g_state, sizeof g_state, "%s", bak);
+            }
+        }
+        if (act_route_on()) {
+            mem_u32 e;
+
+            fprintf(stderr, "bench seed %u: route", g_forest_seed);
+            for (e = 0; e < act_experts(); e++)
+                fprintf(stderr, " %u:%u", e, act_route_cnt(e));
+            fprintf(stderr, "\n");
+        }
 
         sum_path += r->path;
         sum_net += r->net;
@@ -1210,15 +1475,16 @@ static int run_bench(unsigned int seeds, unsigned int n)
         sum_rw += (double)r->rewards;
         sum_prog += r->prog;
         sum_spd += (double)r->speed / (double)(n ? n : 1u);
+        sum_life += (double)r->life;
     }
 
-    printf("mean,%u,%.1f,%.1f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.2f,%.2f\n",
+    printf("mean,%u,%.1f,%.1f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.2f,%.2f,%.1f\n",
            n, sum_path / seeds, sum_net / seeds, sum_eff / seeds,
            sum_hits / seeds, sum_ep / seeds,
            sum_ep > 0 ? sum_hits / sum_ep : 0.0, sum_run / seeds,
            sum_outs / seeds, sum_rev / seeds,
            sum_arr / seeds, sum_rest / seeds, sum_rw / seeds, sum_prog / seeds,
-           sum_spd / seeds);
+           sum_spd / seeds, sum_life / seeds);
     fflush(stdout);
     return 0;
 }
@@ -1353,6 +1619,13 @@ static int run_serve(void)
                g.out.arrived, (double)g.roam.tx / 65536.0,
                (double)g.roam.tz / 65536.0, g.hits, g.rewards);
         fflush(stdout);
+        /*
+         * 撞死就重开一趟。serve 原来只把 dead 置位、没有任何一处处理它：
+         * 车贴在树边停住，之后每拍几何接触都记一次 hits，outs 永远不涨——
+         * 线上到点几乎为零就是这个。和 bench 一样回起点重挑目标。
+         */
+        if (g.dead)
+            reset_run(&g, 0.0, 0.0, 0.0);
         /* 每两秒把 mindset 和它换来的动作配在一起打一行：看标签和动作对不对得上。 */
         if (g.steps % 20u == 0u)
             fprintf(stderr, "tick mood=%s v=%.2f thr=%.2f steer=%.2f arr=%u rw=%u prog=%.3f credit=%u npcl=%u act=%u drift=%.4f\n",
