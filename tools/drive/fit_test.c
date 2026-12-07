@@ -67,12 +67,16 @@ int main(int argc, char **argv)
     long err0 = 0;
     long err1 = 0;
 
+    printf("A\n"); fflush(stdout);
     act_init();
+    printf("B ucap=%u nunit=%u\n", act_unit_cap(), act_units()); fflush(stdout);
     if (!act_set_width(dim)) {
         printf("set_width failed\n");
         return 1;
     }
     act_set_units(units);
+    act_set_ugrow(units == 0u);
+    printf("C ucap=%u nunit=%u\n", act_unit_cap(), act_units()); fflush(stdout);
     for (i = 0; i < dim; i++)
         for (j = 0; j < ACT_IN; j++)
             w[i][j] = (mem_fx)(rnd() * 2);
@@ -121,8 +125,14 @@ int main(int argc, char **argv)
             printf("step %6u  train %8ld  test %8ld\n", t + 1u, e, te / 16);
         }
     }
-    for (j = 0; j < 4u; j++) printf("a[%u]=%d ", j, act_unit_a(j)); printf("\n"); printf("first100 %ld  last %ld  ratio %.3f\n",
+    for (j = 0; j < 4u; j++) printf("a[%u]=%d ", j, act_unit_a(j)); printf("\n"); printf("nunit=%u\n", act_units()); printf("first100 %ld  last %ld  ratio %.3f\n",
            err0, err1, err0 ? (double)err1 / (double)err0 : 0.0);
     return 0;
 }
+
+
+
+
+
+
 
