@@ -20,7 +20,9 @@ static unsigned int *g_bc;   /* 二元计数 */
 static unsigned int *g_bt;
 
 static size_t g_san;   /* 后缀数组覆盖的长度，比较时不能越过它 */
-static unsigned char g_dse[4096];
+static unsigned char *g_dse;   /* 不同后继标记，按词表大小分配 */
+static unsigned int *g_cu;     /* 单字计数，大词表时当退路 */
+static double g_pu_n;
 
 static int sccmp(size_t a, size_t pa, unsigned int L)
 {
@@ -168,6 +170,51 @@ static unsigned int *build_sa(size_t n, unsigned int sigma)
     return sa;
 }
 
+/*
+ * 一个符号的概率，直接问后缀数组：L=1 的区间里数命中与不同后继。
+ * 词表大到摆不下 V×V 时，它就是二元的退路。
+ */
+static double p_sa_one(const unsigned int *sa, size_t n, size_t pos,
+                       unsigned int tgt)
+{
+    size_t lo;
+    size_t hi;
+    size_t j;
+    double total = 0.0;
+    double D = 0.0;
+    double hit = 0.0;
+    double pu;
+
+    pu = ((double)g_cu[tgt] + 0.5) / (g_pu_n + 0.5 * (double)g_V);
+    if (pos < 1 || tgt >= g_V)
+        return pu;
+    lo = lower_bound(sa, n, pos - 1, 1);
+    hi = upper_bound(sa, n, pos - 1, 1);
+    for (j = lo; j < hi; j++) {
+        size_t idx = sa[j];
+        unsigned int nx;
+
+        if (idx + 1 >= n)
+            continue;
+        nx = g_ids[idx + 1];
+        if (nx >= g_V)
+            continue;
+        total += 1.0;
+        if (!g_dse[nx]) {
+            g_dse[nx] = 1;
+            D += 1.0;
+        }
+        if (nx == tgt)
+            hit += 1.0;
+    }
+    for (j = lo; j < hi; j++)
+        if (sa[j] + 1 < n && g_ids[sa[j] + 1] < g_V)
+            g_dse[g_ids[sa[j] + 1]] = 0;
+    if (total > 0.0 && D > 0.0)
+        return hit / (total + D) + D / (total + D) * pu;
+    return pu;
+}
+
 int main(int argc, char **argv)
 {
     const char *ids = NULL;
@@ -215,6 +262,14 @@ int main(int argc, char **argv)
     for (i = 0; i < train; i++)
         if (g_ids[i] >= g_V)
             g_V = (unsigned int)g_ids[i] + 1;
+    g_dse = (unsigned char *)calloc(g_V, 1);
+    g_cu = (unsigned int *)calloc(g_V, sizeof(unsigned int));
+    if (!g_dse || !g_cu)
+        return 1;
+    for (i = 0; i < train; i++)
+        if (g_ids[i] < g_V)
+            g_cu[g_ids[i]]++;
+    g_pu_n = (double)train;
 
     /* 后缀数组建立在训练段上，长度就是 train；后面查模式只看这一段的写法。 */
     fprintf(stderr, "build sa: n=%zu V=%u\n", train, g_V);
@@ -232,17 +287,20 @@ int main(int argc, char **argv)
     }
     fprintf(stderr, "sa done\n");
 
-    g_bc = (unsigned int *)calloc((size_t)g_V * g_V, sizeof(unsigned int));
-    g_bt = (unsigned int *)calloc(g_V, sizeof(unsigned int));
-    if (!g_bc || !g_bt)
-        return 1;
-    for (i = 0; i + 1 < train; i++) {
-        unsigned int x = g_ids[i];
-        unsigned int y = g_ids[i + 1];
+    /* 词表大的时候 V×V 摆不下，二元退路改由后缀数组现查。 */
+    if (g_V <= 4096) {
+        g_bc = (unsigned int *)calloc((size_t)g_V * g_V, sizeof(unsigned int));
+        g_bt = (unsigned int *)calloc(g_V, sizeof(unsigned int));
+        if (!g_bc || !g_bt)
+            return 1;
+        for (i = 0; i + 1 < train; i++) {
+            unsigned int x = g_ids[i];
+            unsigned int y = g_ids[i + 1];
 
-        if (x < g_V && y < g_V) {
-            g_bc[(size_t)x * g_V + y]++;
-            g_bt[x]++;
+            if (x < g_V && y < g_V) {
+                g_bc[(size_t)x * g_V + y]++;
+                g_bt[x]++;
+            }
         }
     }
 
@@ -264,8 +322,10 @@ int main(int argc, char **argv)
                 off++;
                 continue;
             }
-            p2 = ((double)g_bc[(size_t)g_ids[off - 1] * g_V + tgt] + 0.5)
-                 / ((double)g_bt[g_ids[off - 1]] + 0.5 * (double)g_V);
+            p2 = g_bc
+                 ? (((double)g_bc[(size_t)g_ids[off - 1] * g_V + tgt] + 0.5)
+                    / ((double)g_bt[g_ids[off - 1]] + 0.5 * (double)g_V))
+                 : p_sa_one(sa, train, off, tgt);
             for (q = 0; q < 4; q++) {
                 unsigned int Lmax = K[q];
                 unsigned int L;

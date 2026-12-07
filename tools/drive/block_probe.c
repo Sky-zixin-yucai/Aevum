@@ -22,6 +22,77 @@ static unsigned int g_V;
 static unsigned int g_K;          /* 块个数 */
 static int *g_bmap;               /* [a*V+b] = 块序号，-1 表示不是块 */
 static unsigned int *g_bc;        /* 字层二元计数，选块用 */
+static char *g_ch[4096];
+static int g_nch;
+
+static int utf8_dec(const unsigned char *p, size_t n, unsigned int *cp)
+{
+    if (!n)
+        return 0;
+    if (p[0] < 0x80) {
+        *cp = p[0];
+        return 1;
+    }
+    if ((p[0] & 0xE0) == 0xC0 && n >= 2) {
+        *cp = ((unsigned int)(p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+        return 2;
+    }
+    if ((p[0] & 0xF0) == 0xE0 && n >= 3) {
+        *cp = ((unsigned int)(p[0] & 0x0F) << 12) | ((unsigned int)(p[1] & 0x3F) << 6)
+              | (p[2] & 0x3F);
+        return 3;
+    }
+    if ((p[0] & 0xF8) == 0xF0 && n >= 4) {
+        *cp = ((unsigned int)(p[0] & 0x07) << 18) | ((unsigned int)(p[1] & 0x3F) << 12)
+              | ((unsigned int)(p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+        return 4;
+    }
+    *cp = 0xFFFD;
+    return 1;
+}
+
+/* 字表是无分隔的连续 UTF-8，只能逐字切。 */
+static int load_vocab(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    const unsigned char *p;
+    char *buf;
+    long sz;
+    size_t i = 0;
+    int n = 0;
+
+    if (!f)
+        return 0;
+    fseek(f, 0, SEEK_END);
+    sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    buf = (char *)malloc((size_t)sz + 1);
+    if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        fclose(f);
+        free(buf);
+        return 0;
+    }
+    fclose(f);
+    buf[sz] = 0;
+    p = (const unsigned char *)buf;
+    while (i < (size_t)sz && n < 4096) {
+        unsigned int cp;
+        int k = utf8_dec(p + i, (size_t)sz - i, &cp);
+
+        if (!k)
+            break;
+        g_ch[n] = (char *)malloc((size_t)k + 1);
+        if (!g_ch[n])
+            break;
+        memcpy(g_ch[n], p + i, (size_t)k);
+        g_ch[n][k] = 0;
+        n++;
+        i += (size_t)k;
+    }
+    free(buf);
+    g_nch = n;
+    return n > 0;
+}
 
 typedef struct {
     int a;
@@ -65,6 +136,8 @@ static int load_ids(const char *path)
 int main(int argc, char **argv)
 {
     const char *ids = NULL;
+    const char *vocab = NULL;
+    const char *dump = NULL;
     size_t train = 40000000;
     size_t skip = 50000000;
     unsigned int probe = 200;
@@ -85,6 +158,10 @@ int main(int argc, char **argv)
             g_K = (unsigned int)atoi(argv[++a]);
         else if (!strcmp(argv[a], "--mincnt") && a + 1 < argc)
             mincnt = (unsigned int)atoi(argv[++a]);
+        else if (!strcmp(argv[a], "--dump") && a + 1 < argc)
+            dump = argv[++a];
+        else if (!strcmp(argv[a], "--vocab") && a + 1 < argc)
+            vocab = argv[++a];
     }
     if (!ids || !load_ids(ids)) {
         fprintf(stderr, "need --ids\n");
@@ -99,6 +176,8 @@ int main(int argc, char **argv)
     for (i = 0; i < train; i++)
         if (g_ids[i] >= g_V)
             g_V = (unsigned int)g_ids[i] + 1;
+    if (vocab)
+        load_vocab(vocab);
 
     g_bc = (unsigned int *)calloc((size_t)g_V * g_V, sizeof(unsigned int));
     if (!g_bc)
@@ -156,6 +235,14 @@ int main(int argc, char **argv)
             g_bmap[(size_t)cd[i].a * g_V + (unsigned int)cd[i].b] = (int)i;
         fprintf(stderr, "候选 %u 对，取 %u 块；首块互信息 %.2f 第末块 %.2f\n",
                 nc, g_K, cd[0].mi, cd[g_K - 1].mi);
+        if (g_nch) {
+            unsigned int s;
+
+            fprintf(stderr, "前十二块：");
+            for (s = 0; s < 12 && s < g_K; s++)
+                fprintf(stderr, "%s%s ", g_ch[cd[s].a], g_ch[cd[s].b]);
+            fprintf(stderr, "\n");
+        }
         free(bu);
         free(cd);
     }
@@ -188,6 +275,20 @@ int main(int argc, char **argv)
         if (i < g_n)
             blk[m++] = g_ids[i];
         fprintf(stderr, "块流 %zu，压缩到 %.1f%%\n", m, 100.0 * (double)m / (double)g_n);
+
+        if (dump) {
+            FILE *fp = fopen(dump, "wb");
+
+            if (!fp) {
+                fprintf(stderr, "dump open failed\n");
+                return 1;
+            }
+            fwrite(blk, sizeof(unsigned short), m, fp);
+            fclose(fp);
+            fprintf(stderr, "dump %zu 块 -> %s\n", m, dump);
+            free(blk);
+            return 0;
+        }
 
         t = tg_new(Vb);
         if (!t || !tg_build(t, blk, train < m ? train : m)) {
