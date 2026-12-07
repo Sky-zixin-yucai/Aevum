@@ -57,6 +57,35 @@ static mem_fx act_exb[ACT_EXP_MAX][ACT_OUT];
 static mem_u32 act_nexp = 1u;  /* 活着的专家数 */
 static mem_u32 act_cur;        /* 这一拍被门控选中的那个 */
 
+/*
+ * 门控：每个专家一条线性打分 gb + gw·feat，谁高谁上。它回答的不是"该
+ * 怎么打方向"，而是"这种局面该交给谁"——路面开阔时一个专家就够了，
+ * 贴着树缝、倒着摆正这些情形才需要各自的专家。
+ *
+ * 打分不用 argmax 硬切：新赢家要连赢 ACT_GATE_HOLD 拍才换人，否则在
+ * 两个专家交界处每拍跳一次，迹就散成两半，谁都学不动。
+ */
+#define ACT_GATE_HOLD 5
+#define ACT_GATE_LR 983        /* ACT_LR 的一半，门控比动作慢 */
+/* 门控给落选者的反向推力只算一半：选错要罚，但别把另一个彻底掐死。 */
+#define ACT_GATE_NEG 32768
+/*
+ * 分裂：某个专家在自己负责的局面里持续吃负优势，说明这一片它一个线性
+ * 头罩不住了，才长出第二个。阈值取得很保守——容量从来不是瓶颈，乱长
+ * 只会把已经调好的东西拆散。
+ */
+#define ACT_SPLIT_HOLD 400     /* 连续这么多拍负优势才考虑 */
+#define ACT_SPLIT_MIN 600      /* 这个专家至少训过这么多拍 */
+#define ACT_SPLIT_Q (-1311)    /* 优势均值低于 -0.02 */
+#define ACT_SPLIT_KNOCK 1638   /* 新专家初始偏置，先让它被选中接手 */
+static mem_fx act_gw[ACT_EXP_MAX][ACT_IN];
+static mem_fx act_gb[ACT_EXP_MAX];
+static mem_fx act_q[ACT_EXP_MAX];   /* 被选中时的优势均值，定点 */
+static mem_u32 act_touch[ACT_EXP_MAX];
+static mem_u32 act_bad[ACT_EXP_MAX];
+static mem_u32 act_hold;
+static mem_u32 act_win;
+
 static mem_fx last_feat[ACT_IN];
 static mem_fx last_eps[ACT_OUT];
 /*
@@ -113,7 +142,15 @@ void act_init(void)
             for (j = 0; j < ACT_IN; j++)
                 act_trace[k][i][j] = 0;
         }
+        for (j = 0; j < ACT_IN; j++)
+            act_gw[k][j] = 0;
+        act_gb[k] = 0;
+        act_q[k] = 0;
+        act_touch[k] = 0;
+        act_bad[k] = 0;
     }
+    act_hold = 0;
+    act_win = 0;
     act_cur = 0;
     act_nexp = 1u;
     for (j = 0; j < ACT_IN; j++)
@@ -123,6 +160,94 @@ void act_init(void)
     act_ready = 0;
     act_count = 0;
     /* seed 不在这里重置：命令行可能在 init 前后设，重置会把它吃掉。 */
+}
+
+static mem_i64 act_score(mem_u32 e, const mem_fx feat[ACT_IN])
+{
+    mem_i64 s = act_gb[e];
+    unsigned int j;
+
+    for (j = 0; j < ACT_IN; j++)
+        s += (mem_i64)act_gw[e][j] * (mem_i64)feat[j] / 65536;
+    return s;
+}
+
+static void act_select(const mem_fx feat[ACT_IN])
+{
+    mem_u32 e;
+    mem_u32 best = 0;
+    mem_i64 bs;
+
+    if (act_nexp <= 1u) {
+        act_cur = 0;
+        act_win = 0;
+        return;
+    }
+    bs = act_score(0, feat);
+    for (e = 1; e < act_nexp; e++) {
+        mem_i64 s = act_score(e, feat);
+
+        if (s > bs) {
+            bs = s;
+            best = e;
+        }
+    }
+    if (best == act_cur) {
+        act_hold = 0;
+        act_win = best;
+        return;
+    }
+    if (best == act_win)
+        act_hold++;
+    else {
+        act_win = best;
+        act_hold = 1;
+    }
+    if (act_hold >= ACT_GATE_HOLD) {
+        act_cur = best;
+        act_hold = 0;
+    }
+}
+
+/*
+ * 长出新专家。规矩跟 memoria 的生长一样：新的那套先原样复制旧的，所以
+ * 分裂那一拍输出一位都不变——能力是"保住了原来会的，再多一个位置去学"，
+ * 不是把已经会的掀翻重来。
+ */
+static void act_split_from(mem_u32 src)
+{
+    mem_u32 e = act_nexp;
+    unsigned int i;
+    unsigned int j;
+
+    if (e >= ACT_EXP_MAX)
+        return;
+    for (i = 0; i < ACT_OUT; i++) {
+        act_exb[e][i] = act_exb[src][i];
+        for (j = 0; j < ACT_IN; j++) {
+            act_exw[e][i][j] = act_exw[src][i][j];
+            act_trace[e][i][j] = 0;
+        }
+    }
+    for (j = 0; j < ACT_IN; j++)
+        act_gw[e][j] = act_gw[src][j];
+    act_gb[e] = act_gb[src] + ACT_SPLIT_KNOCK;
+    /*
+     * 两套权重一字不差就永远分不出谁管哪片：门控打分相同，先选中的那个
+     * 一直占着，新的那个永远拿不到梯度。给方向感和左右净空这几路各推
+     * 一点，让它在某些局面上先占优，剩下的交给奖励。
+     */
+    act_gw[e][1] += 1311;
+    act_gw[e][3] -= 1311;
+    act_gw[e][5] += 1311;
+    act_q[e] = 0;
+    act_touch[e] = 0;
+    act_bad[e] = 0;
+    act_bad[src] = 0;
+    act_nexp = e + 1u;
+    act_cur = e;
+    act_hold = 0;
+    act_win = e;
 }
 
 void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
@@ -135,7 +260,7 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
      * 一个专家的时候不走门控，直接用它——这一步必须和改造前逐位一致，
      * 否则接生长之前就已经把已经调好的策略改了。
      */
-    act_cur = 0;
+    act_select(feat);
     for (i = 0; i < ACT_OUT; i++) {
         mem_i64 s = act_exb[act_cur][i];
 
@@ -231,6 +356,65 @@ void act_credit(mem_fx reward)
             act_vb = -ACT_VCAP;
     }
 
+    /*
+     * 门控也在学：这一拍把局面交给 act_cur，它拿到了 adv，就说明"这种
+     * 局面该归它"；落选的专家被推反方向，但要付半价，免得一次负奖励
+     * 就把另一个专家掐死。只有一个专家的时候不做，保持改造前的行为。
+     */
+    if (act_nexp > 1u && adv != 0) {
+        mem_u32 e;
+
+        for (j = 0; j < ACT_IN; j++) {
+            mem_i64 dw = (mem_i64)adv * (mem_i64)last_feat[j] / 65536;
+
+            dw = dw * ACT_GATE_LR / 65536;
+            if (dw > 200)
+                dw = 200;
+            else if (dw < -200)
+                dw = -200;
+            if (dw == 0)
+                continue;
+            act_gw[act_cur][j] += (mem_fx)dw;
+            if (act_gw[act_cur][j] > ACT_CAP)
+                act_gw[act_cur][j] = ACT_CAP;
+            else if (act_gw[act_cur][j] < -ACT_CAP)
+                act_gw[act_cur][j] = -ACT_CAP;
+            for (e = 0; e < act_nexp; e++) {
+                mem_i64 nw;
+
+                if (e == act_cur)
+                    continue;
+                nw = dw * ACT_GATE_NEG / 65536;
+                act_gw[e][j] -= (mem_fx)nw;
+                if (act_gw[e][j] > ACT_CAP)
+                    act_gw[e][j] = ACT_CAP;
+                else if (act_gw[e][j] < -ACT_CAP)
+                    act_gw[e][j] = -ACT_CAP;
+            }
+        }
+    }
+
+    /*
+     * 专家质量：只统计"被选中时的优势"。一个专家在自己那片局面上持续
+     * 吃负优势，就说明这一片它一个线性头罩不住了——这时候长第二个才
+     * 有意义。
+     */
+    {
+        mem_fx q = act_q[act_cur];
+
+        act_q[act_cur] = (mem_fx)(q + ((mem_i64)adv - (mem_i64)q) / 64);
+        if (act_touch[act_cur] != 0xffffffffu)
+            act_touch[act_cur]++;
+        if (act_q[act_cur] < ACT_SPLIT_Q) {
+            if (act_bad[act_cur] != 0xffffffffu)
+                act_bad[act_cur]++;
+        } else
+            act_bad[act_cur] = 0;
+        if (act_nexp < ACT_EXP_MAX && act_touch[act_cur] >= ACT_SPLIT_MIN &&
+            act_bad[act_cur] >= ACT_SPLIT_HOLD)
+            act_split_from(act_cur);
+    }
+
     if (adv == 0)
         return;
 
@@ -265,6 +449,23 @@ void act_credit(mem_fx reward)
 mem_u32 act_steps(void)
 {
     return act_count;
+}
+
+/* 现在有几位专家。诊断与落盘都要看它。 */
+mem_u32 act_experts(void)
+{
+    return act_nexp;
+}
+
+/*
+ * 强制长到 n 位。不经过"能力不足"的判断，只给跑分用：先回答一个更根本
+ * 的问题——就算真长到两位，它能不能比一位做得更好？不能的话，自动生长
+ * 就没有存在的理由，不用再往上堆机制。
+ */
+void act_grow_to(mem_u32 n)
+{
+    while (act_nexp < n && act_nexp < ACT_EXP_MAX)
+        act_split_from(0);
 }
 
 mem_fx *act_w(void)

@@ -42,6 +42,9 @@ mem_fx *act_b(void);
 
 /* 价值头：11 个权重 + 1 个偏置，单独落盘。.act 那边是全有或全无，
    多一个数旧权重就整个作废，所以价值不能塞进去。 */
+mem_u32 act_experts(void);
+void act_grow_to(mem_u32 n);
+
 mem_fx *act_v(void);
 mem_fx *act_vbias(void);
 

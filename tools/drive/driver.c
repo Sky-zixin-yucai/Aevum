@@ -617,6 +617,13 @@ static void rig_init(struct rig *g)
     g->pose.x = 0;
     g->pose.z = 0;
     state_load(g);
+    {
+        /* 跑分用：把专家数强制拉到 N，不经过"能力不足"的判断。 */
+        const char *ex = getenv("ACT_EXP");
+
+        if (ex)
+            act_grow_to((mem_u32)atoi(ex));
+    }
     settle(g);
     /* 存档里那个目标早就没意义了，开机踩第一步就重挑，别让它按旧目标顶上去。 */
     g->roam.have = 0;
@@ -1187,6 +1194,8 @@ static int run_bench(unsigned int seeds, unsigned int n)
             fprintf(stderr, " %s=%.0f%%", mem_npc_mood_name(i),
                     100.0 * (double)mc[i] / (double)(n ? n : 1u));
         fprintf(stderr, "\n");
+        fprintf(stderr, "bench seed %u: experts %u\n", g_forest_seed,
+                act_experts());
 
         sum_path += r->path;
         sum_net += r->net;
