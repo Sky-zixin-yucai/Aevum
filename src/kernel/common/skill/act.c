@@ -1,4 +1,5 @@
 #include "act.h"
+#include <stdlib.h>
 
 #include "mem_math.h"
 #include "mem_types.h"
@@ -32,8 +33,7 @@
  * 不变，是"函数保持"的，不会把已经调好的东西掀翻。
  */
 
-static mem_fx act_exw[ACT_EXP_MAX][ACT_OUT][ACT_IN] = {
-    {
+static const mem_fx act_w0[ACT_OUT][ACT_IN] = {
         /*
          * throttle 看两路：正前净空给前进，目标方位余弦给倒档。feat[1] = cos(rel)，
          * 目标在正后方时是 -1，这一项让"倒车"从第一拍就是一个可用技能，而不是
@@ -51,19 +51,19 @@ static mem_fx act_exw[ACT_EXP_MAX][ACT_OUT][ACT_IN] = {
          */
         { 0, 39322, 0, 0, 19661, 0, 0, 0, 0, 0, 0, 32768, 0, 0, 0 },
         { 49152, 0, 0, 0, 0, 0, 0, 0, 0, -22938, 0, 0, 0, 0, 0 }
-    }
-};
-static mem_fx act_exb[ACT_EXP_MAX][ACT_OUT];
+};static mem_fx (*act_exw)[ACT_OUT][ACT_IN];
+static mem_fx (*act_exb)[ACT_OUT];
+static mem_u32 act_cap;        /* 已经分配了几个专家的位置 */
 static mem_u32 act_nexp = 1u;  /* 活着的专家数 */
 static int act_route = 0;      /* 局面路由：按原型就近认领，默认关 */
 static int act_route_init = 0; /* 原型还没贴到数据上 */
-static mem_fx act_proto[ACT_EXP_MAX][ACT_IN];
-static mem_u32 act_rcnt[ACT_EXP_MAX];
+static mem_fx (*act_proto)[ACT_IN];
+static mem_u32 *act_rcnt;
 static mem_u32 act_rtick = 0;
 static mem_i64 act_last_split = 0;
 static int act_sfail = 0;              /* 按成败分裂，默认关 */
-static mem_u32 act_ok[ACT_EXP_MAX];
-static mem_u32 act_fail[ACT_EXP_MAX];
+static mem_u32 *act_ok;
+static mem_u32 *act_fail;
 static mem_u32 act_cur;        /* 这一拍被门控选中的那个 */
 
 /*
@@ -97,16 +97,16 @@ static mem_u32 act_split_cool = ACT_SPLIT_COOL;
  */
 #define ACT_SPLIT_Q (-131)
 #define ACT_SPLIT_KNOCK 1638   /* 新专家初始偏置，先让它被选中接手 */
-static mem_fx act_gw[ACT_EXP_MAX][ACT_IN];
-static mem_fx act_gb[ACT_EXP_MAX];
-static mem_fx act_q[ACT_EXP_MAX];   /* 被选中时的优势均值，定点 */
-static mem_u32 act_touch[ACT_EXP_MAX];
-static mem_u32 act_bad[ACT_EXP_MAX];
+static mem_fx (*act_gw)[ACT_IN];
+static mem_fx *act_gb;
+static mem_fx *act_q;   /* 被选中时的优势均值，定点 */
+static mem_u32 *act_touch;
+static mem_u32 *act_bad;
 /* 本轮窗口里每个专家被认领了几次，用来判断它是不是白占位置。 */
-static mem_u32 act_hit[ACT_EXP_MAX];
+static mem_u32 *act_hit;
 /* 每个专家出生的拍数。刚分裂出来的专家在探索期本来就被选得少，不能
  * 拿"最近没接过手"去判它——那是把新生儿当死人埋。 */
-static mem_u32 act_birth[ACT_EXP_MAX];
+static mem_u32 *act_birth;
 static mem_u32 act_wtick;
 /* 修剪：四千拍一次都没接过手的专家真拿掉，位置留给下一次分裂。默认开——
  * 这是生长的一环，数量靠它自己平衡，不靠人为设上限。 */
@@ -173,7 +173,7 @@ static mem_fx last_eps[ACT_OUT];
  * 奖励不是每拍都有，到点的 +0.25 和撞树的 -0.25 都只能记在迹上，
  * 等它们发生的时候再回头找那几拍的动作算账。这就是 TD(λ) 的 λ。
  */
-static mem_fx act_trace[ACT_EXP_MAX][ACT_OUT][ACT_IN];
+static mem_fx (*act_trace)[ACT_OUT][ACT_IN];
 /*
  * 状态价值 V(s) = vw·feat + vb。它不产生动作，只回答"站在这个位置上，
  * 接下来大概能拿多少奖励"。actor 拿 r - V(s) 当优势，比减一个全局均值
@@ -220,17 +220,99 @@ static mem_fx act_clamp1(mem_i64 v)
     return (mem_fx)v;
 }
 
+/*
+ * 专家表按需长：从八起步，装满了翻倍。没有"最多几个"的常数——唯一的
+ * 止境是内存分配失败，那是物理的，不是谁设的帽子。每个数组单独扩，
+ * 任何一个失败就整次放弃，旧指针旧数据原样不动。
+ */
+static int act_grow(mem_u32 need)
+{
+    mem_u32 cap;
+    void *p;
+
+    if (need <= act_cap)
+        return 1;
+    cap = act_cap ? act_cap : 8u;
+    while (cap < need) {
+        if (cap > 0x10000000u)
+            return 0;
+        cap *= 2u;
+    }
+    p = realloc(act_exw, (size_t)cap * sizeof *act_exw);
+    if (!p)
+        return 0;
+    act_exw = p;
+    p = realloc(act_trace, (size_t)cap * sizeof *act_trace);
+    if (!p)
+        return 0;
+    act_trace = p;
+    p = realloc(act_exb, (size_t)cap * sizeof *act_exb);
+    if (!p)
+        return 0;
+    act_exb = p;
+    p = realloc(act_gw, (size_t)cap * sizeof *act_gw);
+    if (!p)
+        return 0;
+    act_gw = p;
+    p = realloc(act_gb, (size_t)cap * sizeof *act_gb);
+    if (!p)
+        return 0;
+    act_gb = p;
+    p = realloc(act_proto, (size_t)cap * sizeof *act_proto);
+    if (!p)
+        return 0;
+    act_proto = p;
+    p = realloc(act_q, (size_t)cap * sizeof *act_q);
+    if (!p)
+        return 0;
+    act_q = p;
+    p = realloc(act_touch, (size_t)cap * sizeof *act_touch);
+    if (!p)
+        return 0;
+    act_touch = p;
+    p = realloc(act_bad, (size_t)cap * sizeof *act_bad);
+    if (!p)
+        return 0;
+    act_bad = p;
+    p = realloc(act_ok, (size_t)cap * sizeof *act_ok);
+    if (!p)
+        return 0;
+    act_ok = p;
+    p = realloc(act_fail, (size_t)cap * sizeof *act_fail);
+    if (!p)
+        return 0;
+    act_fail = p;
+    p = realloc(act_rcnt, (size_t)cap * sizeof *act_rcnt);
+    if (!p)
+        return 0;
+    act_rcnt = p;
+    p = realloc(act_hit, (size_t)cap * sizeof *act_hit);
+    if (!p)
+        return 0;
+    act_hit = p;
+    p = realloc(act_birth, (size_t)cap * sizeof *act_birth);
+    if (!p)
+        return 0;
+    act_birth = p;
+    act_cap = cap;
+    return 1;
+}
+
 void act_init(void)
 {
     unsigned int i;
     unsigned int j;
     unsigned int k;
 
-    for (k = 0; k < ACT_EXP_MAX; k++) {
+    if (!act_grow(8u))
+        return;
+    for (k = 0; k < act_cap; k++) {
         for (i = 0; i < ACT_OUT; i++) {
             act_exb[k][i] = 0;
-            for (j = 0; j < ACT_IN; j++)
+            for (j = 0; j < ACT_IN; j++) {
                 act_trace[k][i][j] = 0;
+                act_exw[k][i][j] = 0;
+            }
         }
         for (j = 0; j < ACT_IN; j++)
             act_gw[k][j] = 0;
@@ -246,6 +328,10 @@ void act_init(void)
         act_hit[k] = 0;
         act_birth[k] = 0;
     }
+    /* 0 号是生来就有的那个，其余专家都是后来分裂出来的。 */
+    for (i = 0; i < ACT_OUT; i++)
+        for (j = 0; j < ACT_IN; j++)
+            act_exw[0][i][j] = act_w0[i][j];
     act_wtick = 0;
     act_hold = 0;
     act_win = 0;
@@ -369,7 +455,7 @@ static void act_split_from(mem_u32 src)
     unsigned int i;
     unsigned int j;
 
-    if (e >= ACT_EXP_MAX)
+    if (!act_grow(e + 1u))
         return;
     for (i = 0; i < ACT_OUT; i++) {
         act_exb[e][i] = act_exb[src][i];
@@ -823,7 +909,7 @@ static void act_settle(mem_i64 r, mem_fx v, mem_fx vnext, mem_u32 use_td)
                 act_bad[act_cur]++;
         } else
             act_bad[act_cur] = 0;
-        if (act_nexp < ACT_EXP_MAX && act_touch[act_cur] >= ACT_SPLIT_MIN &&
+        if (act_grow(act_nexp + 1u) && act_touch[act_cur] >= ACT_SPLIT_MIN &&
             act_bad[act_cur] >= act_split_hold &&
             act_count - act_last_split >= (mem_i64)act_split_cool)
             act_split_from(act_cur);
@@ -831,7 +917,7 @@ static void act_settle(mem_i64 r, mem_fx v, mem_fx vnext, mem_u32 use_td)
          * 绝对成败那条路：这位专家管过的趟里七成撞了，就是它罩不住这片。
          * 八趟才判，免得两三次倒霉就分家。
          */
-        if (act_sfail && act_nexp < ACT_EXP_MAX &&
+        if (act_sfail && act_grow(act_nexp + 1u) &&
             act_count - act_last_split >= (mem_i64)act_split_cool) {
             mem_u32 tot = act_ok[act_cur] + act_fail[act_cur];
 
@@ -971,7 +1057,7 @@ mem_u32 act_experts(void)
  */
 void act_grow_to(mem_u32 n)
 {
-    while (act_nexp < n && act_nexp < ACT_EXP_MAX)
+    while (act_nexp < n && act_grow(act_nexp + 1u))
         act_split_from(0);
 }
 
@@ -1035,7 +1121,7 @@ mem_u32 act_route_on(void)
 
 mem_u32 act_route_cnt(mem_u32 e)
 {
-    if (e >= ACT_EXP_MAX)
+    if (e >= act_nexp)
         return 0;
     return act_rcnt[e];
 }
@@ -1058,7 +1144,7 @@ void act_set_recycle(mem_u32 on)
 
 void act_note_outcome(mem_u32 ok)
 {
-    if (act_cur >= ACT_EXP_MAX)
+    if (act_cur >= act_nexp)
         return;
     if (ok) {
         if (act_ok[act_cur] != 0xffffffffu)
@@ -1131,7 +1217,9 @@ mem_u32 act_import(const mem_fx *in, mem_u32 n)
     mem_u32 k = 0;
     mem_u32 cnt = 0;
 
-    while (k + rec <= n && cnt < ACT_EXP_MAX) {
+    if (!act_grow(n / rec + 1u))
+        return 0;
+    while (k + rec <= n && cnt < act_cap) {
         mem_u32 e = cnt;
         unsigned int i;
         unsigned int j;

@@ -377,15 +377,20 @@ static void state_save(const struct rig *g)
     snprintf(side, sizeof side, "%s.exps", g_state);
     f = fopen(side, "w");
     if (f) {
-        mem_fx tab[ACT_EXP_MAX * 128];
-        mem_u32 n = act_export(tab, (mem_u32)(sizeof tab / sizeof tab[0]));
         mem_u32 rec = act_expert_rec();
+        mem_u32 cap = (mem_u32)act_experts() * rec + rec;
+        mem_fx *tab = (mem_fx *)malloc(sizeof(mem_fx) * (size_t)cap);
         unsigned int i;
 
         fprintf(f, "%u\n", (unsigned int)act_experts());
-        for (i = 0; i < n; i++)
-            fprintf(f, "%d%c", (int)tab[i],
-                    (rec != 0u && (i + 1u) % rec == 0u) ? '\n' : ' ');
+        if (tab) {
+            mem_u32 n = act_export(tab, cap);
+
+            for (i = 0; i < n; i++)
+                fprintf(f, "%d%c", (int)tab[i],
+                        (rec != 0u && (i + 1u) % rec == 0u) ? '\n' : ' ');
+            free(tab);
+        }
         fclose(f);
     }
 
@@ -581,20 +586,29 @@ static void state_load(struct rig *g)
     snprintf(side, sizeof side, "%s.exps", g_state);
     f = fopen(side, "r");
     if (f) {
-        mem_fx tab[ACT_EXP_MAX * 128];
+        mem_fx *tab = NULL;
         mem_u32 n = 0;
+        mem_u32 capn = 0;
         unsigned int decl = 0;
         int v2;
 
-        if (fscanf(f, "%u", &decl) == 1) {
-            while (n < (mem_u32)(sizeof tab / sizeof tab[0]) &&
-                   fscanf(f, "%d", &v2) == 1) {
-                tab[n] = (mem_fx)v2;
-                n++;
+        (void)fscanf(f, "%u", &decl);
+        while (fscanf(f, "%d", &v2) == 1) {
+            if (n == capn) {
+                mem_u32 nc = capn ? capn * 2u : 256u;
+                mem_fx *np = (mem_fx *)realloc(tab, sizeof(mem_fx) * (size_t)nc);
+
+                if (!np)
+                    break;
+                tab = np;
+                capn = nc;
             }
-            if (n > 0u && decl > 0u)
-                act_import(tab, n);
+            tab[n] = (mem_fx)v2;
+            n++;
         }
+        if (tab && n > 0u)
+            act_import(tab, n);
+        free(tab);
         fclose(f);
     }
 
