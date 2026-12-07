@@ -454,6 +454,7 @@ int main(int argc, char **argv)
     const char *vocab = NULL;
     const char *model = NULL;
     const char *prompt = NULL;
+    const char *pfile = NULL;
     const char *outpath = NULL;
     const char *bgp = NULL;
     const char *bgmake = NULL;
@@ -492,6 +493,8 @@ int main(int argc, char **argv)
             bp_set_batch(atoi(argv[++i]));
         else if (!strcmp(argv[i], "--prompt") && i + 1 < argc)
             prompt = argv[++i];
+        else if (!strcmp(argv[i], "--promptfile") && i + 1 < argc)
+            pfile = argv[++i];
         else if (!strcmp(argv[i], "--bgt") && i + 1 < argc)
             bp_set_oscale(atof(argv[++i]));
         else if (!strcmp(argv[i], "--bgw") && i + 1 < argc)
@@ -624,6 +627,22 @@ int main(int argc, char **argv)
                     g_step);
     }
     if (g_gen) {
+        /*
+         * 命令行传中文一定会坏：Windows 给 exe 的是 ANSI，程序按 UTF-8 解，
+         * 每个汉字都解成替换字，全落 UNK。所以起句从文件读，文件按 UTF-8 写。
+         */
+        if (pfile) {
+            FILE *pf = fopen(pfile, "rb");
+            static char pbuf[8192];
+
+            if (pf) {
+                size_t got = fread(pbuf, 1, sizeof pbuf - 1, pf);
+
+                pbuf[got] = 0;
+                fclose(pf);
+                prompt = pbuf;
+            }
+        }
         if (prompt)
             prime(prompt);
         gen_text(g_gen, outpath);
