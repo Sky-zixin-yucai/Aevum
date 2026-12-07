@@ -167,6 +167,14 @@ static mem_u32 act_batch = 1u;
 static mem_i64 act_ut_base;
 /* 自动长基默认关：结构通,numeric 上还没换来效果,不能默认开。 */
 static int act_ugrow;
+/*
+ * 分类模式：输出维当成类别分数，目标是类别编号，用结构化感知机更新。
+ * 回归那条路（act_set_target）逐位不变——字节不是数，138 和 139 不比
+ * 138 和 200 更相近，拿回归去做下一字节预测，目标本身就把模型按住了。
+ */
+static mem_u32 act_cls;
+static mem_u32 act_cls_label;
+static mem_u32 act_cls_has;
 
 #define UW(k,j) act_uw[(size_t)(k) * act_nin + (size_t)(j)]
 
@@ -1281,6 +1289,16 @@ void act_step(const mem_fx *feat, struct act_out *out)
             s += (mem_i64)EUA(i,k) * (mem_i64)act_h[k] / 65536;
         for (k = 0; k < act_naug; k++)
             s += (mem_i64)AWV(k,i) * (mem_i64)act_af[k] / 65536;
+        if (act_cls) {
+            /* 分类时 y 是分数，只防溢出，不压到 ±1：压了所有类都一样大，argmax 就没了。 */
+            if (s > 1073741824LL)
+                s = 1073741824LL;
+            else if (s < -1073741824LL)
+                s = -1073741824LL;
+            last_eps[i] = 0;
+            y[i] = (mem_fx)s;
+            continue;
+        }
         last_eps[i] = (act_tgt_n == act_nout) ? 0 : act_noise();
         y[i] = act_clamp1(s + (mem_i64)last_eps[i]);
     }
@@ -1296,6 +1314,54 @@ void act_step(const mem_fx *feat, struct act_out *out)
 
     out->throttle = act_nout > 0u ? y[0] : 0;
     out->steer = act_nout > 1u ? y[1] : 0;
+    /*
+     * 分类更新：只看谁是第一名。猜错了就把正确类往这一拍的特征方向推一把，
+     * 同时把猜错的那类往回推同样多——结构化感知机。更新量和回归那边同尺度，
+     * 每步也照样裁到 ±500，不让一次误判把权重推飞。
+     */
+    if (act_cls && act_cls_has && act_cls_label < act_nout) {
+        mem_u32 best = 0u;
+        mem_i64 lr;
+
+        for (i = 1; i < act_nout; i++)
+            if (y[i] > y[best])
+                best = i;
+        if (best != act_cls_label) {
+            /*
+             * 分类的步子要比回归大：回归一次改 256 个数、误差是连续值；
+             * 分类一次只推两个类，每个类还得在 256 维模板上立起来，
+             * 同一个步长在 256 类里分不开。
+             */
+            lr = (mem_i64)ACT_TLR * 16 * ACT_LR_HORIZON /
+                 (ACT_LR_HORIZON + (mem_i64)act_count);
+            if (lr < (mem_i64)(ACT_TLR * 16 / 32))
+                lr = ACT_TLR * 16 / 32;
+            for (j = 0; j < act_nin; j++) {
+                mem_i64 dw = (mem_i64)65536 * (mem_i64)feat[j] * lr / 4294967296LL;
+                mem_i64 v;
+
+                if (dw > 500)
+                    dw = 500;
+                else if (dw < -500)
+                    dw = -500;
+                if (dw == 0)
+                    continue;
+                v = (mem_i64)EXW(act_cur, act_cls_label, j) + dw;
+                if (v > ACT_CAP)
+                    v = ACT_CAP;
+                else if (v < -ACT_CAP)
+                    v = -ACT_CAP;
+                EXW(act_cur, act_cls_label, j) = (mem_fx)v;
+                v = (mem_i64)EXW(act_cur, best, j) - dw;
+                if (v > ACT_CAP)
+                    v = ACT_CAP;
+                else if (v < -ACT_CAP)
+                    v = -ACT_CAP;
+                EXW(act_cur, best, j) = (mem_fx)v;
+            }
+            act_count++;
+        }
+    }
     /*
      * 有目标就照着目标改。这一段和上面的奖励路径互不相干：没有目标时
      * 目标数长为零，一步都不进。
@@ -1865,6 +1931,28 @@ void act_set_aug(mem_u32 n)
 {
     if (n <= ACT_AUG)
         act_naug = n;
+}
+
+/* 分类模式与当前标签。回归路径不看这两个，置零后逐位不变。 */
+void act_set_cls(mem_u32 on)
+{
+    act_cls = on ? 1u : 0u;
+}
+
+mem_u32 act_cls_on(void)
+{
+    return act_cls;
+}
+
+void act_set_label(mem_u32 k)
+{
+    act_cls_label = k;
+    act_cls_has = 1u;
+}
+
+void act_clear_label(void)
+{
+    act_cls_has = 0u;
 }
 
 mem_u32 act_augs(void)

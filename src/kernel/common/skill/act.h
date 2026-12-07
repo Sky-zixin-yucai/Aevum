@@ -73,9 +73,13 @@ mem_u32 act_unit_cap(void);
 void act_set_ugrow(int on);
 void act_set_batch(mem_u32 n);
 mem_fx act_unit_a(mem_u32 k);
-void act_set_aug(mem_u32 n);
-mem_u32 act_augs(void);
+void act_set_aug(mem_u32 n);mem_u32 act_augs(void);
 mem_fx act_aug_w(mem_u32 k, mem_u32 i);
+/* 分类模式：输出维当类别分数，目标是类别编号。默认关，回归路径不受影响。 */
+void act_set_cls(mem_u32 on);
+mem_u32 act_cls_on(void);
+void act_set_label(mem_u32 k);
+void act_clear_label(void);
 void act_set_meta(mem_u32 on);
 mem_u32 act_meta_on(void);
 

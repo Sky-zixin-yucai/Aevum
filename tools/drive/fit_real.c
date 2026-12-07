@@ -90,7 +90,8 @@ static mem_fx *g_ty;
 static unsigned int g_test_n;
 static unsigned int g_seed_n;
 
-static long g_train_err;
+/* 一个窗口的误差和会超过 2^31：这里必须是 64 位，win64 的 long 只有 32 位。 */
+static long long g_train_err;
 static unsigned int g_train_cnt;
 
 /*
@@ -154,7 +155,7 @@ static void take_vec(void)
             g_samp_n++;
         }
         if (g_steps_done % 2000u == 0u) {
-            long te = 0;
+            long long te = 0;
 
             act_clear_target();
             for (i = 0; i < g_test_n; i++) {
@@ -170,9 +171,9 @@ static void take_vec(void)
                     te += d < 0 ? -d : d;
                 }
             }
-            printf("%u,%ld,%ld,%u\n", g_steps_done,
-                   g_train_cnt ? g_train_err / (long)g_train_cnt : 0,
-                   g_test_n ? te / (long)g_test_n : 0, act_units());
+            printf("%u,%lld,%lld,%u\n", g_steps_done,
+                   g_train_cnt ? g_train_err / (long long)g_train_cnt : 0,
+                   g_test_n ? te / (long long)g_test_n : 0, act_units());
             fflush(stdout);
             g_train_err = 0;
             g_train_cnt = 0;
@@ -183,8 +184,204 @@ static void take_vec(void)
     g_have_prev = 1;
 }
 
+/*
+ * 逐字节模式：输入是紧挨着的 --dim 个字节，目标只有一个字节。
+ * 整段模式让模型一次吐出 256 个值，每个值都得靠同一段上文猜，
+ * 它能给的最优答案就是这段上文的平均值——误差下不去是这个目标定的，
+ * 不是模型不行。换成一次猜一个字节，上文是 256 个真实字节，任务才有解。
+ */
+static mem_fx *g_ring;
+static unsigned int g_ring_n;
+static int g_byte_mode;
+static unsigned int g_onehot;
+static int g_cls;
+static unsigned int g_cls_label;
+static mem_fx g_tgt0;
+
+static void take_byte(void)
+{
+    unsigned int i;
+    unsigned int dim = act_nin_of();
+    struct act_out out;
+    long e = 0;
+    const mem_fx *y;
+
+    if (g_seed_n < 16u) {
+        for (i = 0; i < dim; i++)
+            g_tx[(size_t)g_seed_n * dim + i] = g_cur[i];
+        if (g_seed_n > 0u)
+            g_ty[g_seed_n - 1u] = g_tgt0;
+        g_seed_n++;
+        if (g_seed_n == 16u)
+            g_test_n = TEST_N;
+        return;
+    }
+    act_set_target(&g_tgt0, 1u);
+    act_step(g_cur, &out);
+    y = act_out_vec();
+    {
+        long d = (long)g_tgt0 - (long)y[0];
+
+        e = d < 0 ? -d : d;
+    }
+    g_train_err += e;
+    g_train_cnt++;
+    g_steps_done++;
+    if (g_dump && g_steps_done % 100u == 0u && g_samp_n < DUMP_MAX) {
+        for (i = 0; i < dim; i++) {
+            g_samp[(size_t)g_samp_n * dim + i] = g_cur[i];
+            g_samp_ev[(size_t)g_samp_n * dim + i] = 0;
+        }
+        g_samp_ev[(size_t)g_samp_n * dim] = (mem_fx)e;
+        g_samp_err[g_samp_n] = e;
+        g_samp_step[g_samp_n] = g_steps_done;
+        g_samp_n++;
+    }
+    if (g_steps_done % 2000u == 0u) {
+        long long te = 0;
+
+        /*
+         * 测试要带目标前向。清掉目标再 step，模型会进探索态往输出里加噪声，
+         * 那样量到的是噪声不是水平。15 个样本顺带学一下，相对两千步可忽略。
+         */
+        for (i = 0; i < g_test_n; i++) {
+            const mem_fx *tx = &g_tx[(size_t)i * dim];
+
+            act_set_target(&g_ty[i], 1u);
+            act_step(tx, &out);
+            y = act_out_vec();
+            {
+                long d = (long)g_ty[i] - (long)y[0];
+
+                te += d < 0 ? -d : d;
+            }
+        }
+        act_clear_target();
+        printf("%u,%lld,%lld,%u\n", g_steps_done,
+               g_train_cnt ? g_train_err / (long long)g_train_cnt : 0,
+               g_test_n ? te / (long long)g_test_n : 0, act_units());
+        fflush(stdout);
+        g_train_err = 0;
+        g_train_cnt = 0;
+    }
+}
+
+/*
+ * 分类模式：目标是"下一个字节是哪一个"，输出 256 路分数，报万分比错分率。
+ * 回归那版让 138 和 139 在数值上相邻，分类版没有这个假设。
+ */
+static void take_cls(void)
+{
+    unsigned int dim = act_nin_of();
+    struct act_out out;
+    unsigned int i;
+
+    if (g_seed_n < 16u) {
+        for (i = 0; i < dim; i++)
+            g_tx[(size_t)g_seed_n * dim + i] = g_cur[i];
+        if (g_seed_n > 0u)
+            g_ty[g_seed_n - 1u] = (mem_fx)g_cls_label;
+        g_seed_n++;
+        if (g_seed_n == 16u)
+            g_test_n = TEST_N;
+        return;
+    }
+    act_set_label(g_cls_label);
+    act_step(g_cur, &out);
+    {
+        const mem_fx *y = act_out_vec();
+        unsigned int best = 0u;
+
+        for (i = 1; i < act_width(); i++)
+            if (y[i] > y[best])
+                best = i;
+        g_train_err += (best == g_cls_label) ? 0 : 10000;
+    }
+    g_train_cnt++;
+    g_steps_done++;
+    if (g_steps_done % 2000u == 0u) {
+        long long te = 0;
+
+        for (i = 0; i < g_test_n; i++) {
+            const mem_fx *tx = &g_tx[(size_t)i * dim];
+            const mem_fx *y;
+            unsigned int best = 0u;
+            unsigned int j;
+
+            act_set_label((mem_u32)g_ty[i]);
+            act_step(tx, &out);
+            y = act_out_vec();
+            for (j = 1; j < act_width(); j++)
+                if (y[j] > y[best])
+                    best = j;
+            te += (best == (unsigned int)g_ty[i]) ? 0 : 10000;
+        }
+        act_clear_label();
+        printf("%u,%lld,%lld,%u\n", g_steps_done,
+               g_train_cnt ? g_train_err / (long long)g_train_cnt : 0,
+               g_test_n ? te / (long long)g_test_n : 0, act_units());
+        fflush(stdout);
+        g_train_err = 0;
+        g_train_cnt = 0;
+    }
+}
+
+static void on_byte_byte(unsigned char c){
+    unsigned int dim = act_nin_of();
+    unsigned int i;
+    mem_fx v = (mem_fx)(((int)c - 128) * 256);
+
+    if (g_steps_done >= g_max_steps || !g_ring)
+        return;
+    /*
+     * one-hot 展开：窗口里每个历史字节占 256 个输入位，落在哪个值就点亮哪一位。
+     * 用原始字节数值当输入，线性层只能把"这个位置的值 138"当成一个数去做加权，
+     * 138 和 139 在它眼里是相邻的；而相邻字节根本不是相邻含义。摊成一位一位的
+     * 指示量，每个位置每种字节都是一张独立的表项，n-gram 才学得进去。
+     */
+    if (g_onehot) {
+        unsigned int w = g_onehot;
+
+        g_ring[g_ring_n % w] = (mem_fx)c;
+        g_ring_n++;
+        if (g_ring_n <= w)
+            return;
+        for (i = 0; i < w; i++) {
+            unsigned int b = (unsigned int)g_ring[(g_ring_n - w + i) % w];
+            unsigned int j;
+            mem_fx *row = &g_cur[(size_t)i * 256u];
+
+            for (j = 0; j < 256u; j++)
+                row[j] = (mem_fx)(j == b ? 32768 : -32768);
+        }
+        g_tgt0 = v;
+        g_cls_label = c;
+        if (g_cls)
+            take_cls();
+        else
+            take_byte();
+        return;
+    }
+    g_ring[g_ring_n % dim] = v;
+    g_ring_n++;
+    if (g_ring_n <= dim)
+        return;
+    for (i = 0; i < dim; i++)
+        g_cur[i] = g_ring[(g_ring_n - dim + i) % dim];
+    g_tgt0 = v;
+    g_cls_label = c;
+    if (g_cls)
+        take_cls();
+    else
+        take_byte();
+}
+
 static void on_byte(unsigned char c)
 {
+    if (g_byte_mode) {
+        on_byte_byte(c);
+        return;
+    }
     if (g_steps_done >= g_max_steps)
         return;
     g_cur[g_fill] = (mem_fx)(((int)c - 128) * 256);
@@ -347,11 +544,17 @@ int main(int argc, char **argv)
             g_width = (unsigned int)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc)
             g_dump = argv[++i];
+        else if (!strcmp(argv[i], "--byte"))
+            g_byte_mode = 1;
+        else if (!strcmp(argv[i], "--onehot") && i + 1 < argc)
+            g_onehot = (unsigned int)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--cls"))
+            g_cls = 1;
     }
     if (!path) {
         fprintf(stderr, "usage: fit_real --data <path> [--model <file>] "
                         "[--dim N] [--steps N] [--batch N] [--units N] "
-                        "[--width N] [--dump <json>]\n");
+                        "[--width N] [--dump <json>] [--byte]\n");
         return 2;
     }
     fp = fopen(path, "rb");
@@ -367,26 +570,32 @@ int main(int argc, char **argv)
     }
     /* 命令行要的维数和盘上的不一样就改：旧维接着用，新维从零学。 */
     dim = g_dim ? g_dim : (loaded ? act_nin_of() : 17u);
+    if (g_onehot)
+        dim = g_onehot * 256u;
     if (!act_set_in(dim)) {
         fprintf(stderr, "cannot set dim %u\n", dim);
         return 1;
     }
-    width = g_width ? g_width : dim;
+    /* 逐字节模式一次只猜一个字节；分类模式输出 256 路分数。 */
+    width = g_byte_mode ? (g_cls ? 256u : 1u) : (g_width ? g_width : dim);
     if (width != act_width() && !act_set_width(width)) {
         fprintf(stderr, "cannot set width %u\n", width);
         return 1;
-    }
-    if (!loaded) {
+    }    if (!loaded) {
         act_set_units(g_units);
         act_set_ugrow(g_units == 0u);
     }
     act_set_batch(g_batch);
+    if (g_cls)
+        act_set_cls(1u);
 
     dim = act_nin_of();
     g_prev = (mem_fx *)calloc(dim, sizeof(mem_fx));
     g_cur = (mem_fx *)calloc(dim, sizeof(mem_fx));
     g_tx = (mem_fx *)calloc((size_t)16u * dim, sizeof(mem_fx));
-    g_ty = (mem_fx *)calloc((size_t)16u * dim, sizeof(mem_fx));
+    g_ty = (mem_fx *)calloc((size_t)16u * act_width(), sizeof(mem_fx));
+    if (g_byte_mode)
+        g_ring = (mem_fx *)calloc(g_onehot ? g_onehot : dim, sizeof(mem_fx));
     if (g_dump)
         g_samp = (mem_fx *)calloc((size_t)DUMP_MAX * dim, sizeof(mem_fx));
     if (g_dump)
