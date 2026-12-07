@@ -751,6 +751,8 @@ static void rig_init(struct rig *g)
             act_set_split_fail((mem_u32)atoi(getenv("ACT_SPLITF")));
         if (getenv("ACT_RECYCLE"))
             act_set_recycle((mem_u32)atoi(getenv("ACT_RECYCLE")));
+        if (getenv("ACT_WIDTH"))
+            act_set_width((mem_u32)atoi(getenv("ACT_WIDTH")));
         if (ex)
             act_grow_to((mem_u32)atoi(ex));
         if (un)

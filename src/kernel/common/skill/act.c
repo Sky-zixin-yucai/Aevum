@@ -51,8 +51,9 @@ static const mem_fx act_w0[ACT_OUT][ACT_IN] = {
          */
         { 0, 39322, 0, 0, 19661, 0, 0, 0, 0, 0, 0, 32768, 0, 0, 0 },
         { 49152, 0, 0, 0, 0, 0, 0, 0, 0, -22938, 0, 0, 0, 0, 0 }
-};static mem_fx (*act_exw)[ACT_OUT][ACT_IN];
-static mem_fx (*act_exb)[ACT_OUT];
+};static mem_fx *act_exw;        /* cap * nout * ACT_IN */
+static mem_fx *act_exb;        /* cap * nout */
+static mem_u32 act_nout = ACT_OUT; /* 输出维数。车是 2；换任务就换它，不动结构。 */
 static mem_u32 act_cap;        /* 已经分配了几个专家的位置 */
 static mem_u32 act_nexp = 1u;  /* 活着的专家数 */
 static int act_route = 0;      /* 局面路由：按原型就近认领，默认关 */
@@ -143,9 +144,9 @@ static mem_u32 act_nunit;
  * 的同一种长法，只是方向不同：不是加弯折，是加耦合。
  */
 #define ACT_AUG 4
-static mem_fx act_aw[ACT_AUG][ACT_OUT];
+static mem_fx *act_aw;   /* ACT_AUG * nout */
 static mem_fx act_af[ACT_AUG];
-static mem_fx act_at[ACT_AUG][ACT_OUT];
+static mem_fx *act_at;   /* ACT_AUG * nout */
 static mem_u32 act_naug;
 
 /*
@@ -163,17 +164,18 @@ static mem_u32 act_naug;
 #define ACT_META_DOWN 1        /* 吃了亏：往回退一点 */
 #define ACT_META_EVENT 8192    /* |adv| 超过这个才算"有事发生"，普通拍不算 */
 #define ACT_META_TRACE 8192    /* 只有真被推过的参数才记账 */
-static mem_u32 act_m[ACT_OUT][ACT_IN];
+static mem_u32 *act_m;   /* cap * nout * ACT_IN，成熟度 */
 static mem_u32 act_meta;
 
 static mem_fx last_feat[ACT_IN];
-static mem_fx last_eps[ACT_OUT];
+static mem_fx *last_eps; /* nout */
+static mem_fx *act_ybuf; /* nout：这一拍的输出，宽了也放得下 */
 /*
  * 资格迹：每个参数一条，记着"最近几拍是往哪个方向推的、推了多狠"。
  * 奖励不是每拍都有，到点的 +0.25 和撞树的 -0.25 都只能记在迹上，
  * 等它们发生的时候再回头找那几拍的动作算账。这就是 TD(λ) 的 λ。
  */
-static mem_fx (*act_trace)[ACT_OUT][ACT_IN];
+static mem_fx *act_trace;   /* cap * nout * ACT_IN */
 /*
  * 状态价值 V(s) = vw·feat + vb。它不产生动作，只回答"站在这个位置上，
  * 接下来大概能拿多少奖励"。actor 拿 r - V(s) 当优势，比减一个全局均值
@@ -196,6 +198,17 @@ static mem_u32 act_td;   /* 1：段末结算（TD）；0：一拍一结的老账
 static mem_u32 act_ready;
 static mem_u32 act_count;
 static mem_u32 act_seed = 20261206u;
+
+/*
+ * 输出端所有二维表都摊成一维，stride 用运行时的 act_nout。这样一个专家
+ * 能有任意多个输出维：车是 2，字表是几百，代码一行不用改。
+ */
+#define EXW(e,i,j) act_exw[(((mem_u32)(e) * act_nout) + (mem_u32)(i)) * ACT_IN + (mem_u32)(j)]
+#define EXB(e,i)   act_exb[((mem_u32)(e) * act_nout) + (mem_u32)(i)]
+#define TRC(e,i,j) act_trace[(((mem_u32)(e) * act_nout) + (mem_u32)(i)) * ACT_IN + (mem_u32)(j)]
+#define MET(i,j)   act_m[(mem_u32)(i) * ACT_IN + (mem_u32)(j)]
+#define AWV(k,i)   act_aw[(mem_u32)(k) * act_nout + (mem_u32)(i)]
+#define ATV(k,i)   act_at[(mem_u32)(k) * act_nout + (mem_u32)(i)]
 
 static mem_u32 act_rand(void)
 {
@@ -238,15 +251,15 @@ static int act_grow(mem_u32 need)
             return 0;
         cap *= 2u;
     }
-    p = realloc(act_exw, (size_t)cap * sizeof *act_exw);
+    p = realloc(act_exw, (size_t)cap * act_nout * ACT_IN * sizeof(mem_fx));
     if (!p)
         return 0;
     act_exw = p;
-    p = realloc(act_trace, (size_t)cap * sizeof *act_trace);
+    p = realloc(act_trace, (size_t)cap * act_nout * ACT_IN * sizeof(mem_fx));
     if (!p)
         return 0;
     act_trace = p;
-    p = realloc(act_exb, (size_t)cap * sizeof *act_exb);
+    p = realloc(act_exb, (size_t)cap * act_nout * sizeof(mem_fx));
     if (!p)
         return 0;
     act_exb = p;
@@ -294,24 +307,149 @@ static int act_grow(mem_u32 need)
     if (!p)
         return 0;
     act_birth = p;
+    p = realloc(act_aw, (size_t)ACT_AUG * act_nout * sizeof(mem_fx));
+    if (!p)
+        return 0;
+    act_aw = p;
+    p = realloc(act_at, (size_t)ACT_AUG * act_nout * sizeof(mem_fx));
+    if (!p)
+        return 0;
+    act_at = p;
+    p = realloc(act_m, (size_t)act_nout * ACT_IN * sizeof(mem_u32));
+    if (!p)
+        return 0;
+    act_m = p;
+    p = realloc(last_eps, (size_t)act_nout * sizeof(mem_fx));
+    if (!p)
+        return 0;
+    last_eps = p;
+    p = realloc(act_ybuf, (size_t)act_nout * sizeof(mem_fx));
+    if (!p)
+        return 0;
+    act_ybuf = p;
     act_cap = cap;
     return 1;
 }
 
-void act_init(void)
+mem_u32 act_width(void)
 {
-    unsigned int i;
+    return act_nout;
+}
+
+/*
+ * 换输出维数：把每个专家的输出层换宽或换窄。已有的维原样搬过去，新维
+ * 权重为零——加宽那一刻输出一位不变，和分裂、加基是同一条规矩。迹不搬，
+ * 旧迹是按旧宽度算的账。
+ * 共享基的系数 act_ua 现在还是全局一组，所有输出维共用；这一步先把
+ * "宽度"放开，等宽度真的用起来，再给每个输出维分一套系数。
+ */
+int act_set_width(mem_u32 n)
+{
+    mem_fx *ne;
+    mem_fx *nt;
+    mem_fx *nb;
+    mem_fx *na;
+    mem_fx *nat;
+    mem_u32 *nm;
+    mem_u32 cap;
+    mem_u32 old;
+    mem_u32 e;
+    mem_u32 i;
+    mem_u32 j;
+    mem_u32 k;
+
+    if (n == 0u)
+        return 0;
+    if (!act_grow(act_cap ? act_cap : 8u))
+        return 0;
+    old = act_nout;
+    if (n == old)
+        return 1;
+    cap = act_cap;
+    ne = (mem_fx *)calloc((size_t)cap * n * ACT_IN, sizeof(mem_fx));
+    nt = (mem_fx *)calloc((size_t)cap * n * ACT_IN, sizeof(mem_fx));
+    nb = (mem_fx *)calloc((size_t)cap * n, sizeof(mem_fx));
+    na = (mem_fx *)calloc((size_t)ACT_AUG * n, sizeof(mem_fx));
+    nat = (mem_fx *)calloc((size_t)ACT_AUG * n, sizeof(mem_fx));
+    nm = (mem_u32 *)calloc((size_t)n * ACT_IN, sizeof(mem_u32));
+    if (!ne || !nt || !nb || !na || !nat || !nm) {
+        if (ne)
+            free(ne);
+        if (nt)
+            free(nt);
+        if (nb)
+            free(nb);
+        if (na)
+            free(na);
+        if (nat)
+            free(nat);
+        if (nm)
+            free(nm);
+        return 0;
+    }
+    for (e = 0; e < cap; e++) {
+        for (i = 0; i < n && i < old; i++) {
+            nb[(size_t)e * n + i] = EXB(e,i);
+            for (j = 0; j < ACT_IN; j++)
+                ne[((size_t)e * n + i) * ACT_IN + j] = EXW(e,i,j);
+        }
+    }
+    for (i = 0; i < n && i < old; i++) {
+        for (j = 0; j < ACT_IN; j++)
+            nm[(size_t)i * ACT_IN + j] = MET(i,j);
+        for (k = 0; k < ACT_AUG; k++) {
+            na[(size_t)k * n + i] = AWV(k,i);
+            nat[(size_t)k * n + i] = ATV(k,i);
+        }
+    }
+    free(act_exw);
+    free(act_trace);
+    free(act_exb);
+    free(act_aw);
+    free(act_at);
+    free(act_m);
+    act_exw = ne;
+    act_trace = nt;
+    act_exb = nb;
+    act_aw = na;
+    act_at = nat;
+    act_m = nm;
+    {
+        mem_fx *ne2 = (mem_fx *)realloc(last_eps, (size_t)n * sizeof(mem_fx));
+
+        if (ne2) {
+            last_eps = ne2;
+            for (i = 0; i < n; i++)
+                last_eps[i] = 0;
+        }
+    }
+    {
+        mem_fx *ny = (mem_fx *)realloc(act_ybuf, (size_t)n * sizeof(mem_fx));
+
+        if (ny) {
+            act_ybuf = ny;
+            for (i = 0; i < n; i++)
+                act_ybuf[i] = 0;
+        }
+    }
+    act_nout = n;
+    return 1;
+}
+
+void act_init(void)
+{    unsigned int i;
     unsigned int j;
     unsigned int k;
 
     if (!act_grow(8u))
         return;
     for (k = 0; k < act_cap; k++) {
-        for (i = 0; i < ACT_OUT; i++) {
-            act_exb[k][i] = 0;
+        for (i = 0; i < act_nout; i++) {
+            EXB(k,i) = 0;
             for (j = 0; j < ACT_IN; j++) {
-                act_trace[k][i][j] = 0;
-                act_exw[k][i][j] = 0;
+                TRC(k,i,j) = 0;
+                EXW(k,i,j) = 0;
+                MET(i,j) = 0;
             }
         }
         for (j = 0; j < ACT_IN; j++)
@@ -329,9 +467,9 @@ void act_init(void)
         act_birth[k] = 0;
     }
     /* 0 号是生来就有的那个，其余专家都是后来分裂出来的。 */
-    for (i = 0; i < ACT_OUT; i++)
+    for (i = 0; i < act_nout; i++)
         for (j = 0; j < ACT_IN; j++)
-            act_exw[0][i][j] = act_w0[i][j];
+            EXW(0,i,j) = act_w0[i][j];
     act_wtick = 0;
     act_hold = 0;
     act_win = 0;
@@ -358,15 +496,15 @@ void act_init(void)
     act_nunit = 0u;
     for (k = 0; k < ACT_AUG; k++) {
         act_af[k] = 0;
-        for (i = 0; i < ACT_OUT; i++) {
-            act_aw[k][i] = 0;
-            act_at[k][i] = 0;
+        for (i = 0; i < act_nout; i++) {
+            AWV(k,i) = 0;
+            ATV(k,i) = 0;
         }
     }
     act_naug = 0u;
-    for (i = 0; i < ACT_OUT; i++)
+    for (i = 0; i < act_nout; i++)
         for (j = 0; j < ACT_IN; j++)
-            act_m[i][j] = 0;
+            MET(i,j) = 0;
     act_nexp = 1u;
     for (j = 0; j < ACT_IN; j++)
         act_vw[j] = 0;
@@ -457,11 +595,11 @@ static void act_split_from(mem_u32 src)
 
     if (!act_grow(e + 1u))
         return;
-    for (i = 0; i < ACT_OUT; i++) {
-        act_exb[e][i] = act_exb[src][i];
+    for (i = 0; i < act_nout; i++) {
+        EXB(e,i) = EXB(src,i);
         for (j = 0; j < ACT_IN; j++) {
-            act_exw[e][i][j] = act_exw[src][i][j];
-            act_trace[e][i][j] = 0;
+            EXW(e,i,j) = EXW(src,i,j);
+            TRC(e,i,j) = 0;
         }
     }
     for (j = 0; j < ACT_IN; j++)
@@ -532,18 +670,18 @@ static void act_drop(mem_u32 e)
         return;
     last = act_nexp - 1u;
     if (e != last) {
-        for (i = 0; i < ACT_OUT; i++) {
+        for (i = 0; i < act_nout; i++) {
             for (j = 0; j < ACT_IN; j++) {
-                t = act_exw[e][i][j];
-                act_exw[e][i][j] = act_exw[last][i][j];
-                act_exw[last][i][j] = t;
-                t = act_trace[e][i][j];
-                act_trace[e][i][j] = act_trace[last][i][j];
-                act_trace[last][i][j] = t;
+                t = EXW(e,i,j);
+                EXW(e,i,j) = EXW(last,i,j);
+                EXW(last,i,j) = t;
+                t = TRC(e,i,j);
+                TRC(e,i,j) = TRC(last,i,j);
+                TRC(last,i,j) = t;
             }
-            t = act_exb[e][i];
-            act_exb[e][i] = act_exb[last][i];
-            act_exb[last][i] = t;
+            t = EXB(e,i);
+            EXB(e,i) = EXB(last,i);
+            EXB(last,i) = t;
         }
         for (j = 0; j < ACT_IN; j++) {
             t = act_gw[e][j];
@@ -578,7 +716,7 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
     unsigned int i;
     unsigned int j;
     unsigned int k;
-    mem_fx y[ACT_OUT];
+    mem_fx *y = act_ybuf;
     mem_i64 vnew;
     /*
      * 先把上一个状态结掉：现在才知道 V(s')，也才知道那段路是不是撞死了。
@@ -703,15 +841,15 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
         /* 软饱和 z/(1+|z|)：不到 ±1，导数也处处不为零。 */
         act_h[k] = (mem_fx)(z * 65536 / (65536 + az));
     }
-    for (i = 0; i < ACT_OUT; i++) {
-        mem_i64 s = act_exb[act_cur][i];
+    for (i = 0; i < act_nout; i++) {
+        mem_i64 s = EXB(act_cur,i);
 
         for (j = 0; j < ACT_IN; j++)
-            s += (mem_i64)act_exw[act_cur][i][j] * (mem_i64)feat[j] / 65536;
+            s += (mem_i64)EXW(act_cur,i,j) * (mem_i64)feat[j] / 65536;
         for (k = 0; k < act_nunit; k++)
             s += (mem_i64)act_ua[k] * (mem_i64)act_h[k] / 65536;
         for (k = 0; k < act_naug; k++)
-            s += (mem_i64)act_aw[k][i] * (mem_i64)act_af[k] / 65536;
+            s += (mem_i64)AWV(k,i) * (mem_i64)act_af[k] / 65536;
         last_eps[i] = act_noise();
         y[i] = act_clamp1(s + (mem_i64)last_eps[i]);
     }
@@ -725,8 +863,8 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
     act_pend = 1;
     act_ready = 1;
 
-    out->throttle = y[0];
-    out->steer = y[1];
+    out->throttle = act_nout > 0u ? y[0] : 0;
+    out->steer = act_nout > 1u ? y[1] : 0;
 }
 
 void act_credit(mem_fx reward)
@@ -740,28 +878,28 @@ void act_credit(mem_fx reward)
      * （act_step 之后的碰撞）沿用现有迹，不把同一个方向叠两遍。
      */
     if (act_ready) {
-        for (i = 0; i < ACT_OUT; i++) {
+        for (i = 0; i < act_nout; i++) {
             for (j = 0; j < ACT_IN; j++) {
-                mem_i64 t = (mem_i64)act_trace[act_cur][i][j] * ACT_TRACE_DECAY / 65536;
+                mem_i64 t = (mem_i64)TRC(act_cur,i,j) * ACT_TRACE_DECAY / 65536;
 
                 t += (mem_i64)last_eps[i] * (mem_i64)last_feat[j] / 65536;
                 if (t > ACT_TRACE_CAP)
                     t = ACT_TRACE_CAP;
                 else if (t < -ACT_TRACE_CAP)
                     t = -ACT_TRACE_CAP;
-                act_trace[act_cur][i][j] = (mem_fx)t;
+                TRC(act_cur,i,j) = (mem_fx)t;
             }
         }
         for (k = 0; k < act_naug; k++) {
-            for (i = 0; i < ACT_OUT; i++) {
-                mem_i64 t = (mem_i64)act_at[k][i] * ACT_TRACE_DECAY / 65536;
+            for (i = 0; i < act_nout; i++) {
+                mem_i64 t = (mem_i64)ATV(k,i) * ACT_TRACE_DECAY / 65536;
 
                 t += (mem_i64)last_eps[i] * (mem_i64)act_af[k] / 65536;
                 if (t > ACT_TRACE_CAP)
                     t = ACT_TRACE_CAP;
                 else if (t < -ACT_TRACE_CAP)
                     t = -ACT_TRACE_CAP;
-                act_at[k][i] = (mem_fx)t;
+                ATV(k,i) = (mem_fx)t;
             }
         }
         act_ready = 0;
@@ -929,16 +1067,16 @@ static void act_settle(mem_i64 r, mem_fx v, mem_fx vnext, mem_u32 use_td)
     if (adv == 0)
         return;
 
-    for (i = 0; i < ACT_OUT; i++) {
+    for (i = 0; i < act_nout; i++) {
         for (j = 0; j < ACT_IN; j++) {
             mem_i64 lr = (mem_i64)ACT_LR * ACT_LR_HORIZON /
                          (ACT_LR_HORIZON + (mem_i64)act_count);
-            mem_i64 tr = (mem_i64)act_trace[act_cur][i][j];
+            mem_i64 tr = (mem_i64)TRC(act_cur,i,j);
             mem_i64 dw = (mem_i64)adv * tr / 65536;
 
             dw = dw * lr / 65536;
             if (act_meta) {
-                mem_i64 lim = (mem_i64)(255u - act_m[i][j]);
+                mem_i64 lim = (mem_i64)(255u - MET(i,j));
 
                 if (lim < ACT_META_FLOOR)
                     lim = ACT_META_FLOOR;
@@ -950,15 +1088,15 @@ static void act_settle(mem_i64 r, mem_fx v, mem_fx vnext, mem_u32 use_td)
                  */
                 if (tr > ACT_META_TRACE || tr < -ACT_META_TRACE) {
                     if (adv > ACT_META_EVENT) {
-                        if (act_m[i][j] < ACT_META_CAP - ACT_META_UP)
-                            act_m[i][j] += ACT_META_UP;
+                        if (MET(i,j) < ACT_META_CAP - ACT_META_UP)
+                            MET(i,j) += ACT_META_UP;
                         else
-                            act_m[i][j] = ACT_META_CAP;
+                            MET(i,j) = ACT_META_CAP;
                     } else if (adv < -ACT_META_EVENT) {
-                        if (act_m[i][j] > ACT_META_DOWN)
-                            act_m[i][j] -= ACT_META_DOWN;
+                        if (MET(i,j) > ACT_META_DOWN)
+                            MET(i,j) -= ACT_META_DOWN;
                         else
-                            act_m[i][j] = 0u;
+                            MET(i,j) = 0u;
                     }
                 }
             }
@@ -973,11 +1111,11 @@ static void act_settle(mem_i64 r, mem_fx v, mem_fx vnext, mem_u32 use_td)
                 dw = -500;
             if (dw == 0)
                 continue;
-            act_exw[act_cur][i][j] += (mem_fx)dw;
-            if (act_exw[act_cur][i][j] > ACT_CAP)
-                act_exw[act_cur][i][j] = ACT_CAP;
-            else if (act_exw[act_cur][i][j] < -ACT_CAP)
-                act_exw[act_cur][i][j] = -ACT_CAP;
+            EXW(act_cur,i,j) += (mem_fx)dw;
+            if (EXW(act_cur,i,j) > ACT_CAP)
+                EXW(act_cur,i,j) = ACT_CAP;
+            else if (EXW(act_cur,i,j) < -ACT_CAP)
+                EXW(act_cur,i,j) = -ACT_CAP;
         }
     }
     /*
@@ -986,11 +1124,11 @@ static void act_settle(mem_i64 r, mem_fx v, mem_fx vnext, mem_u32 use_td)
     for (k = 0; k < act_naug; k++) {
         /* 只给转向。耦合项一旦能碰油门，它第一件事就是把车开慢——
            撞树的惩罚比进度奖励重得多，新自由度总是先用来躲罚。 */
-        for (i = 1; i < ACT_OUT; i++) {
+        for (i = 1; i < act_nout; i++) {
             /* 新参数不跟着主权重一起衰减：它是这几百拍才长出来的，
                主权重那个计数早跑完了，拿同一个 lr 等于让它没时间学。 */
             mem_i64 lr = ACT_LR;
-            mem_i64 dw = (mem_i64)adv * (mem_i64)act_at[k][i] / 65536;
+            mem_i64 dw = (mem_i64)adv * (mem_i64)ATV(k,i) / 65536;
 
             dw = dw * lr / 65536;
             if (dw > 500)
@@ -999,11 +1137,11 @@ static void act_settle(mem_i64 r, mem_fx v, mem_fx vnext, mem_u32 use_td)
                 dw = -500;
             if (dw == 0)
                 continue;
-            act_aw[k][i] += (mem_fx)dw;
-            if (act_aw[k][i] > ACT_CAP)
-                act_aw[k][i] = ACT_CAP;
-            else if (act_aw[k][i] < -ACT_CAP)
-                act_aw[k][i] = -ACT_CAP;
+            AWV(k,i) += (mem_fx)dw;
+            if (AWV(k,i) > ACT_CAP)
+                AWV(k,i) = ACT_CAP;
+            else if (AWV(k,i) < -ACT_CAP)
+                AWV(k,i) = -ACT_CAP;
         }
     }
 
@@ -1093,9 +1231,9 @@ mem_u32 act_augs(void)
 
 mem_fx act_aug_w(mem_u32 k, mem_u32 i)
 {
-    if (k >= ACT_AUG || i >= ACT_OUT)
+    if (k >= ACT_AUG || i >= act_nout)
         return 0;
-    return act_aw[k][i];
+    return AWV(k,i);
 }
 
 /* 成熟度开关与查询。关掉时与改造前逐位一致。 */
@@ -1172,14 +1310,14 @@ mem_u32 act_export(mem_fx *out, mem_u32 cap)
     mem_u32 k = 0;
 
     for (e = 0; e < act_nexp; e++) {
-        for (i = 0; i < ACT_OUT; i++) {
+        for (i = 0; i < act_nout; i++) {
             for (j = 0; j < ACT_IN; j++) {
                 if (k < cap)
-                    out[k] = act_exw[e][i][j];
+                    out[k] = EXW(e,i,j);
                 k++;
             }
             if (k < cap)
-                out[k] = act_exb[e][i];
+                out[k] = EXB(e,i);
             k++;
         }
         for (j = 0; j < ACT_IN; j++) {
@@ -1224,13 +1362,13 @@ mem_u32 act_import(const mem_fx *in, mem_u32 n)
         unsigned int i;
         unsigned int j;
 
-        for (i = 0; i < ACT_OUT; i++) {
+        for (i = 0; i < act_nout; i++) {
             for (j = 0; j < ACT_IN; j++) {
-                act_exw[e][i][j] = in[k];
-                act_trace[e][i][j] = 0;
+                EXW(e,i,j) = in[k];
+                TRC(e,i,j) = 0;
                 k++;
             }
-            act_exb[e][i] = in[k];
+            EXB(e,i) = in[k];
             k++;
         }
         for (j = 0; j < ACT_IN; j++) {
@@ -1269,19 +1407,19 @@ mem_u32 act_import(const mem_fx *in, mem_u32 n)
 
 mem_u32 act_mature(mem_u32 i, mem_u32 j)
 {
-    if (i >= ACT_OUT || j >= ACT_IN)
+    if (i >= act_nout || j >= ACT_IN)
         return 0;
-    return act_m[i][j];
+    return MET(i,j);
 }
 
 mem_fx *act_w(void)
 {
-    return &act_exw[act_cur][0][0];
+    return &EXW(act_cur,0,0);
 }
 
 mem_fx *act_b(void)
 {
-    return act_exb[act_cur];
+    return &act_exb[(mem_u32)act_cur * act_nout];
 }
 
 mem_fx *act_v(void)

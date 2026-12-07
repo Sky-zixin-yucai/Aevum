@@ -51,6 +51,9 @@ mem_fx *act_b(void);
 /* 价值头：11 个权重 + 1 个偏置，单独落盘。.act 那边是全有或全无，
    多一个数旧权重就整个作废，所以价值不能塞进去。 */
 mem_u32 act_experts(void);
+/* 输出端宽度：车是 2，换任务就换它。加宽那一步输出一位不变。 */
+mem_u32 act_width(void);
+int act_set_width(mem_u32 n);
 void act_grow_to(mem_u32 n);
 void act_set_units(mem_u32 n);
 mem_u32 act_units(void);
