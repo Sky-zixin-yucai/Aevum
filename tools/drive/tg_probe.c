@@ -233,7 +233,6 @@ int main(int argc, char **argv)
         double s3 = 0.0, s2 = 0.0, sm = 0.0;
         unsigned int n = 0;
         size_t off = skip;
-        double best_lam_k = 8.0;
 
         while (n < probe && off + 2 < g_n) {
             unsigned int a = g_ids[off];
@@ -244,7 +243,6 @@ int main(int argc, char **argv)
             unsigned int hit = tg_hit(row, len, c);
             double p3;
             double p2;
-            double lam;
             double m;
 
             if (a >= g_V || b >= g_V || c >= g_V) {
@@ -258,9 +256,35 @@ int main(int argc, char **argv)
              * 等于往整个词表摊一千多个虚拟计数，只出现一次的三元组
              * 概率被压到万分之一，三元反而比二元还差。
              */
-            p3 = ((double)hit + 0.5 * p2) / ((double)len + 0.5);
-            lam = (double)len / ((double)len + best_lam_k);
-            m = lam * p3 + (1.0 - lam) * p2;
+            {
+                unsigned int j2;
+                unsigned int D = 0;
+
+                for (j2 = 0; j2 < len; j2++) {
+                    unsigned int c2 = row[j2];
+
+                    if (c2 < g_V && !g_seen[c2]) {
+                        g_seen[c2] = 1;
+                        D++;
+                    }
+                }
+                for (j2 = 0; j2 < len; j2++)
+                    if (row[j2] < g_V)
+                        g_seen[row[j2]] = 0;
+                /*
+                 * PPM 逃逸：这个桶里出现过几个不同后继，就留几份"没把握"
+                 * 交给二元。只出现一次且只有一个后继时，逃逸权重是一半，
+                 * 而不是把整桶按对数压成近乎独热。
+                 */
+                if (len > 0 && D > 0) {
+                    double esc = (double)D / ((double)len + (double)D);
+
+                    p3 = (double)hit / ((double)len + (double)D) + esc * p2;
+                } else {
+                    p3 = p2;
+                }
+            }
+            m = p3;
             s3 -= log(p3 > 1e-12 ? p3 : 1e-12);
             s2 -= log(p2 > 1e-12 ? p2 : 1e-12);
             sm -= log(m > 1e-12 ? m : 1e-12);

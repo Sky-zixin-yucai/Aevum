@@ -20,6 +20,7 @@ static unsigned int *g_bc;   /* 二元计数 */
 static unsigned int *g_bt;
 
 static size_t g_san;   /* 后缀数组覆盖的长度，比较时不能越过它 */
+static unsigned char g_dse[4096];
 
 static int sccmp(size_t a, size_t pa, unsigned int L)
 {
@@ -291,21 +292,45 @@ int main(int argc, char **argv)
                 if (bestlen) {
                     size_t j;
                     double hit = 0.0;
-                    double tot = (double)(bhi - blo);
+                    double total = 0.0;   /* 这个区间里有效后继的条数 */
+                    double D = 0.0;       /* 不同后继几个，逃逸强度就是它 */
                     double p;
-                    double lam;
                     double m;
 
                     for (j = blo; j < bhi; j++) {
                         size_t idx = sa[j];
+                        unsigned int nx;
 
-                        if (idx + bestlen < train && g_ids[idx + bestlen] == tgt)
+                        if (idx + bestlen >= train)
+                            continue;
+                        nx = g_ids[idx + bestlen];
+                        total += 1.0;
+                        if (!g_dse[nx]) {
+                            g_dse[nx] = 1;
+                            D += 1.0;
+                        }
+                        if (nx == tgt)
                             hit += 1.0;
                     }
-                    p = (hit + 0.5 * p2) / (tot + 0.5);
-                    /* 和 tg 同一把尺：命中越多越信这一段，命中稀疏就交回二元。 */
-                    lam = tot / (tot + 8.0);
-                    m = lam * p + (1.0 - lam) * p2;
+                    for (j = blo; j < bhi; j++) {
+                        size_t idx = sa[j];
+
+                        if (idx + bestlen < train)
+                            g_dse[g_ids[idx + bestlen]] = 0;
+                    }
+                    /*
+                     * PPM 逃逸：见过几个不同后继就留几份"没把握"。
+                     * 只出现一次、且只有一个后继时，D/(n+D) 是 一半，
+                     * 不是我上一版按桶长写死的百分之七。
+                     */
+                    if (total > 0.0 && D > 0.0) {
+                        double esc = D / (total + D);
+
+                        p = hit / (total + D) + esc * p2;
+                    } else {
+                        p = p2;
+                    }
+                    m = p;
                     sum[q] -= log(p > 1e-12 ? p : 1e-12);
                     smix[q] -= log(m > 1e-12 ? m : 1e-12);
                     bestsum[q] += (double)bestlen;
