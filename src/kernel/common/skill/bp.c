@@ -225,14 +225,29 @@ static void bp_put(const unsigned char *ctx)
     }
 }
 
-static void bp_run(void)
+/*
+ * base 是"把窗口里第几位当作末位"。取它前面 ATT_TAIL 个位置的落点拼成输入。
+ * 全窗前向只做一次，不同 base 只是换一段切片——同一窗里每个位置本来就
+ * 该出一道题，之前只考末位，等于一窗只用一个字的信息。
+ */
+static void bp_run(int base)
 {
     unsigned int u;
     unsigned int i;
     unsigned int k;
+    int d;
+    const mem_fx *pos;
 
-    att_forward(bpxw);
-    memcpy(bpx, att_out(), sizeof(mem_fx) * BP_IN);
+    pos = att_pos();
+    for (k = 0; k < (unsigned int)ATT_TAIL; k++) {
+        int t = base - (ATT_TAIL - 1) + (int)k;
+
+        for (d = 0; d < BP_EMB; d++)
+            bpx[k * BP_EMB + d] =
+                (t >= 0 && t < BP_CTX) ? pos[t * BP_EMB + d] : 0;
+    }
+    for (k = (unsigned int)ATT_TAIL * BP_EMB; k < BP_IN; k++)
+        bpx[k] = 0;
     for (u = 0; u < BP_HID; u++) {
         mem_i64 z = bpb1[u];
         const mem_fx *w = &bpw1[(size_t)u * BP_IN];
@@ -269,7 +284,8 @@ const mem_fx *bp_forward(const unsigned char *ctx)
     if (!bpe)
         bp_init();
     bp_put(ctx);
-    bp_run();
+    att_forward(bpxw);
+    bp_run(BP_CTX - 1);
     return bpl;
 }
 
@@ -357,14 +373,12 @@ static mem_i64 bp_lim(unsigned char m)
  * 反向一趟。顺序不能换：隐藏层误差与输入误差都得用旧权重算，
  * 算完才动权重——先更新后回传，等于拿新参数去解释旧输出。
  */
-static void bp_back(mem_fx *dlog)
+static void bp_back_head(int base, mem_fx *dlog)
 {
     unsigned int u;
     unsigned int i;
-    unsigned int t;
     unsigned int k;
     mem_i32 lr = bplr;
-    const mem_fx *dwin;
 
     /*
      * 输出层是绑定的，梯度分两路走：
@@ -461,11 +475,22 @@ static void bp_back(mem_fx *dlog)
             bpb1[u] = (mem_fx)bp_wclamp(v);
         }
     }
-    /*
-     * 梯度过注意力回到窗口：每个位置拿回自己那份，嵌入和位置各自承担。
-     * 位置表没有成熟度——它每个位置只被访问一次，记账没有意义。
-     */
-    att_backward(bpdin);
+    /* 这一位的梯度先攒在注意力那边，等整窗的题都做完再一起回传。 */
+    att_dy_add(base, bpdin);
+}
+
+/*
+ * 整窗的题做完了，梯度回传一次，顺手更新嵌入与位置。
+ * 位置表没有成熟度——它每个位置只被访问一次，记账没有意义。
+ */
+static void bp_back_input(mem_i32 lr)
+{
+    unsigned int t;
+    unsigned int k;
+    const mem_fx *dwin;
+
+    (void)lr;
+    att_backward();
     dwin = att_dx();
     for (t = 0; t < BP_CTX; t++) {
         mem_fx *row = &bpe[(size_t)bpctx[t] * BP_EMB];
@@ -493,13 +518,29 @@ static void bp_back(mem_fx *dlog)
     }
 }
 
-int bp_train(const unsigned char *ctx, unsigned char target)
+/*
+ * 一窗多题：窗里末尾 span 个位置各出一道"下一位是什么"的题，前向只做一次，
+ * 反向把 span 份梯度攒齐再统一走一遍。
+ *
+ * 之前一窗只考末位，前面 127 个字节只当上下文用，等于每条数据只拿到一个
+ * 标记。同一窗里第 120 位的下一位也摆在眼前，没理由不问。
+ *
+ * targets[k] 对应 base = BP_CTX - span + k 的下一位。
+ */
+int bp_train_span(const unsigned char *ctx, const unsigned char *targets,
+                  int span)
 {
     mem_fx dlog[BP_OUT];
-    int loss;
+    int loss = 0;
+    int k;
+    int base0;
 
     if (!bpe)
         bp_init();
+    if (span < 1)
+        span = 1;
+    if (span > BP_CTX - ATT_TAIL)
+        span = BP_CTX - ATT_TAIL;
     /*
      * 学习率随步数衰减。定标是 Q20：lr 取 2048 时，一步位移落在 1 上下，
      * 右移直接截成 0 或 1，二十万步累计还不到初值的百分之一，权重等于
@@ -508,18 +549,40 @@ int bp_train(const unsigned char *ctx, unsigned char target)
     bplr = (mem_i32)(1024 / (1 + (mem_i64)bpstep / 8000));
     if (bplr < 128)
         bplr = 128;
+    /*
+     * 一窗多题按题数摊学习率，而不是摊梯度。
+     * 这里的更新是 Adam 归一化过的，位移恒等于 lr、跟梯度大小无关——
+     * 把 dlog 除以题数一点用都没有，同一窗训几道题就等于把 lr 乘几。
+     * 实测：两题、梯度减半，留出从 3.805 掉到 5.635，比均匀还差。
+     */
+    if (span > 1) {
+        bplr /= span;
+        if (bplr < 48)
+            bplr = 48;
+    }
     att_set_lr(bplr);
     bp_put(ctx);
-    bp_run();
-    loss = bp_grad(target, dlog);
-    if (bpdiag && bpstep < 8u)
-        fprintf(stderr,
-                "s%u loss %d | t %u | logit0..2 %d %d %d | h0 %d | w2_00 %d | w1_00 %d | e %d %d\n",
-                bpstep, loss, target, bpl[0], bpl[1], bpl[2], bph[0],
-                bpwp[0], bpw1[0], bpe[0], bpe[1]);
-    bp_back(dlog);
+    att_forward(bpxw);
+    att_dy_clear();
+    base0 = BP_CTX - span;
+    for (k = 0; k < span; k++) {
+        bp_run(base0 + k);
+        loss = bp_grad(targets[k], dlog);
+        if (bpdiag && bpstep < 8u && k == span - 1)
+            fprintf(stderr,
+                    "s%u loss %d | t %u | logit0..2 %d %d %d | h0 %d | w2_00 %d | w1_00 %d | e %d %d\n",
+                    bpstep, loss, targets[k], bpl[0], bpl[1], bpl[2], bph[0],
+                    bpwp[0], bpw1[0], bpe[0], bpe[1]);
+        bp_back_head(base0 + k, dlog);
+    }
+    bp_back_input(bplr);
     bpstep++;
     return loss;
+}
+
+int bp_train(const unsigned char *ctx, unsigned char target)
+{
+    return bp_train_span(ctx, &target, 1);
 }
 
 /*

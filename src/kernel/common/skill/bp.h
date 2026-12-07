@@ -28,6 +28,12 @@ void bp_init(void);
 /* 一步训练：ctx 是最近 BP_CTX 个字节（越靠后越新），target 是要猜的下一个。
  * 返回交叉熵的千分比（0..5000），调用方自己累计。 */
 int bp_train(const unsigned char *ctx, unsigned char target);
+/*
+ * 一窗多题：窗里末尾 span 个位置各猜一次下一位，前向一次，梯度攒齐回传一次。
+ * targets[k] 是位置 BP_CTX-span+k 的下一位。返回末位那道题的损失。
+ */
+int bp_train_span(const unsigned char *ctx, const unsigned char *targets,
+                  int span);
 
 /* 只前向，不改权重。返回 BP_OUT 路分数，Q16.16。 */
 const mem_fx *bp_forward(const unsigned char *ctx);

@@ -26,9 +26,10 @@ static mem_fx *aq;
 static mem_fx *ak;
 static mem_fx *av;
 static mem_fx *ac;      /* 加权求和后的上下文向量 */
-static mem_fx *ay;      /* 输出：末位 + 全窗平均 */
+static mem_fx *ay;      /* 全窗每个位置的落点 */
 static mem_fx *adx;     /* 回给输入的梯度 */
 static mem_fx *ado;     /* 输出项的梯度，和残差分开记 */
+static mem_fx *ady;     /* 累积的输出梯度，全窗 */
 static double *aatt;    /* 注意力权重，行归一 */
 static double *ada;     /* 权重的梯度，算完即用 */
 static mem_i32 alr = 8192;
@@ -88,13 +89,14 @@ void att_init(void)
     ak = (mem_fx *)calloc(AX, sizeof(mem_fx));
     av = (mem_fx *)calloc(AX, sizeof(mem_fx));
     ac = (mem_fx *)calloc(AX, sizeof(mem_fx));
-    ay = (mem_fx *)calloc(ATT_OUT, sizeof(mem_fx));
+    ay = (mem_fx *)calloc(AX, sizeof(mem_fx));
+    ady = (mem_fx *)calloc(AX, sizeof(mem_fx));
     adx = (mem_fx *)calloc(AX, sizeof(mem_fx));
     ado = (mem_fx *)calloc(AX, sizeof(mem_fx));
     aatt = (double *)calloc((size_t)ATT_CTX * ATT_CTX, sizeof(double));
     ada = (double *)calloc((size_t)ATT_CTX * ATT_CTX, sizeof(double));
     if (!awq || !awk || !awv || !awo || !ahead || !aq || !ak || !av || !ac ||
-        !ay || !adx || !ado || !aatt || !ada)
+        !ay || !adx || !ado || !ady || !aatt || !ada)
         return;
     /*
      * 四张表都按小随机起步。这里不能像嵌入那样给 O(1)：四张表连乘，
@@ -112,10 +114,10 @@ void att_free(void)
 {
     free(awq); free(awk); free(awv); free(awo);
     free(ahead); free(aq); free(ak); free(av); free(ac);
-    free(ay); free(adx); free(ado); free(aatt); free(ada);
+    free(ay); free(adx); free(ado); free(ady); free(aatt); free(ada);
     awq = NULL; awk = NULL; awv = NULL; awo = NULL;
     ahead = NULL; aq = NULL; ak = NULL; av = NULL; ac = NULL;
-    ay = NULL; adx = NULL; ado = NULL; aatt = NULL; ada = NULL;
+    ay = NULL; adx = NULL; ado = NULL; ady = NULL; aatt = NULL; ada = NULL;
 }
 
 void att_forward(const mem_fx *x)
@@ -178,19 +180,58 @@ void att_forward(const mem_fx *x)
     for (i = 0; i < ATT_CTX; i++) {
         mem_fx o[ATT_DIM];
         const mem_fx *ci = ac + i * ATT_DIM;
-        int slot = i - (ATT_CTX - ATT_TAIL);
-
         amv(awo, ci, o);
         for (d = 0; d < ATT_DIM; d++) {
             mem_i64 y = (mem_i64)o[d] + ahead[i * ATT_DIM + d];
 
-            if (slot >= 0)
-                ay[slot * ATT_DIM + d] = (mem_fx)aclamp(y);
+            ay[i * ATT_DIM + d] = (mem_fx)aclamp(y);
         }
     }
 }
 
-void att_backward(const mem_fx *dy)
+void att_dy_clear(void)
+{
+    if (!ady)
+        att_init();
+    if (ady)
+        memset(ady, 0, sizeof(mem_fx) * AX);
+}
+
+/* 把某个位置作为"末位"时该有的那 8 位梯度加进缓冲。 */
+void att_dy_add(int base, const mem_fx *dy8)
+{
+    int k;
+    int d;
+
+    if (!ady)
+        att_init();
+    if (!ady)
+        return;
+    for (k = 0; k < ATT_TAIL; k++) {
+        int t = base - (ATT_TAIL - 1) + k;
+
+        if (t < 0 || t >= ATT_CTX)
+            continue;
+        for (d = 0; d < ATT_DIM; d++)
+            ady[t * ATT_DIM + d] += dy8[k * ATT_DIM + d];
+    }
+}
+
+const mem_fx *att_pos(void)
+{
+    return ay;
+}
+
+const mem_fx *att_out(void)
+{
+    static mem_fx tail[ATT_OUT];
+
+    memcpy(tail, ay + (ATT_CTX - ATT_TAIL) * ATT_DIM,
+           sizeof(mem_fx) * ATT_OUT);
+    return tail;
+}
+
+void att_backward(void)
 {
     int i;
     int j;
@@ -214,16 +255,10 @@ void att_backward(const mem_fx *dy)
      * 输出只是末尾 ATT_TAIL 个位置的落点。梯度只落在那几个位置上，
      * 其余位置没有直接梯度（只能靠注意力权重间接拿到）。
      */
-    for (i = 0; i < ATT_CTX; i++) {
-        int slot = i - (ATT_CTX - ATT_TAIL);
-
-        for (d = 0; d < ATT_DIM; d++) {
-            mem_i64 g = slot >= 0 ? (mem_i64)dy[slot * ATT_DIM + d] : 0;
-
-            ado[i * ATT_DIM + d] = (mem_fx)g;
-            /* 残差是全额，梯度也全额往回走。 */
-            adx[i * ATT_DIM + d] = (mem_fx)g;
-        }
+    for (i = 0; i < AX; i++) {
+        ado[i] = ady[i];
+        /* 残差是全额，梯度也全额往回走。 */
+        adx[i] = ady[i];
     }
     /* 先按 do 更新输出表，再算 dc，顺序不能反。 */
     for (i = 0; i < ATT_CTX; i++) {
@@ -311,7 +346,6 @@ void att_backward(const mem_fx *dy)
     free(dq); free(dk); free(dv);
 }
 
-const mem_fx *att_out(void) { return ay; }
 const mem_fx *att_dx(void) { return adx; }
 
 void att_set_lr(mem_fx lr)

@@ -32,10 +32,20 @@ void att_free(void);
 /* x 是 ATT_CTX × ATT_DIM 的 Q20 向量，按行连续存放。 */
 void att_forward(const mem_fx *x);
 
-/* dy 是 ATT_OUT 维的输出梯度（先末位、后均值）。写下 dx 并更新权重。 */
-void att_backward(const mem_fx *dy);
+/*
+ * 梯度不再直接传进来，而是按"取哪几个位置"累加：
+ * 一次前向可以服务多个预测位置，各自把自己那 8 位的梯度加进同一份缓冲，
+ * 最后统一回传一次——同一窗里多个位置要更新的其实是同一批权重，
+ * 分开回传等于把学习率乘上位置数。
+ */
+void att_dy_clear(void);
+void att_dy_add(int base, const mem_fx *dy8);
+void att_backward(void);
 
-/* 前向结果，ATT_OUT 维。 */
+/* 全窗落点，ATT_CTX × ATT_DIM。base 落在末尾哪一位由调用方决定。 */
+const mem_fx *att_pos(void);
+
+/* 末尾 ATT_TAIL 个位置的落点，ATT_OUT 维。只有 base 取末位时才是这个。 */
 const mem_fx *att_out(void);
 
 /* 回传给输入的梯度，ATT_CTX × ATT_DIM。必须在 att_backward 之后读。 */

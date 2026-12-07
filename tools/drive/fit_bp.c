@@ -24,6 +24,7 @@ static int g_temp = 58982;   /* 0.9 */
 static unsigned int g_topk = 40u;
 static unsigned int g_probe;
 static unsigned int g_skip;
+static int g_span = 1;
 static double g_pa, g_pb, g_pc;
 static unsigned int g_pn;
 static unsigned int g_pseed = 20261207u;
@@ -102,7 +103,25 @@ static void emit(unsigned char c)
         if (g_pn < g_probe)
             probe_one(c);
     } else {
-        g_loss += bp_train(g_win, c);
+        /*
+         * 一窗多题：窗里末尾 span 位各猜一次下一位，各自的目标就在窗口里，
+         * 末位的目标还没进窗，用刚到的这个字节。前向只做一次。
+         */
+        if (g_span > 1) {
+            unsigned char tg[BP_CTX];
+            int k;
+
+            if (g_span > (int)BP_CTX - 8)
+                g_span = (int)BP_CTX - 8;
+            for (k = 0; k < g_span; k++) {
+                int base = (int)BP_CTX - g_span + k;
+
+                tg[k] = (base + 1 < (int)BP_CTX) ? g_win[base + 1] : c;
+            }
+            g_loss += bp_train_span(g_win, tg, g_span);
+        } else {
+            g_loss += bp_train(g_win, c);
+        }
         g_cnt++;
         g_step++;
         if ((g_step % 2000u) == 0u) {
@@ -297,6 +316,8 @@ int main(int argc, char **argv)
             g_probe = (unsigned int)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--skip") && i + 1 < argc)
             g_skip = (unsigned int)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--span") && i + 1 < argc)
+            g_span = atoi(argv[++i]);
     }
     if (!model) {
         fprintf(stderr, "need --model\n");
