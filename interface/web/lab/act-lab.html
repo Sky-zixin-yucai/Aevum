@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aevum 行为智能 · 训练观察台</title>
+<link rel="stylesheet" href="act-lab.css">
+</head>
+<body>
+
+<header>
+  <h1>Aevum 行为智能 · 训练观察台</h1>
+  <div class="sub">误差地形：横轴是输入位置，纵深是训练步数，高度是那一维在那一拍的绝对误差。左键拖拽旋转，滚轮缩放，右键或按住 Shift 拖动平移。</div>
+  <div class="tabs" role="tablist">
+    <button class="tab" role="tab" data-view="terrain" aria-selected="true">误差地形</button>
+    <button class="tab" role="tab" data-view="curve" aria-selected="false">训练曲线</button>
+  </div>
+  <div class="bar" id="bar">
+    <label>数据集 <select id="ds"></select></label>
+    <label>列数 <input id="cols" type="number" min="8" step="1" value="64"></label>
+    <label>高度 <input id="height" type="number" min="0.2" max="4" step="0.1" value="1"></label>
+    <label><input id="grid" type="checkbox"> 网格线</label>
+    <span id="stat" style="margin-left:auto;color:#5d6b7e"></span>
+  </div>
+</header>
+
+<div class="stage" id="stage">
+  <div id="stage-terrain">
+    <canvas id="terrain"></canvas>
+    <div id="inside"></div>
+    <div class="axis" id="ax-a">位置 0</div>
+    <div class="axis" id="ax-b">位置末</div>
+    <div class="axis" id="ax-c">步 0</div>
+    <div class="axis" id="ax-d">步末</div>
+    <div class="tip" id="tip"></div>
+  </div>
+  <canvas id="curve"></canvas>
+</div>
+
+<footer id="footer"></footer>
+
+<script src="data/act-lab-3d.js"></script>
+<script src="data/act-lab-data.js"></script>
+<script src="../../../engine/math/math.js" onerror="(window.__fail=window.__fail||[]).push(this.src)"></script>
+<script src="../../../engine/world/pipeline/world-pipeline.js" onerror="(window.__fail=window.__fail||[]).push(this.src)"></script>
+<script src="../js/scene/scene-core.js" onerror="(window.__fail=window.__fail||[]).push(this.src)"></script>
+<script src="act-lab.js"></script>
+</body>
+</html>

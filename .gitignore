@@ -79,3 +79,6 @@ src/kernel/host/console/robot/build-*/
 
 # 交付内核镜像：产物不进版本库，路径固定，取用不看构建目录
 /dist/
+
+# 训练观察台的数据包：由 tools/drive/lab-3d.ps1 与 lab-data.ps1 从 build 里的 dump/CSV 生成
+interface/web/lab/data/

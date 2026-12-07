@@ -93,6 +93,18 @@ static unsigned int g_seed_n;
 static long g_train_err;
 static unsigned int g_train_cnt;
 
+/*
+ * 训练观测：每 100 步留一份"模型当时看到的输入 + 这一拍的误差"，
+ * 给 3D 观察台看数据在特征空间里怎么铺开、专家落在哪。只采样，不参与训练。
+ */
+#define DUMP_MAX 1200
+static mem_fx *g_samp;
+static mem_fx *g_samp_ev;
+static long g_samp_err[DUMP_MAX];
+static mem_u32 g_samp_step[DUMP_MAX];
+static unsigned int g_samp_n;
+static const char *g_dump;
+
 static void take_vec(void)
 {
     unsigned int i;
@@ -129,6 +141,18 @@ static void take_vec(void)
         g_train_err += e;
         g_train_cnt++;
         g_steps_done++;
+        if (g_dump && g_steps_done % 100u == 0u && g_samp_n < DUMP_MAX) {
+            for (i = 0; i < dim; i++) {
+                long d = (long)g_cur[i] - (long)act_out_vec()[i];
+
+                g_samp[(size_t)g_samp_n * dim + i] = g_prev[i];
+                g_samp_ev[(size_t)g_samp_n * dim + i] =
+                        (mem_fx)(d < 0 ? -d : d);
+            }
+            g_samp_err[g_samp_n] = e;
+            g_samp_step[g_samp_n] = g_steps_done;
+            g_samp_n++;
+        }
         if (g_steps_done % 2000u == 0u) {
             long te = 0;
 
@@ -234,6 +258,67 @@ static int save_model(const char *path)
     return 1;
 }
 
+/* 把这一轮观测摊成 JSON：样本点、专家原型、各自计数。观察台只读这个文件。 */
+static void dump_model(const char *path)
+{
+    FILE *fp;
+    unsigned int dim = act_nin_of();
+    unsigned int nout = act_width();
+    mem_u32 nexp = act_experts();
+    mem_u32 rec = act_expert_rec();
+    mem_fx *ex = NULL;
+    mem_u32 got = 0;
+    unsigned int e;
+    unsigned int i;
+    unsigned int first = 1;
+
+    fp = fopen(path, "wb");
+    if (!fp) {
+        fprintf(stderr, "cannot write dump: %s\n", path);
+        return;
+    }
+    if (nexp && rec) {
+        ex = (mem_fx *)calloc((size_t)rec * nexp, sizeof(mem_fx));
+        if (ex)
+            got = act_export(ex, rec * nexp);
+    }
+    fprintf(fp, "{\"dim\":%u,\"nout\":%u,\"nexp\":%u,\"steps\":%u,\n",
+            dim, nout, nexp, g_steps_done);
+    fprintf(fp, "\"samples\":[");
+    for (i = 0; i < g_samp_n; i++) {
+        unsigned int j;
+
+        fprintf(fp, "%s{\"s\":%u,\"e\":%ld,\"v\":[", first ? "" : ",",
+                g_samp_step[i], g_samp_err[i]);
+        first = 0;
+        for (j = 0; j < dim; j++)
+            fprintf(fp, "%s%ld", j ? "," : "", (long)g_samp[(size_t)i * dim + j]);
+        fprintf(fp, "],\"d\":[");
+        for (j = 0; j < dim; j++)
+            fprintf(fp, "%s%ld", j ? "," : "", (long)g_samp_ev[(size_t)i * dim + j]);
+        fprintf(fp, "]}");
+    }
+    fprintf(fp, "],\n\"experts\":[");
+    for (e = 0; e < nexp && ex; e++) {
+        unsigned int j;
+        mem_fx *base = ex + (size_t)e * rec;
+        mem_fx *proto = base + (size_t)nout * dim + nout;
+        mem_fx *tail = base + rec;
+
+        if ((size_t)(e + 1u) * rec > got)
+            break;
+        fprintf(fp, "%s{\"p\":[", e ? "," : "");
+        for (j = 0; j < dim; j++)
+            fprintf(fp, "%s%ld", j ? "," : "", (long)proto[j]);
+        fprintf(fp, "],\"cnt\":%ld,\"touch\":%ld,\"bad\":%ld,\"q\":%ld}",
+                (long)tail[-4], (long)tail[-3], (long)tail[-2], (long)tail[-1]);
+    }
+    fprintf(fp, "]}\n");
+    fclose(fp);
+    free(ex);
+    fprintf(stderr, "dumped: %s (%u samples, %u experts)\n", path, g_samp_n, nexp);
+}
+
 int main(int argc, char **argv)
 {
     const char *path = NULL;
@@ -260,10 +345,13 @@ int main(int argc, char **argv)
             g_units = (unsigned int)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--width") && i + 1 < argc)
             g_width = (unsigned int)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--dump") && i + 1 < argc)
+            g_dump = argv[++i];
     }
     if (!path) {
         fprintf(stderr, "usage: fit_real --data <path> [--model <file>] "
-                        "[--dim N] [--steps N] [--batch N] [--units N]\n");
+                        "[--dim N] [--steps N] [--batch N] [--units N] "
+                        "[--width N] [--dump <json>]\n");
         return 2;
     }
     fp = fopen(path, "rb");
@@ -299,7 +387,11 @@ int main(int argc, char **argv)
     g_cur = (mem_fx *)calloc(dim, sizeof(mem_fx));
     g_tx = (mem_fx *)calloc((size_t)16u * dim, sizeof(mem_fx));
     g_ty = (mem_fx *)calloc((size_t)16u * dim, sizeof(mem_fx));
-    if (!g_prev || !g_cur || !g_tx || !g_ty) {
+    if (g_dump)
+        g_samp = (mem_fx *)calloc((size_t)DUMP_MAX * dim, sizeof(mem_fx));
+    if (g_dump)
+        g_samp_ev = (mem_fx *)calloc((size_t)DUMP_MAX * dim, sizeof(mem_fx));
+    if (!g_prev || !g_cur || !g_tx || !g_ty || (g_dump && (!g_samp || !g_samp_ev))) {
         fprintf(stderr, "out of memory for dim %u\n", dim);
         return 1;
     }
@@ -312,5 +404,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "cannot write model: %s\n", g_model);
     else
         fprintf(stderr, "saved: %s (total %u steps)\n", g_model, act_steps());
+    if (g_dump)
+        dump_model(g_dump);
     return 0;
 }
