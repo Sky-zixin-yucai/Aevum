@@ -114,6 +114,23 @@ static int bpdiag;
 static int bp_noatt;
 static mem_i32 bp_lrfix;   /* 非零时学习率不再衰减，诊断用 */
 static mem_fx bpdx[BP_CTX * BP_EMB];
+/*
+ * 批累积。单步单样本给的方向，噪声比信号大：条件关系那部分梯度在不同
+ * 样本上符号是反的，Adam 拿十步窗口去平均也压不住，一路抵消到零，
+ * 最后只剩字频这种"所有样本一起推"的东西能积累起来。
+ *
+ * 那就别每步都动。反向只把梯度往这张账上记，记满一批再一次性结算，
+ * 结算时用的是整批的意见——样本之间的反向自然在账上抵消，同向的部分
+ * 才浮出来。这就是全批量梯度下降和随机梯度下降的差别，这里取中间的批。
+ */
+static int bp_batchn = 1;      /* 一批几步，1 就是老路子 */
+static int bp_batchn_now;      /* 这一批已经记了几步 */
+static mem_i64 *bpge;          /* 嵌入表梯度账 */
+static mem_i64 *bpg1;          /* W1 梯度账 */
+static mem_i64 *bpgp;          /* 投影梯度账 */
+static mem_i64 *bpga1;         /* b1 梯度账 */
+static mem_i64 *bpga2;         /* b2 梯度账 */
+static mem_i64 *bpgpos;        /* 位置表梯度账 */
 
 /* 外部加法偏置，和权重一起不过盘：它由调用方每次重算，不进模型档。 */
 static void (*bp_biasfn)(const unsigned short *ctx, int base, mem_fx *out);
@@ -123,6 +140,12 @@ static double bp_oscale = 1.0;
 void bp_set_lrfix(mem_fx lr)
 {
     bp_lrfix = (mem_i32)lr;
+}
+
+void bp_set_batch(int n)
+{
+    bp_batchn = n > 1 ? n : 1;
+    bp_batchn_now = 0;
 }
 
 void bp_set_oscale(double s)
@@ -201,9 +224,16 @@ void bp_init(void)
     bpave = (double *)calloc((size_t)BP_OUT * BP_EMB, sizeof(double));
     bpav1 = (double *)calloc((size_t)BP_HID * BP_IN, sizeof(double));
     bpav2 = (double *)calloc((size_t)BP_HID * BP_EMB, sizeof(double));
+    bpge = (mem_i64 *)calloc((size_t)BP_OUT * BP_EMB, sizeof(mem_i64));
+    bpg1 = (mem_i64 *)calloc((size_t)BP_HID * BP_IN, sizeof(mem_i64));
+    bpgp = (mem_i64 *)calloc((size_t)BP_HID * BP_EMB, sizeof(mem_i64));
+    bpga1 = (mem_i64 *)calloc(BP_HID, sizeof(mem_i64));
+    bpga2 = (mem_i64 *)calloc(BP_OUT, sizeof(mem_i64));
+    bpgpos = (mem_i64 *)calloc((size_t)BP_CTX * BP_EMB, sizeof(mem_i64));
     if (!bpe || !bpw1 || !bpb1 || !bpwp || !bpb2 || !bpme || !bpm1 || !bpm2 ||
         !bpame || !bpam1 || !bpam2 ||
-        !bpave || !bpav1 || !bpav2)
+        !bpave || !bpav1 || !bpav2 ||
+        !bpge || !bpg1 || !bpgp || !bpga1 || !bpga2 || !bpgpos)
         return;
     /*
      * 输入现在是 256 维（注意力给出末尾八个位置的落点），
@@ -469,19 +499,28 @@ static void bp_back_head(int base, mem_fx *dlog)
 
         for (k = 0; k < BP_EMB; k++) {
             mem_i64 grad = ((mem_i64)bpzp[k] * dlog[i]) >> BSHIFT;
-            mem_i64 d = bp_adam(&bpame[(size_t)i * BP_EMB + k],
-                                &bpave[(size_t)i * BP_EMB + k], grad, lr) *
-                        bp_lim(mw[k]) / 255;
-            mem_i64 v = (mem_i64)w[k] + d;
 
-            if (v > BP_ECLAMP)
-                v = BP_ECLAMP;
-            else if (v < -BP_ECLAMP)
-                v = -BP_ECLAMP;
-            w[k] = (mem_fx)v;
-            bp_touch(&mw[k], d);
+            if (bp_batchn > 1) {
+                bpge[(size_t)i * BP_EMB + k] += grad;
+                continue;
+            }
+            {
+                mem_i64 d = bp_adam(&bpame[(size_t)i * BP_EMB + k],
+                                    &bpave[(size_t)i * BP_EMB + k], grad, lr) *
+                            bp_lim(mw[k]) / 255;
+                mem_i64 v = (mem_i64)w[k] + d;
+
+                if (v > BP_ECLAMP)
+                    v = BP_ECLAMP;
+                else if (v < -BP_ECLAMP)
+                    v = -BP_ECLAMP;
+                w[k] = (mem_fx)v;
+                bp_touch(&mw[k], d);
+            }
         }
-        {
+        if (bp_batchn > 1) {
+            bpga2[i] += dlog[i];
+        } else {
             mem_i64 v = (mem_i64)bpb2[i] + (((mem_i64)dlog[i] * lr) >> BSHIFT);
 
             bpb2[i] = (mem_fx)bp_wclamp(v);
@@ -494,13 +533,20 @@ static void bp_back_head(int base, mem_fx *dlog)
 
         for (k = 0; k < BP_EMB; k++) {
             mem_i64 grad = ((mem_i64)bph[u] * bpdz[k]) >> BSHIFT;
-            mem_i64 d = bp_adam(&bpam2[(size_t)u * BP_EMB + k],
-                                &bpav2[(size_t)u * BP_EMB + k], grad, lr) *
-                        bp_lim(mw[k]) / 255;
-            mem_i64 v = (mem_i64)w[k] + d;
 
-            w[k] = (mem_fx)bp_wclamp(v);
-            bp_touch(&mw[k], d);
+            if (bp_batchn > 1) {
+                bpgp[(size_t)u * BP_EMB + k] += grad;
+                continue;
+            }
+            {
+                mem_i64 d = bp_adam(&bpam2[(size_t)u * BP_EMB + k],
+                                    &bpav2[(size_t)u * BP_EMB + k], grad, lr) *
+                            bp_lim(mw[k]) / 255;
+                mem_i64 v = (mem_i64)w[k] + d;
+
+                w[k] = (mem_fx)bp_wclamp(v);
+                bp_touch(&mw[k], d);
+            }
         }
     }
     /*
@@ -514,10 +560,17 @@ static void bp_back_head(int base, mem_fx *dlog)
 
         for (i = 0; i < BP_IN; i++) {
             mem_i64 grad = ((mem_i64)bpx[i] * bpdh[u]) >> BSHIFT;
-            mem_i64 d = bp_adam(&bpam1[(size_t)u * BP_IN + i],
-                                &bpav1[(size_t)u * BP_IN + i], grad, lr) *
-                        bp_lim(mw[i]) / 255;
+
+            if (bp_batchn > 1) {
+                bpg1[(size_t)u * BP_IN + i] += grad;
+                bpdin[i] = (mem_fx)bp_aclamp((mem_i64)bpdin[i] +
+                                             (((mem_i64)w[i] * bpdh[u]) >> BSHIFT));
+                continue;
+            }
             {
+                mem_i64 d = bp_adam(&bpam1[(size_t)u * BP_IN + i],
+                                    &bpav1[(size_t)u * BP_IN + i], grad, lr) *
+                            bp_lim(mw[i]) / 255;
                 mem_i64 v = (mem_i64)w[i] + d;
 
                 bpdin[i] = (mem_fx)bp_aclamp((mem_i64)bpdin[i] +
@@ -526,7 +579,9 @@ static void bp_back_head(int base, mem_fx *dlog)
                 bp_touch(&mw[i], d);
             }
         }
-        {
+        if (bp_batchn > 1) {
+            bpga1[u] += bpdh[u];
+        } else {
             mem_i64 v = (mem_i64)bpb1[u] + (((mem_i64)bpdh[u] * lr) >> BSHIFT);
 
             bpb1[u] = (mem_fx)bp_wclamp(v);
@@ -574,24 +629,139 @@ static void bp_back_input(mem_i32 lr)
 
         for (k = 0; k < BP_EMB; k++) {
             mem_i64 gw = dwin[(size_t)t * BP_EMB + k];
-            mem_i64 step = bp_adam(&bpame[(size_t)bpctx[t] * BP_EMB + k],
-                                   &bpave[(size_t)bpctx[t] * BP_EMB + k], gw, lr);
-            mem_i64 d = step * bp_lim(mrow[k]) / 255;
-            mem_i64 v = (mem_i64)row[k] + d;
-            mem_i64 p = (mem_i64)bppos[(size_t)t * BP_EMB + k] + step;
-            if (v > BP_ECLAMP)
-                v = BP_ECLAMP;
-            else if (v < -BP_ECLAMP)
-                v = -BP_ECLAMP;
-            if (p > BP_PCLAMP)
-                p = BP_PCLAMP;
-            else if (p < -BP_PCLAMP)
-                p = -BP_PCLAMP;
-            row[k] = (mem_fx)v;
-            bppos[(size_t)t * BP_EMB + k] = (mem_fx)p;
-            bp_touch(&mrow[k], d);
+
+            /*
+             * 累积模式只记账。嵌入表这一路的账和输出侧共用一本
+             * （同一个字既当输入又当输出），位置表单独一本。
+             */
+            if (bp_batchn > 1) {
+                bpge[(size_t)bpctx[t] * BP_EMB + k] += gw;
+                bpgpos[(size_t)t * BP_EMB + k] += gw;
+                continue;
+            }
+            {
+                mem_i64 step = bp_adam(&bpame[(size_t)bpctx[t] * BP_EMB + k],
+                                       &bpave[(size_t)bpctx[t] * BP_EMB + k], gw, lr);
+                mem_i64 d = step * bp_lim(mrow[k]) / 255;
+                mem_i64 v = (mem_i64)row[k] + d;
+                mem_i64 p = (mem_i64)bppos[(size_t)t * BP_EMB + k] + step;
+
+                if (v > BP_ECLAMP)
+                    v = BP_ECLAMP;
+                else if (v < -BP_ECLAMP)
+                    v = -BP_ECLAMP;
+                if (p > BP_PCLAMP)
+                    p = BP_PCLAMP;
+                else if (p < -BP_PCLAMP)
+                    p = -BP_PCLAMP;
+                row[k] = (mem_fx)v;
+                bppos[(size_t)t * BP_EMB + k] = (mem_fx)p;
+                bp_touch(&mrow[k], d);
+            }
         }
     }
+}
+
+/*
+ * 一批记满，一次结算。
+ *
+ * 除数用"这一批实际记了几步"，不硬用 bp_batchn——尾巴上最后一批可能记不满，
+ * 硬除会把最后那几步的梯度缩小，等于白跑。
+ *
+ * 账上为零的权重直接跳过。它这一批没被任何样本碰到，硬走一次 Adam 只是
+ * 让动量和二阶矩白白衰减，还顺手把它推向一个跟本批无关的方向。
+ *
+ * 位置表这里用纯步长，不走 Adam。原先是跟嵌入表共用同一个 step，可那要求
+ * 逐行对应；攒成账以后一行对应多个窗口，共用就不成立了。它每行只被
+ * 每个窗口访问一次，本质是个弱偏置，给它一套独立动量没有多少可学的。
+ */
+static void bp_flush(void)
+{
+    int n = bp_batchn_now;
+    unsigned int i;
+    unsigned int u;
+    mem_i32 lr = bplr;
+
+    if (n <= 0)
+        return;
+    for (i = 0; i < (unsigned int)BP_OUT * BP_EMB; i++) {
+        mem_i64 grad;
+        mem_i64 d;
+        mem_i64 v;
+
+        if (!bpge[i])
+            continue;
+        grad = bpge[i] / n;
+        bpge[i] = 0;
+        d = bp_adam(&bpame[i], &bpave[i], grad, lr) * bp_lim(bpme[i]) / 255;
+        v = (mem_i64)bpe[i] + d;
+        if (v > BP_ECLAMP)
+            v = BP_ECLAMP;
+        else if (v < -BP_ECLAMP)
+            v = -BP_ECLAMP;
+        bpe[i] = (mem_fx)v;
+        bp_touch(&bpme[i], d);
+    }
+    for (i = 0; i < (unsigned int)BP_HID * BP_IN; i++) {
+        mem_i64 grad;
+        mem_i64 d;
+        mem_i64 v;
+
+        if (!bpg1[i])
+            continue;
+        grad = bpg1[i] / n;
+        bpg1[i] = 0;
+        d = bp_adam(&bpam1[i], &bpav1[i], grad, lr) * bp_lim(bpm1[i]) / 255;
+        v = (mem_i64)bpw1[i] + d;
+        bpw1[i] = (mem_fx)bp_wclamp(v);
+        bp_touch(&bpm1[i], d);
+    }
+    for (i = 0; i < (unsigned int)BP_HID * BP_EMB; i++) {
+        mem_i64 grad;
+        mem_i64 d;
+        mem_i64 v;
+
+        if (!bpgp[i])
+            continue;
+        grad = bpgp[i] / n;
+        bpgp[i] = 0;
+        d = bp_adam(&bpam2[i], &bpav2[i], grad, lr) * bp_lim(bpm2[i]) / 255;
+        v = (mem_i64)bpwp[i] + d;
+        bpwp[i] = (mem_fx)bp_wclamp(v);
+        bp_touch(&bpm2[i], d);
+    }
+    for (u = 0; u < BP_HID; u++) {
+        mem_i64 v;
+
+        if (!bpga1[u])
+            continue;
+        v = (mem_i64)bpb1[u] + (((bpga1[u] / n) * (mem_i64)lr) >> BSHIFT);
+        bpb1[u] = (mem_fx)bp_wclamp(v);
+        bpga1[u] = 0;
+    }
+    for (i = 0; i < (unsigned int)BP_OUT; i++) {
+        mem_i64 v;
+
+        if (!bpga2[i])
+            continue;
+        v = (mem_i64)bpb2[i] + (((bpga2[i] / n) * (mem_i64)lr) >> BSHIFT);
+        bpb2[i] = (mem_fx)bp_wclamp(v);
+        bpga2[i] = 0;
+    }
+    for (i = 0; i < (unsigned int)BP_CTX * BP_EMB; i++) {
+        mem_i64 v;
+
+        if (!bpgpos[i])
+            continue;
+        v = (mem_i64)bppos[i] + (((bpgpos[i] / n) * (mem_i64)lr) >> BSHIFT);
+        if (v > BP_PCLAMP)
+            v = BP_PCLAMP;
+        else if (v < -BP_PCLAMP)
+            v = -BP_PCLAMP;
+        bppos[i] = (mem_fx)v;
+        bpgpos[i] = 0;
+    }
+    bp_batchn_now = 0;
 }
 
 /*
@@ -665,6 +835,11 @@ int bp_train_span(const unsigned short *ctx, const unsigned short *targets,
         bp_back_head(base0 + k, dlog);
     }
     bp_back_input(bplr);
+    if (bp_batchn > 1) {
+        bp_batchn_now++;
+        if (bp_batchn_now >= bp_batchn)
+            bp_flush();
+    }
     bpstep++;
     return loss;
 }
@@ -738,6 +913,11 @@ int bp_train_soft(const unsigned short *ctx, const double *tgt)
 
     bp_back_head(base, dlog);
     bp_back_input(bplr);
+    if (bp_batchn > 1) {
+        bp_batchn_now++;
+        if (bp_batchn_now >= bp_batchn)
+            bp_flush();
+    }
     bpstep++;
     if (loss > 6000.0)
         loss = 6000.0;

@@ -89,6 +89,7 @@ int main(int argc, char **argv)
     unsigned int every = 1000;
     unsigned int npts = 1000;
     unsigned int lr = 0;
+    unsigned int batch = 1;
     size_t use = 2000000;
     size_t *pts;
     unsigned short ctx[BP_CTX];
@@ -103,6 +104,8 @@ int main(int argc, char **argv)
             steps = (unsigned int)atoi(argv[++a]);
         else if (!strcmp(argv[a], "--lr") && a + 1 < argc)
             lr = (unsigned int)atoi(argv[++a]);
+        else if (!strcmp(argv[a], "--batch") && a + 1 < argc)
+            batch = (unsigned int)atoi(argv[++a]);
         else if (!strcmp(argv[a], "--use") && a + 1 < argc)
             use = (size_t)strtoull(argv[++a], NULL, 10);
     }
@@ -127,7 +130,10 @@ int main(int argc, char **argv)
     bp_init();
     if (lr)
         bp_set_lrfix((mem_fx)lr);
-    fprintf(stderr, "训练段 %zu 字，测试点 %u 个，步数 %u\n", use, npts, steps);
+    if (batch > 1)
+        bp_set_batch((int)batch);
+    fprintf(stderr, "训练段 %zu 字，测试点 %u 个，步数 %u，批 %u\n", use, npts,
+            steps, batch);
     fprintf(stderr, "步 0 训练集损失 %.3f\n", eval_fixed(pts, (int)npts));
 
     for (s = 1; s <= steps; s++) {

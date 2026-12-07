@@ -80,6 +80,12 @@ void bp_set_oscale(double s);
 /* 诊断用：给非零值就锁住学习率，不再按步数衰减。 */
 void bp_set_lrfix(mem_fx lr);
 
+/*
+ * 批累积：n > 1 时反向只记账，每 n 步结算一次。1 是每步都更新（老路子）。
+ * 单步的方向被单样本噪声压住时，攒一批再动。
+ */
+void bp_set_batch(int n);
+
 /* 整模型存取：一块字节，调用方自己写文件。 */
 mem_u32 bp_size(void);
 mem_u32 bp_get(void *out, mem_u32 cap);

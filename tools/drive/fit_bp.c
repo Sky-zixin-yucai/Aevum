@@ -468,6 +468,8 @@ int main(int argc, char **argv)
             g_skip = (size_t)strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--span") && i + 1 < argc)
             g_span = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--batch") && i + 1 < argc)
+            bp_set_batch(atoi(argv[++i]));
         else if (!strcmp(argv[i], "--prompt") && i + 1 < argc)
             prompt = argv[++i];
         else if (!strcmp(argv[i], "--bgt") && i + 1 < argc)

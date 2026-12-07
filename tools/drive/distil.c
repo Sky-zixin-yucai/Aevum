@@ -183,6 +183,8 @@ int main(int argc, char **argv)
             probe = (unsigned int)atoi(argv[++a]);
         else if (!strcmp(argv[a], "--secs") && a + 1 < argc)
             secs = (unsigned int)atoi(argv[++a]);
+        else if (!strcmp(argv[a], "--batch") && a + 1 < argc)
+            bp_set_batch(atoi(argv[++a]));
     }
     if (!ids || !load_ids(ids)) {
         fprintf(stderr, "need --ids\n");
