@@ -171,6 +171,15 @@ static mem_fx last_feat[ACT_IN];
 static mem_fx *last_eps; /* nout */
 static mem_fx *act_ybuf; /* nout：这一拍的输出，宽了也放得下 */
 /*
+ * 目标驱动：这一拍不是"做了动作、拿了奖励"，而是"该输出这些数"。
+ * 误差直接推权重，每个输出维只推自己那一行——delta 规则，不用反向传播，
+ * 也不碰别的维。范围外的误差不学，免得一个离谱的目标把权重拽飞。
+ */
+#define ACT_TCAP 65536
+#define ACT_TLR 256
+static mem_fx *act_tgt;
+static mem_u32 act_tgt_n;
+/*
  * 资格迹：每个参数一条，记着"最近几拍是往哪个方向推的、推了多狠"。
  * 奖励不是每拍都有，到点的 +0.25 和撞树的 -0.25 都只能记在迹上，
  * 等它们发生的时候再回头找那几拍的动作算账。这就是 TD(λ) 的 λ。
@@ -850,7 +859,7 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
             s += (mem_i64)act_ua[k] * (mem_i64)act_h[k] / 65536;
         for (k = 0; k < act_naug; k++)
             s += (mem_i64)AWV(k,i) * (mem_i64)act_af[k] / 65536;
-        last_eps[i] = act_noise();
+        last_eps[i] = (act_tgt_n == act_nout) ? 0 : act_noise();
         y[i] = act_clamp1(s + (mem_i64)last_eps[i]);
     }
     last_v = (mem_fx)vnew;
@@ -865,6 +874,72 @@ void act_step(const mem_fx feat[ACT_IN], struct act_out *out)
 
     out->throttle = act_nout > 0u ? y[0] : 0;
     out->steer = act_nout > 1u ? y[1] : 0;
+    /*
+     * 有目标就照着目标改。这一段和上面的奖励路径互不相干：没有目标时
+     * 目标数长为零，一步都不进。
+     */
+    if (act_tgt_n == act_nout) {
+        for (i = 0; i < act_nout; i++) {
+            mem_i64 err = (mem_i64)act_tgt[i] - (mem_i64)y[i];
+
+            if (err > ACT_TCAP)
+                err = ACT_TCAP;
+            else if (err < -ACT_TCAP)
+                err = -ACT_TCAP;
+            if (err == 0)
+                continue;
+            /* 已经顶在范围边上还往同一边推，就是追一个够不着的数，不学。 */
+            if ((y[i] >= 65536 && err > 0) || (y[i] <= -65536 && err < 0))
+                continue;
+            for (j = 0; j < ACT_IN; j++) {
+                mem_i64 dw;
+
+                /* 先乘后除：小误差单独除两次 65536 会直接截成 0。 */
+                dw = err * (mem_i64)feat[j] * ACT_TLR / 4294967296LL;
+                if (dw == 0)
+                    continue;
+                {
+                    mem_i64 v = (mem_i64)EXW(act_cur,i,j) + dw;
+
+                    if (v > ACT_CAP)
+                        v = ACT_CAP;
+                    else if (v < -ACT_CAP)
+                        v = -ACT_CAP;
+                    EXW(act_cur,i,j) = (mem_fx)v;
+                }
+            }
+        }
+    }
+}
+
+void act_set_target(const mem_fx *tgt, mem_u32 n)
+{
+    mem_u32 i;
+
+    if (!tgt || n == 0u || n != act_nout) {
+        act_tgt_n = 0;
+        return;
+    }
+    if (!act_tgt) {
+        act_tgt = (mem_fx *)malloc((size_t)n * sizeof(mem_fx));
+        if (!act_tgt) {
+            act_tgt_n = 0;
+            return;
+        }
+    }
+    for (i = 0; i < n; i++)
+        act_tgt[i] = tgt[i];
+    act_tgt_n = n;
+}
+
+void act_clear_target(void)
+{
+    act_tgt_n = 0;
+}
+
+const mem_fx *act_out_vec(void)
+{
+    return act_ybuf;
 }
 
 void act_credit(mem_fx reward)

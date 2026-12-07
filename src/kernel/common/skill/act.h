@@ -54,6 +54,10 @@ mem_u32 act_experts(void);
 /* 输出端宽度：车是 2，换任务就换它。加宽那一步输出一位不变。 */
 mem_u32 act_width(void);
 int act_set_width(mem_u32 n);
+/* 目标入口：给了目标，这一拍就按误差改；不给就走原来的奖励路径。 */
+void act_set_target(const mem_fx *tgt, mem_u32 n);
+void act_clear_target(void);
+const mem_fx *act_out_vec(void);
 void act_grow_to(mem_u32 n);
 void act_set_units(mem_u32 n);
 mem_u32 act_units(void);
