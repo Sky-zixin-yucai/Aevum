@@ -16,14 +16,23 @@
 #include <time.h>
 
 #include "mem_types.h"
+#include "bg.h"
 #include "bp.h"
 
 #define PROBE_ONE 1048576.0   /* Q20 的 1.0 */
 
 static unsigned short *g_ids;
+static bg *g_bgt;
+
+/* 表是外部的，钩子只负责把这张表递给网络 */
+static void bg_hook(const unsigned short *ctx, int base, mem_fx *out)
+{
+    bg_bias(g_bgt, ctx, base, out);
+}
 static size_t g_n;
 static unsigned short g_win[BP_CTX];
 static unsigned int g_gen;
+static int g_nopen;          /* 1 = 关掉禁重复，看裸模型本来会怎么绕 */
 static int g_temp = 58982;   /* 0.9 */
 static unsigned int g_topk = 40u;
 static unsigned int g_probe;
@@ -295,8 +304,16 @@ static int train_once(void)
      * 纯顺序只覆盖开头几万字，留出比训练高 1.6 nat，等于背样本；
      * 纯随机相邻窗口毫无相干，只能学报频。折中是块内连续、块间跳。
      */
-    if (!g_off)
-        g_off = g_skip;
+    /*
+     * 块内两千字连续，块间跳到语料别处。
+     * 纯顺序跑三十万步只是把开头那一段背下来：训练段掉到二点三 nat，
+     * 一跳到别的段立刻弹回五 nat，留出更是七点九，比字频还差。
+     */
+    if (!g_off || (g_step % 2000u) == 0u) {
+        size_t room = g_n - (size_t)BP_CTX - 1;
+
+        g_off = (size_t)(rnd32() % (unsigned int)(room ? room : 1));
+    }
     off = g_off++;
     if (off + (size_t)BP_CTX >= g_n)
         g_off = 0;
@@ -334,7 +351,7 @@ static void prime(const char *s)
         if (!k)
             break;
         i += k;
-        g_win[w++] = (unsigned short)cp_to_id(cp);
+        { unsigned int id0 = cp_to_id(cp); if (id0 >= BP_VOCAB) id0 = BP_UNK; g_win[w++] = (unsigned short)id0; }
     }
 }
 
@@ -353,10 +370,36 @@ static void gen_text(unsigned int n, const char *outpath)
     buf = (unsigned char *)malloc(cap);
     if (!buf)
         return;
+    unsigned short recent[16];
+    int rn = 0;
+
     for (k = 0; k < n; k++) {
         const mem_fx *s = bp_forward(g_win);
-        unsigned int id = bp_pick(s, g_temp, g_topk);
-        unsigned int cp = id < (unsigned int)g_vocab_n ? g_cp[id] : 0xFFFD;
+        mem_fx *sc = (mem_fx *)malloc(sizeof(mem_fx) * BP_OUT);
+        unsigned int id;
+        int j;
+
+        /*
+         * 最近十六个字里出现过的，分数先压四 nat 再采。
+         * 贪心在字级必然踩进两三个字的小环——模型只认得"上一个字"，
+         * 一路取第一名就会"企业的企业的"。这不是给模型加规则，
+         * 是把"同一个字不许马上再来"这条解码约束摆到采样之前。
+         */
+        memcpy(sc, s, sizeof(mem_fx) * BP_OUT);
+        if (!g_nopen)
+            for (j = 0; j < (rn < 16 ? rn : 16); j++)
+            sc[recent[j]] -= (mem_fx)(4 * 1048576);
+        id = bp_pick(sc, g_temp, g_topk);
+        recent[rn % 16] = (unsigned short)id;
+        rn++;
+        unsigned int cp;
+
+        if (id == (unsigned int)BP_UNK)
+            cp = 0x25A1u;   /* 未知位印成空心方块，别让它伪装成合法字 */
+        else if (id < (unsigned int)g_vocab_n)
+            cp = g_cp[id];
+        else
+            cp = 0xFFFD;
 
         used += utf8_enc(cp, buf + used);
         memmove(g_win, g_win + 1, (size_t)(BP_CTX - 1) * sizeof(unsigned short));
@@ -394,6 +437,8 @@ int main(int argc, char **argv)
     const char *model = NULL;
     const char *prompt = NULL;
     const char *outpath = NULL;
+    const char *bgp = NULL;
+    const char *bgmake = NULL;
     int i;
 
     for (i = 1; i < argc; i++) {
@@ -413,6 +458,10 @@ int main(int argc, char **argv)
             g_topk = (unsigned int)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--diag"))
             bp_set_diag(1);
+        else if (!strcmp(argv[i], "--nopen"))
+            g_nopen = 1;
+        else if (!strcmp(argv[i], "--noatt"))
+            bp_set_noatt(1);
         else if (!strcmp(argv[i], "--probe") && i + 1 < argc)
             g_probe = (unsigned int)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--skip") && i + 1 < argc)
@@ -421,6 +470,14 @@ int main(int argc, char **argv)
             g_span = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--prompt") && i + 1 < argc)
             prompt = argv[++i];
+        else if (!strcmp(argv[i], "--bgt") && i + 1 < argc)
+            bp_set_oscale(atof(argv[++i]));
+        else if (!strcmp(argv[i], "--bgw") && i + 1 < argc)
+            bg_set_weight(atof(argv[++i]));
+        else if (!strcmp(argv[i], "--bg") && i + 1 < argc)
+            bgp = argv[++i];
+        else if (!strcmp(argv[i], "--bgmake") && i + 1 < argc)
+            bgmake = argv[++i];
         else if (!strcmp(argv[i], "--out") && i + 1 < argc)
             outpath = argv[++i];
     }
@@ -449,6 +506,29 @@ int main(int argc, char **argv)
         return 1;
     }
     fprintf(stderr, "ids: %zu\n", g_n);
+    /*
+     * 建表只用前半段：留出探针取在语料尾部，拿它建表等于把答案抄进卷子。
+     */
+    if (bgmake) {
+        bg *t = bg_new(BP_VOCAB);
+        size_t use = g_n < 50000000u ? g_n : 50000000u;
+
+        if (!t || !bg_build(t, g_ids, use, BP_VOCAB) || !bg_save(t, bgmake)) {
+            fprintf(stderr, "bg build failed\n");
+            return 1;
+        }
+        fprintf(stderr, "bg built: %s (%zu 字对)\\n", bgmake, use);
+        bg_free(t);
+    }
+    if (bgp) {
+        g_bgt = bg_load(bgp);
+        if (!g_bgt || bg_vocab(g_bgt) != BP_VOCAB) {
+            fprintf(stderr, "bg bad: %s\\n", bgp);
+            return 1;
+        }
+        bp_set_bias(bg_hook);
+        fprintf(stderr, "bg loaded: %s\\n", bgp);
+    }
     g_off = g_skip;
     if (g_probe) {
         size_t off = g_skip;

@@ -111,10 +111,32 @@ static mem_i32 bplr = 2048;  /* 0.00195，在 Q20 下落到整数位 */
 static mem_u32 bpstep;
 static mem_u32 bprnd = 20261207u;
 static int bpdiag;
+static int bp_noatt;
+static mem_fx bpdx[BP_CTX * BP_EMB];
+
+/* 外部加法偏置，和权重一起不过盘：它由调用方每次重算，不进模型档。 */
+static void (*bp_biasfn)(const unsigned short *ctx, int base, mem_fx *out);
+static mem_fx bpbias[BP_OUT];
+static double bp_oscale = 1.0;
+
+void bp_set_oscale(double s)
+{
+    bp_oscale = s > 0.0 ? s : 0.0;
+}
+
+void bp_set_bias(void (*fn)(const unsigned short *ctx, int base, mem_fx *out))
+{
+    bp_biasfn = fn;
+}
 
 void bp_set_diag(int on)
 {
     bpdiag = on;
+}
+
+void bp_set_noatt(int on)
+{
+    bp_noatt = on;
 }
 
 /*
@@ -246,7 +268,7 @@ static void bp_run(int base)
     int d;
     const mem_fx *pos;
 
-    pos = att_pos();
+    pos = bp_noatt ? bpxw : att_pos();
     for (k = 0; k < (unsigned int)ATT_TAIL; k++) {
         int t = base - (ATT_TAIL - 1) + (int)k;
 
@@ -291,6 +313,20 @@ static void bp_run(int base)
          */
         bpl[i] = (mem_fx)bp_aclamp(s);
     }
+    /*
+     * 外部偏置垫在 softmax 之前。它只跟窗里 base-1 那一位有关，与权重无关，
+     * 所以后面算 p - 独热 时梯度照样只回给网络——表抢不走网络的活。
+     */
+    if (bp_oscale != 1.0)
+        for (i = 0; i < BP_OUT; i++)
+            bpl[i] = (mem_fx)((double)bpl[i] * bp_oscale);
+    if (bp_biasfn) {
+        for (i = 0; i < BP_OUT; i++)
+            bpbias[i] = 0;
+        bp_biasfn(bpctx, base, bpbias);
+        for (i = 0; i < BP_OUT; i++)
+            bpl[i] = (mem_fx)bp_aclamp((mem_i64)bpl[i] + (mem_i64)bpbias[i]);
+    }
 }
 
 const mem_fx *bp_forward(const unsigned short *ctx)
@@ -298,7 +334,8 @@ const mem_fx *bp_forward(const unsigned short *ctx)
     if (!bpe)
         bp_init();
     bp_put(ctx);
-    att_forward(bpxw);
+    if (!bp_noatt)
+        att_forward(bpxw);
     bp_run(BP_CTX - 1);
     return bpl;
 }
@@ -489,8 +526,23 @@ static void bp_back_head(int base, mem_fx *dlog)
             bpb1[u] = (mem_fx)bp_wclamp(v);
         }
     }
-    /* 这一位的梯度先攒在注意力那边，等整窗的题都做完再一起回传。 */
-    att_dy_add(base, bpdin);
+    /* 这一位的梯度先攒着，等整窗的题都做完再一起回传。 */
+    if (bp_noatt) {
+        int t0 = base - (ATT_TAIL - 1);
+        int kk;
+
+        for (kk = 0; kk < ATT_TAIL; kk++) {
+            int tt = t0 + kk;
+            int d;
+
+            if (tt < 0 || tt >= BP_CTX)
+                continue;
+            for (d = 0; d < BP_EMB; d++)
+                bpdx[tt * BP_EMB + d] += bpdin[kk * BP_EMB + d];
+        }
+    } else {
+        att_dy_add(base, bpdin);
+    }
 }
 
 /*
@@ -504,8 +556,12 @@ static void bp_back_input(mem_i32 lr)
     const mem_fx *dwin;
 
     (void)lr;
-    att_backward();
-    dwin = att_dx();
+    if (bp_noatt) {
+        dwin = bpdx;
+    } else {
+        att_backward();
+        dwin = att_dx();
+    }
     for (t = 0; t < BP_CTX; t++) {
         mem_fx *row = &bpe[(size_t)bpctx[t] * BP_EMB];
         unsigned char *mrow = &bpme[(size_t)bpctx[t] * BP_EMB];
@@ -560,9 +616,14 @@ int bp_train_span(const unsigned short *ctx, const unsigned short *targets,
      * 右移直接截成 0 或 1，二十万步累计还不到初值的百分之一，权重等于
      * 没训。给到 32768，单步能走几十个单位，再慢慢收到 2048。
      */
-    bplr = (mem_i32)(1024 / (1 + (mem_i64)bpstep / 8000));
-    if (bplr < 128)
-        bplr = 128;
+    /*
+     * 衰减从"八千步减半"放到"四万步减半"。早先六万步时 lr 已经压到
+     * 一百二十八，后四万步几乎等于没训；字符级表大，本来就需要更长的
+     * 有效步长区间。
+     */
+    bplr = (mem_i32)(2048 / (1 + (mem_i64)bpstep / 40000));
+    if (bplr < 256)
+        bplr = 256;
     /*
      * 一窗多题按题数摊学习率，而不是摊梯度。
      * 这里的更新是 Adam 归一化过的，位移恒等于 lr、跟梯度大小无关——
@@ -576,8 +637,12 @@ int bp_train_span(const unsigned short *ctx, const unsigned short *targets,
     }
     att_set_lr(bplr);
     bp_put(ctx);
-    att_forward(bpxw);
-    att_dy_clear();
+    if (bp_noatt) {
+        memset(bpdx, 0, sizeof bpdx);
+    } else {
+        att_forward(bpxw);
+        att_dy_clear();
+    }
     base0 = BP_CTX - span;
     for (k = 0; k < span; k++) {
         bp_run(base0 + k);

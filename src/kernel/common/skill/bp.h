@@ -29,7 +29,7 @@
  * 改成一字一格之后，一步就是一个完整的汉字，不用再拼三个字节。
  * 4095 个高频字覆盖语料 99.8%，剩下的落进未知位。
  */
-#define BP_VOCAB 4096
+#define BP_VOCAB 2048
 #define BP_UNK (BP_VOCAB - 1)
 #define BP_OUT BP_VOCAB
 
@@ -59,6 +59,18 @@ void bp_set_lr(mem_fx lr);
 mem_u32 bp_steps(void);
 /* 头几步把分数与权重打出来，定位"为什么不学"用；平时不开。 */
 void bp_set_diag(int on);
+/* 对照开关：跳过注意力，直接把窗口里的嵌入当落点。用来分辨"注意力拖后腿"还是"W1 只认末位"。 */
+void bp_set_noatt(int on);
+
+/*
+ * 外部加法偏置：softmax 之前，把别处算好的一路分数垫在输出上。
+ * 偏置与 ctx/base 有关、与网络权重无关，所以梯度照旧只回给网络。
+ * base 是"窗里第几位当末位"，和 bp_run 同一个口径。
+ */
+void bp_set_bias(void (*fn)(const unsigned short *ctx, int base, mem_fx *out));
+
+/* 网络这一路的份量，1.0 是不动；调小就是让外部偏置说话。 */
+void bp_set_oscale(double s);
 
 /* 整模型存取：一块字节，调用方自己写文件。 */
 mem_u32 bp_size(void);
