@@ -21,7 +21,7 @@
  * 全部 Q20 定点，矩阵乘单核顺序跑。softmax 与它的反传用 double，
  * 因为要对数域做减法，定点做不了；每步只有 ctx×ctx 次，不影响整体。
  */
-#define ATT_CTX 128
+#define ATT_CTX 64
 #define ATT_DIM 32
 #define ATT_TAIL 8
 #define ATT_OUT (ATT_TAIL * ATT_DIM)
