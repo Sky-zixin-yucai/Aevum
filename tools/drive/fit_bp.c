@@ -18,10 +18,12 @@
 #include "mem_types.h"
 #include "bg.h"
 #include "bp.h"
+#include "stream.h"
 
 #define PROBE_ONE 1048576.0   /* Q20 的 1.0 */
 
-static unsigned short *g_ids;
+static stream g_st;                      /* 流式语料，不整份进内存 */
+static unsigned short g_bw[BP_CTX + 1];  /* 一次取一个窗口加目标 */
 static bg *g_bgt;
 
 /* 表是外部的，钩子只负责把这张表递给网络 */
@@ -165,30 +167,15 @@ static int load_vocab(const char *path)
 
 static int load_ids(const char *path)
 {
-    FILE *fp = fopen(path, "rb");
-    long n;
-
-    if (!fp)
+    /*
+     * 整份读进来的时代结束了：语料上 G，一个文件两三千兆，读进内存
+     * 只是把问题推迟给虚拟内存。改成流式，缓冲一块、用完再读下一块，
+     * 内存恒定，文件多大都一样。
+     */
+    if (!st_open(&g_st, path, (size_t)1 << 20))
         return 0;
-    fseek(fp, 0, SEEK_END);
-    n = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    if (n < 2) {
-        fclose(fp);
-        return 0;
-    }
-    g_ids = (unsigned short *)malloc((size_t)n);
-    if (!g_ids) {
-        fclose(fp);
-        return 0;
-    }
-    if (fread(g_ids, 1, (size_t)n, fp) != (size_t)n) {
-        fclose(fp);
-        return 0;
-    }
-    fclose(fp);
-    g_n = (size_t)n / 2;
-    return 1;
+    g_n = st_total(&g_st);
+    return g_n > 0;
 }
 
 static int load_model(const char *path)
@@ -316,9 +303,11 @@ static int train_once(void)
         g_off = (size_t)(rnd32() % (unsigned int)(room ? room : 1));
     }
     off = g_off++;
-    if (off + (size_t)BP_CTX >= g_n)
+    if (off + (size_t)BP_CTX + 1 > g_n)
         g_off = 0;
-    memcpy(g_win, g_ids + off, (size_t)BP_CTX * sizeof(unsigned short));
+    if (!st_take(&g_st, off, g_bw, (size_t)BP_CTX + 1))
+        return 0;
+    memcpy(g_win, g_bw, (size_t)BP_CTX * sizeof(unsigned short));
     if (span > 1) {
         unsigned short tg[BP_CTX];
         int k;
@@ -326,10 +315,10 @@ static int train_once(void)
         if (span > BP_CTX - 8)
             span = BP_CTX - 8;
         for (k = 0; k < span; k++)
-            tg[k] = g_ids[off + (size_t)(BP_CTX - span + k + 1)];
+            tg[k] = g_bw[BP_CTX - span + k + 1];
         return bp_train_span(g_win, tg, span);
     }
-    return bp_train(g_win, g_ids[off + (size_t)BP_CTX]);
+    return bp_train(g_win, g_bw[BP_CTX]);
 }
 
 /*
@@ -349,11 +338,13 @@ static int train_batch(int n)
         size_t off;
 
         off = g_off++;
-        if (off + (size_t)BP_CTX >= g_n)
+        if (off + (size_t)BP_CTX + 1 > g_n)
             g_off = 0;
-        memcpy(g_bctx + (size_t)k * BP_CTX, g_ids + off,
+        if (!st_take(&g_st, off, g_bw, (size_t)BP_CTX + 1))
+            return 0;
+        memcpy(g_bctx + (size_t)k * BP_CTX, g_bw,
                (size_t)BP_CTX * sizeof(unsigned short));
-        g_btg[k] = g_ids[off + (size_t)BP_CTX];
+        g_btg[k] = g_bw[BP_CTX];
     }
     return bp_train_par(g_bctx, g_btg, n);
 }
@@ -543,12 +534,17 @@ int main(int argc, char **argv)
     if (bgmake) {
         bg *t = bg_new(BP_VOCAB);
         size_t use = g_n < 50000000u ? g_n : 50000000u;
+        unsigned short *tmp =
+            (unsigned short *)malloc(use * sizeof(unsigned short));
 
-        if (!t || !bg_build(t, g_ids, use, BP_VOCAB) || !bg_save(t, bgmake)) {
+        if (!t || !tmp || !st_take(&g_st, 0, tmp, use) ||
+            !bg_build(t, tmp, use, BP_VOCAB) || !bg_save(t, bgmake)) {
+            free(tmp);
             fprintf(stderr, "bg build failed\n");
             return 1;
         }
-        fprintf(stderr, "bg built: %s (%zu 字对)\\n", bgmake, use);
+        free(tmp);
+        fprintf(stderr, "bg built: %s (%zu 字对)\n", bgmake, use);
         bg_free(t);
     }
     if (bgp) {
@@ -566,17 +562,19 @@ int main(int argc, char **argv)
         size_t last = g_skip;
         unsigned int n = 0;
 
-        while (n < g_probe && off + (size_t)BP_CTX < g_n) {
-            memcpy(g_win, g_ids + off, (size_t)BP_CTX * sizeof(unsigned short));
-            probe_one(g_win, g_ids[off + (size_t)BP_CTX]);
+        while (n < g_probe && off + (size_t)BP_CTX + 1 <= g_n) {
+            if (!st_take(&g_st, off, g_bw, (size_t)BP_CTX + 1))
+                break;
+            memcpy(g_win, g_bw, (size_t)BP_CTX * sizeof(unsigned short));
+            probe_one(g_win, g_bw[BP_CTX]);
             last = off;
             off++;
             n++;
         }
         if (g_pn) {
             /* 同一窗口、同一目标，前向算的和训练算的必须一样。 */
-            double fw = loss_of(g_win, (unsigned int)g_ids[last + (size_t)BP_CTX]);
-            int tr = bp_train(g_win, (unsigned int)g_ids[last + (size_t)BP_CTX]);
+            double fw = loss_of(g_win, (unsigned int)g_bw[BP_CTX]);
+            int tr = bp_train(g_win, (unsigned int)g_bw[BP_CTX]);
 
             fprintf(stderr, "probe %u: full=%.3f past8=%.3f last1=%.3f\n",
                     g_pn, g_pa / g_pn, g_pb / g_pn, g_pc / g_pn);
