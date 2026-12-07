@@ -10,9 +10,10 @@
  * （tick、链路、负载、错误），没有一个字讲树在哪、目标在哪、车多快。
  * 把动作头挂在 hidden 上，它输出的只会是"我累了"的函数，看不见世界。
  *
- * 十一个特征，前四个之后是左前、正前、右前三路净空——原来只有一个
- * "前面有多空"，撞上之后它知道刚才不好，却不知道该往哪边让。方向必须
- * 在输入里，否则策略层再会算也学不出绕行。
+ * 输入宽度不是固定的：车这一套是 17 个特征，前四路讲方位、距离和目标进度，
+ * 其后是左前、正前、右前三路净空——原来只有一个"前面有多空"，撞上之后它
+ * 知道刚才不好，却不知道该往哪边让。方向必须在输入里，否则策略层再会算也
+ * 学不出绕行。
  */
 #define ACT_IN 17
 #define ACT_OUT 2
@@ -44,11 +45,11 @@ void act_set_td(mem_u32 on);
 
 mem_u32 act_steps(void);   /* 结算过多少次 */
 
-/* 权重与偏置（2×11 + 2），Q16.16，给落盘用。 */
+/* 权重与偏置（ACT_OUT×ACT_IN + ACT_OUT），Q16.16，给落盘用。 */
 mem_fx *act_w(void);
 mem_fx *act_b(void);
 
-/* 价值头：11 个权重 + 1 个偏置，单独落盘。.act 那边是全有或全无，
+/* 价值头：ACT_IN 个权重 + 1 个偏置，单独落盘。.act 那边是全有或全无，
    多一个数旧权重就整个作废，所以价值不能塞进去。 */
 mem_u32 act_experts(void);
 /* 输出端宽度：车是 2，换任务就换它。加宽那一步输出一位不变。 */
@@ -67,7 +68,8 @@ void act_clear_target(void);
 const mem_fx *act_out_vec(void);
 void act_grow_to(mem_u32 n);
 void act_set_units(mem_u32 n);
-mem_u32 act_units(void);mem_u32 act_unit_cap(void);
+mem_u32 act_units(void);
+mem_u32 act_unit_cap(void);
 void act_set_ugrow(int on);
 void act_set_batch(mem_u32 n);
 mem_fx act_unit_a(mem_u32 k);
@@ -87,7 +89,7 @@ mem_u32 act_route_on(void);
 mem_u32 act_route_cnt(mem_u32 e);
 
 /* 自动分裂的闸门：连续多少拍负优势才算"这片学不动"，两次分裂之间隔多久。
-   默认 400/1500 等于关着，跑分要它自己长时再挑小。 */
+   默认 400/4000 等于关着，跑分要它自己长时再挑小。 */
 void act_set_split_gate(mem_u32 hold, mem_u32 cool);
 /* 长期不被认领的专家让位给当前局面；关掉即只长不换。 */
 void act_set_recycle(mem_u32 on);
@@ -119,6 +121,3 @@ mem_fx act_noise_level(void);
 void act_seed_set(mem_u32 s);
 
 #endif
-
-
-
