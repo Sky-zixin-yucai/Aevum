@@ -583,6 +583,7 @@ int main(int argc, char **argv)
                     g_pn, g_pa / g_pn, g_pb / g_pn, g_pc / g_pn);
             fprintf(stderr, "selfcheck: forward=%.3f train=%.3f\n", fw, tr / 1000.0);
         }
+        bp_stats();
         return 0;
     }
     if (g_max) {

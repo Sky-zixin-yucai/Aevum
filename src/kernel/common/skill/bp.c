@@ -20,6 +20,7 @@
  * Q20 下同样的步长还能落到个位，代价只是乘法中间值要在 64 位里走。
  */
 #define BSHIFT 20
+#define BPCV_N 2  /* 每个局部卷积单元内部挂几个子核，各自一套 3×32 核、各自一个幅度 */
 #define BONE (1 << BSHIFT)
 /*
  * 权重上限 ±0.5。给到 ±8 时 256 项求和能把分数推到几百，softmax 饱和；
@@ -66,10 +67,12 @@ static mem_fx bpcfd[BP_IN];  /* 饱和后的差值 */
  * 最后三个位置，输出还是它自己那一个单元，数量一个不少。
  * 位置之间不再靠共享核混池，每个单元爱看什么形状自己学。
  */
-static mem_fx *bpcvk;    /* BP_HID × 3 × BP_EMB，每单元一套局部核 */
-static mem_fx *bpcs;     /* BP_HID，局部支路增益，从零起 */
-static mem_fx bpcvn[BP_HID];  /* 饱和前的局部卷积输出 */
-static mem_fx bpcvc[BP_HID];  /* 饱和后的局部卷积输出 */
+static mem_fx *bpcvk;    /* BP_HID × BPCV_N × 3 × BP_EMB，每单元 BPCV_N 套局部核 */
+static mem_fx *bpcn;     /* BP_HID × BPCV_N，每子核一个幅度，从零起 */
+static mem_fx *bpcs;     /* BP_HID，差分支路幅度，从零起 */
+static mem_fx bpcvn[BP_HID * BPCV_N];  /* 各子核饱和前 */
+static mem_fx bpcvc[BP_HID * BPCV_N];  /* 各子核饱和后 */
+static mem_fx bpcsn[BP_HID];  /* 差分合成后的总量，反向要用 */
 static mem_fx *bpb1;   /* BP_HID */
 /*
  * 输出层和嵌入共用一张表：先把隐层压回 BP_EMB 维（bpwp），
@@ -155,9 +158,11 @@ static int bp_batchn = 1;      /* 一批几步，1 就是老路子 */
 static int bp_batchn_now;      /* 这一批已经记了几步 */
 static double *bcfmw, *bcfvw;   /* BP_HID × BP_IN，差分组合的动量账 */
 static mem_i64 *bcfgcf;         /* BP_HID × BP_IN，差分组合的批账 */
-static double *bcvmk, *bcvvk;   /* BP_HID × 3 × BP_EMB，局部核的动量账 */
+static double *bcvmk, *bcvvk;   /* 局部核的动量账 */
+static double *bcvmn, *bcvvn;   /* 子核幅度的动量账 */
 static double *bcvms, *bcvvs;   /* BP_HID，局部增益的动量账 */
-static mem_i64 *bcgck;          /* BP_HID × 3 × BP_EMB */
+static mem_i64 *bcgck;          /* 局部核的批账 */
+static mem_i64 *bcgcn;          /* 子核幅度的批账 */
 static mem_i64 *bcgcs;          /* BP_HID */
 static mem_i64 *bpge;          /* 嵌入表梯度账 */
 static mem_i64 *bpg1;          /* W1 梯度账 */
@@ -212,7 +217,7 @@ void bp_set_noatt(int on)
 /* BPR4：输出层与嵌入绑定，W2 换成 BP_HID×BP_EMB 的投影。 */
 #define BP_MAGIC4 0x42505234u
 /* BPR5：词表 256 字节 → 4096 字符，宽度全变，旧档一律拒收。 */
-#define BP_MAGIC5 0x42505245u  /* 局部核改为每单元一套，旧档作废 */
+#define BP_MAGIC5 0x4250524cu  /* 局部核改为每单元一套，旧档作废 */
 
 static int bp_rand(void)
 {
@@ -247,7 +252,8 @@ void bp_init(void)
     bpe = (mem_fx *)calloc((size_t)BP_OUT * BP_EMB, sizeof(mem_fx));
     bpw1 = (mem_fx *)calloc((size_t)BP_HID * BP_IN, sizeof(mem_fx));
     bpcfw = (mem_fx *)calloc((size_t)BP_HID * BP_IN, sizeof(mem_fx));
-    bpcvk = (mem_fx *)calloc((size_t)BP_HID * 3 * BP_EMB, sizeof(mem_fx));
+    bpcvk = (mem_fx *)calloc((size_t)BP_HID * BPCV_N * 3 * BP_EMB, sizeof(mem_fx));
+    bpcn = (mem_fx *)calloc((size_t)BP_HID * BPCV_N, sizeof(mem_fx));
     bpcs = (mem_fx *)calloc(BP_HID, sizeof(mem_fx));
     bpb1 = (mem_fx *)calloc(BP_HID, sizeof(mem_fx));
     bpwp = (mem_fx *)calloc((size_t)BP_HID * BP_EMB, sizeof(mem_fx));
@@ -265,11 +271,14 @@ void bp_init(void)
     bcfmw = (double *)calloc((size_t)BP_HID * BP_IN, sizeof(double));
     bcfvw = (double *)calloc((size_t)BP_HID * BP_IN, sizeof(double));
     bcfgcf = (mem_i64 *)calloc((size_t)BP_HID * BP_IN, sizeof(mem_i64));
-    bcvmk = (double *)calloc((size_t)BP_HID * 3 * BP_EMB, sizeof(double));
-    bcvvk = (double *)calloc((size_t)BP_HID * 3 * BP_EMB, sizeof(double));
+    bcvmk = (double *)calloc((size_t)BP_HID * BPCV_N * 3 * BP_EMB, sizeof(double));
+    bcvmn = (double *)calloc((size_t)BP_HID * BPCV_N, sizeof(double));
+    bcvvn = (double *)calloc((size_t)BP_HID * BPCV_N, sizeof(double));
+    bcvvk = (double *)calloc((size_t)BP_HID * BPCV_N * 3 * BP_EMB, sizeof(double));
     bcvms = (double *)calloc(BP_HID, sizeof(double));
     bcvvs = (double *)calloc(BP_HID, sizeof(double));
-    bcgck = (mem_i64 *)calloc((size_t)BP_HID * 3 * BP_EMB, sizeof(mem_i64));
+    bcgck = (mem_i64 *)calloc((size_t)BP_HID * BPCV_N * 3 * BP_EMB, sizeof(mem_i64));
+    bcgcn = (mem_i64 *)calloc((size_t)BP_HID * BPCV_N, sizeof(mem_i64));
     bcgcs = (mem_i64 *)calloc(BP_HID, sizeof(mem_i64));
     bpg1 = (mem_i64 *)calloc((size_t)BP_HID * BP_IN, sizeof(mem_i64));
     bpgp = (mem_i64 *)calloc((size_t)BP_HID * BP_EMB, sizeof(mem_i64));
@@ -278,7 +287,7 @@ void bp_init(void)
     bpgpos = (mem_i64 *)calloc((size_t)BP_CTX * BP_EMB, sizeof(mem_i64));
     if (!bpe || !bpw1 || !bpb1 || !bpwp || !bpb2 || !bpme || !bpm1 || !bpm2 ||
         !bpcfw ||
-        !bpcvk || !bpcs ||
+        !bpcvk || !bpcn || !bpcs ||
         !bpame || !bpam1 || !bpam2 ||
         !bpave || !bpav1 || !bpav2 ||
         !bpge || !bpg1 || !bpgp || !bpga1 || !bpga2 || !bpgpos)
@@ -302,13 +311,16 @@ void bp_init(void)
      * 差分组合初值比 w1 小一半：它是后加的支路，先轻轻参与，
      * 让主干照旧主导，这条只负责在饱和后补上 w1 没有的那部分。
      */
-    /* 两路组装从零起：先让 w1 独自站稳，差分支路该不该插话由梯度决定 */
+    /* 两路组装：组合权重给小随机初值、幅度从零起——幅度拿得到梯度自己长大，
+     * 组合权重等幅度长起来再学。两边都零就是死锁：合成量恒零，谁都动不了。 */
     for (i = 0; i < (unsigned int)BP_HID * BP_IN; i++)
-        bpcfw[i] = 0;
+        bpcfw[i] = bp_rand() * 2;
     for (i = 0; i < (unsigned int)BP_HID; i++)
         bpcs[i] = 0;
+    for (i = 0; i < (unsigned int)BP_HID * BPCV_N; i++)
+        bpcn[i] = 0;
     /* 局部核：每个单元一组三 × 三十二，初值小，先当细纹 */
-    for (i = 0; i < (unsigned int)BP_HID * 3 * BP_EMB; i++)
+    for (i = 0; i < (unsigned int)BP_HID * BPCV_N * 3 * BP_EMB; i++)
         bpcvk[i] = bp_rand() * 2;
     /* 绑定的投影把 256 维压到 32 维，项数少，初值放小，免得一上来就顶到上限。 */
     for (i = 0; i < (unsigned int)BP_HID * BP_EMB; i++)
@@ -388,7 +400,7 @@ static void bp_run(int base)
         const mem_fx *em = k > 0 ? &bpx[(size_t)(k - 1) * BP_EMB] : e0;
 
         for (d = 0; d < (unsigned int)BP_EMB; d++) {
-            mem_i64 v = (((mem_i64)e0[d] - em[d]) * 4) >> BSHIFT;
+            mem_i64 v = ((mem_i64)e0[d] - em[d]) * 4;
             mem_i64 a = v < 0 ? -v : v;
 
             bpcfn[(size_t)k * BP_EMB + d] = (mem_fx)bp_aclamp(v);
@@ -396,20 +408,29 @@ static void bp_run(int base)
                 (mem_fx)((v * BONE) / (BONE + a));
         }
     }
-    /* 局部卷积：一个单元一套核，只看最后三个位置，输出仍是它自己 */
+    /* 局部卷积：一个单元内部挂 BPCV_N 个子核，各自一套 3×32 核、各自饱和 */
     for (u = 0; u < BP_HID; u++) {
-        mem_i64 s = 0;
-        unsigned int j2;
+        unsigned int n2;
 
-        for (j2 = 0; j2 < 3; j2++)
-            for (i = 0; i < (unsigned int)BP_EMB; i++)
-                s += (mem_i64)bpcvk[((size_t)u * 3 + j2) * BP_EMB + i] *
-                     bpx[(size_t)(ATT_TAIL - 3 + (int)j2) * BP_EMB + i];
-        bpcvn[u] = (mem_fx)bp_aclamp(s >> BSHIFT);
-        {
-            mem_i64 a = bpcvn[u] < 0 ? -(mem_i64)bpcvn[u] : (mem_i64)bpcvn[u];
+        for (n2 = 0; n2 < (unsigned int)BPCV_N; n2++) {
+            mem_i64 s = 0;
+            unsigned int j2;
 
-            bpcvc[u] = (mem_fx)(((mem_i64)bpcvn[u] * BONE) / (BONE + a));
+            for (j2 = 0; j2 < 3; j2++)
+                for (i = 0; i < (unsigned int)BP_EMB; i++)
+                    s += (mem_i64)bpcvk[((size_t)u * BPCV_N + n2) * 3 * BP_EMB +
+                                        (size_t)j2 * BP_EMB + i] *
+                         bpx[(size_t)(ATT_TAIL - 3 + (int)j2) * BP_EMB + i];
+            bpcvn[(size_t)u * BPCV_N + n2] = (mem_fx)bp_aclamp(s >> BSHIFT);
+            {
+                mem_i64 a = bpcvn[(size_t)u * BPCV_N + n2] < 0 ?
+                            -(mem_i64)bpcvn[(size_t)u * BPCV_N + n2] :
+                             (mem_i64)bpcvn[(size_t)u * BPCV_N + n2];
+
+                bpcvc[(size_t)u * BPCV_N + n2] =
+                    (mem_fx)(((mem_i64)bpcvn[(size_t)u * BPCV_N + n2] * BONE) /
+                             (BONE + a));
+            }
         }
     }
     for (u = 0; u < BP_HID; u++) {
@@ -421,10 +442,15 @@ static void bp_run(int base)
             z += ((mem_i64)w[i2] * bpx[i2]) >> BSHIFT;
         if (!bp_cf_off) {
             const mem_fx *c = &bpcfw[(size_t)u * BP_IN];
+            mem_i64 ds = 0;
 
             for (i2 = 0; i2 < BP_IN; i2++)
-                z += ((mem_i64)c[i2] * bpcfd[i2]) >> BSHIFT;
-            z += ((mem_i64)bpcs[u] * bpcvc[u]) >> BSHIFT;
+                ds += ((mem_i64)c[i2] * bpcfd[i2]) >> BSHIFT;
+            bpcsn[u] = (mem_fx)bp_aclamp(ds);
+            z += ((mem_i64)bpcs[u] * bpcsn[u]) >> BSHIFT;
+            for (i2 = 0; i2 < (unsigned int)BPCV_N; i2++)
+                z += ((mem_i64)bpcn[(size_t)u * BPCV_N + i2] *
+                      bpcvc[(size_t)u * BPCV_N + i2]) >> BSHIFT;
         }
         bpz[u] = (mem_fx)bp_aclamp(z);
         {
@@ -469,6 +495,43 @@ static void bp_run(int base)
         bp_biasfn(bpctx, base, bpbias);
         for (i = 0; i < BP_OUT; i++)
             bpl[i] = (mem_fx)bp_aclamp((mem_i64)bpl[i] + (mem_i64)bpbias[i]);
+    }
+}
+
+static double bp_absfx(const mem_fx *v, size_t n)
+{
+    size_t i;
+    double s = 0.0;
+
+    for (i = 0; i < n; i++)
+        s += v[i] < 0 ? -(double)v[i] : (double)v[i];
+    return n ? s / (double)n : 0.0;
+}
+
+/*
+ * 训练探针：只看幅度是真的离开零还是仍冻在初值。
+ * 子核幅度按子核分开报，差分的合成量单独报——合不起来就是支路死了。
+ */
+void bp_stats(void)
+{
+    unsigned int u, n;
+
+    printf("stats: |w1|=%.1f |cfw|=%.1f |k|=%.1f |cs|=%.1f |c|=%.1f\n",
+           bp_absfx(bpw1, (size_t)BP_HID * BP_IN),
+           bp_absfx(bpcfw, (size_t)BP_HID * BP_IN),
+           bp_absfx(bpcvk, (size_t)BP_HID * BPCV_N * 3 * BP_EMB),
+           bp_absfx(bpcs, BP_HID),
+           bp_absfx(bpcn, (size_t)BP_HID * BPCV_N));
+    for (n = 0; n < (unsigned int)BPCV_N; n++) {
+        double m = 0.0;
+
+        for (u = 0; u < (unsigned int)BP_HID; u++) {
+            mem_i64 v = bpcn[(size_t)u * BPCV_N + n];
+
+            m += v < 0 ? -(double)v : (double)v;
+        }
+        m /= (double)BP_HID;
+        printf("stats: alpha[%u]=%.1f\n", n, m);
     }
 }
 
@@ -706,10 +769,11 @@ static void bp_back_head(int base, mem_fx *dlog)
             cg[ii] = 0;
         for (u = 0; u < BP_HID; u++) {
             const mem_fx *c = &bpcfw[(size_t)u * BP_IN];
+            mem_i64 dhe = ((mem_i64)bpcs[u] * bpdh[u]) >> BSHIFT;
 
             for (ii = 0; ii < (unsigned int)BP_IN; ii++) {
                 size_t iw = (size_t)u * BP_IN + ii;
-                mem_i64 g = ((mem_i64)bpcfd[ii] * bpdh[u]) >> BSHIFT;
+                mem_i64 g = ((mem_i64)bpcfd[ii] * dhe) >> BSHIFT;
 
                 if (bp_batchn > 1) {
                     bcfgcf[iw] += g;
@@ -717,7 +781,7 @@ static void bp_back_head(int base, mem_fx *dlog)
                     bpcfw[iw] = (mem_fx)bp_wclamp((mem_i64)bpcfw[iw] +
                         bp_adam(&bcfmw[iw], &bcfvw[iw], g, lr));
                 }
-                cg[ii] += ((mem_i64)c[ii] * bpdh[u]) >> BSHIFT;
+                cg[ii] += ((mem_i64)c[ii] * dhe) >> BSHIFT;
             }
         }
         for (ii = 0; ii < (unsigned int)BP_IN; ii++) {
@@ -737,34 +801,50 @@ static void bp_back_head(int base, mem_fx *dlog)
     }
     if (!bp_cf_off) {
         for (u = 0; u < BP_HID; u++) {
-            mem_i64 a = bpcvn[u] < 0 ? -(mem_i64)bpcvn[u] : (mem_i64)bpcvn[u];
-            mem_i64 gs = ((mem_i64)bpcvc[u] * bpdh[u]) >> BSHIFT;
-            mem_i64 g = ((mem_i64)bpcs[u] * bpdh[u]) >> BSHIFT;
-            mem_i64 gsat = (g * BONE) / ((BONE + a) * (BONE + a));
-            unsigned int j2;
+            unsigned int n2;
 
-            if (bp_batchn > 1) {
-                bcgcs[u] += gs;
-            } else {
-                bpcs[u] = (mem_fx)bp_wclamp((mem_i64)bpcs[u] +
-                    bp_adam(&bcvms[u], &bcvvs[u], gs, lr));
-            }
-            for (j2 = 0; j2 < 3; j2++)
-                for (i = 0; i < (unsigned int)BP_EMB; i++) {
-                    size_t ik = ((size_t)u * 3 + j2) * BP_EMB + i;
-                    size_t it = (size_t)(ATT_TAIL - 3 + (int)j2) * BP_EMB + i;
-                    mem_i64 kv = bpcvk[ik];
-                    mem_i64 kg = ((mem_i64)bpx[it] * gsat) >> BSHIFT;
+            /* 差分那一路：幅度拿 合成量，合成量拿 幅度 */
+            {
+                mem_i64 gs = ((mem_i64)bpcsn[u] * bpdh[u]) >> BSHIFT;
 
-                    bpdin[it] = (mem_fx)bp_aclamp((mem_i64)bpdin[it] +
-                                                  ((kv * gsat) >> BSHIFT));
-                    if (bp_batchn > 1) {
-                        bcgck[ik] += kg;
-                    } else {
-                        bpcvk[ik] = (mem_fx)bp_wclamp((mem_i64)kv +
-                            bp_adam(&bcvmk[ik], &bcvvk[ik], kg, lr));
-                    }
+                if (bp_batchn > 1) {
+                    bcgcs[u] += gs;
+                } else {
+                    bpcs[u] = (mem_fx)bp_wclamp((mem_i64)bpcs[u] +
+                        bp_adam(&bcvms[u], &bcvvs[u], gs, lr));
                 }
+            }
+            for (n2 = 0; n2 < (unsigned int)BPCV_N; n2++) {
+                size_t ib = (size_t)u * BPCV_N + n2;
+                mem_i64 a = bpcvn[ib] < 0 ? -(mem_i64)bpcvn[ib] : (mem_i64)bpcvn[ib];
+                mem_i64 gs = ((mem_i64)bpcvc[ib] * bpdh[u]) >> BSHIFT;
+                mem_i64 g = ((mem_i64)bpcn[ib] * bpdh[u]) >> BSHIFT;
+                mem_i64 gsat = (g * BONE * BONE) / ((BONE + a) * (BONE + a));
+                unsigned int j2;
+
+                if (bp_batchn > 1) {
+                    bcgcn[ib] += gs;
+                } else {
+                    bpcn[ib] = (mem_fx)bp_wclamp((mem_i64)bpcn[ib] +
+                        bp_adam(&bcvmn[ib], &bcvvn[ib], gs, lr));
+                }
+                for (j2 = 0; j2 < 3; j2++)
+                    for (i = 0; i < (unsigned int)BP_EMB; i++) {
+                        size_t ik = ib * 3 * BP_EMB + (size_t)j2 * BP_EMB + i;
+                        size_t it = (size_t)(ATT_TAIL - 3 + (int)j2) * BP_EMB + i;
+                        mem_i64 kv = bpcvk[ik];
+                        mem_i64 kg = (mem_i64)bpx[it] * gsat;
+
+                        bpdin[it] = (mem_fx)bp_aclamp((mem_i64)bpdin[it] +
+                                                      ((kv * gsat) >> BSHIFT));
+                        if (bp_batchn > 1) {
+                            bcgck[ik] += kg;
+                        } else {
+                            bpcvk[ik] = (mem_fx)bp_wclamp((mem_i64)kv +
+                                bp_adam(&bcvmk[ik], &bcvvk[ik], kg, lr));
+                        }
+                    }
+            }
         }
     }
     /* 这一位的梯度先攒着，等整窗的题都做完再一起回传。 */
@@ -912,7 +992,15 @@ static void bp_flush(void)
             bpcs[i] = (mem_fx)bp_wclamp((mem_i64)bpcs[i] + d);
         }
     }
-    for (i = 0; i < (unsigned int)BP_HID * 3 * BP_EMB; i++) {
+    for (i = 0; i < (unsigned int)BP_HID * BPCV_N; i++) {
+        if (bcgcn[i]) {
+            mem_i64 d = bp_adam(&bcvmn[i], &bcvvn[i], bcgcn[i] / n, lr);
+
+            bcgcn[i] = 0;
+            bpcn[i] = (mem_fx)bp_wclamp((mem_i64)bpcn[i] + d);
+        }
+    }
+    for (i = 0; i < (unsigned int)BP_HID * BPCV_N * 3 * BP_EMB; i++) {
         if (bcgck[i]) {
             mem_i64 d = bp_adam(&bcvmk[i], &bcvvk[i], bcgck[i] / n, lr);
 
@@ -1000,16 +1088,18 @@ static mem_i64 pbpgpos[BP_CTX * BP_EMB];
 static mem_fx pbpcfn[BP_IN];
 static mem_fx pbpcfd[BP_IN];
 static mem_i64 pbcgcf[BP_HID * BP_IN];
-static mem_fx pbcvn[BP_HID];
-static mem_fx pbcvc[BP_HID];
-static mem_i64 pbcgck[BP_HID * 3 * BP_EMB];
+static mem_fx pbcvn[BP_HID * BPCV_N];
+static mem_fx pbcvc[BP_HID * BPCV_N];
+static mem_fx pbpcsn[BP_HID];
+static mem_i64 pbcgck[BP_HID * BPCV_N * 3 * BP_EMB];
+static mem_i64 pbcgcn[BP_HID * BPCV_N];
 static mem_i64 pbcgcs[BP_HID];
 
 #pragma omp threadprivate(pbpxw, pbpx, pbph, pbpz, pbpl, pbpdh, pbpdax, \
                           pbpzp, pbpctx, pbpge, pbpg1, pbpgs,     \
                           pbpga1, pbpga2, pbpgpos,               \
                           pbpcfn, pbpcfd, pbcgcf,                \
-                          pbcvn, pbcvc, pbcgck, pbcgcs)
+                          pbcvn, pbcvc, pbcgck, pbcgcs, pbcgcn, pbpcsn)
 
 static void pp_put(const unsigned short *ctx)
 {
@@ -1048,7 +1138,7 @@ static void pp_run(void)
         const mem_fx *em = k > 0 ? &pbpx[(size_t)(k - 1) * BP_EMB] : e0;
 
         for (i = 0; i < (unsigned int)BP_EMB; i++) {
-            mem_i64 v = (((mem_i64)e0[i] - em[i]) * 4) >> BSHIFT;
+            mem_i64 v = ((mem_i64)e0[i] - em[i]) * 4;
             mem_i64 a = v < 0 ? -v : v;
 
             pbpcfn[(size_t)k * BP_EMB + i] = (mem_fx)bp_aclamp(v);
@@ -1057,18 +1147,27 @@ static void pp_run(void)
         }
     }
     for (u = 0; u < BP_HID; u++) {
-        mem_i64 s = 0;
-        unsigned int j2;
+        unsigned int n2;
 
-        for (j2 = 0; j2 < 3; j2++)
-            for (i = 0; i < (unsigned int)BP_EMB; i++)
-                s += (mem_i64)bpcvk[((size_t)u * 3 + j2) * BP_EMB + i] *
-                     pbpx[(size_t)(ATT_TAIL - 3 + (int)j2) * BP_EMB + i];
-        pbcvn[u] = (mem_fx)bp_aclamp(s >> BSHIFT);
-        {
-            mem_i64 a = pbcvn[u] < 0 ? -(mem_i64)pbcvn[u] : (mem_i64)pbcvn[u];
+        for (n2 = 0; n2 < (unsigned int)BPCV_N; n2++) {
+            mem_i64 s = 0;
+            unsigned int j2;
 
-            pbcvc[u] = (mem_fx)(((mem_i64)pbcvn[u] * BONE) / (BONE + a));
+            for (j2 = 0; j2 < 3; j2++)
+                for (i = 0; i < (unsigned int)BP_EMB; i++)
+                    s += (mem_i64)bpcvk[((size_t)u * BPCV_N + n2) * 3 * BP_EMB +
+                                        (size_t)j2 * BP_EMB + i] *
+                         pbpx[(size_t)(ATT_TAIL - 3 + (int)j2) * BP_EMB + i];
+            pbcvn[(size_t)u * BPCV_N + n2] = (mem_fx)bp_aclamp(s >> BSHIFT);
+            {
+                mem_i64 a = pbcvn[(size_t)u * BPCV_N + n2] < 0 ?
+                            -(mem_i64)pbcvn[(size_t)u * BPCV_N + n2] :
+                             (mem_i64)pbcvn[(size_t)u * BPCV_N + n2];
+
+                pbcvc[(size_t)u * BPCV_N + n2] =
+                    (mem_fx)(((mem_i64)pbcvn[(size_t)u * BPCV_N + n2] * BONE) /
+                             (BONE + a));
+            }
         }
     }
     for (u = 0; u < BP_HID; u++) {
@@ -1079,10 +1178,15 @@ static void pp_run(void)
             z += ((mem_i64)w[i] * pbpx[i]) >> BSHIFT;
         if (!bp_cf_off) {
             const mem_fx *c = &bpcfw[(size_t)u * BP_IN];
+            mem_i64 ds = 0;
 
             for (i = 0; i < (unsigned int)BP_IN; i++)
-                z += ((mem_i64)c[i] * pbpcfd[i]) >> BSHIFT;
-            z += ((mem_i64)bpcs[u] * pbcvc[u]) >> BSHIFT;
+                ds += ((mem_i64)c[i] * pbpcfd[i]) >> BSHIFT;
+            pbpcsn[u] = (mem_fx)bp_aclamp(ds);
+            z += ((mem_i64)bpcs[u] * pbpcsn[u]) >> BSHIFT;
+            for (i = 0; i < (unsigned int)BPCV_N; i++)
+                z += ((mem_i64)bpcn[(size_t)u * BPCV_N + i] *
+                      pbcvc[(size_t)u * BPCV_N + i]) >> BSHIFT;
         }
         pbpz[u] = (mem_fx)bp_aclamp(z);
         {
@@ -1195,13 +1299,14 @@ static void pp_back(mem_fx *dlog)
             cg[ii] = 0;
         for (u = 0; u < BP_HID; u++) {
             const mem_fx *c = &bpcfw[(size_t)u * BP_IN];
+            mem_i64 dhe = ((mem_i64)bpcs[u] * pbpdh[u]) >> BSHIFT;
 
             for (ii = 0; ii < (unsigned int)BP_IN; ii++) {
                 size_t iw = (size_t)u * BP_IN + ii;
-                mem_i64 g = ((mem_i64)pbpcfd[ii] * pbpdh[u]) >> BSHIFT;
+                mem_i64 g = ((mem_i64)pbpcfd[ii] * dhe) >> BSHIFT;
 
                 pbcgcf[iw] += g;
-                cg[ii] += ((mem_i64)c[ii] * pbpdh[u]) >> BSHIFT;
+                cg[ii] += ((mem_i64)c[ii] * dhe) >> BSHIFT;
             }
         }
         for (ii = 0; ii < (unsigned int)BP_IN; ii++) {
@@ -1221,23 +1326,29 @@ static void pp_back(mem_fx *dlog)
     }
     if (!bp_cf_off) {
         for (u = 0; u < BP_HID; u++) {
-            mem_i64 a = pbcvn[u] < 0 ? -(mem_i64)pbcvn[u] : (mem_i64)pbcvn[u];
-            mem_i64 gs = ((mem_i64)pbcvc[u] * pbpdh[u]) >> BSHIFT;
-            mem_i64 g = ((mem_i64)bpcs[u] * pbpdh[u]) >> BSHIFT;
-            mem_i64 gsat = (g * BONE) / ((BONE + a) * (BONE + a));
-            unsigned int j2;
+            unsigned int n2;
 
-            pbcgcs[u] += gs;
-            for (j2 = 0; j2 < 3; j2++)
-                for (i = 0; i < (unsigned int)BP_EMB; i++) {
-                    size_t ik = ((size_t)u * 3 + j2) * BP_EMB + i;
-                    size_t it = (size_t)(ATT_TAIL - 3 + (int)j2) * BP_EMB + i;
-                    mem_i64 kg = ((mem_i64)pbpx[it] * gsat) >> BSHIFT;
+            pbcgcs[u] += ((mem_i64)pbpcsn[u] * pbpdh[u]) >> BSHIFT;
+            for (n2 = 0; n2 < (unsigned int)BPCV_N; n2++) {
+                size_t ib = (size_t)u * BPCV_N + n2;
+                mem_i64 a = pbcvn[ib] < 0 ? -(mem_i64)pbcvn[ib] : (mem_i64)pbcvn[ib];
+                mem_i64 gs = ((mem_i64)pbcvc[ib] * pbpdh[u]) >> BSHIFT;
+                mem_i64 g = ((mem_i64)bpcn[ib] * pbpdh[u]) >> BSHIFT;
+                mem_i64 gsat = (g * BONE * BONE) / ((BONE + a) * (BONE + a));
+                unsigned int j2;
 
-                    din[it] = (mem_fx)bp_aclamp((mem_i64)din[it] +
-                                                ((bpcvk[ik] * gsat) >> BSHIFT));
-                    pbcgck[ik] += kg;
-                }
+                pbcgcn[ib] += gs;
+                for (j2 = 0; j2 < 3; j2++)
+                    for (i = 0; i < (unsigned int)BP_EMB; i++) {
+                        size_t ik = ib * 3 * BP_EMB + (size_t)j2 * BP_EMB + i;
+                        size_t it = (size_t)(ATT_TAIL - 3 + (int)j2) * BP_EMB + i;
+                        mem_i64 kg = (mem_i64)pbpx[it] * gsat;
+
+                        din[it] = (mem_fx)bp_aclamp((mem_i64)din[it] +
+                                                    ((bpcvk[ik] * gsat) >> BSHIFT));
+                        pbcgck[ik] += kg;
+                    }
+            }
         }
     }
     {
@@ -1360,7 +1471,7 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
             bcfgcf[j] += v;
         }
 #pragma omp for schedule(static)
-        for (j = 0; j < (unsigned int)BP_HID * 3 * BP_EMB; j++) {
+        for (j = 0; j < (unsigned int)BP_HID * BPCV_N * 3 * BP_EMB; j++) {
             mem_i64 v = pbcgck[j];
 
             pbcgck[j] = 0;
@@ -1374,6 +1485,14 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
             pbcgcs[j] = 0;
 #pragma omp atomic
             bcgcs[j] += v;
+        }
+#pragma omp for schedule(static)
+        for (j = 0; j < (unsigned int)BP_HID * BPCV_N; j++) {
+            mem_i64 v = pbcgcn[j];
+
+            pbcgcn[j] = 0;
+#pragma omp atomic
+            bcgcn[j] += v;
         }
     }
     bp_batchn_now = n;
@@ -1623,7 +1742,7 @@ mem_u32 bp_size(void)
 {
     size_t w = (size_t)BP_OUT * BP_EMB + (size_t)BP_HID * BP_IN + BP_HID +
                (size_t)BP_HID * BP_EMB + BP_OUT +
-               (size_t)BP_HID * BP_IN + (size_t)BP_HID * 3 * BP_EMB + BP_HID;
+               (size_t)BP_HID * BP_IN + (size_t)BP_HID * BPCV_N * 3 * BP_EMB + BP_HID + (size_t)BP_HID * BPCV_N;
     /* 成熟度只跟着三张带梯度的表走，b1/b2 没有，不能算进 w。 */
     size_t m = (size_t)BP_OUT * BP_EMB + (size_t)BP_HID * BP_IN +
                (size_t)BP_HID * BP_EMB;
@@ -1656,7 +1775,8 @@ mem_u32 bp_get(void *out, mem_u32 cap)
     BP_PUT(bpe, (size_t)BP_OUT * BP_EMB);
     BP_PUT(bpw1, (size_t)BP_HID * BP_IN);
     BP_PUT(bpcfw, (size_t)BP_HID * BP_IN);
-    BP_PUT(bpcvk, (size_t)BP_HID * 3 * BP_EMB);
+    BP_PUT(bpcvk, (size_t)BP_HID * BPCV_N * 3 * BP_EMB);
+    BP_PUT(bpcn, (size_t)BP_HID * BPCV_N);
     BP_PUT(bpcs, BP_HID);
     BP_PUT(bpb1, BP_HID);
     BP_PUT(bpwp, (size_t)BP_HID * BP_EMB);
@@ -1681,7 +1801,7 @@ int bp_set(const void *in, mem_u32 n)
     mem_u32 magic;
     size_t w = (size_t)BP_OUT * BP_EMB + (size_t)BP_HID * BP_IN + BP_HID +
                (size_t)BP_HID * BP_EMB + BP_OUT +
-               (size_t)BP_HID * BP_IN + (size_t)BP_HID * 3 * BP_EMB + BP_HID;
+               (size_t)BP_HID * BP_IN + (size_t)BP_HID * BPCV_N * 3 * BP_EMB + BP_HID + (size_t)BP_HID * BPCV_N;
     size_t m = (size_t)BP_OUT * BP_EMB + (size_t)BP_HID * BP_IN +
                (size_t)BP_HID * BP_EMB;
     int has_meta;
@@ -1709,7 +1829,8 @@ int bp_set(const void *in, mem_u32 n)
     BP_TAKE(bpe, (size_t)BP_OUT * BP_EMB);
     BP_TAKE(bpw1, (size_t)BP_HID * BP_IN);
     BP_TAKE(bpcfw, (size_t)BP_HID * BP_IN);
-    BP_TAKE(bpcvk, (size_t)BP_HID * 3 * BP_EMB);
+    BP_TAKE(bpcvk, (size_t)BP_HID * BPCV_N * 3 * BP_EMB);
+    BP_TAKE(bpcn, (size_t)BP_HID * BPCV_N);
     BP_TAKE(bpcs, BP_HID);
     BP_TAKE(bpb1, BP_HID);
     BP_TAKE(bpwp, (size_t)BP_HID * BP_EMB);

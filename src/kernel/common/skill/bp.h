@@ -86,6 +86,9 @@ void bp_set_lrfix(mem_fx lr);
  */
 void bp_set_batch(int n);
 
+/* 追加支路的活口统计：只看均值，判断它是否真的在动。 */
+void bp_stats(void);
+
 /*
  * 一批样本并行跑：ctxs 是 n 段窗口首尾相接（每段 BP_CTX 个 id），
  * targets 是各段的下一个字。返回这一批的损失累加（千分比）。
