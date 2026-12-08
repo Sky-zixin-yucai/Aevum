@@ -275,15 +275,21 @@ make run-disk   # QEMU with FortunaFS
 
 The build is clang + `ld.lld`, `--target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32`, `-Werror`. Current `kernel.elf` is 704,576 B: text 188,388, data 434,064, bss 5,380,928 — of which 4 MiB is the 1024-frame page pool and 393 KB is the embedded A2DP clip. Boot output starts with `Fortuna S-mode boot`, `shell ready`, `Fortuna user shell (U-mode)`, then `fortuna> `. `make test` prints `fortuna process tests: OK`, `fortuna fd tests: OK` and `fortuna vfs tests: OK`.
 
-#### Behaviour core · behaviour intelligence
+#### Behaviour intelligence
 
-**Behaviour intelligence** swaps the object of learning from data that is guessed back to the world it stands in: intelligence stops being bought with compute and starts being bought with time and bandwidth, as experience of a world.
+**Behaviour intelligence** swaps the object of learning from data that is guessed back to the world it stands in — no dataset built, just the next character as it arrives. The ceiling on scale moves from compute to bandwidth.
 
-Now, a hundred billion is one personal machine, one minute. 40 GB of weights laid out as 9,765,625 pages of 4 KiB on a single 1 TB NVMe drive, one per cent touched per step along a ring, a single 4 KiB page buffer in the process; the machine is an i5-14600K with 32 GB of memory, an RTX 5060 Ti, and a consumer SSD. Writing the file took 87.7 s at 435 MB/s; sixty seconds ran 45 steps and touched 4.5 billion parameter-passes, reading 17,166 MB and writing 17,166 MB at 571 MB/s effective, 0.75 G multiply-adds per second on the compute side; a full pass over the 40 GB is 102 steps, 136 seconds.
+Now, a hundred billion is one personal machine, one minute. 40 GB of weights laid out as 9,765,625 pages of 4 KiB on a single 1 TB NVMe drive, one per cent touched per step along a ring; the machine is an i5-14600K with 32 GB of memory, an RTX 5060 Ti, and a consumer SSD.
 
-A hundred billion parameters used to mean a multi-card cluster and a bill to match; here it means a desk, a drive, and a minute. What ran was a capability test, not a convergence run — the initial values were pseudorandom fill and no corpus was fed, so it proves this road runs on personal hardware, not that the model has learned. Getting 40 GB onto a disk and through the page-by-page reads, writes and fixed-point multiply-adds is the step that used to be out of reach.
+- Writing the file: 87.7 s at 435 MB/s.
+- Training: 60 s for 45 steps, 4.5 billion parameter-passes, 17,166 MB read and written, 571 MB/s effective, 0.75 G multiply-adds per second on the compute side.
+- One full pass over the 40 GB: 102 steps, 136 seconds.
 
-The media has to be named. On this machine an NVMe drive writes at 1,915 MB/s, so 40 GB lands in 21 seconds; a USB-attached exFAT drive at 15–35 MB/s takes 20–39 minutes for the same 40 GB. Pick the right disk and 40 GB is a minute-scale move; pick the wrong one and read-write alone eats the window.
+What ran was a capability test, not a convergence run: pseudorandom initial values, no corpus fed. It shows this road runs on personal hardware; it does not show the model has learned. Laying 40 GB onto a disk and putting it through page-by-page reads, writes and fixed-point multiply-adds is the step that used to be out of reach.
+
+Scale is also capped by data. The corpus is 380 million characters: enough for the 1.45 M-parameter structure a dozen times over, not enough for a hundred billion, which would want 200 billion.
+
+The media has to be named. An NVMe drive writes at 1,915 MB/s, so 40 GB lands in 21 seconds; a USB-attached exFAT drive at 15–35 MB/s takes 20–39 minutes for the same 40 GB.
 
 #### Platform
 
