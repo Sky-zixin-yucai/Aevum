@@ -38,6 +38,27 @@ struct bp_dev_net {
     mem_fx *b1;
     mem_fx *b2;
     mem_fx *pos;
+    /* 成熟度：每个权重一个字节，和主机那三张表一一对应。 */
+    unsigned char *me;
+    unsigned char *m1;
+    unsigned char *m2;
+    /* Adam 的两份矩。主机从 .act 起步时是零，这里也从零起步。 */
+    double *ame;
+    double *ave;
+    double *am1;
+    double *av1;
+    double *am2;
+    double *av2;
+    double *am6;
+    double *av6;
+    double *cfmw;
+    double *cfvw;
+    double *cvms;
+    double *cvvs;
+    double *cvmn;
+    double *cvvn;
+    double *cvmk;
+    double *cvvk;
     int cf_off;
 };
 
@@ -92,6 +113,8 @@ struct bp_dev_gr {
 extern __device__ struct bp_dev_net g_net;
 extern __device__ struct bp_dev_st *g_st;
 extern __device__ struct bp_dev_gr *g_gr;
+/* 各块的账并起来的那一本，结算时全卡只读它。 */
+extern __device__ struct bp_dev_gr *g_led;
 #if defined(__CUDACC__)
 #pragma nv_diag_default 20044
 #endif

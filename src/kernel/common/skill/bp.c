@@ -69,12 +69,40 @@
 #define BP_NT (blockDim.x)
 #define BP_T0 (threadIdx.x)
 #define BP_SYNC() __syncthreads()
-#include "bp_dev.h"
 #else
 #define BP_PPF static
 #define BP_NT 1u
 #define BP_T0 0u
 #define BP_SYNC()
+#endif
+
+#ifdef BP_DEVICE
+#include "bp_dev.h"
+#endif
+
+/* 一步 Adam：返回 Q20 位移（未乘成熟度）。结算和反向两边都要用。 */
+BP_PPF mem_i64 bp_adam(double *m, double *v, mem_i64 grad, mem_i32 lr)
+{
+    double g = (double)grad / (double)BONE;
+
+    if (g > 64.0)
+        g = 64.0;
+    else if (g < -64.0)
+        g = -64.0;
+    *m = *m * 0.9 + g * 0.1;
+    *v = *v * 0.999 + g * g * 0.001;
+    return (mem_i64)((*m / (sqrt(*v) + 1e-6)) * (double)lr);
+}
+
+#define BP_META_CAP 160
+#define BP_META_FLOOR 32
+#define BP_META_EVENT 0.10   /* 对数概率比基线高这么多才算"有进展" */
+
+/* 成熟度的两个小工具：反向里要用，本体落在结算那一段。 */
+BP_PPF void bp_touch(unsigned char *m, mem_i64 d, double adv);
+BP_PPF mem_i64 bp_lim(unsigned char m);
+
+#ifndef BP_DEVICE
 static mem_fx *bpe;    /* BP_OUT × BP_EMB，每个字一个向量 */
 static mem_fx *bpw1;   /* 第一层细核：BP_L1 × BP_L1W，与 BP_HID × BP_IN 同尺寸，直接复用这块 */
 static mem_fx *bpw2;   /* 第二层组合：BP_HID × BP_L2W */
@@ -147,24 +175,6 @@ static double *bpav6;   /* 第二阶 */
 static mem_i64 *bcgw2;  /* 第二层组合权重的批梯度 */
 static double *bpav2;
 static double *bpave;
-
-/* 一步 Adam：返回 Q20 位移（未乘成熟度）。 */
-static mem_i64 bp_adam(double *m, double *v, mem_i64 grad, mem_i32 lr)
-{
-    double g = (double)grad / (double)BONE;
-
-    if (g > 64.0)
-        g = 64.0;
-    else if (g < -64.0)
-        g = -64.0;
-    *m = *m * 0.9 + g * 0.1;
-    *v = *v * 0.999 + g * g * 0.001;
-    return (mem_i64)((*m / (sqrt(*v) + 1e-6)) * (double)lr);
-}
-
-#define BP_META_CAP 160
-#define BP_META_FLOOR 32
-#define BP_META_EVENT 0.10   /* 对数概率比基线高这么多才算"有进展" */
 
 static double bp_avg_logp = -5.545;
 static double bp_adv;
@@ -741,34 +751,6 @@ static int bp_grad(unsigned int target, mem_fx *dlog)
 }
 
 /*
- * 记账：只有这一步真把权重推动了，而且确实比基线好（或差），才动它的 m。
- * 普通样本的概率变化只有百分之几，让它们来定权重终身，等于噪声在记账。
- */
-static void bp_touch(unsigned char *m, mem_i64 d)
-{
-    if (d == 0)
-        return;
-    if (bp_adv > BP_META_EVENT) {
-        if (*m < BP_META_CAP - 1)
-            (*m)++;
-        else
-            *m = BP_META_CAP;
-    } else if (bp_adv < -BP_META_EVENT) {
-        if (*m > 1)
-            (*m)--;
-        else
-            *m = 0;
-    }
-}
-
-static mem_i64 bp_lim(unsigned char m)
-{
-    mem_i64 lim = (mem_i64)(255u - m);
-
-    return lim < BP_META_FLOOR ? BP_META_FLOOR : lim;
-}
-
-/*
  * 反向一趟。顺序不能换：隐藏层误差与输入误差都得用旧权重算，
  * 算完才动权重——先更新后回传，等于拿新参数去解释旧输出。
  */
@@ -827,7 +809,7 @@ static void bp_back_head(int base, mem_fx *dlog)
                 else if (v < -BP_ECLAMP)
                     v = -BP_ECLAMP;
                 w[k] = (mem_fx)v;
-                bp_touch(&mw[k], d);
+                bp_touch(&mw[k], d, bp_adv);
             }
         }
         if (bp_batchn > 1) {
@@ -857,7 +839,7 @@ static void bp_back_head(int base, mem_fx *dlog)
                 mem_i64 v = (mem_i64)w[k] + d;
 
                 w[k] = (mem_fx)bp_wclamp(v);
-                bp_touch(&mw[k], d);
+                bp_touch(&mw[k], d, bp_adv);
             }
         }
     }
@@ -928,7 +910,7 @@ static void bp_back_head(int base, mem_fx *dlog)
                 bpdin[ii] = (mem_fx)bp_aclamp((mem_i64)bpdin[ii] +
                                               (((mem_i64)w[j2] * gsat) >> BSHIFT));
                 w[j2] = (mem_fx)bp_wclamp((mem_i64)w[j2] + d);
-                bp_touch(&mw[j2], d);
+                bp_touch(&mw[j2], d, bp_adv);
             }
         }
     }
@@ -1091,12 +1073,228 @@ static void bp_back_input(mem_i32 lr)
                     p = -BP_PCLAMP;
                 row[k] = (mem_fx)v;
                 bppos[(size_t)t * BP_EMB + k] = (mem_fx)p;
-                bp_touch(&mrow[k], d);
+                bp_touch(&mrow[k], d, bp_adv);
             }
         }
     }
 }
 
+#endif  /* BP_DEVICE：主机侧的前向与反向到此为止，下面这笔结算两边共用 */
+
+/*
+ * 设备上把结算要用的名字都指到显存：权重、成熟度、Adam 的矩、并起来的那本账。
+ * 指向就放在这一处，结算本体的代码一个字不改——主机看到还是那些数组。
+ */
+#ifdef BP_DEVICE
+#define bpme  (g_net.me)
+#define bpm1  (g_net.m1)
+#define bpm2  (g_net.m2)
+#define bpame (g_net.ame)
+#define bpave (g_net.ave)
+#define bpam1 (g_net.am1)
+#define bpav1 (g_net.av1)
+#define bpam2 (g_net.am2)
+#define bpav2 (g_net.av2)
+#define bpam6 (g_net.am6)
+#define bpav6 (g_net.av6)
+#define bcfmw (g_net.cfmw)
+#define bcfvw (g_net.cfvw)
+#define bcvms (g_net.cvms)
+#define bcvvs (g_net.cvvs)
+#define bcvmn (g_net.cvmn)
+#define bcvvn (g_net.cvvn)
+#define bcvmk (g_net.cvmk)
+#define bcvvk (g_net.cvvk)
+#define bpge  (g_led->ge)
+#define bpg1  (g_led->g1)
+#define bcgw2 (g_led->g2w)
+#define bpgp  (g_led->gs)
+#define bpga1 (g_led->ga1)
+#define bpga2 (g_led->ga2)
+#define bpgpos (g_led->gpos)
+#define bcfgcf (g_led->gcf)
+#define bcgck (g_led->gck)
+#define bcgcn (g_led->gcn)
+#define bcgcs (g_led->gcs)
+#endif  /* BP_DEVICE：结算用到的名字都落到显存 */
+
+/*
+ * 记账：只有这一步真把权重推动了，而且确实比基线好（或差），才动它的 m。
+ * 普通样本的概率变化只有百分之几，让它们来定权重终身，等于噪声在记账。
+ */
+BP_PPF void bp_touch(unsigned char *m, mem_i64 d, double adv)
+{
+    if (d == 0)
+        return;
+    if (adv > BP_META_EVENT) {
+        if (*m < BP_META_CAP - 1)
+            (*m)++;
+        else
+            *m = BP_META_CAP;
+    } else if (adv < -BP_META_EVENT) {
+        if (*m > 1)
+            (*m)--;
+        else
+            *m = 0;
+    }
+}
+
+BP_PPF mem_i64 bp_lim(unsigned char m)
+{
+    mem_i64 lim = (mem_i64)(255u - m);
+
+    return lim < BP_META_FLOOR ? BP_META_FLOOR : lim;
+}
+
+/*
+ * 结算按"编号"摊开，主机与设备共用这一份。
+ *
+ * 每张表首尾相接编成一个号：第 k 号只碰它自己那一个权重——读自己的账、
+ * 走自己的 Adam、改自己的成熟度、清自己的账。谁先算谁后算都不改结果，
+ * 所以主机上一个循环走完、设备上一条线程一格，落到的数必须一模一样。
+ * 账上为零的直接跳过，这一批没被碰过的权重不动它的动量和二阶矩。
+ */
+#define BPSZ_E   ((unsigned int)BP_OUT * BP_EMB)
+#define BPSZ_G1  ((unsigned int)BP_HID * BP_IN)
+#define BPSZ_W2  ((unsigned int)BP_HID * BP_L2W)
+#define BPSZ_CF  ((unsigned int)BP_HID * BP_IN)
+#define BPSZ_CS  ((unsigned int)BP_HID)
+#define BPSZ_CN  ((unsigned int)BP_HID * BPCV_N)
+#define BPSZ_CK  ((unsigned int)BP_HID * BPCV_N * BPCV_W * BP_EMB)
+#define BPSZ_WP  ((unsigned int)BP_HID * BP_EMB)
+#define BPSZ_B1  ((unsigned int)BP_HID)
+#define BPSZ_B2  ((unsigned int)BP_OUT)
+#define BPSZ_POS ((unsigned int)BP_CTX * BP_EMB)
+#define BPSZ_TOT                                                              \
+    (BPSZ_E + BPSZ_G1 + BPSZ_W2 + BPSZ_CF + BPSZ_CS + BPSZ_CN + BPSZ_CK +   \
+     BPSZ_WP + BPSZ_B1 + BPSZ_B2 + BPSZ_POS)
+
+BP_PPF void bp_settle_one(unsigned int k, int n, mem_i32 lr, double adv)
+{
+    unsigned int i = k;
+    mem_i64 grad;
+    mem_i64 d;
+    mem_i64 v;
+
+    if (i < BPSZ_E) {
+        if (!bpge[i])
+            return;
+        grad = bpge[i] / n;
+        bpge[i] = 0;
+        d = bp_adam(&bpame[i], &bpave[i], grad, lr) * bp_lim(bpme[i]) / 255;
+        v = (mem_i64)bpe[i] + d;
+        if (v > BP_ECLAMP)
+            v = BP_ECLAMP;
+        else if (v < -BP_ECLAMP)
+            v = -BP_ECLAMP;
+        bpe[i] = (mem_fx)v;
+        bp_touch(&bpme[i], d, adv);
+        return;
+    }
+    i -= BPSZ_E;
+    if (i < BPSZ_G1) {
+        if (!bpg1[i])
+            return;
+        grad = bpg1[i] / n;
+        bpg1[i] = 0;
+        d = bp_adam(&bpam1[i], &bpav1[i], grad, lr) * bp_lim(bpm1[i]) / 255;
+        v = (mem_i64)bpw1[i] + d;
+        bpw1[i] = (mem_fx)bp_wclamp(v);
+        bp_touch(&bpm1[i], d, adv);
+        return;
+    }
+    i -= BPSZ_G1;
+    if (i < BPSZ_W2) {
+        if (!bcgw2[i])
+            return;
+        grad = bcgw2[i] / n;
+        bcgw2[i] = 0;
+        d = bp_adam(&bpam6[i], &bpav6[i], grad, lr);
+        bpw2[i] = (mem_fx)bp_wclamp((mem_i64)bpw2[i] + d);
+        return;
+    }
+    i -= BPSZ_W2;
+    if (i < BPSZ_CF) {
+        if (!bcfgcf[i])
+            return;
+        d = bp_adam(&bcfmw[i], &bcfvw[i], bcfgcf[i] / n, lr);
+        bcfgcf[i] = 0;
+        bpcfw[i] = (mem_fx)bp_wclamp((mem_i64)bpcfw[i] + d);
+        return;
+    }
+    i -= BPSZ_CF;
+    if (i < BPSZ_CS) {
+        if (!bcgcs[i])
+            return;
+        d = bp_adam(&bcvms[i], &bcvvs[i], bcgcs[i] / n, lr);
+        bcgcs[i] = 0;
+        bpcs[i] = (mem_fx)bp_wclamp((mem_i64)bpcs[i] + d);
+        return;
+    }
+    i -= BPSZ_CS;
+    if (i < BPSZ_CN) {
+        if (!bcgcn[i])
+            return;
+        d = bp_adam(&bcvmn[i], &bcvvn[i], bcgcn[i] / n, lr);
+        bcgcn[i] = 0;
+        bpcn[i] = (mem_fx)bp_wclamp((mem_i64)bpcn[i] + d);
+        return;
+    }
+    i -= BPSZ_CN;
+    if (i < BPSZ_CK) {
+        if (!bcgck[i])
+            return;
+        d = bp_adam(&bcvmk[i], &bcvvk[i], bcgck[i] / n, lr);
+        bcgck[i] = 0;
+        bpcvk[i] = (mem_fx)bp_wclamp((mem_i64)bpcvk[i] + d);
+        return;
+    }
+    i -= BPSZ_CK;
+    if (i < BPSZ_WP) {
+        if (!bpgp[i])
+            return;
+        grad = bpgp[i] / n;
+        bpgp[i] = 0;
+        d = bp_adam(&bpam2[i], &bpav2[i], grad, lr) * bp_lim(bpm2[i]) / 255;
+        v = (mem_i64)bpwp[i] + d;
+        bpwp[i] = (mem_fx)bp_wclamp(v);
+        bp_touch(&bpm2[i], d, adv);
+        return;
+    }
+    i -= BPSZ_WP;
+    if (i < BPSZ_B1) {
+        if (!bpga1[i])
+            return;
+        v = (mem_i64)bpb1[i] + (((bpga1[i] / n) * (mem_i64)lr) >> BSHIFT);
+        bpb1[i] = (mem_fx)bp_wclamp(v);
+        bpga1[i] = 0;
+        return;
+    }
+    i -= BPSZ_B1;
+    if (i < BPSZ_B2) {
+        if (!bpga2[i])
+            return;
+        v = (mem_i64)bpb2[i] + (((bpga2[i] / n) * (mem_i64)lr) >> BSHIFT);
+        bpb2[i] = (mem_fx)bp_wclamp(v);
+        bpga2[i] = 0;
+        return;
+    }
+    i -= BPSZ_B2;
+    if (i < BPSZ_POS) {
+        if (!bpgpos[i])
+            return;
+        v = (mem_i64)bppos[i] + (((bpgpos[i] / n) * (mem_i64)lr) >> BSHIFT);
+        if (v > BP_PCLAMP)
+            v = BP_PCLAMP;
+        else if (v < -BP_PCLAMP)
+            v = -BP_PCLAMP;
+        bppos[i] = (mem_fx)v;
+        bpgpos[i] = 0;
+        return;
+    }
+}
+
+#ifndef BP_DEVICE
 /*
  * 一批记满，一次结算。
  *
@@ -1112,134 +1310,14 @@ static void bp_back_input(mem_i32 lr)
  */
 static void bp_flush(void)
 {
+    unsigned int k;
     int n = bp_batchn_now;
-    unsigned int i;
-    unsigned int u;
     mem_i32 lr = bplr;
 
     if (n <= 0)
         return;
-    for (i = 0; i < (unsigned int)BP_OUT * BP_EMB; i++) {
-        mem_i64 grad;
-        mem_i64 d;
-        mem_i64 v;
-
-        if (!bpge[i])
-            continue;
-        grad = bpge[i] / n;
-        bpge[i] = 0;
-        d = bp_adam(&bpame[i], &bpave[i], grad, lr) * bp_lim(bpme[i]) / 255;
-        v = (mem_i64)bpe[i] + d;
-        if (v > BP_ECLAMP)
-            v = BP_ECLAMP;
-        else if (v < -BP_ECLAMP)
-            v = -BP_ECLAMP;
-        bpe[i] = (mem_fx)v;
-        bp_touch(&bpme[i], d);
-    }
-    for (i = 0; i < (unsigned int)BP_HID * BP_IN; i++) {
-        mem_i64 grad;
-        mem_i64 d;
-        mem_i64 v;
-
-        if (!bpg1[i])
-            continue;
-        grad = bpg1[i] / n;
-        bpg1[i] = 0;
-        d = bp_adam(&bpam1[i], &bpav1[i], grad, lr) * bp_lim(bpm1[i]) / 255;
-        v = (mem_i64)bpw1[i] + d;
-        bpw1[i] = (mem_fx)bp_wclamp(v);
-        bp_touch(&bpm1[i], d);
-    }
-    /* 第二层组合权重没有成熟度表，直接按批均值走 Adam。 */
-    for (i = 0; i < (unsigned int)BP_HID * BP_L2W; i++) {
-        mem_i64 grad;
-        mem_i64 d;
-
-        if (!bcgw2[i])
-            continue;
-        grad = bcgw2[i] / n;
-        bcgw2[i] = 0;
-        d = bp_adam(&bpam6[i], &bpav6[i], grad, lr);
-        bpw2[i] = (mem_fx)bp_wclamp((mem_i64)bpw2[i] + d);
-    }
-    for (i = 0; i < (unsigned int)BP_HID * BP_IN; i++) {
-        if (bcfgcf[i]) {
-            mem_i64 d = bp_adam(&bcfmw[i], &bcfvw[i], bcfgcf[i] / n, lr);
-
-            bcfgcf[i] = 0;
-            bpcfw[i] = (mem_fx)bp_wclamp((mem_i64)bpcfw[i] + d);
-        }
-    }
-    for (i = 0; i < (unsigned int)BP_HID; i++) {
-        if (bcgcs[i]) {
-            mem_i64 d = bp_adam(&bcvms[i], &bcvvs[i], bcgcs[i] / n, lr);
-
-            bcgcs[i] = 0;
-            bpcs[i] = (mem_fx)bp_wclamp((mem_i64)bpcs[i] + d);
-        }
-    }
-    for (i = 0; i < (unsigned int)BP_HID * BPCV_N; i++) {
-        if (bcgcn[i]) {
-            mem_i64 d = bp_adam(&bcvmn[i], &bcvvn[i], bcgcn[i] / n, lr);
-
-            bcgcn[i] = 0;
-            bpcn[i] = (mem_fx)bp_wclamp((mem_i64)bpcn[i] + d);
-        }
-    }
-    for (i = 0; i < (unsigned int)BP_HID * BPCV_N * BPCV_W * BP_EMB; i++) {
-        if (bcgck[i]) {
-            mem_i64 d = bp_adam(&bcvmk[i], &bcvvk[i], bcgck[i] / n, lr);
-
-            bcgck[i] = 0;
-            bpcvk[i] = (mem_fx)bp_wclamp((mem_i64)bpcvk[i] + d);
-        }
-    }
-    for (i = 0; i < (unsigned int)BP_HID * BP_EMB; i++) {
-        mem_i64 grad;
-        mem_i64 d;
-        mem_i64 v;
-
-        if (!bpgp[i])
-            continue;
-        grad = bpgp[i] / n;
-        bpgp[i] = 0;
-        d = bp_adam(&bpam2[i], &bpav2[i], grad, lr) * bp_lim(bpm2[i]) / 255;
-        v = (mem_i64)bpwp[i] + d;
-        bpwp[i] = (mem_fx)bp_wclamp(v);
-        bp_touch(&bpm2[i], d);
-    }
-    for (u = 0; u < BP_HID; u++) {
-        mem_i64 v;
-
-        if (!bpga1[u])
-            continue;
-        v = (mem_i64)bpb1[u] + (((bpga1[u] / n) * (mem_i64)lr) >> BSHIFT);
-        bpb1[u] = (mem_fx)bp_wclamp(v);
-        bpga1[u] = 0;
-    }
-    for (i = 0; i < (unsigned int)BP_OUT; i++) {
-        mem_i64 v;
-
-        if (!bpga2[i])
-            continue;
-        v = (mem_i64)bpb2[i] + (((bpga2[i] / n) * (mem_i64)lr) >> BSHIFT);
-        bpb2[i] = (mem_fx)bp_wclamp(v);
-        bpga2[i] = 0;
-    }
-    for (i = 0; i < (unsigned int)BP_CTX * BP_EMB; i++) {
-        mem_i64 v;
-
-        if (!bpgpos[i])
-            continue;
-        v = (mem_i64)bppos[i] + (((bpgpos[i] / n) * (mem_i64)lr) >> BSHIFT);
-        if (v > BP_PCLAMP)
-            v = BP_PCLAMP;
-        else if (v < -BP_PCLAMP)
-            v = -BP_PCLAMP;
-        bppos[i] = (mem_fx)v;
-        bpgpos[i] = 0;
-    }
+    for (k = 0; k < BPSZ_TOT; k++)
+        bp_settle_one(k, n, lr, bp_adv);
     bp_batchn_now = 0;
 }
 
@@ -1737,6 +1815,35 @@ BP_PPF void pp_back(mem_fx *dlog)
 }
 
 /*
+ * 整窗回传之后，把窗口那一路的账落到嵌入与位置上。
+ * 输出侧的账在 pp_back 里已经记过了，这里是位置那一份——同一个字既当
+ * 输入又当输出，所以两本账落到同一张表上。
+ * 两个位置可能落到同一个字，设备上要原子加；主机上各线程自己有账，直接加。
+ */
+#ifdef BP_DEVICE
+#define PP_LED_ADD(p, v)                                           \
+    atomicAdd((unsigned long long *)&(p), (unsigned long long)(v))
+#else
+#define PP_LED_ADD(p, v) ((p) += (v))
+#endif
+
+BP_PPF void pp_ctx_led(void)
+{
+    unsigned int n;
+
+    for (n = BP_T0; n < (unsigned int)(BP_CTX * BP_EMB); n += BP_NT) {
+        unsigned int t = n / BP_EMB;
+        unsigned int k = n % BP_EMB;
+        mem_i64 gw = pbpdax[n];
+
+        if (!gw)
+            continue;
+        PP_LED_ADD(pbpge[(size_t)pbpctx[t] * BP_EMB + k], gw);
+        PP_LED_ADD(pbpgpos[n], gw);
+    }
+}
+
+/*
  * 一批 n 个样本并行跑完，梯度并账，再走一步。
  * ctxs 是 n 段窗口首尾相接（每段 BP_CTX 个 id），targets 是对应的下一个字。
  */
@@ -1785,13 +1892,7 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
                 bp_s_n += 1;
             }
             pp_back(dlog);
-            for (t = 0; t < (unsigned int)BP_CTX; t++)
-                for (k = 0; k < (unsigned int)BP_EMB; k++) {
-                    mem_i64 gw = pbpdax[(size_t)t * BP_EMB + k];
-
-                    pbpge[(size_t)pbpctx[t] * BP_EMB + k] += gw;
-                    pbpgpos[(size_t)t * BP_EMB + k] += gw;
-                }
+            pp_ctx_led();
         }
         /* 并账：各线程把自己的加到总账，随即清零，下一批从头记。 */
 #pragma omp for schedule(static)

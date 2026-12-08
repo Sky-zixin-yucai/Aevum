@@ -25,7 +25,7 @@
  */
 __global__ void __launch_bounds__(256, 4)
 k_run(const unsigned short *ctxs, const unsigned int *tgts,
-      int n, int *loss, mem_i64 *chk, int fwd_only)
+      int n, int *loss, mem_i64 *chk, int fwd_only, double *lps)
 {
     int s;
 
@@ -44,8 +44,10 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
         if (fwd_only)
             continue;
         l = pp_grad(tgts[s], pbpdl, &lp);
-        if (chk != NULL)
-            pp_back(pbpdl);
+        if (lps != NULL && threadIdx.x == 0u)
+            lps[s] = lp;
+        pp_back(pbpdl);
+        pp_ctx_led();
         if (loss != NULL && threadIdx.x == 0u)
             loss[s] = l;
         __syncthreads();
@@ -85,15 +87,65 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
 }
 
 /*
+ * 各块自己的账并成一本总账，顺手把各块清零——下一批不用再 memset。
+ * 整数加法没有舍入，按什么次序并都是同一个数，所以这里怎么切块都不改结果。
+ */
+__global__ void k_led(int nblk)
+{
+    int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int stride = (int)(blockDim.x * gridDim.x);
+    unsigned int i;
+    int b;
+    mem_i64 s;
+
+#define LED(FIELD, CNT)                                                        \
+    for (i = (unsigned int)tid; i < (unsigned int)(CNT);                       \
+         i += (unsigned int)stride) {                                          \
+        s = 0;                                                                 \
+        for (b = 0; b < nblk; b++) {                                           \
+            s += g_gr[b].FIELD[i];                                             \
+            g_gr[b].FIELD[i] = 0;                                              \
+        }                                                                      \
+        g_led->FIELD[i] = s;                                                   \
+    }
+    LED(ge, BP_OUT * BP_EMB)
+    LED(g1, BP_HID * BP_IN)
+    LED(g2w, BP_HID * BP_L2W)
+    LED(gs, BP_HID * BP_EMB)
+    LED(ga1, BP_HID)
+    LED(ga2, BP_OUT)
+    LED(gpos, BP_CTX * BP_EMB)
+    LED(gcf, BP_HID * BP_IN)
+    LED(gck, BP_HID * BPCV_N * BPCV_W * BP_EMB)
+    LED(gcn, BP_HID * BPCV_N)
+    LED(gcs, BP_HID)
+#undef LED
+}
+
+/*
+ * 结算：一条线程一格编号。和主机上那个循环是同一份 bp_settle_one。
+ */
+__global__ void k_settle(int n, mem_i32 lr, double adv)
+{
+    unsigned int k;
+    unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int stride = blockDim.x * gridDim.x;
+
+    for (k = tid; k < (unsigned int)BPSZ_TOT; k += stride)
+        bp_settle_one(k, n, lr, adv);
+}
+
+/*
  * 设备全局没法从主机按名字拷（nvcc 把 extern 当成本 TU 的 static），
  * 就开一个 1 线程的核把它们填上，一次而已。
  */
 __global__ void k_set(struct bp_dev_net n, struct bp_dev_st *s,
-                      struct bp_dev_gr *g)
+                      struct bp_dev_gr *g, struct bp_dev_gr *l)
 {
     g_net = n;
     g_st = s;
     g_gr = g;
+    g_led = l;
 }
 
 #define SZ_E ((size_t)BP_OUT * BP_EMB)
@@ -157,6 +209,51 @@ static void split(unsigned char *blob, struct bp_dev_net *n)
     n->cf_off = 0;
 }
 
+/* 落盘：权重、成熟度、位置表照原位写回，att 那段原样保留。 */
+static int save_act(const char *path, unsigned char *blob, long sz,
+                    struct bp_dev_net *n, mem_u32 step)
+{
+    unsigned char *p = blob + 8;
+    size_t i = 0;
+    FILE *f;
+
+    memcpy(blob + 4, &step, 4);
+#define DOWN(field, cnt)                                                      \
+    do {                                                                      \
+        cudaMemcpy(p + i * 4, n->field, (size_t)(cnt) * 4,                    \
+                   cudaMemcpyDeviceToHost);                                   \
+        i += (cnt);                                                           \
+    } while (0)
+    DOWN(e, SZ_E);
+    DOWN(w1, SZ_W1);
+    DOWN(cfw, SZ_CF);
+    DOWN(cvk, SZ_CVK);
+    DOWN(cn, SZ_CN);
+    DOWN(cs, SZ_CS);
+    DOWN(w2, SZ_W2);
+    DOWN(b1, SZ_B1);
+    DOWN(wp, SZ_WP);
+    DOWN(b2, SZ_B2);
+#undef DOWN
+    {
+        unsigned char *q = p + i * 4;
+        unsigned char *qpos = q + SZ_M;
+
+        cudaMemcpy(q, n->me, (size_t)SZ_E, cudaMemcpyDeviceToHost);
+        cudaMemcpy(q + SZ_E, n->m1, (size_t)SZ_W1, cudaMemcpyDeviceToHost);
+        cudaMemcpy(q + SZ_E + SZ_W1, n->m2, (size_t)SZ_WP,
+                   cudaMemcpyDeviceToHost);
+        cudaMemcpy(qpos, n->pos, (size_t)SZ_POS * 4, cudaMemcpyDeviceToHost);
+    }
+    f = fopen(path, "wb");
+    if (!f || fwrite(blob, 1, (size_t)sz, f) != (size_t)sz) {
+        fprintf(stderr, "写不进 %s\n", path);
+        return 0;
+    }
+    fclose(f);
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode;
@@ -172,12 +269,21 @@ int main(int argc, char **argv)
     int bsz;
     int batch;
     int is_flow;
+    int is_train;
+    long total = 0;
     unsigned short *hctx = NULL;
     unsigned int *htgt = NULL;
     int *hloss = NULL;
     mem_fx *de = NULL, *dw1 = NULL, *dcf = NULL, *dcvk = NULL, *dcn = NULL;
     mem_fx *dcs = NULL, *dw2 = NULL, *db1 = NULL, *dwp = NULL, *db2 = NULL;
     mem_fx *dpos = NULL;
+    unsigned char *dme = NULL, *dm1 = NULL, *dm2 = NULL;
+    double *dame = NULL, *dave = NULL, *dam1 = NULL, *dav1 = NULL;
+    double *dam2 = NULL, *dav2 = NULL, *dam6 = NULL, *dav6 = NULL;
+    double *dcfm = NULL, *dcfv = NULL, *dcsm = NULL, *dcsv = NULL;
+    double *dcnm = NULL, *dcnv = NULL, *dckm = NULL, *dckv = NULL;
+    double *dlp = NULL, *hlp = NULL;
+    struct bp_dev_gr *dled = NULL;
     unsigned short *dctx;
     unsigned int *dtgt;
     int *dloss;
@@ -208,6 +314,7 @@ int main(int argc, char **argv)
         nblk = atoi(argv[7]);
     is_flow = strcmp(mode, "flow") == 0 || strcmp(mode, "flow1") == 0 ||
               strcmp(mode, "rd") == 0;
+    is_train = strcmp(mode, "train") == 0;
     batch = is_flow ? 1024 : nwin;
     if (argc > 10)
         batch = atoi(argv[10]);
@@ -217,6 +324,16 @@ int main(int argc, char **argv)
         nblk = batch;
     if (is_flow && argc <= 7 && nblk > 64)
         nblk = 64;
+    /* 整步训练：argv[4]=起点，argv[5]=共吃几个样本，argv[10]=一批几个，argv[11]=落盘。 */
+    if (is_train) {
+        total = third > 0 ? third : 4096;
+        nwin = 1;
+        batch = argc > 10 ? atoi(argv[10]) : 256;
+        if (batch < 1)
+            batch = 256;
+        if (argc <= 7)
+            nblk = 64;
+    }
 
     if (!load_act(mp, &blob, &sz)) {
         fprintf(stderr, "no model %s\n", mp);
@@ -289,6 +406,65 @@ int main(int argc, char **argv)
     net.pos = dpos;
 
 #undef ALLOC
+    /* 成熟度和 Adam 的两份矩：成熟度从 .act 里跟着来，矩从零起步。 */
+#define ALLOCB(dstp, cnt) cudaMalloc((void **)&dstp, (size_t)(cnt))
+#define ALLOCD(dstp, cnt) cudaMalloc((void **)&dstp, (size_t)(cnt) * sizeof(double))
+    ALLOCB(dme, SZ_E);
+    ALLOCB(dm1, SZ_W1);
+    ALLOCB(dm2, SZ_WP);
+    ALLOCD(dame, SZ_E);
+    ALLOCD(dave, SZ_E);
+    ALLOCD(dam1, SZ_W1);
+    ALLOCD(dav1, SZ_W1);
+    ALLOCD(dam2, SZ_WP);
+    ALLOCD(dav2, SZ_WP);
+    ALLOCD(dam6, SZ_W2);
+    ALLOCD(dav6, SZ_W2);
+    ALLOCD(dcfm, SZ_CF);
+    ALLOCD(dcfv, SZ_CF);
+    ALLOCD(dcsm, SZ_CS);
+    ALLOCD(dcsv, SZ_CS);
+    ALLOCD(dcnm, SZ_CN);
+    ALLOCD(dcnv, SZ_CN);
+    ALLOCD(dckm, SZ_CVK);
+    ALLOCD(dckv, SZ_CVK);
+#undef ALLOCB
+#undef ALLOCD
+    cudaMemset(dame, 0, (size_t)SZ_E * sizeof(double));
+    cudaMemset(dave, 0, (size_t)SZ_E * sizeof(double));
+    cudaMemset(dam1, 0, (size_t)SZ_W1 * sizeof(double));
+    cudaMemset(dav1, 0, (size_t)SZ_W1 * sizeof(double));
+    cudaMemset(dam2, 0, (size_t)SZ_WP * sizeof(double));
+    cudaMemset(dav2, 0, (size_t)SZ_WP * sizeof(double));
+    cudaMemset(dam6, 0, (size_t)SZ_W2 * sizeof(double));
+    cudaMemset(dav6, 0, (size_t)SZ_W2 * sizeof(double));
+    cudaMemset(dcfm, 0, (size_t)SZ_CF * sizeof(double));
+    cudaMemset(dcfv, 0, (size_t)SZ_CF * sizeof(double));
+    cudaMemset(dcsm, 0, (size_t)SZ_CS * sizeof(double));
+    cudaMemset(dcsv, 0, (size_t)SZ_CS * sizeof(double));
+    cudaMemset(dcnm, 0, (size_t)SZ_CN * sizeof(double));
+    cudaMemset(dcnv, 0, (size_t)SZ_CN * sizeof(double));
+    cudaMemset(dckm, 0, (size_t)SZ_CVK * sizeof(double));
+    cudaMemset(dckv, 0, (size_t)SZ_CVK * sizeof(double));
+    net.me = dme;
+    net.m1 = dm1;
+    net.m2 = dm2;
+    net.ame = dame;
+    net.ave = dave;
+    net.am1 = dam1;
+    net.av1 = dav1;
+    net.am2 = dam2;
+    net.av2 = dav2;
+    net.am6 = dam6;
+    net.av6 = dav6;
+    net.cfmw = dcfm;
+    net.cfvw = dcfv;
+    net.cvms = dcsm;
+    net.cvvs = dcsv;
+    net.cvmn = dcnm;
+    net.cvvn = dcnv;
+    net.cvmk = dckm;
+    net.cvvk = dckv;
     /* 权重按 .act 里的顺序上传，偏移与 split() 一致。 */
     {
         unsigned char *p = blob + 8;
@@ -311,20 +487,29 @@ int main(int argc, char **argv)
         UPX(db2, SZ_B2);
 #undef UPX
         {
-            unsigned char *q = p + i * 4 + SZ_M;
+            unsigned char *q = p + i * 4;
+            unsigned char *qpos = q + SZ_M;
 
-            cudaMemcpy(dpos, q, (size_t)SZ_POS * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dme, q, (size_t)SZ_E, cudaMemcpyHostToDevice);
+            cudaMemcpy(dm1, q + SZ_E, (size_t)SZ_W1, cudaMemcpyHostToDevice);
+            cudaMemcpy(dm2, q + SZ_E + SZ_W1, (size_t)SZ_WP,
+                       cudaMemcpyHostToDevice);
+            cudaMemcpy(dpos, qpos, (size_t)SZ_POS * 4, cudaMemcpyHostToDevice);
         }
     }
 
     cudaMalloc((void **)&dst, (size_t)nblk * sizeof(struct bp_dev_st));
     cudaMalloc((void **)&dgr, (size_t)nblk * sizeof(struct bp_dev_gr));
-    k_set<<<1, 1>>>(net, dst, dgr);
+    cudaMalloc((void **)&dled, sizeof(struct bp_dev_gr));
+    cudaMemset(dled, 0, sizeof(struct bp_dev_gr));
+    k_set<<<1, 1>>>(net, dst, dgr, dled);
 
     cudaMalloc((void **)&dctx, (size_t)batch * BP_CTX * 2);
     cudaMalloc((void **)&dtgt, (size_t)batch * 4);
     cudaMalloc((void **)&dloss, (size_t)batch * 4);
-    if (!is_flow) {
+    cudaMalloc((void **)&dlp, (size_t)batch * sizeof(double));
+    hlp = (double *)calloc((size_t)batch, sizeof(double));
+    if (!is_flow && !is_train) {
         cudaMemcpy(dctx, hctx, (size_t)batch * BP_CTX * 2, cudaMemcpyHostToDevice);
         cudaMemcpy(dtgt, htgt, (size_t)batch * 4, cudaMemcpyHostToDevice);
     }
@@ -335,6 +520,138 @@ int main(int argc, char **argv)
     cudaMemset(dgr, 0, (size_t)nblk * sizeof(struct bp_dev_gr));
     cudaMalloc((void **)&dchk, 11 * sizeof(mem_i64));
     cudaMemset(dchk, 0, 11 * sizeof(mem_i64));
+
+    if (is_train) {
+        const char *op = argc > 11 ? argv[11] : "build/out_gpu.act";
+        long long done = 0;
+        double avg = -5.545;   /* 与 bp.c 里那个基线初值同一个数 */
+        FILE *cf = fopen(ip, "rb");
+        unsigned short buf[BP_CTX + 1];
+        cudaEvent_t e0, e1;
+        float ms = 0.0f;
+        int k;
+        mem_i32 lr_last = 0;
+        int dbg = argc > 12 ? atoi(argv[12]) : 0;
+
+        if (!cf) {
+            fprintf(stderr, "no ids %s\n", ip);
+            return 1;
+        }
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        cudaEventRecord(e0);
+        while (done < total) {
+            int bt = (int)(total - done) < batch ? (int)(total - done) : batch;
+            double adv = 0.0;
+            long long last;
+            mem_i32 lr;
+            int sg;
+
+            for (k = 0; k < bt; k++) {
+                if (fseek(cf, (off + (done + k) * 8) * 2, SEEK_SET) != 0 ||
+                    fread(buf, 2, BP_CTX + 1, cf) != BP_CTX + 1) {
+                    fprintf(stderr, "short read at %lld\n", done + k);
+                    return 1;
+                }
+                memcpy(hctx + (size_t)k * BP_CTX, buf, BP_CTX * 2);
+                htgt[k] = buf[BP_CTX];
+            }
+            cudaMemcpy(dctx, hctx, (size_t)bt * BP_CTX * 2,
+                       cudaMemcpyHostToDevice);
+            cudaMemcpy(dtgt, htgt, (size_t)bt * 4, cudaMemcpyHostToDevice);
+            k_run<<<grid, block>>>(dctx, dtgt, bt, dloss, NULL, 0, dlp);
+            /* 各块的账并成一本，并的过程把各块清零。 */
+            k_led<<<grid, block>>>(nblk);
+            cudaMemcpy(hlp, dlp, (size_t)bt * sizeof(double),
+                       cudaMemcpyDeviceToHost);
+            /* 基线一步一样地跟：这一批的最后一步给的 adv 才是结算用的那个。 */
+            for (k = 0; k < bt; k++) {
+                adv = hlp[k] - avg;
+                avg += adv * 0.002;
+            }
+            /* 学习率按批开始时的步数算，和 bp_train_par 同一口径。 */
+            last = done;
+            lr = (mem_i32)(2048 / (1 + last / 40000));
+            if (lr < 256)
+                lr = 256;
+            lr_last = lr;
+            if (dbg && done == 0) {
+                struct bp_dev_gr *hg = (struct bp_dev_gr *)malloc(sizeof(struct bp_dev_gr));
+                mem_i64 s[11];
+                unsigned int q;
+                int w;
+
+                cudaMemcpy(hg, dled, sizeof(struct bp_dev_gr),
+                           cudaMemcpyDeviceToHost);
+                for (w = 0; w < 11; w++)
+                    s[w] = 0;
+                for (q = 0; q < (unsigned int)(BP_OUT * BP_EMB); q++)
+                    s[0] += hg->ge[q];
+                for (q = 0; q < (unsigned int)(BP_HID * BP_IN); q++)
+                    s[1] += hg->g1[q];
+                for (q = 0; q < (unsigned int)(BP_HID * BP_EMB); q++)
+                    s[2] += hg->gs[q];
+                for (q = 0; q < (unsigned int)(BP_HID * BP_L2W); q++)
+                    s[3] += hg->g2w[q];
+                for (q = 0; q < (unsigned int)BP_HID; q++) {
+                    s[4] += hg->ga1[q];
+                    s[9] += hg->gcs[q];
+                }
+                for (q = 0; q < (unsigned int)BP_OUT; q++)
+                    s[5] += hg->ga2[q];
+                for (q = 0; q < (unsigned int)(BP_HID * BP_IN); q++)
+                    s[6] += hg->gcf[q];
+                for (q = 0; q < (unsigned int)(BP_HID * BPCV_N * BPCV_W * BP_EMB); q++)
+                    s[7] += hg->gck[q];
+                for (q = 0; q < (unsigned int)(BP_HID * BPCV_N); q++)
+                    s[8] += hg->gcn[q];
+                for (q = 0; q < (unsigned int)(BP_CTX * BP_EMB); q++)
+                    s[10] += hg->gpos[q];
+                for (w = 0; w < 11; w++)
+                    fprintf(stderr, "led %d %lld\n", w, (long long)s[w]);
+                if (argc > 13) {
+                    FILE *dg = fopen(argv[13], "wb");
+                    fwrite(hg->ge, sizeof(mem_i64), (size_t)(BP_OUT * BP_EMB), dg);
+                    fclose(dg);
+                }
+                free(hg);
+                if (argc > 14) {
+                    FILE *dl = fopen(argv[14], "wb");
+
+                    if (dl) {
+                        fwrite(hlp, sizeof(double), (size_t)bt, dl);
+                        fclose(dl);
+                    }
+                }
+            }
+            sg = (int)(((unsigned int)BPSZ_TOT + 255u) / 256u);
+            if (sg > 1024)
+                sg = 1024;
+            k_settle<<<sg, 256>>>(bt, lr, adv);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                fprintf(stderr, "kernel: %s\n",
+                        cudaGetErrorString(cudaGetLastError()));
+                return 1;
+            }
+            done += bt;
+        }
+        cudaEventRecord(e1);
+        cudaEventSynchronize(e1);
+        cudaEventElapsedTime(&ms, e0, e1);
+        fclose(cf);
+        fprintf(stderr, "整步 %lld 样本，%.1f ms，%.0f 样本/秒\n", done, ms,
+                (double)done / (ms / 1000.0));
+        if (!save_act(op, blob, sz, &net, (mem_u32)done))
+            return 1;
+        {
+            unsigned long long fp = 0;
+
+            for (k = 0; k < (int)sz; k++)
+                fp = fp * 131 + blob[k];
+            printf("gpu fp %llu step %u lock %d\n", fp, (mem_u32)done, (int)lr_last);
+        }
+        return 0;
+    }
 
     if (is_flow) {
         double capv = argc > 8 ? atof(argv[8]) : 17300.0;
@@ -375,7 +692,7 @@ int main(int argc, char **argv)
                     cudaMemcpy(dtgt, htgt, (size_t)cnt * 4,
                                cudaMemcpyHostToDevice);
                     cudaMemset(dgr, 0, (size_t)nblk * sizeof(struct bp_dev_gr));
-                    k_run<<<grid, block>>>(dctx, dtgt, cnt, dloss, dchk, 0);
+                    k_run<<<grid, block>>>(dctx, dtgt, cnt, dloss, dchk, 0, NULL);
                     if (cudaDeviceSynchronize() != cudaSuccess) {
                         fprintf(stderr, "kernel: %s\n",
                                 cudaGetErrorString(cudaGetLastError()));
@@ -414,7 +731,7 @@ int main(int argc, char **argv)
                            cudaMemcpyHostToDevice);
                 ae_flow_ack(&fl, cnt);
                 cudaMemset(dgr, 0, (size_t)nblk * sizeof(struct bp_dev_gr));
-                k_run<<<grid, block>>>(dctx, dtgt, cnt, dloss, dchk, 0);
+                k_run<<<grid, block>>>(dctx, dtgt, cnt, dloss, dchk, 0, NULL);
                 if (cudaDeviceSynchronize() != cudaSuccess) {
                     fprintf(stderr, "kernel: %s\n",
                             cudaGetErrorString(cudaGetLastError()));
@@ -448,7 +765,7 @@ int main(int argc, char **argv)
             cudaEventCreate(&e1);
             cudaEventRecord(e0);
             for (int r = 0; r < reps; r++)
-                k_run<<<grid, block>>>(dctx, dtgt, nwin, NULL, NULL, 1);
+                k_run<<<grid, block>>>(dctx, dtgt, nwin, NULL, NULL, 1, NULL);
             cudaEventRecord(e1);
             cudaEventSynchronize(e1);
             cudaEventElapsedTime(&ms, e0, e1);
@@ -471,7 +788,7 @@ int main(int argc, char **argv)
         cudaEventCreate(&e1);
         cudaEventRecord(e0);
         k_run<<<grid, block>>>(dctx, dtgt, nwin, dloss,
-                               want_grad ? dchk : NULL, 0);
+                               want_grad ? dchk : NULL, 0, NULL);
         cudaEventRecord(e1);
         cudaEventSynchronize(e1);
         cudaEventElapsedTime(&ms, e0, e1);
