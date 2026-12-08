@@ -250,7 +250,7 @@ Two words for two things: **virtual memory** is a wide address range promised to
 
 `/vmtest` covers a low write, a cross-window write, the last page, fork isolation, pool exhaustion (SIGSEGV) and an address outside the promise (SIGSEGV).
 
-`memoria` is a fixed-point network: 16 inputs, 32 hidden units, 3 units of depth, Hebbian plasticity on the last layer and habituation. It eats real values from the kernel — uptime sawtooth and thread load — at 10 Hz and reports every 10 seconds.
+`memoria` takes one step as one thought: the input is sixteen values of the kernel's own truth — uptime phase, tick jitter, link and audio state, packet rate, receive backlog, process and thread load, disk activity, error pressure, link churn, bias, plus the four the core carries over from its last beat; the output is a set of drives. The shape is one chain unit, three subnets (VKQ / QVK / KQV) with three processors each, and three slots used as time layers. Two plasticity mechanisms: per-channel adaptation (habituation, about a second) and readout Hebbian on a minute scale, gated on novelty, with a pull back toward the prior every 64 steps. It runs at 10 Hz and prints a line every 10 seconds.
 
 Since F003.30 it is a real background process, not a kernel thread. It has PID 2, priority 8 in the fair class, its own shard, and its 462,124 bytes of weights live at the head of its own heap rather than in the kernel BSS. The first `memset` in `mem_init` faults 113 times and takes 113 shards on demand; the log shows `memoria: task 1 pid=2 shard=1` followed by `vm: shard 1/1024 at 0x81008000 kernel`.
 
