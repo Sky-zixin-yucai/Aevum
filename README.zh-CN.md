@@ -29,7 +29,7 @@ Aevum 是一个开源 3D 角色与世界运行时。仓库里有两条线，它�
 | 渲染引擎 | `engine/` | 可运行；`validate.html` 是主要验证入口 |
 | 裸机内核 x86 | `src/kernel/host/console/robot/` | 原位保留，作为 Fortuna 的行为和测试对照，不再扩展功能 |
 | Forge | `interface/web/forge/` | 3R 机械臂结构树、视口、Inspector、身体描述下发、手动目标、GRAB/SWEEP 演示；车辆作为 3R avatar，带四轮关节反馈和四态车相机 |
-| Fortuna | `src/kernel/fortuna/` | 从零实现，目标 RISC-V。S-mode 内核、U-mode shell、每进程 Sv32 地址空间、信号、管道、virtio-blk 上的 FortunaFS、虚拟内存与分片机，以及常驻行为核 |
+| Fortuna | `src/kernel/fortuna/` | 从零实现，目标 RISC-V。S-mode 内核、U-mode shell、每进程 Sv32 地址空间、信号、管道、virtio-blk 上的 FortunaFS、虚拟内存与分片机，以及常驻的定点网络 |
 | RV32 机器 | `tools/machine/` | 自造的 RV32 机器，直接加载 Fortuna 的 ELF：Win32 窗口版、Linux 控制台版、Windows 批处理验证器 |
 | 串口桥 | `src/kernel/host/bridge/` | 把内核 COM1 差量帧转为 WebSocket，并下发 `B/J/R` 命令 |
 | 呈现层 | `interface/` | world、desktop、console；不属于引擎核心 |
@@ -42,9 +42,9 @@ Aevum 是一个开源 3D 角色与世界运行时。仓库里有两条线，它�
 | --- | --- | --- |
 | 引擎 | WebGL2 世界：地形、天气、水体、植被、LOD；PMX、VRM、Live2D 角色 | PBR/MToon、SpringBone、VRM 表情 Morph、Live2D physics3 |
 | x86 内核 | QEMU 启动、3R 机械臂控制、ring3 任务、COW fork、信号、管道、console fd、池压测 | 文件系统、ELF 加载、SMP；功能已冻结 |
-| Fortuna | QEMU RV32 `virt` 与 RV32 机器上都能启动，U-mode shell、fork/wait、信号、管道、FortunaFS、按需兑现的分片机、pid 2 的行为核 | swap、COW、`mmap`、嵌套目录、完整作业控制 |
+| Fortuna | QEMU RV32 `virt` 与 RV32 机器上都能启动，U-mode shell、fork/wait、信号、管道、FortunaFS、按需兑现的分片机、pid 2 的 memoria | swap、COW、`mmap`、嵌套目录、完整作业控制 |
 | RV32 机器 | 把 Fortuna 的 ELF 装进 Win32 窗口，每帧四万条指令；控制台版跑同一批镜像 | virtio-blk/net 设备、窗口缩放 |
-| 行为核 · 行为智能 | 16384 词表逐字覆盖语料，零未登录；1200 万步权重已迁移，整步在卡上跑、与主机逐位一致 | 迁移后尚未在 16384 表下续训到收敛 |
+| 行为智能 | 16384 词表逐字覆盖语料，零未登录；1200 万步权重已迁移，整步在卡上跑、与主机逐位一致 | 迁移后尚未在 16384 表下续训到收敛 |
 
 ## 渲染引擎
 
@@ -235,8 +235,8 @@ P2–P8 的完整施工记录在 [`src/kernel/host/console/robot/README.md`](src
 | 分片机 | 存储 1024 × 4 KiB（4 MiB），全局位图；首次触碰领片，片只在整台分片机释放时归还 |
 | 文件系统 | 只读 ramfs 承载测试程序；virtio-blk 上挂 FortunaFS v1，支持创建、追加、截断、删除、重命名和 inode/根目录回写 |
 | 设备 | virtio-blk legacy/modern MMIO 与 8 槽写穿缓存；virtio-net；PCIe/xHCI/USB 主机栈、HCI、L2CAP/RFCOMM、HFP SLC、A2DP 源端 |
-| 行为核 | `memoria` 是 PID 2，10 Hz，462 KB 权重住在自己的分片机里 |
-| 行为核 · 行为智能 | 字符级定点 Q20，16384 词表、参数 1,447,936，跑在主机与显卡侧 |
+| memoria | `memoria` 是 PID 2，10 Hz，462 KB 权重住在自己的分片机里 |
+| 行为智能 | 字符级定点 Q20，16384 词表、参数 1,447,936，跑在主机与显卡侧 |
 | 机器 | `tools/machine/` 在窗口或控制台里直接启动这些 ELF，不经过 QEMU |
 
 #### 虚拟内存与分片机
@@ -250,17 +250,15 @@ P2–P8 的完整施工记录在 [`src/kernel/host/console/robot/README.md`](src
 
 `/vmtest` 覆盖低端写、跨窗口写、末页、fork 后隔离、存储耗尽（SIGSEGV）和许诺之外（SIGSEGV）六项。
 
-#### 行为核
-
-`memoria` 是定点行为核：16 个输入、32 个隐单元、3 层深度、末层 Hebbian 可塑性与习惯化。它按 10 Hz 吃内核里的真值——uptime 锯齿和线程负载——每 10 秒打一行报告。
+`memoria` 是定点网络：16 个输入、32 个隐单元、3 层深度、末层 Hebbian 可塑性与习惯化。它按 10 Hz 吃内核里的真值——uptime 锯齿和线程负载——每 10 秒打一行报告。
 
 F003.30 之后它是正经的后台进程，不是内核线程：PID 2、fair 类 priority 8、有自己的分片机，462,124 字节权重放在自己堆首而不是内核 BSS。`mem_init` 的第一次 `memset` 触发 113 次缺页，按需领下 113 片；日志是 `memoria: task 1 pid=2 shard=1`，随后 `vm: shard 1/1024 at 0x81008000 kernel`。
 
-<a href="docs/assets/readme/kernel/fortuna-win-ps.png"><img src="docs/assets/readme/kernel/fortuna-win-ps.png" width="720" alt="RV32 机器窗口里的 Fortuna：storage 1024 x 4 KiB，行为核是 pid 2"></a>
+<a href="docs/assets/readme/kernel/fortuna-win-ps.png"><img src="docs/assets/readme/kernel/fortuna-win-ps.png" width="720" alt="RV32 机器窗口里的 Fortuna：storage 1024 x 4 KiB，memoria 是 pid 2"></a>
 
 <p align="center"><sub>RV32 机器窗口里跑的 Fortuna：<code>storage 1024 x 4 KiB</code>、<code>memoria: task 1 pid=2 shard=1</code>、两条内核缺页，以及 <code>ps</code> 里 fair 列的 PID 2。</sub></p>
 
-行为核仍然跑 S 模式，所以永远不会回 U 模式，也收不到信号：`kill 2` 能把 pending 置上，没有东西会消费它。它不可 `fork`、没有 `argv/envp`、不会 `exit`——常驻是设计，不是缺失。同样地，权重快照、unit 生长、hidden 加宽、NPC 层和语音生成在 `common/memoria/` 里都有实现，内核侧目前没有调用点；这份空缺逐条记在 [`docs/kernel/fortuna-tasks.md`](docs/kernel/fortuna-tasks.md)。
+它仍然跑 S 模式，所以永远不会回 U 模式，也收不到信号：`kill 2` 能把 pending 置上，没有东西会消费它。它不可 `fork`、没有 `argv/envp`、不会 `exit`——常驻是设计，不是缺失。同样地，权重快照、unit 生长、hidden 加宽、NPC 层和语音生成在 `common/memoria/` 里都有实现，内核侧目前没有调用点；这份空缺逐条记在 [`docs/kernel/fortuna-tasks.md`](docs/kernel/fortuna-tasks.md)。
 
 构建与验收：
 

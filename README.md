@@ -29,7 +29,7 @@ Code is MPL-2.0. Models, motions and textures keep their own licenses; putting t
 | Render engine | `engine/` | Runs. `validate.html` is the main verification entry. |
 | x86 bare-metal kernel | `src/kernel/host/console/robot/` | Kept in place as the behaviour and test reference for Fortuna. Features frozen. |
 | Forge workbench | `interface/web/forge/` | 3R manipulator tree, viewport, inspector, body description, manual targets, GRAB/SWEEP demos; a vehicle avatar with four wheel joints and four camera modes |
-| Fortuna kernel | `src/kernel/fortuna/` | Written from scratch, targets RISC-V. S-mode kernel, U-mode shell, per-process Sv32 spaces, signals, pipes, FortunaFS on virtio-blk, virtual memory with shards, and a resident behaviour core. |
+| Fortuna kernel | `src/kernel/fortuna/` | Written from scratch, targets RISC-V. S-mode kernel, U-mode shell, per-process Sv32 spaces, signals, pipes, FortunaFS on virtio-blk, virtual memory with shards, and a resident fixed-point network. |
 | RV32 machine | `tools/machine/` | A hand-written RV32 machine that boots Fortuna ELFs: Win32 window build, Linux console build, Windows batch verifier |
 | Serial bridge | `src/kernel/host/bridge/` | Turns the kernel's COM1 delta frames into WebSocket messages and sends `B/J/R` back |
 | Web / desktop layer | `interface/` | world, desktop, console; not part of the engine core |
@@ -42,9 +42,9 @@ Code is MPL-2.0. Models, motions and textures keep their own licenses; putting t
 | --- | --- | --- |
 | Engine | WebGL2 world with terrain, weather, water, vegetation, LOD; PMX, VRM, Live2D characters | PBR/MToon, SpringBone, VRM expression morphs, Live2D physics3 |
 | x86 kernel | Boots in QEMU, 3R arm control, ring3 tasks, COW fork, signals, pipes, console fds, pool stress | FS, ELF loader, SMP; features frozen |
-| Fortuna | Boots in QEMU RV32 `virt` and on the RV32 machine, U-mode shell, fork/wait, signals, pipes, FortunaFS, demand-paged shards, behaviour core as pid 2 | swap, COW, `mmap`, nested directories, full job control |
+| Fortuna | Boots in QEMU RV32 `virt` and on the RV32 machine, U-mode shell, fork/wait, signals, pipes, FortunaFS, demand-paged shards, memoria as pid 2 | swap, COW, `mmap`, nested directories, full job control |
 | RV32 machine | Loads Fortuna ELFs into a Win32 window at ~62 fps instruction budget, console build runs the same images | virtio-blk/net devices, window resize |
-| Behaviour core · behaviour intelligence | 16384-entry vocabulary covering the corpus with zero unknowns; 12M-step weights migrated, a whole step runs on the card and matches the host bit for bit | Not yet retrained to convergence under the 16384 table |
+| Behaviour intelligence | 16384-entry vocabulary covering the corpus with zero unknowns; 12M-step weights migrated, a whole step runs on the card and matches the host bit for bit | Not yet retrained to convergence under the 16384 table |
 
 ## Render engine
 
@@ -235,8 +235,8 @@ The full P2–P8 construction log lives in [`src/kernel/host/console/robot/READM
 | Shards | Storage is 1024 × 4 KiB (4 MiB) with a global bitmap; a page is taken on first touch and never returned until the shard is freed |
 | File system | Read-only ramfs with the test binaries, plus FortunaFS v1 on virtio-blk: create, append, truncate, remove, rename, inode and root directory writeback |
 | Devices | virtio-blk legacy and modern MMIO with an 8-slot write-through cache; virtio-net; PCIe/xHCI/USB host stack, HCI, L2CAP/RFCOMM, HFP SLC, A2DP source |
-| Behaviour core | `memoria` as PID 2, 10 Hz, 462 KB of weights resident in its own shard |
-| Behaviour core · behaviour intelligence | Character-level fixed-point Q20, 16384-entry vocabulary, 1,447,936 parameters, running on host and GPU |
+| memoria | `memoria` as PID 2, 10 Hz, 462 KB of weights resident in its own shard |
+| Behaviour intelligence | Character-level fixed-point Q20, 16384-entry vocabulary, 1,447,936 parameters, running on host and GPU |
 | Machine | `tools/machine/` boots these ELFs in a window or a console, no QEMU |
 
 #### Virtual memory and shards
@@ -250,13 +250,11 @@ Two words for two things: **virtual memory** is a wide address range promised to
 
 `/vmtest` covers a low write, a cross-window write, the last page, fork isolation, pool exhaustion (SIGSEGV) and an address outside the promise (SIGSEGV).
 
-#### Behaviour core
-
-`memoria` is a fixed-point behaviour core: 16 inputs, 32 hidden units, 3 units of depth, Hebbian plasticity on the last layer and habituation. It eats real values from the kernel — uptime sawtooth and thread load — at 10 Hz and reports every 10 seconds.
+`memoria` is a fixed-point network: 16 inputs, 32 hidden units, 3 units of depth, Hebbian plasticity on the last layer and habituation. It eats real values from the kernel — uptime sawtooth and thread load — at 10 Hz and reports every 10 seconds.
 
 Since F003.30 it is a real background process, not a kernel thread. It has PID 2, priority 8 in the fair class, its own shard, and its 462,124 bytes of weights live at the head of its own heap rather than in the kernel BSS. The first `memset` in `mem_init` faults 113 times and takes 113 shards on demand; the log shows `memoria: task 1 pid=2 shard=1` followed by `vm: shard 1/1024 at 0x81008000 kernel`.
 
-<a href="docs/assets/readme/kernel/fortuna-win-ps.png"><img src="docs/assets/readme/kernel/fortuna-win-ps.png" width="720" alt="Fortuna in the RV32 machine: storage 1024 x 4 KiB, behaviour core as pid 2"></a>
+<a href="docs/assets/readme/kernel/fortuna-win-ps.png"><img src="docs/assets/readme/kernel/fortuna-win-ps.png" width="720" alt="Fortuna in the RV32 machine: storage 1024 x 4 KiB, memoria as pid 2"></a>
 
 <p align="center"><sub>Fortuna running in the RV32 machine window: <code>storage 1024 x 4 KiB</code>, <code>memoria: task 1 pid=2 shard=1</code>, two kernel shard faults, and <code>ps</code> showing PID 2 in the fair column.</sub></p>
 
