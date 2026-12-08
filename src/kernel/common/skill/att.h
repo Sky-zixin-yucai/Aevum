@@ -22,7 +22,7 @@
  * 因为要对数域做减法，定点做不了；每步只有 ctx×ctx 次，不影响整体。
  */
 #define ATT_CTX 64
-#define ATT_DIM 32
+#define ATT_DIM 64
 #define ATT_TAIL 8
 #define ATT_OUT (ATT_TAIL * ATT_DIM)
 

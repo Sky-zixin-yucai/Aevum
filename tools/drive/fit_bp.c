@@ -479,6 +479,8 @@ int main(int argc, char **argv)
             bp_set_diag(1);
         else if (!strcmp(argv[i], "--nopen"))
             g_nopen = 1;
+        else if (!strcmp(argv[i], "--exam"))
+            bp_set_exam(1);
         else if (!strcmp(argv[i], "--noatt"))
             bp_set_noatt(1);
         else if (!strcmp(argv[i], "--probe") && i + 1 < argc)
@@ -599,8 +601,9 @@ int main(int argc, char **argv)
                 g_step += take;
                 g_cnt += take;
                 if (g_cnt >= 2000u) {
-                    fprintf(stderr, "%u,%lld,%u\n", g_step,
-                            g_loss / (long long)g_cnt, bp_steps());
+                    fprintf(stderr, "%u,%lld,%u,%d\n", g_step,
+                            g_loss / (long long)g_cnt, bp_steps(),
+                            (int)(bp_score_mean() + 0.5));
                     g_loss = 0;
                     g_cnt = 0;
                 }
@@ -611,8 +614,9 @@ int main(int argc, char **argv)
                 g_step++;
                 g_cnt++;
                 if ((g_step % 2000u) == 0u) {
-                    fprintf(stderr, "%u,%lld,%u\n", g_step,
-                            g_loss / (long long)g_cnt, bp_steps());
+                    fprintf(stderr, "%u,%lld,%u,%d\n", g_step,
+                            g_loss / (long long)g_cnt, bp_steps(),
+                            (int)(bp_score_mean() + 0.5));
                     g_loss = 0;
                     g_cnt = 0;
                 }

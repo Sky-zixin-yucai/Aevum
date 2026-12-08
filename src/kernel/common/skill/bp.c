@@ -37,7 +37,7 @@
  */
 #define BP_L1 4096
 #define BP_L1W 16
-#define BP_L2W 64
+#define BP_L2W 16
 #define BONE (1 << BSHIFT)
 /*
  * 权重上限 ±0.5。给到 ±8 时 256 项求和能把分数推到几百，softmax 饱和；
@@ -58,6 +58,23 @@
 #define BP_ECLAMP (BONE)
 #define BP_PCLAMP (BONE / 2)
 
+/*
+ * 同一段数学，两种跑法。
+ *   主机：BP_NT=1、BP_T0=0，循环一步一步走，和原来的串行逐位相同。
+ *   设备：BP_NT=blockDim.x、BP_T0=threadIdx.x，4096 条切片按线程铺开。
+ * BP_SYNC 只在设备上立栅栏，主机上是空语句。
+ */
+#ifdef BP_DEVICE
+#define BP_PPF static __device__
+#define BP_NT (blockDim.x)
+#define BP_T0 (threadIdx.x)
+#define BP_SYNC() __syncthreads()
+#include "bp_dev.h"
+#else
+#define BP_PPF static
+#define BP_NT 1u
+#define BP_T0 0u
+#define BP_SYNC()
 static mem_fx *bpe;    /* BP_OUT × BP_EMB，每个字一个向量 */
 static mem_fx *bpw1;   /* 第一层细核：BP_L1 × BP_L1W，与 BP_HID × BP_IN 同尺寸，直接复用这块 */
 static mem_fx *bpw2;   /* 第二层组合：BP_HID × BP_L2W */
@@ -189,6 +206,11 @@ static mem_i64 *bcgck;          /* 局部核的批账 */
 static mem_i64 *bcgcn;          /* 子核幅度的批账 */
 static mem_i64 *bcgcs;          /* BP_HID */
 static mem_i64 *bpge;          /* 嵌入表梯度账 */
+static int bp_exam;      /* 阶段性考试：开则按分数缩放该样本的学习量 */
+static int bp_lref = 7600;  /* 本轮考试的基准，千分位 bit，摸底后冻结 */
+static unsigned int bp_lref_n;  /* 摸底样本数，满 4096 就冻住基准 */
+static mem_i64 bp_s_sum;    /* 分数累计，报均值用 */
+static unsigned int bp_s_n;
 static mem_i64 *bpg1;          /* W1 梯度账 */
 static mem_i64 *bpgp;          /* 投影梯度账 */
 static mem_i64 *bpga1;         /* b1 梯度账 */
@@ -203,6 +225,68 @@ static double bp_oscale = 1.0;
 void bp_set_lrfix(mem_fx lr)
 {
     bp_lrfix = (mem_i32)lr;
+}
+
+/*
+ * 阶段性考试：这一步考几分。
+ *   S = 100 - 20*(L - Lref + 2)
+ * L 是这一步的交叉熵（bit），Lref 是这一阶段开始时摸底得到的水平。
+ * 100 分：比摸底好 2 bit；80 分：好 1 bit（正确字概率翻倍）；60 分：正好平手；
+ * 0 分：差 3 bit 以上。分数只决定这一步学多少，没有负号，也不压低错项。
+ *
+ * 基准必须冻住。早先让它跟着训练流滑动（时间常数 4096 步），结果 Lref 必然
+ * 追平 L，分数恒在 100 附近，等于全程满分、什么也没区分——那不算考试。
+ * 现在的口径是"阶段考"：开头 4096 个样本拿来摸底，之后整轮都按这个基准评分。
+ */
+static int bp_score(int loss)
+{
+    int s = 100 - (loss - bp_lref + 2000) / 50;
+
+    if (s < 0)
+        s = 0;
+    if (s > 100)
+        s = 100;
+    return s;
+}
+
+void bp_set_exam(int on)
+{
+    bp_exam = on > 0 ? 1 : 0;
+    bp_s_sum = 0;
+    bp_s_n = 0;
+    bp_lref_n = 0;
+}
+
+/*
+ * 摸底：前 4096 个样本按算术平均定出本轮基准，之后一律不动。
+ */
+static void bp_exam_track(int loss)
+{
+    if (bp_lref_n >= 4096u)
+        return;
+    bp_lref_n++;
+    if (bp_lref_n == 1u)
+        bp_lref = loss;
+    else
+        bp_lref += (loss - bp_lref) / (int)bp_lref_n;
+}
+
+/*
+ * 把分数折成学习量的倍数，25% 到 100%。
+ * 低分只是给得少，不是罚：留个下限，免得一句难句把这一步直接停掉。
+ */
+static int bp_exam_fac(int sc)
+{
+    return 25 + (75 * sc) / 100;
+}
+
+/*
+ * 给外部读分数：训练日志里要能画出分数曲线，不然考试只存在内存里，
+ * 跑完只剩一个 bpc，看不出"什么时候开始答得出"。
+ */
+double bp_score_mean(void)
+{
+    return bp_s_n ? (double)bp_s_sum / (double)bp_s_n : 0.0;
 }
 
 void bp_set_batch(int n)
@@ -241,7 +325,7 @@ void bp_set_noatt(int on)
 /* BPR4：输出层与嵌入绑定，W2 换成 BP_HID×BP_EMB 的投影。 */
 #define BP_MAGIC4 0x42505234u
 /* BPR5：词表 256 字节 → 4096 字符，宽度全变，旧档一律拒收。 */
-#define BP_MAGIC5 0x4250524fu  /* 子核改为各带上下文窗口，旧档作废 */
+#define BP_MAGIC5 0x42505252u  /* 子核改为各带上下文窗口，旧档作废 */
 
 static int bp_rand(void)
 {
@@ -249,7 +333,9 @@ static int bp_rand(void)
     return (int)(bprnd >> 16) - 32768;
 }
 
-static int bp_wclamp(mem_i64 v)
+#endif
+
+BP_PPF int bp_wclamp(mem_i64 v)
 {
     if (v > BP_WCLAMP)
         return (int)BP_WCLAMP;
@@ -258,7 +344,7 @@ static int bp_wclamp(mem_i64 v)
     return (int)v;
 }
 
-static int bp_aclamp(mem_i64 v)
+BP_PPF int bp_aclamp(mem_i64 v)
 {
     if (v > BP_ACLAMP)
         return (int)BP_ACLAMP;
@@ -266,6 +352,8 @@ static int bp_aclamp(mem_i64 v)
         return (int)-BP_ACLAMP;
     return (int)v;
 }
+
+#ifndef BP_DEVICE
 
 void bp_init(void)
 {
@@ -568,6 +656,8 @@ void bp_stats(void)
 {
     unsigned int u, n;
 
+    printf("score: mean=%.1f n=%u\n",
+           bp_s_n ? (double)bp_s_sum / (double)bp_s_n : 0.0, bp_s_n);
     printf("stats: |w1|=%.1f |cfw|=%.1f |k|=%.1f |cs|=%.1f |c|=%.1f\n",
            bp_absfx(bpw1, (size_t)BP_HID * BP_IN),
            bp_absfx(bpcfw, (size_t)BP_HID * BP_IN),
@@ -1153,6 +1243,8 @@ static void bp_flush(void)
     bp_batchn_now = 0;
 }
 
+#endif  /* BP_DEVICE：主机侧的账本和串行路径到此为止 */
+
 /*
  * ===== 按样本并行 =====
  *
@@ -1167,6 +1259,7 @@ static void bp_flush(void)
  * 注意力暂时不走：att 的表和 dy 缓冲也是全局的，要一并线程化工作量翻倍，
  * 而实测开不开它读数一样（6.740 对 6.740）。先把并行跑通，mult 再补。
  */
+#ifndef BP_DEVICE
 static mem_fx pbpxw[BP_CTX * BP_EMB];
 static mem_fx pbpx[BP_IN];
 static mem_fx pbph[BP_HID];
@@ -1202,78 +1295,74 @@ static mem_i64 pbcgcs[BP_HID];
                           pbpcfn, pbpcfd, pbcgcf,                \
                           pba1n, pba1, pbda1, pbpg2w,             \
                           pbcvn, pbcvc, pbcgck, pbcgcs, pbcgcn, pbpcsn)
+#endif
 
-static void pp_put(const unsigned short *ctx)
+/* 摊开给线程：主机 NT=1、T0=0，就是原来那一条一条的串行。 */
+BP_PPF void pp_put(const unsigned short *ctx)
 {
-    unsigned int t;
-    unsigned int k;
+    unsigned int n;
 
-    for (t = 0; t < BP_CTX; t++) {
+    for (n = BP_T0; n < (unsigned int)(BP_CTX * BP_EMB); n += BP_NT) {
+        unsigned int t = n / BP_EMB;
+        unsigned int k = n % BP_EMB;
         const mem_fx *row = &bpe[(size_t)ctx[t] * BP_EMB];
-        mem_fx *dst = &pbpxw[(size_t)t * BP_EMB];
 
         pbpctx[t] = ctx[t];
-        for (k = 0; k < BP_EMB; k++)
-            dst[k] = (mem_fx)bp_aclamp((mem_i64)row[k] +
-                                       bppos[(size_t)t * BP_EMB + k]);
+        pbpxw[n] = (mem_fx)bp_aclamp((mem_i64)row[k] + bppos[n]);
     }
+    BP_SYNC();
 }
 
-static void pp_run(void)
+BP_PPF void pp_run(void)
 {
+    unsigned int n;
+    unsigned int m;
     unsigned int u;
     unsigned int i;
     unsigned int k;
+    unsigned int i2;
     int base = BP_CTX - 1;
 
-    for (k = 0; k < (unsigned int)ATT_TAIL; k++) {
-        int t = base - (ATT_TAIL - 1) + (int)k;
+    for (n = BP_T0; n < (unsigned int)(ATT_TAIL * BP_EMB); n += BP_NT) {
+        int t = base - (ATT_TAIL - 1) + (int)(n / BP_EMB);
 
-        for (i = 0; i < (unsigned int)BP_EMB; i++)
-            pbpx[k * BP_EMB + i] =
-                (t >= 0 && t < BP_CTX) ? pbpxw[(size_t)t * BP_EMB + i] : 0;
+        i2 = n % BP_EMB;
+        pbpx[n] = (t >= 0 && t < BP_CTX) ? pbpxw[(size_t)t * BP_EMB + i2] : 0;
     }
-    for (k = (unsigned int)ATT_TAIL * BP_EMB; k < (unsigned int)BP_IN; k++)
-        pbpx[k] = 0;
-    for (k = 0; k < (unsigned int)ATT_TAIL; k++) {
-        const mem_fx *e0 = &pbpx[(size_t)k * BP_EMB];
-        const mem_fx *em = k > 0 ? &pbpx[(size_t)(k - 1) * BP_EMB] : e0;
+    for (n = (unsigned int)(ATT_TAIL * BP_EMB) + BP_T0; n < (unsigned int)BP_IN;
+         n += BP_NT)
+        pbpx[n] = 0;
+    BP_SYNC();
+    for (n = BP_T0; n < (unsigned int)(ATT_TAIL * BP_EMB); n += BP_NT) {
+        unsigned int f = n / BP_EMB;
+        const mem_fx *e0 = &pbpx[(size_t)f * BP_EMB];
+        const mem_fx *em = f > 0 ? &pbpx[(size_t)(f - 1) * BP_EMB] : e0;
+        mem_i64 v = ((mem_i64)e0[i2 = n % BP_EMB] - em[i2]) * 4;
+        mem_i64 a = v < 0 ? -v : v;
 
-        for (i = 0; i < (unsigned int)BP_EMB; i++) {
-            mem_i64 v = ((mem_i64)e0[i] - em[i]) * 4;
-            mem_i64 a = v < 0 ? -v : v;
-
-            pbpcfn[(size_t)k * BP_EMB + i] = (mem_fx)bp_aclamp(v);
-            pbpcfd[(size_t)k * BP_EMB + i] =
-                (mem_fx)((v * BONE) / (BONE + a));
-        }
+        pbpcfn[n] = (mem_fx)bp_aclamp(v);
+        pbpcfd[n] = (mem_fx)((v * BONE) / (BONE + a));
     }
-    for (u = 0; u < BP_HID; u++) {
-        unsigned int n2;
+    BP_SYNC();
+    for (m = BP_T0; m < (unsigned int)(BP_HID * BPCV_N); m += BP_NT) {
+        unsigned int uu = m / (unsigned int)BPCV_N;
+        unsigned int n2 = m % (unsigned int)BPCV_N;
+        mem_i64 s = 0;
+        mem_i64 a;
+        unsigned int j2;
 
-        for (n2 = 0; n2 < (unsigned int)BPCV_N; n2++) {
-            mem_i64 s = 0;
-            unsigned int j2;
-
-            for (j2 = 0; j2 < BPCV_W; j2++)
-                for (i = 0; i < (unsigned int)BP_EMB; i++)
-                    s += (mem_i64)bpcvk[(((size_t)u * BPCV_N + n2) * BPCV_W +
-                                        (size_t)j2) * BP_EMB + i] *
-                         pbpx[(size_t)BPCV_FRAME(n2, j2) * BP_EMB + i];
-            pbcvn[(size_t)u * BPCV_N + n2] = (mem_fx)bp_aclamp(s >> BSHIFT);
-            {
-                mem_i64 a = pbcvn[(size_t)u * BPCV_N + n2] < 0 ?
-                            -(mem_i64)pbcvn[(size_t)u * BPCV_N + n2] :
-                             (mem_i64)pbcvn[(size_t)u * BPCV_N + n2];
-
-                pbcvc[(size_t)u * BPCV_N + n2] =
-                    (mem_fx)(((mem_i64)pbcvn[(size_t)u * BPCV_N + n2] * BONE) /
-                             (BONE + a));
-            }
-        }
+        for (j2 = 0; j2 < BPCV_W; j2++)
+            for (i = 0; i < (unsigned int)BP_EMB; i++)
+                s += (mem_i64)bpcvk[(((size_t)uu * BPCV_N + n2) * BPCV_W +
+                                    (size_t)j2) * BP_EMB + i] *
+                     pbpx[(size_t)BPCV_FRAME(n2, j2) * BP_EMB + i];
+        pbcvn[m] = (mem_fx)bp_aclamp(s >> BSHIFT);
+        a = pbcvn[m] < 0 ? -(mem_i64)pbcvn[m] : (mem_i64)pbcvn[m];
+        pbcvc[m] = (mem_fx)(((mem_i64)pbcvn[m] * BONE) / (BONE + a));
     }
+    BP_SYNC();
     /* 第一层细切片，与串行同构：环形成员、每段 BP_L1W 维。 */
-    for (k = 0; k < (unsigned int)BP_L1; k++) {
+    for (k = BP_T0; k < (unsigned int)BP_L1; k += BP_NT) {
         mem_i64 s = 0;
         const mem_fx *w = &bpw1[(size_t)k * BP_L1W];
         unsigned int j2;
@@ -1288,7 +1377,8 @@ static void pp_run(void)
             pba1[k] = (mem_fx)(((mem_i64)pba1n[k] * BONE) / (BONE + a));
         }
     }
-    for (u = 0; u < BP_HID; u++) {
+    BP_SYNC();
+    for (u = BP_T0; u < BP_HID; u += BP_NT) {
         mem_i64 z = bpb1[u];
         const mem_fx *w = &bpw2[(size_t)u * BP_L2W];
 
@@ -1314,14 +1404,16 @@ static void pp_run(void)
             pbph[u] = (mem_fx)((mem_i64)pbpz[u] * BONE / (BONE + a));
         }
     }
-    for (k = 0; k < (unsigned int)BP_EMB; k++) {
+    BP_SYNC();
+    for (k = BP_T0; k < (unsigned int)BP_EMB; k += BP_NT) {
         mem_i64 s = 0;
 
         for (u = 0; u < BP_HID; u++)
             s += (mem_i64)bpwp[(size_t)u * BP_EMB + k] * pbph[u];
         pbpzp[k] = (mem_fx)bp_aclamp(s >> BSHIFT);
     }
-    for (i = 0; i < (unsigned int)BP_OUT; i++) {
+    BP_SYNC();
+    for (i = BP_T0; i < (unsigned int)BP_OUT; i += BP_NT) {
         mem_i64 s = bpb2[i];
         const mem_fx *w = &bpe[(size_t)i * BP_EMB];
 
@@ -1329,79 +1421,167 @@ static void pp_run(void)
             s += ((mem_i64)w[k] * pbpzp[k]) >> BSHIFT;
         pbpl[i] = (mem_fx)bp_aclamp(s);
     }
+    BP_SYNC();
 }
 
-static int pp_grad(unsigned int target, mem_fx *dlog, double *lp_out)
+BP_PPF int pp_grad(unsigned int target, mem_fx *dlog, double *lp_out)
 {
-    double mx = pbpl[0] / (double)BONE;
-    double sum = 0.0;
-    double p[BP_OUT];
+#ifdef BP_DEVICE
+    /*
+     * 概率表放共享内存：2048 个 double = 16 KB，一块一份。
+     * 放在显存里，0 号线程顺序累加那 2048 次会变成 2048 次远读，那才是主轴。
+     */
+    __shared__ double sp[BP_OUT];
+    __shared__ int smx;
+    __shared__ double ssum;
+#else
+    double sp[BP_OUT];
+    int smx;
+    double ssum;
+#endif
     unsigned int i;
+    double mx;
     int loss;
 
-    for (i = 1; i < (unsigned int)BP_OUT; i++) {
-        double v = pbpl[i] / (double)BONE;
+    /*
+     * 最大值：整数比大小，谁先谁后都一样，所以分片取最再归约也没差。
+     * 指数和与归一化必须按 0..BP_OUT-1 的顺序来，才和原来的 double 求和逐位相同，
+     * 那一步交给 0 号线程顺序走（2048 次共享内存读，微秒级）。
+     */
+    if (BP_T0 == 0u)
+        smx = (int)pbpl[0];
+    BP_SYNC();
+    for (i = BP_T0; i < (unsigned int)BP_OUT; i += BP_NT) {
+#ifdef BP_DEVICE
+        atomicMax(&smx, (int)pbpl[i]);
+#else
+        if ((int)pbpl[i] > smx)
+            smx = (int)pbpl[i];
+#endif
+    }
+    BP_SYNC();
+    mx = (double)smx / (double)BONE;
 
-        if (v > mx)
-            mx = v;
+    for (i = BP_T0; i < (unsigned int)BP_OUT; i += BP_NT)
+        sp[i] = exp(pbpl[i] / (double)BONE - mx);
+    BP_SYNC();
+    if (BP_T0 == 0u) {
+        double s = 0.0;
+
+        for (i = 0; i < (unsigned int)BP_OUT; i++)
+            s += sp[i];
+        ssum = s;
     }
-    for (i = 0; i < (unsigned int)BP_OUT; i++) {
-        p[i] = exp(pbpl[i] / (double)BONE - mx);
-        sum += p[i];
+    BP_SYNC();
+    {
+        double pt = sp[target] / ssum;
+        double lp = log(pt > 1e-12 ? pt : 1e-12);
+        int l = (int)(-lp * 1000.0);
+
+        if (l > 6000)
+            l = 6000;
+        loss = l;
+        if (BP_T0 == 0u)
+            *lp_out = lp;
     }
-    for (i = 0; i < (unsigned int)BP_OUT; i++)
-        p[i] /= sum;
-    loss = (int)(-log(p[target] > 1e-12 ? p[target] : 1e-12) * 1000.0);
-    if (loss > 6000)
-        loss = 6000;
-    for (i = 0; i < (unsigned int)BP_OUT; i++)
-        dlog[i] = (mem_fx)(((i == target ? 1.0 : 0.0) - p[i]) * 32768.0);
-    *lp_out = log(p[target] > 1e-12 ? p[target] : 1e-12);
+    for (i = BP_T0; i < (unsigned int)BP_OUT; i += BP_NT) {
+        double pi = sp[i] / ssum;
+
+        dlog[i] = (mem_fx)(((i == target ? 1.0 : 0.0) - pi) * 32768.0);
+    }
+    BP_SYNC();
     return loss;
 }
 
-static void pp_back(mem_fx *dlog)
+/*
+ * 反向。每一格都有唯一的"主人"，主人按原来的先后把贡献加到自己的格上，
+ * 所以换多少线程，求和顺序都不变——和 CPU 串行逐位相同，不是近似相同。
+ *
+ *   嵌入回传、隐层回传、输出层权重：一格一个主人，直接按 k/u/i 分片。
+ *   第一层切片：权重那本按 k 分；din 那一本按"格"分——ii 只有唯一一个 j2
+ *     与它同余，其余 k 每隔 BP_IN/BP_L1W 出现一次，顺序还是 k 升序。
+ *   卷积项：din 按 (n2,j2,i) 分，u 升序在主人手里循环。
+ *   差分项：din[ii] 的两次加法（+de[ii]、-de[ii+BP_EMB]）都归 ii 所有。
+ *   位置项：按 (帧,d) 分。
+ */
+BP_PPF void pp_back(mem_fx *dlog)
 {
-    mem_fx dz[BP_EMB];
-    mem_fx din[BP_IN];
+#ifdef BP_DEVICE
+#define BPDZ  pbpdz
+#define BPDIN pbpdin
+#define BPDE  pbpde
+#define BPS1  pbpsat1
+#define BPSV  pbpsatv
+#else
+    mem_fx dz_buf[BP_EMB];
+    mem_fx din_buf[BP_IN];
+    mem_fx de_buf[BP_IN];
+    mem_i64 sat1_buf[BP_L1];
+    mem_i64 satv_buf[BP_HID * BPCV_N];
+#define BPDZ  dz_buf
+#define BPDIN din_buf
+#define BPDE  de_buf
+#define BPS1  sat1_buf
+#define BPSV  satv_buf
+#endif
     unsigned int u;
     unsigned int i;
     unsigned int k;
+    unsigned int ii;
+    unsigned int n2;
+    unsigned int j2;
 
-    for (k = 0; k < (unsigned int)BP_EMB; k++) {
+    for (k = BP_T0; k < (unsigned int)BP_EMB; k += BP_NT) {
         mem_i64 s = 0;
 
         for (i = 0; i < (unsigned int)BP_OUT; i++)
             s += (mem_i64)bpe[(size_t)i * BP_EMB + k] * dlog[i];
-        dz[k] = (mem_fx)bp_aclamp(s >> BSHIFT);
+        BPDZ[k] = (mem_fx)bp_aclamp(s >> BSHIFT);
     }
-    for (u = 0; u < BP_HID; u++) {
+    BP_SYNC();
+    for (u = BP_T0; u < BP_HID; u += BP_NT) {
         mem_i64 s = 0;
 
         for (k = 0; k < (unsigned int)BP_EMB; k++)
-            s += (mem_i64)bpwp[(size_t)u * BP_EMB + k] * dz[k];
+            s += (mem_i64)bpwp[(size_t)u * BP_EMB + k] * BPDZ[k];
         pbpdh[u] = (mem_fx)bp_aclamp(s >> BSHIFT);
     }
-    for (u = 0; u < BP_HID; u++) {
+    BP_SYNC();
+    for (u = BP_T0; u < BP_HID; u += BP_NT) {
         mem_i64 a = pbpz[u] < 0 ? -(mem_i64)pbpz[u] : (mem_i64)pbpz[u];
         double q = 1.0 + (double)a / (double)BONE;
 
         pbpdh[u] = (mem_fx)(pbpdh[u] / (q * q));
     }
-    for (i = 0; i < (unsigned int)BP_OUT; i++) {
+    BP_SYNC();
+    /* 卷积那一路的饱和导数：每 (u,n2) 一次，两条通路共用。 */
+    for (u = BP_T0; u < BP_HID; u += BP_NT) {
+        for (n2 = 0; n2 < (unsigned int)BPCV_N; n2++) {
+            size_t ib = (size_t)u * BPCV_N + n2;
+            mem_i64 a = pbcvn[ib] < 0 ? -(mem_i64)pbcvn[ib] : (mem_i64)pbcvn[ib];
+            mem_i64 g = ((mem_i64)bpcn[ib] * pbpdh[u]) >> BSHIFT;
+
+            BPSV[ib] = (g * BONE * BONE) / ((BONE + a) * (BONE + a));
+        }
+    }
+    BP_SYNC();
+    for (i = BP_T0; i < (unsigned int)BP_OUT; i += BP_NT) {
         for (k = 0; k < (unsigned int)BP_EMB; k++)
             pbpge[(size_t)i * BP_EMB + k] +=
                 ((mem_i64)pbpzp[k] * dlog[i]) >> BSHIFT;
         pbpga2[i] += dlog[i];
     }
-    for (u = 0; u < BP_HID; u++) {
+    for (u = BP_T0; u < BP_HID; u += BP_NT) {
         for (k = 0; k < (unsigned int)BP_EMB; k++)
             pbpgs[(size_t)u * BP_EMB + k] +=
-                ((mem_i64)pbph[u] * dz[k]) >> BSHIFT;
+                ((mem_i64)pbph[u] * BPDZ[k]) >> BSHIFT;
     }
-    memset(din, 0, sizeof din);
-    memset(pbda1, 0, sizeof pbda1);
-    for (u = 0; u < BP_HID; u++) {
+    for (k = BP_T0; k < (unsigned int)BP_L1; k += BP_NT)
+        pbda1[k] = 0;
+    for (k = BP_T0; k < (unsigned int)BP_IN; k += BP_NT)
+        BPDIN[k] = 0;
+    BP_SYNC();
+    for (u = BP_T0; u < BP_HID; u += BP_NT) {
         const mem_fx *w = &bpw2[(size_t)u * BP_L2W];
 
         for (i = 0; i < (unsigned int)BP_L2W; i++) {
@@ -1414,101 +1594,153 @@ static void pp_back(mem_fx *dlog)
         }
         pbpga1[u] += pbpdh[u];
     }
-    for (k = 0; k < (unsigned int)BP_L1; k++) {
-        mem_fx *w = &bpw1[(size_t)k * BP_L1W];
+    /* 第一层的饱和导数：一轮算完，权重账与输入账共用，省掉两倍的 64 位除法。 */
+    for (k = BP_T0; k < (unsigned int)BP_L1; k += BP_NT) {
         mem_i64 a = pba1n[k] < 0 ? -(mem_i64)pba1n[k] : (mem_i64)pba1n[k];
-        mem_i64 gsat = ((mem_i64)pbda1[k] * BONE * BONE) /
-                       ((BONE + a) * (BONE + a));
-        unsigned int j2;
+
+        BPS1[k] = ((mem_i64)pbda1[k] * BONE * BONE) /
+                  ((BONE + a) * (BONE + a));
+    }
+    BP_SYNC();
+    /* 第一层切片的权重账：k 各占一行。 */
+    for (k = BP_T0; k < (unsigned int)BP_L1; k += BP_NT) {
+        const mem_fx *w = &bpw1[(size_t)k * BP_L1W];
 
         for (j2 = 0; j2 < (unsigned int)BP_L1W; j2++) {
-            size_t ii = (size_t)((k * BP_L1W + j2) & (BP_IN - 1));
+            size_t ix = (size_t)((k * BP_L1W + j2) & (BP_IN - 1));
 
-            pbpg1[(size_t)k * BP_L1W + j2] += ((mem_i64)pbpx[ii] * gsat) >> BSHIFT;
-            din[ii] = (mem_fx)bp_aclamp((mem_i64)din[ii] +
-                                        (((mem_i64)w[j2] * gsat) >> BSHIFT));
+            pbpg1[(size_t)k * BP_L1W + j2] +=
+                ((mem_i64)pbpx[ix] * BPS1[k]) >> BSHIFT;
         }
     }
-    if (!bp_cf_off) {
-        mem_i64 cg[BP_IN];
-        unsigned int ii;
+    BP_SYNC();
+    /*
+     * 第一层切片的输入账：按格分。BP_IN 是 BP_L1W 的整数倍，
+     * 于是每一格 ii 只有一个 j2 与它同余，k 从 (ii-j2)/BP_L1W 起每
+     * BP_IN/BP_L1W 出现一次，正好复现原来 k 升序的加法次序。
+     */
+    for (ii = BP_T0; ii < (unsigned int)BP_IN; ii += BP_NT) {
+        unsigned int j = ii % (unsigned int)BP_L1W;
+        unsigned int k0 = (ii - j) / (unsigned int)BP_L1W;
+        unsigned int step = (unsigned int)(BP_IN / BP_L1W);
+        mem_fx acc = BPDIN[ii];
+        unsigned int kk;
 
-        for (ii = 0; ii < (unsigned int)BP_IN; ii++)
-            cg[ii] = 0;
-        for (u = 0; u < BP_HID; u++) {
+        for (kk = k0; kk < (unsigned int)BP_L1; kk += step) {
+            const mem_fx *w = &bpw1[(size_t)kk * BP_L1W];
+
+            acc = (mem_fx)bp_aclamp((mem_i64)acc +
+                                    (((mem_i64)w[j] * BPS1[kk]) >> BSHIFT));
+        }
+        BPDIN[ii] = acc;
+    }
+    BP_SYNC();
+    if (!bp_cf_off) {
+        for (u = BP_T0; u < BP_HID; u += BP_NT) {
             const mem_fx *c = &bpcfw[(size_t)u * BP_IN];
             mem_i64 dhe = ((mem_i64)bpcs[u] * pbpdh[u]) >> BSHIFT;
 
-            for (ii = 0; ii < (unsigned int)BP_IN; ii++) {
-                size_t iw = (size_t)u * BP_IN + ii;
-                mem_i64 g = ((mem_i64)pbpcfd[ii] * dhe) >> BSHIFT;
-
-                pbcgcf[iw] += g;
-                cg[ii] += ((mem_i64)c[ii] * dhe) >> BSHIFT;
-            }
+            for (ii = 0; ii < (unsigned int)BP_IN; ii++)
+                pbcgcf[(size_t)u * BP_IN + ii] +=
+                    ((mem_i64)pbpcfd[ii] * dhe) >> BSHIFT;
         }
-        for (ii = 0; ii < (unsigned int)BP_IN; ii++) {
+        BP_SYNC();
+        /* 与 u 无关的那一部分：每格自己按 u 升序加，和串行的顺序一样。 */
+        for (ii = BP_T0; ii < (unsigned int)BP_IN; ii += BP_NT) {
+            mem_i64 cg = 0;
             mem_i64 a = pbpcfn[ii] < 0 ? -(mem_i64)pbpcfn[ii] : (mem_i64)pbpcfn[ii];
-            mem_i64 g = ((mem_i64)cg[ii] * BONE) / ((BONE + a) * (BONE + a));
-            mem_i64 de = g * 4;
-            unsigned int kk = ii / (unsigned int)BP_EMB;
-            unsigned int dd = ii % (unsigned int)BP_EMB;
+            mem_i64 g;
+            unsigned int uu;
 
-            din[(size_t)kk * BP_EMB + dd] =
-                (mem_fx)bp_aclamp((mem_i64)din[(size_t)kk * BP_EMB + dd] + de);
-            if (kk > 0)
-                din[(size_t)(kk - 1) * BP_EMB + dd] =
-                    (mem_fx)bp_aclamp((mem_i64)din[(size_t)(kk - 1) * BP_EMB + dd] -
-                                      de);
+            for (uu = 0; uu < BP_HID; uu++) {
+                mem_i64 dhe = ((mem_i64)bpcs[uu] * pbpdh[uu]) >> BSHIFT;
+
+                cg += ((mem_i64)bpcfw[(size_t)uu * BP_IN + ii] * dhe) >> BSHIFT;
+            }
+            g = ((mem_i64)cg * BONE) / ((BONE + a) * (BONE + a));
+            BPDE[ii] = (mem_fx)(g * 4);
         }
-    }
-    if (!bp_cf_off) {
-        for (u = 0; u < BP_HID; u++) {
-            unsigned int n2;
+        BP_SYNC();
+        /*
+         * 差分项的两次加法都归本格：din[ii] += de[ii]，随后 din[ii] -= de[ii+BP_EMB]，
+         * 这就是串行里 ii 与 ii+BP_EMB 两轮落在同一格上的先后。
+         */
+        for (ii = BP_T0; ii < (unsigned int)BP_IN; ii += BP_NT) {
+            mem_fx v = (mem_fx)bp_aclamp((mem_i64)BPDIN[ii] + BPDE[ii]);
 
+            if (ii + (unsigned int)BP_EMB < (unsigned int)BP_IN)
+                v = (mem_fx)bp_aclamp((mem_i64)v -
+                                      BPDE[ii + (unsigned int)BP_EMB]);
+            BPDIN[ii] = v;
+        }
+        BP_SYNC();
+        /* 卷积项的权重账：一行 u 一个主人。 */
+        for (u = BP_T0; u < BP_HID; u += BP_NT) {
             pbcgcs[u] += ((mem_i64)pbpcsn[u] * pbpdh[u]) >> BSHIFT;
             for (n2 = 0; n2 < (unsigned int)BPCV_N; n2++) {
                 size_t ib = (size_t)u * BPCV_N + n2;
-                mem_i64 a = pbcvn[ib] < 0 ? -(mem_i64)pbcvn[ib] : (mem_i64)pbcvn[ib];
                 mem_i64 gs = ((mem_i64)pbcvc[ib] * pbpdh[u]) >> BSHIFT;
-                mem_i64 g = ((mem_i64)bpcn[ib] * pbpdh[u]) >> BSHIFT;
-                mem_i64 gsat = (g * BONE * BONE) / ((BONE + a) * (BONE + a));
-                unsigned int j2;
+                mem_i64 gsat = BPSV[ib];
 
                 pbcgcn[ib] += gs;
-                for (j2 = 0; j2 < BPCV_W; j2++)
+                for (j2 = 0; j2 < (unsigned int)BPCV_W; j2++)
                     for (i = 0; i < (unsigned int)BP_EMB; i++) {
-                        size_t ik = ib * BPCV_W * BP_EMB + (size_t)j2 * BP_EMB + i;
+                        size_t ik = ib * BPCV_W * BP_EMB +
+                                    (size_t)j2 * BP_EMB + i;
                         size_t it = (size_t)BPCV_FRAME(n2, j2) * BP_EMB + i;
-                        mem_i64 kg = (mem_i64)pbpx[it] * gsat;
 
-                        din[it] = (mem_fx)bp_aclamp((mem_i64)din[it] +
-                                                    ((bpcvk[ik] * gsat) >> BSHIFT));
-                        pbcgck[ik] += kg;
+                        pbcgck[ik] += (mem_i64)pbpx[it] * gsat;
                     }
             }
         }
+        BP_SYNC();
+        /* 卷积项的输入账：一格 (n2,j2,i) 一个主人，u 升序。 */
+        for (ii = BP_T0; ii < (unsigned int)(BPCV_N * BPCV_W * BP_EMB);
+             ii += BP_NT) {
+            unsigned int dd = ii % (unsigned int)BP_EMB;
+            unsigned int jj = (ii / (unsigned int)BP_EMB) % (unsigned int)BPCV_W;
+            unsigned int nn = ii / (unsigned int)(BP_EMB * BPCV_W);
+            size_t it = (size_t)BPCV_FRAME(nn, jj) * BP_EMB + dd;
+            mem_fx acc = BPDIN[it];
+            unsigned int uu;
+
+            for (uu = 0; uu < BP_HID; uu++) {
+                size_t ib = (size_t)uu * BPCV_N + nn;
+                size_t ik = ib * BPCV_W * BP_EMB + (size_t)jj * BP_EMB + dd;
+
+                acc = (mem_fx)bp_aclamp((mem_i64)acc +
+                                        ((bpcvk[ik] * BPSV[ib]) >> BSHIFT));
+            }
+            BPDIN[it] = acc;
+        }
+        BP_SYNC();
     }
     {
         int t0 = BP_CTX - 1 - (ATT_TAIL - 1);
-        int kk2;
+        unsigned int n;
 
-        for (kk2 = 0; kk2 < ATT_TAIL; kk2++) {
+        for (n = BP_T0; n < (unsigned int)(ATT_TAIL * BP_EMB); n += BP_NT) {
+            int kk2 = (int)(n / BP_EMB);
             int tt = t0 + kk2;
-            int d;
 
             if (tt < 0 || tt >= BP_CTX)
                 continue;
-            for (d = 0; d < BP_EMB; d++)
-                pbpdax[(size_t)tt * BP_EMB + d] += din[kk2 * BP_EMB + d];
+            pbpdax[(size_t)tt * BP_EMB + (n % BP_EMB)] += BPDIN[n];
         }
     }
+    BP_SYNC();
+#undef BPDZ
+#undef BPDIN
+#undef BPDE
+#undef BPS1
+#undef BPSV
 }
 
 /*
  * 一批 n 个样本并行跑完，梯度并账，再走一步。
  * ctxs 是 n 段窗口首尾相接（每段 BP_CTX 个 id），targets 是对应的下一个字。
  */
+#ifndef BP_DEVICE
 int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
                  int n)
 {
@@ -1541,7 +1773,17 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
             memset(pbpdax, 0, sizeof pbpdax);
             pp_put(win);
             pp_run();
-            loss_sum += pp_grad((unsigned int)targets[i], dlog, &lp);
+            int loss_i = pp_grad((unsigned int)targets[i], dlog, &lp);
+
+            loss_sum += loss_i;
+            if (bp_exam) {
+                int sc = bp_score(loss_i);
+
+#pragma omp atomic
+                bp_s_sum += sc;
+#pragma omp atomic
+                bp_s_n += 1;
+            }
             pp_back(dlog);
             for (t = 0; t < (unsigned int)BP_CTX; t++)
                 for (k = 0; k < (unsigned int)BP_EMB; k++) {
@@ -1642,6 +1884,22 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
         }
     }
     bp_batchn_now = n;
+    /*
+     * 奖励落在学习率上，不落在梯度上。
+     * Adam 会把梯度整体幅度归一化掉，把分数乘进 dlog 等于白乘；位移恒等于
+     * lr，只有改 lr 才真的改"这一步学多少"。这里按整批的均分定这一批的倍数。
+     */
+    if (bp_exam) {
+        int mean = (int)(loss_sum / n);
+        int sc = bp_score(mean);
+        int fac;
+
+        bp_exam_track(mean);
+        fac = bp_exam_fac(sc);
+        bplr = (mem_i32)(((mem_i64)bplr * fac) / 100);
+        if (bplr < 24)
+            bplr = 24;
+    }
     bp_flush();
     /* 进度按样本数记，不按批记：学习率衰减的口径必须和串行那条一致，
      * 否则同样的样本量下并行版还停在很高的步长上，读数不可比。 */
@@ -1665,6 +1923,9 @@ int bp_train_span(const unsigned short *ctx, const unsigned short *targets,
     int loss = 0;
     int k;
     int base0;
+    int sc = 100;
+    mem_i32 lrbase;
+    mem_i32 lreff;
 
     if (!bpe)
         bp_init();
@@ -1701,6 +1962,8 @@ int bp_train_span(const unsigned short *ctx, const unsigned short *targets,
             bplr = 48;
     }
     att_set_lr(bplr);
+    lrbase = bplr;
+    lreff = bplr;
     bp_put(ctx);
     if (bp_noatt) {
         memset(bpdx, 0, sizeof bpdx);
@@ -1717,17 +1980,28 @@ int bp_train_span(const unsigned short *ctx, const unsigned short *targets,
                     "s%u loss %d | t %u | logit0..2 %d %d %d | h0 %d | w2_00 %d | w1_00 %d | e %d %d\n",
                     bpstep, loss, targets[k], bpl[0], bpl[1], bpl[2], bph[0],
                     bpwp[0], bpw1[0], bpe[0], bpe[1]);
+        sc = 100;
+        if (bp_exam) {
+            sc = bp_score(loss);
+            bp_exam_track(loss);
+            bp_s_sum += sc;
+            bp_s_n++;
+            lreff = (mem_i32)(((mem_i64)lrbase * bp_exam_fac(sc)) / 100);
+            if (lreff < 24)
+                lreff = 24;
+            bplr = lreff;
+        }
         bp_back_head(base0 + k, dlog);
     }
-    bp_back_input(bplr);
+    bp_back_input(bp_exam ? lreff : bplr);
+    bplr = lrbase;
     if (bp_batchn > 1) {
         bp_batchn_now++;
         if (bp_batchn_now >= bp_batchn)
             bp_flush();
     }
     bpstep++;
-    return loss;
-}
+    return loss;}
 
 int bp_train(const unsigned short *ctx, unsigned int target)
 {
@@ -2006,3 +2280,5 @@ int bp_set(const void *in, mem_u32 n)
     }
     return 1;
 }
+
+#endif  /* BP_DEVICE：装载、落盘、批结算都是主机侧的活 */

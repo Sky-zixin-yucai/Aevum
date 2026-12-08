@@ -86,6 +86,10 @@ void bp_set_lrfix(mem_fx lr);
  */
 void bp_set_batch(int n);
 
+/* 阶段性考试：只有落在 [lo,hi]（千分比交叉熵）的样本才回传。0 表示不限。 */
+void bp_set_exam(int on);
+double bp_score_mean(void);
+
 /* 追加支路的活口统计：只看均值，判断它是否真的在动。 */
 void bp_stats(void);
 

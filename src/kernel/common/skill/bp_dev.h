@@ -1,0 +1,149 @@
+/*
+ * 设备侧的落点。
+ *
+ * 这里只声明"东西放在哪儿"，没有一行公式：bp.c 里 pp_put/pp_run/pp_grad/
+ * pp_back 用的那些名字，主机上是 threadprivate 数组，设备上绑到显存里的
+ * 每块一份，名字不变、代码不变。
+ *
+ *   权重：只读，启动时从 .act 拷一次，全卡共用一份 g_net。
+ *   每样本状态：一块一份，g_st[blockIdx.x]。
+ *   每块记账：一块一份，g_gr[blockIdx.x]，块尾并到总账。
+ *
+ * 这份头只在 nvcc（bp.c 的 BP_DEVICE 分支）里真编译。编辑器走普通 C/C++
+ * 模式，不认识 __device__ / blockIdx，所以下面先给一套空替身，再放正身：
+ * 两边看到的是同一份声明，编辑器不再满屏红线，编译也不受影响。
+ */
+#ifndef BP_DEV_H
+#define BP_DEV_H
+
+#if !defined(__CUDACC__) && !defined(AE_CUDA_IDE)
+/* 编辑器替身：__device__ 退化成空，blockIdx 给个假的三维下标。 */
+#define __device__
+#define __syncthreads() ((void)0)
+struct bp_ide_idx { unsigned x; };
+static const struct bp_ide_idx blockIdx = { 0u };
+#endif
+
+#if defined(__CUDACC__) || defined(__INTELLISENSE__)
+
+struct bp_dev_net {
+    mem_fx *e;
+    mem_fx *w1;
+    mem_fx *w2;
+    mem_fx *cfw;
+    mem_fx *cvk;
+    mem_fx *cn;
+    mem_fx *cs;
+    mem_fx *wp;
+    mem_fx *b1;
+    mem_fx *b2;
+    mem_fx *pos;
+    int cf_off;
+};
+
+struct bp_dev_st {
+    mem_fx pxw[BP_CTX * BP_EMB];
+    mem_fx px[BP_IN];
+    mem_fx h[BP_HID];
+    mem_fx z[BP_HID];
+    mem_fx l[BP_OUT];
+    mem_fx dlog[BP_OUT];   /* 输出层梯度，pp_grad 写、pp_back 读 */
+    mem_fx dh[BP_HID];
+    mem_fx dax[BP_CTX * BP_EMB];
+    mem_fx zp[BP_EMB];
+    unsigned short ctx[BP_CTX];
+    mem_fx cf_n[BP_IN];
+    mem_fx cf_d[BP_IN];
+    mem_fx cv_n[BP_HID * BPCV_N];
+    mem_fx cv_c[BP_HID * BPCV_N];
+    mem_fx cs_n[BP_HID];
+    mem_fx a1n[BP_L1];
+    mem_fx a1[BP_L1];
+    mem_fx da1[BP_L1];
+    mem_fx dz[BP_EMB];     /* pp_back 的中间量，摊开给线程后要落在显存 */
+    mem_fx din[BP_IN];
+    mem_fx de[BP_IN];
+    int lmx;               /* 输出层最大分（整数比大小，与顺序无关） */
+    mem_i64 sat1[BP_L1];   /* 第一层饱和导数，一轮算好给两条通路共用 */
+    mem_i64 satv[BP_HID * BPCV_N];
+};
+
+struct bp_dev_gr {
+    mem_i64 ge[BP_OUT * BP_EMB];
+    mem_i64 g1[BP_HID * BP_IN];
+    mem_i64 g2w[BP_HID * BP_L2W];
+    mem_i64 gs[BP_HID * BP_EMB];
+    mem_i64 ga1[BP_HID];
+    mem_i64 ga2[BP_OUT];
+    mem_i64 gpos[BP_CTX * BP_EMB];
+    mem_i64 gcf[BP_HID * BP_IN];
+    mem_i64 gck[BP_HID * BPCV_N * BPCV_W * BP_EMB];
+    mem_i64 gcn[BP_HID * BPCV_N];
+    mem_i64 gcs[BP_HID];
+};
+
+/*
+ * 单 TU 编译时 nvcc 会把 extern __device__ 当成本 TU 的 static 定义
+ * （警告 20044），这正是我们要的语义，就地关掉，免得刷屏。
+ */
+#if defined(__CUDACC__)
+#pragma nv_diag_suppress 20044
+#endif
+extern __device__ struct bp_dev_net g_net;
+extern __device__ struct bp_dev_st *g_st;
+extern __device__ struct bp_dev_gr *g_gr;
+#if defined(__CUDACC__)
+#pragma nv_diag_default 20044
+#endif
+
+#define bpe (g_net.e)
+#define bpw1 (g_net.w1)
+#define bpw2 (g_net.w2)
+#define bpcfw (g_net.cfw)
+#define bpcvk (g_net.cvk)
+#define bpcn (g_net.cn)
+#define bpcs (g_net.cs)
+#define bpwp (g_net.wp)
+#define bpb1 (g_net.b1)
+#define bpb2 (g_net.b2)
+#define bppos (g_net.pos)
+#define bp_cf_off (g_net.cf_off)
+
+#define pbpxw (g_st[blockIdx.x].pxw)
+#define pbpx (g_st[blockIdx.x].px)
+#define pbph (g_st[blockIdx.x].h)
+#define pbpz (g_st[blockIdx.x].z)
+#define pbpl (g_st[blockIdx.x].l)
+#define pbpdl (g_st[blockIdx.x].dlog)
+#define pbpdh (g_st[blockIdx.x].dh)
+#define pbpdax (g_st[blockIdx.x].dax)
+#define pbpzp (g_st[blockIdx.x].zp)
+#define pbpctx (g_st[blockIdx.x].ctx)
+#define pbpcfn (g_st[blockIdx.x].cf_n)
+#define pbpcfd (g_st[blockIdx.x].cf_d)
+#define pbcvn (g_st[blockIdx.x].cv_n)
+#define pbcvc (g_st[blockIdx.x].cv_c)
+#define pbpcsn (g_st[blockIdx.x].cs_n)
+#define pba1n (g_st[blockIdx.x].a1n)
+#define pba1 (g_st[blockIdx.x].a1)
+#define pbda1 (g_st[blockIdx.x].da1)
+#define pbpdz (g_st[blockIdx.x].dz)
+#define pbpdin (g_st[blockIdx.x].din)
+#define pbpde (g_st[blockIdx.x].de)
+#define pbpsat1 (g_st[blockIdx.x].sat1)
+#define pbpsatv (g_st[blockIdx.x].satv)
+
+#define pbpge (g_gr[blockIdx.x].ge)
+#define pbpg1 (g_gr[blockIdx.x].g1)
+#define pbpg2w (g_gr[blockIdx.x].g2w)
+#define pbpgs (g_gr[blockIdx.x].gs)
+#define pbpga1 (g_gr[blockIdx.x].ga1)
+#define pbpga2 (g_gr[blockIdx.x].ga2)
+#define pbpgpos (g_gr[blockIdx.x].gpos)
+#define pbcgcf (g_gr[blockIdx.x].gcf)
+#define pbcgck (g_gr[blockIdx.x].gck)
+#define pbcgcn (g_gr[blockIdx.x].gcn)
+#define pbcgcs (g_gr[blockIdx.x].gcs)
+
+#endif  /* __CUDACC__ || __INTELLISENSE__ */
+#endif  /* BP_DEV_H */
