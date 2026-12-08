@@ -87,6 +87,12 @@ struct bp_dev_st {
     int lmx;               /* 输出层最大分（整数比大小，与顺序无关） */
     mem_i64 sat1[BP_L1];   /* 第一层饱和导数，一轮算好给两条通路共用 */
     mem_i64 satv[BP_HID * BPCV_N];
+    /*
+     * softmax 概率表。2048 字时 16 KB 放共享内存最省，扩到 16384 后
+     * 是 128 KB，超过 sm_120 的 48 KB 静态上限；改放每块一份的显存，
+     * 0 号线程仍按 0..BP_OUT-1 顺序累加，和 CPU 端逐位同序。
+     */
+    double sp[BP_OUT];
 };
 
 struct bp_dev_gr {

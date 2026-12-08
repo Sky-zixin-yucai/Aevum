@@ -96,10 +96,10 @@ BP_PPF mem_i64 bp_adam(double *m, double *v, mem_i64 grad, mem_i32 lr)
 
 #define BP_META_CAP 160
 #define BP_META_FLOOR 32
-#define BP_META_EVENT 0.10   /* 对数概率比基线高这么多才算"有进展" */
+#define BP_META_EVENTQ 104858LL /* 0.10 的 Q20 上取整，判"有进展"用整数比 */
 
 /* 成熟度的两个小工具：反向里要用，本体落在结算那一段。 */
-BP_PPF void bp_touch(unsigned char *m, mem_i64 d, double adv);
+BP_PPF void bp_touch(unsigned char *m, mem_i64 d, mem_i64 advq);
 BP_PPF mem_i64 bp_lim(unsigned char m);
 
 #ifndef BP_DEVICE
@@ -176,8 +176,15 @@ static mem_i64 *bcgw2;  /* 第二层组合权重的批梯度 */
 static double *bpav2;
 static double *bpave;
 
-static double bp_avg_logp = -5.545;
-static double bp_adv;
+/*
+ * 基线和对数概率的差都改走 Q20 定点：原来用 double 存，主机与显卡的 log()
+ * 差一个 ulp 就会让 bp_touch 在 0.10 这条边界上翻边，成熟度逐项差一级，
+ * 长跑以后两者的 bp_lim 也差一级、权重就慢慢分岔了。改成整数以后，
+ * 边界判定只比整数，两边逐位相同。
+ */
+#define BP_AVQ0  (-5815125LL)  /* -5.545 的 Q20 */
+static mem_i64 bp_avq = BP_AVQ0;
+static mem_i64 bp_advq;
 
 static mem_fx bpxw[BP_CTX * BP_EMB];  /* 嵌入叠加位置后的窗口 */
 static mem_fx bppos[BP_CTX * BP_EMB]; /* 位置表，和权重一起训 */
@@ -743,9 +750,10 @@ static int bp_grad(unsigned int target, mem_fx *dlog)
      */
     {
         double lp = log(p[target] > 1e-12 ? p[target] : 1e-12);
+        mem_i64 lpq = (mem_i64)(lp * (double)BONE);
 
-        bp_adv = lp - bp_avg_logp;
-        bp_avg_logp += bp_adv * 0.002;
+        bp_advq = lpq - bp_avq;
+        bp_avq += (bp_advq * 2) / 1000;
     }
     return loss;
 }
@@ -809,7 +817,7 @@ static void bp_back_head(int base, mem_fx *dlog)
                 else if (v < -BP_ECLAMP)
                     v = -BP_ECLAMP;
                 w[k] = (mem_fx)v;
-                bp_touch(&mw[k], d, bp_adv);
+                bp_touch(&mw[k], d, bp_advq);
             }
         }
         if (bp_batchn > 1) {
@@ -839,7 +847,7 @@ static void bp_back_head(int base, mem_fx *dlog)
                 mem_i64 v = (mem_i64)w[k] + d;
 
                 w[k] = (mem_fx)bp_wclamp(v);
-                bp_touch(&mw[k], d, bp_adv);
+                bp_touch(&mw[k], d, bp_advq);
             }
         }
     }
@@ -910,7 +918,7 @@ static void bp_back_head(int base, mem_fx *dlog)
                 bpdin[ii] = (mem_fx)bp_aclamp((mem_i64)bpdin[ii] +
                                               (((mem_i64)w[j2] * gsat) >> BSHIFT));
                 w[j2] = (mem_fx)bp_wclamp((mem_i64)w[j2] + d);
-                bp_touch(&mw[j2], d, bp_adv);
+                bp_touch(&mw[j2], d, bp_advq);
             }
         }
     }
@@ -1073,7 +1081,7 @@ static void bp_back_input(mem_i32 lr)
                     p = -BP_PCLAMP;
                 row[k] = (mem_fx)v;
                 bppos[(size_t)t * BP_EMB + k] = (mem_fx)p;
-                bp_touch(&mrow[k], d, bp_adv);
+                bp_touch(&mrow[k], d, bp_advq);
             }
         }
     }
@@ -1122,16 +1130,16 @@ static void bp_back_input(mem_i32 lr)
  * 记账：只有这一步真把权重推动了，而且确实比基线好（或差），才动它的 m。
  * 普通样本的概率变化只有百分之几，让它们来定权重终身，等于噪声在记账。
  */
-BP_PPF void bp_touch(unsigned char *m, mem_i64 d, double adv)
+BP_PPF void bp_touch(unsigned char *m, mem_i64 d, mem_i64 advq)
 {
     if (d == 0)
         return;
-    if (adv > BP_META_EVENT) {
+    if (advq > BP_META_EVENTQ) {
         if (*m < BP_META_CAP - 1)
             (*m)++;
         else
             *m = BP_META_CAP;
-    } else if (adv < -BP_META_EVENT) {
+    } else if (advq < -BP_META_EVENTQ) {
         if (*m > 1)
             (*m)--;
         else
@@ -1169,7 +1177,7 @@ BP_PPF mem_i64 bp_lim(unsigned char m)
     (BPSZ_E + BPSZ_G1 + BPSZ_W2 + BPSZ_CF + BPSZ_CS + BPSZ_CN + BPSZ_CK +   \
      BPSZ_WP + BPSZ_B1 + BPSZ_B2 + BPSZ_POS)
 
-BP_PPF void bp_settle_one(unsigned int k, int n, mem_i32 lr, double adv)
+BP_PPF void bp_settle_one(unsigned int k, int n, mem_i32 lr, mem_i64 advq)
 {
     unsigned int i = k;
     mem_i64 grad;
@@ -1188,7 +1196,7 @@ BP_PPF void bp_settle_one(unsigned int k, int n, mem_i32 lr, double adv)
         else if (v < -BP_ECLAMP)
             v = -BP_ECLAMP;
         bpe[i] = (mem_fx)v;
-        bp_touch(&bpme[i], d, adv);
+        bp_touch(&bpme[i], d, advq);
         return;
     }
     i -= BPSZ_E;
@@ -1200,7 +1208,7 @@ BP_PPF void bp_settle_one(unsigned int k, int n, mem_i32 lr, double adv)
         d = bp_adam(&bpam1[i], &bpav1[i], grad, lr) * bp_lim(bpm1[i]) / 255;
         v = (mem_i64)bpw1[i] + d;
         bpw1[i] = (mem_fx)bp_wclamp(v);
-        bp_touch(&bpm1[i], d, adv);
+        bp_touch(&bpm1[i], d, advq);
         return;
     }
     i -= BPSZ_G1;
@@ -1258,7 +1266,7 @@ BP_PPF void bp_settle_one(unsigned int k, int n, mem_i32 lr, double adv)
         d = bp_adam(&bpam2[i], &bpav2[i], grad, lr) * bp_lim(bpm2[i]) / 255;
         v = (mem_i64)bpwp[i] + d;
         bpwp[i] = (mem_fx)bp_wclamp(v);
-        bp_touch(&bpm2[i], d, adv);
+        bp_touch(&bpm2[i], d, advq);
         return;
     }
     i -= BPSZ_WP;
@@ -1317,7 +1325,7 @@ static void bp_flush(void)
     if (n <= 0)
         return;
     for (k = 0; k < BPSZ_TOT; k++)
-        bp_settle_one(k, n, lr, bp_adv);
+        bp_settle_one(k, n, lr, bp_advq);
     bp_batchn_now = 0;
 }
 
@@ -1366,13 +1374,16 @@ static mem_fx pbpcsn[BP_HID];
 static mem_i64 pbcgck[BP_HID * BPCV_N * BPCV_W * BP_EMB];
 static mem_i64 pbcgcn[BP_HID * BPCV_N];
 static mem_i64 pbcgcs[BP_HID];
+/* 输出层概率表：16384 项是 128 KB，放不进栈，只能走线程私有的静态区。 */
+static double pbsp[BP_OUT];
 
 #pragma omp threadprivate(pbpxw, pbpx, pbph, pbpz, pbpl, pbpdh, pbpdax, \
                           pbpzp, pbpctx, pbpge, pbpg1, pbpgs,     \
                           pbpga1, pbpga2, pbpgpos,               \
                           pbpcfn, pbpcfd, pbcgcf,                \
                           pba1n, pba1, pbda1, pbpg2w,             \
-                          pbcvn, pbcvc, pbcgck, pbcgcs, pbcgcn, pbpcsn)
+                          pbcvn, pbcvc, pbcgck, pbcgcs, pbcgcn, pbpcsn, \
+                          pbsp)
 #endif
 
 /* 摊开给线程：主机 NT=1、T0=0，就是原来那一条一条的串行。 */
@@ -1506,14 +1517,20 @@ BP_PPF int pp_grad(unsigned int target, mem_fx *dlog, double *lp_out)
 {
 #ifdef BP_DEVICE
     /*
-     * 概率表放共享内存：2048 个 double = 16 KB，一块一份。
-     * 放在显存里，0 号线程顺序累加那 2048 次会变成 2048 次远读，那才是主轴。
+     * 概率表 2048 字时是 16 KB 共享内存；扩到 16384 后 128 KB 超过静态
+     * 共享上限，改放每块一份的显存（g_st[blockIdx.x].sp）。0 号线程仍按
+     * 0..BP_OUT-1 顺序累加，与 CPU 端逐位同序。
      */
-    __shared__ double sp[BP_OUT];
+    double *sp = g_st[blockIdx.x].sp;
     __shared__ int smx;
     __shared__ double ssum;
 #else
-    double sp[BP_OUT];
+    /*
+     * 主机侧每个线程各拿一份：bp_train_par 是多线程并行，共用一块表会让
+     * 同批几个样本互相踩，读数随线程数漂。128 KB 放栈上又怕爆，所以走
+     * 文件作用域的线程私有区（pbsp，已在上面的 threadprivate 里）。
+     */
+    double *sp = pbsp;
     int smx;
     double ssum;
 #endif
@@ -1854,10 +1871,19 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
     int loss_sum = 0;
     int i;
     unsigned int j;
+    double *lps;
 
     if (!bpe)
         bp_init();
     if (n < 1)
+        return 0;
+    /*
+     * 基线跟账必须按样本先后串行走：那是个累加，谁先谁后结果不一样。
+     * 所以并行区只管把每样本的 log 概率落到 lps[i]，批后再一条线程按
+     * i 升序推到 bp_avq，最后留下的就是这一批末尾那个 adv。
+     */
+    lps = (double *)malloc(sizeof(double) * (size_t)n);
+    if (!lps)
         return 0;
     if (bp_lrfix > 0) {
         bplr = bp_lrfix;
@@ -1873,14 +1899,11 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
         for (i = 0; i < n; i++) {
             const unsigned short *win = ctxs + (size_t)i * BP_CTX;
             mem_fx dlog[BP_OUT];
-            double lp = 0.0;
-            unsigned int t;
-            unsigned int k;
 
             memset(pbpdax, 0, sizeof pbpdax);
             pp_put(win);
             pp_run();
-            int loss_i = pp_grad((unsigned int)targets[i], dlog, &lp);
+            int loss_i = pp_grad((unsigned int)targets[i], dlog, &lps[i]);
 
             loss_sum += loss_i;
             if (bp_exam) {
@@ -1984,6 +2007,18 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
             bcgcn[j] += v;
         }
     }
+    /*
+     * 批后串行跟账：按 i 升序遍历，bp_avq 一步步推，最后留下的 bp_advq
+     * 就是这一批末尾那个样本的偏离量——显卡那边也是同一个口径。
+     */
+    bp_advq = 0;
+    for (i = 0; i < n; i++) {
+        mem_i64 lpq = (mem_i64)(lps[i] * (double)BONE);
+
+        bp_advq = lpq - bp_avq;
+        bp_avq += (bp_advq * 2) / 1000;
+    }
+    free(lps);
     bp_batchn_now = n;
     /*
      * 奖励落在学习率上，不落在梯度上。

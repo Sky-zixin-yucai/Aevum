@@ -41,6 +41,16 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
 
         pp_put(ctxs + (size_t)s * BP_CTX);
         pp_run();
+        if (fwd_only == 2) {
+            /* 只算 loss：走前向与归一化，不做反向、不记账。 */
+            l = pp_grad(tgts[s], pbpdl, &lp);
+            if (loss != NULL && threadIdx.x == 0u)
+                loss[s] = l;
+            if (lps != NULL && threadIdx.x == 0u)
+                lps[s] = lp;
+            __syncthreads();
+            continue;
+        }
         if (fwd_only)
             continue;
         l = pp_grad(tgts[s], pbpdl, &lp);
@@ -125,14 +135,14 @@ __global__ void k_led(int nblk)
 /*
  * 结算：一条线程一格编号。和主机上那个循环是同一份 bp_settle_one。
  */
-__global__ void k_settle(int n, mem_i32 lr, double adv)
+__global__ void k_settle(int n, mem_i32 lr, mem_i64 advq)
 {
     unsigned int k;
     unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int stride = blockDim.x * gridDim.x;
 
     for (k = tid; k < (unsigned int)BPSZ_TOT; k += stride)
-        bp_settle_one(k, n, lr, adv);
+        bp_settle_one(k, n, lr, advq);
 }
 
 /*
@@ -270,7 +280,9 @@ int main(int argc, char **argv)
     int batch;
     int is_flow;
     int is_train;
+    int is_eval;
     long total = 0;
+    long long base_step = 0;   /* 续训起点步数：只用于学习率与落盘 step */
     unsigned short *hctx = NULL;
     unsigned int *htgt = NULL;
     int *hloss = NULL;
@@ -315,6 +327,7 @@ int main(int argc, char **argv)
     is_flow = strcmp(mode, "flow") == 0 || strcmp(mode, "flow1") == 0 ||
               strcmp(mode, "rd") == 0;
     is_train = strcmp(mode, "train") == 0;
+    is_eval = strcmp(mode, "eval") == 0;
     batch = is_flow ? 1024 : nwin;
     if (argc > 10)
         batch = atoi(argv[10]);
@@ -325,7 +338,7 @@ int main(int argc, char **argv)
     if (is_flow && argc <= 7 && nblk > 64)
         nblk = 64;
     /* 整步训练：argv[4]=起点，argv[5]=共吃几个样本，argv[10]=一批几个，argv[11]=落盘。 */
-    if (is_train) {
+    if (is_train || is_eval) {
         total = third > 0 ? third : 4096;
         nwin = 1;
         batch = argc > 10 ? atoi(argv[10]) : 256;
@@ -333,6 +346,7 @@ int main(int argc, char **argv)
             batch = 256;
         if (argc <= 7)
             nblk = 64;
+        base_step = argc > 15 ? atoll(argv[15]) : 0;
     }
 
     if (!load_act(mp, &blob, &sz)) {
@@ -524,7 +538,7 @@ int main(int argc, char **argv)
     if (is_train) {
         const char *op = argc > 11 ? argv[11] : "build/out_gpu.act";
         long long done = 0;
-        double avg = -5.545;   /* 与 bp.c 里那个基线初值同一个数 */
+        mem_i64 avgq = -5815125LL;  /* -5.545 的 Q20，与 bp.c 的 BP_AVQ0 同值 */
         FILE *cf = fopen(ip, "rb");
         unsigned short buf[BP_CTX + 1];
         cudaEvent_t e0, e1;
@@ -532,6 +546,7 @@ int main(int argc, char **argv)
         int k;
         mem_i32 lr_last = 0;
         int dbg = argc > 12 ? atoi(argv[12]) : 0;
+        long long lsum = 0;
 
         if (!cf) {
             fprintf(stderr, "no ids %s\n", ip);
@@ -542,7 +557,7 @@ int main(int argc, char **argv)
         cudaEventRecord(e0);
         while (done < total) {
             int bt = (int)(total - done) < batch ? (int)(total - done) : batch;
-            double adv = 0.0;
+            mem_i64 advq = 0;
             long long last;
             mem_i32 lr;
             int sg;
@@ -560,17 +575,22 @@ int main(int argc, char **argv)
                        cudaMemcpyHostToDevice);
             cudaMemcpy(dtgt, htgt, (size_t)bt * 4, cudaMemcpyHostToDevice);
             k_run<<<grid, block>>>(dctx, dtgt, bt, dloss, NULL, 0, dlp);
+            cudaMemcpy(hloss, dloss, (size_t)bt * 4, cudaMemcpyDeviceToHost);
+            for (k = 0; k < bt; k++)
+                lsum += hloss[k];
             /* 各块的账并成一本，并的过程把各块清零。 */
             k_led<<<grid, block>>>(nblk);
             cudaMemcpy(hlp, dlp, (size_t)bt * sizeof(double),
                        cudaMemcpyDeviceToHost);
             /* 基线一步一样地跟：这一批的最后一步给的 adv 才是结算用的那个。 */
             for (k = 0; k < bt; k++) {
-                adv = hlp[k] - avg;
-                avg += adv * 0.002;
+                mem_i64 lpq = (mem_i64)(hlp[k] * (double)BONE);
+
+                advq = lpq - avgq;
+                avgq += (advq * 2) / 1000;
             }
             /* 学习率按批开始时的步数算，和 bp_train_par 同一口径。 */
-            last = done;
+            last = base_step + done;
             lr = (mem_i32)(2048 / (1 + last / 40000));
             if (lr < 256)
                 lr = 256;
@@ -627,7 +647,7 @@ int main(int argc, char **argv)
             sg = (int)(((unsigned int)BPSZ_TOT + 255u) / 256u);
             if (sg > 1024)
                 sg = 1024;
-            k_settle<<<sg, 256>>>(bt, lr, adv);
+            k_settle<<<sg, 256>>>(bt, lr, advq);
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 fprintf(stderr, "kernel: %s\n",
                         cudaGetErrorString(cudaGetLastError()));
@@ -641,15 +661,73 @@ int main(int argc, char **argv)
         fclose(cf);
         fprintf(stderr, "整步 %lld 样本，%.1f ms，%.0f 样本/秒\n", done, ms,
                 (double)done / (ms / 1000.0));
-        if (!save_act(op, blob, sz, &net, (mem_u32)done))
+        if (!save_act(op, blob, sz, &net, (mem_u32)(base_step + done)))
             return 1;
         {
             unsigned long long fp = 0;
 
             for (k = 0; k < (int)sz; k++)
                 fp = fp * 131 + blob[k];
-            printf("gpu fp %llu step %u lock %d\n", fp, (mem_u32)done, (int)lr_last);
+            printf("gpu fp %llu step %u lock %d\n", fp,
+                   (mem_u32)(base_step + done), (int)lr_last);
+            printf("SEG done=%lld total=%lld ms=%.1f loss=%.4f fp=%llu lock=%d\n",
+                   done, base_step + done, ms,
+                   (double)lsum / (double)done / 1000.0, fp, (int)lr_last);
         }
+        return 0;
+    }
+
+    if (is_eval) {
+        long long done = 0;
+        long long lsum = 0;
+        FILE *cf = fopen(ip, "rb");
+        unsigned short buf[BP_CTX + 1];
+        cudaEvent_t e0;
+        cudaEvent_t e1;
+        float ms = 0.0f;
+        int k;
+
+        if (!cf) {
+            fprintf(stderr, "no ids %s\n", ip);
+            return 1;
+        }
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        cudaEventRecord(e0);
+        while (done < total) {
+            int bt = (int)(total - done) < batch ? (int)(total - done) : batch;
+
+            for (k = 0; k < bt; k++) {
+                if (fseek(cf, (off + (done + k) * 8) * 2, SEEK_SET) != 0 ||
+                    fread(buf, 2, BP_CTX + 1, cf) != BP_CTX + 1) {
+                    fprintf(stderr, "short read at %lld\n", done + k);
+                    return 1;
+                }
+                memcpy(hctx + (size_t)k * BP_CTX, buf, BP_CTX * 2);
+                htgt[k] = buf[BP_CTX];
+            }
+            cudaMemcpy(dctx, hctx, (size_t)bt * BP_CTX * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dtgt, htgt, (size_t)bt * 4, cudaMemcpyHostToDevice);
+            k_run<<<grid, block>>>(dctx, dtgt, bt, dloss, NULL, 2, NULL);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                fprintf(stderr, "kernel: %s\n",
+                        cudaGetErrorString(cudaGetLastError()));
+                return 1;
+            }
+            cudaMemcpy(hloss, dloss, (size_t)bt * 4, cudaMemcpyDeviceToHost);
+            for (k = 0; k < bt; k++)
+                lsum += hloss[k];
+            done += bt;
+        }
+        cudaEventRecord(e1);
+        cudaEventSynchronize(e1);
+        cudaEventElapsedTime(&ms, e0, e1);
+        fclose(cf);
+        fprintf(stderr, "留出 %lld 窗，%.1f ms，%.0f 窗/秒，平均 %.4f nats\n", done,
+                ms, (double)done / (ms / 1000.0),
+                (double)lsum / (double)done / 1000.0);
+        printf("EVAL done=%lld nats=%.4f\n", done,
+               (double)lsum / (double)done / 1000.0);
         return 0;
     }
 
