@@ -275,7 +275,7 @@ The build is clang + `ld.lld`, `--target=riscv32-unknown-elf -march=rv32imac -ma
 
 #### Behaviour intelligence
 
-**Behaviour intelligence** swaps the object of learning from data that is guessed back to the world it stands in — no dataset built, just the next character as it arrives. The ceiling on scale moves from compute to bandwidth.
+The object of learning moves from data that is guessed back to the world it stands in: no dataset built, just the next character as it arrives. The ceiling on scale moves from compute to bandwidth with it.
 
 Now, a hundred billion is one personal machine, one minute. 40 GB of weights laid out as 9,765,625 pages of 4 KiB on a single 1 TB NVMe drive, one per cent touched per step along a ring; the machine is an i5-14600K with 32 GB of memory, an RTX 5060 Ti, and a consumer SSD.
 
