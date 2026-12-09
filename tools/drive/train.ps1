@@ -16,6 +16,8 @@ param(
     [Parameter(Mandatory = $true)][string]$State,   # 通用权重主件，必须是 <id>.state
     [ValidateSet('behavior', 'lang')][string]$Ability = 'behavior',
     [string]$Exe = '',          # 必填：训练程序
+    [string]$ShareExe = '',      # lang 可选：把这一轮数据过一遍共享段 1 的程序
+    [int]$ShareSteps = 0,       # 0 = 不做共享；>0 时按这么多步喂核
     [string[]]$Corpus = @(),    # lang 必填：语料片，可写一个、一串或通配
     [string]$Holdout = '',
     [string]$OutDir = 'build\train',
@@ -188,3 +190,15 @@ Copy-Item -LiteralPath $StatePath -Destination $bak -Force
 
 Write-Host ("装回 {0}：step={1}，旧件备份 {2}" -f $StatePath, $step, $bak)
 Copy-Item -LiteralPath $best -Destination $StatePath -Force
+
+# 共享段 1：语言这轮的梯度进不了核，但数据与质量能进它的通道。
+# 核按自己的规则长，只改段 1，别的段（含刚装回的段 4）原样。
+if ($ShareExe -and $ShareSteps -gt 0) {
+    $sharePath = Res $ShareExe
+    if (-not (Test-Path -LiteralPath $sharePath)) { throw "缺共享程序 $sharePath" }
+    $st = Get-Content -LiteralPath (Join-Path $runDir 'state.json') -Raw | ConvertFrom-Json
+    $nats = [int][math]::Round([double]$st.bestNats * 1000)
+    Write-Host ("共享段 1：{0} 步，nats 千分 {1}" -f $ShareSteps, $nats)
+    & $sharePath $StatePath $Corpus[0] $ShareSteps $nats $StatePath
+    if ($LASTEXITCODE -ne 0) { throw "共享段 1 退出 $LASTEXITCODE" }
+}
