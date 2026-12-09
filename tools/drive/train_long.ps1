@@ -1,4 +1,4 @@
-# 长时间训练驱动：按固定样本数分段调用 build\train.exe，天然断点续训。
+﻿# 长时间训练驱动：按固定样本数分段调用 dist\bin\train16k.exe，天然断点续训。
 #
 # 每段读上一段的 .act、跑一段、落盘、把 SEG / EVAL 行追加进日志；
 # 段与段之间不重置学习率（baseStep 用 .act 头里的 step 字段续上）。
@@ -11,13 +11,16 @@
 #
 # 看效果：另开一个窗口 Get-Content build\run_long\train.log -Wait
 param(
-    [string]$Model = 'build\e64_3m.act',
-    [string]$Corpus = 'build\part0.u16',
+    [string]$Model = 'dist\models\best_5.7196.act',
+    [string[]]$Corpus = @('build\part0.u16'),
+    [string]$Exclude = '',     # 按文件名排除，逗号或分号分隔（配合 -Corpus 的通配用）
+    [string]$Holdout = '',
     [string]$OutDir = 'build\run_long',
-    [string]$Exe = 'build\train.exe',
+    [string]$Exe = 'dist\bin\train16k.exe',
     [int]$SegSamples = 0,      # 0 = 一段正好走一遍语料（推荐，段长恒定、无碎片）
     [int]$Segments = 200,
     [long]$StartSample = 0,
+    [long]$BaseStep = -1,      # >=0 时用它当累计步数，等于重置学习率（换数据重训时用）
     [long]$EvalSample = 5500000,
     [int]$EvalN = 4096,
     [int]$Batch = 4096,
@@ -47,12 +50,57 @@ function Get-ActStep([string]$p) {
 }
 
 $ModelPath = Res $Model
-$CorpusPath = Res $Corpus
 $ExePath = Res $Exe
 $OutDirPath = Res $OutDir
 
-foreach ($p in @($ModelPath, $CorpusPath, $ExePath)) {
+foreach ($p in @($ModelPath, $ExePath)) {
     if (-not (Test-Path -LiteralPath $p)) { throw "缺文件 $p" }
+}
+
+# 语料可以写一个、写一串，也可以写通配（如 dist\corpus\part*.v16384.u16）。
+$CorpusList = @()
+foreach ($c in $Corpus) {
+    $cp = Res $c
+    if ($cp -match '[*?]') {
+        $hit = @(Get-ChildItem -Path $cp -File | Sort-Object Name | ForEach-Object { $_.FullName })
+        if ($hit.Count -eq 0) { throw "通配没匹配到文件 $cp" }
+        $CorpusList += $hit
+    } else {
+        $CorpusList += $cp
+    }
+}
+foreach ($p in $CorpusList) {
+    if (-not (Test-Path -LiteralPath $p)) { throw "缺语料 $p" }
+}
+if ($CorpusList.Count -eq 0) { throw "没有语料" }
+
+# -Exclude 按文件名剔除，用来避开小片或已经训过的片。写成一个字符串，逗号或分号分隔，
+# 这样从 -File 命令行传进来不会被拆成多个位置参数。
+if ($Exclude) {
+    $excl = @($Exclude -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $keepList = @()
+    foreach ($p in $CorpusList) {
+        $n = [System.IO.Path]::GetFileName($p)
+        $hit = $false
+        foreach ($x in $excl) { if ($n -eq $x) { $hit = $true; break } }
+        if (-not $hit) { $keepList += $p }
+    }
+    $CorpusList = @($keepList)
+    if ($CorpusList.Count -eq 0) { throw "排除后没有语料" }
+}
+
+# 留出片单独给一分片，且这一片不参与训练——否则量到的是记忆，不是泛化。
+$EvalCorpusPath = ''
+$HoldoutSelf = $false
+if ($Holdout) {
+    $EvalCorpusPath = Res $Holdout
+    if (-not (Test-Path -LiteralPath $EvalCorpusPath)) { throw "缺留出语料 $EvalCorpusPath" }
+    $CorpusList = @($CorpusList | Where-Object { $_ -ne $EvalCorpusPath })
+    if ($CorpusList.Count -eq 0) { throw "训练集被留出片剔空了" }
+} else {
+    $EvalCorpusPath = $CorpusList[0]
+    $HoldoutSelf = $true
+    Write-Host "注意：未指定 -Holdout，留出片就是训练片 $([System.IO.Path]::GetFileName($EvalCorpusPath))，读数会偏乐观" -ForegroundColor Yellow
 }
 if (-not (Test-Path -LiteralPath $OutDirPath)) {
     [void](New-Item -ItemType Directory -Path $OutDirPath)
@@ -62,14 +110,22 @@ $stateFile = Join-Path $OutDirPath 'state.json'
 $logPath = Join-Path $OutDirPath 'train.log'
 $csvPath = Join-Path $OutDirPath 'train.csv'
 
-# 语料里能切出多少个样本：一窗 64 字，最后一窗还要多一个字做目标。
-$words = (Get-Item -LiteralPath $CorpusPath).Length / 2
-$maxSamples = [long][Math]::Floor(($words - 65) / 64)
-if ($maxSamples -le 0) { throw "语料太短" }
-if ($SegSamples -le 0 -or $SegSamples -gt $maxSamples) { $SegSamples = [int]$maxSamples }
+# 每片能切出多少个样本：一窗 64 字，最后一窗还要多一个字做目标。
+$maxPer = @()
+foreach ($p in $CorpusList) {
+    $words = (Get-Item -LiteralPath $p).Length / 2
+    $maxPer += [long][Math]::Floor(($words - 65) / 64)
+}
+$segCap = ($maxPer | Measure-Object -Minimum).Minimum
+if ($segCap -le 0) { throw "语料太短" }
+if ($SegSamples -le 0 -or $SegSamples -gt $segCap) { $SegSamples = [int]$segCap }
+
+# 每片各自一个光标，走到片尾只回自己的片头，不会因为换片把进度串掉。
+$cursors = @()
+for ($i = 0; $i -lt $CorpusList.Count; $i++) { $cursors += [long]$StartSample }
 
 $cursor = $StartSample
-$baseStep = 0
+$stepBase = 0
 $seg = 0
 $bestNats = [double]::PositiveInfinity
 $bestFile = ''
@@ -78,36 +134,48 @@ $deadline = $t0.AddMinutes($Minutes)
 
 if ((-not $Fresh) -and (Test-Path -LiteralPath $stateFile)) {
     $st = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
-    $cursor = [long]$st.cursor
-    $baseStep = [long]$st.baseStep
+    $stepBase = [long]$st.baseStep
+    if ($BaseStep -ge 0) { $stepBase = $BaseStep }
     $seg = [int]$st.seg
     $bestNats = [double]$st.bestNats
     $bestFile = [string]$st.bestFile
+    if ($st.cursors) {
+        for ($i = 0; $i -lt $CorpusList.Count -and $i -lt $st.cursors.Count; $i++) {
+            $cursors[$i] = [long]$st.cursors[$i]
+        }
+        $cursor = $cursors[$seg % $CorpusList.Count]
+    } else {
+        $cursor = [long]$st.cursor
+    }
     if ($st.model -and (Test-Path -LiteralPath (Res $st.model))) {
         $ModelPath = Res $st.model
     }
-    Write-Host "续训：第 $seg 段、累计 $baseStep 步、光标 $cursor、最好留出 $bestNats"
+    Write-Host "续训：第 $seg 段、累计 $stepBase 步、光标 $cursor、最好留出 $bestNats"
 } else {
-    $baseStep = Get-ActStep $ModelPath
-    Write-Host "开训：起点模型 $ModelPath（step $baseStep），一段 $SegSamples 样本，预算 $Minutes 分钟"
+    $stepBase = Get-ActStep $ModelPath
+    if ($BaseStep -ge 0) { $stepBase = $BaseStep }
+    Write-Host ("开训：起点模型 $ModelPath（step {0}），一片 $SegSamples 样本 × {1} 片 = {2:N0} 样本，留出片 {3}，预算 {4} 分钟" -f `
+        $stepBase, $CorpusList.Count, ($SegSamples * $CorpusList.Count), [System.IO.Path]::GetFileName($EvalCorpusPath), $Minutes)
 }
 
 if (-not (Test-Path -LiteralPath $logPath)) {
     Add-Content -LiteralPath $logPath -Encoding utf8 -Value "# 段号, 累计步数, 样本/秒, 训练平均 nats, 留出 nats, lock, fp"
 }
 if (-not (Test-Path -LiteralPath $csvPath)) {
-    Add-Content -LiteralPath $csvPath -Encoding utf8 -Value 'seg,total_step,samples,ms,per_sec,train_nats,eval_nats,lock,fp,off_sample'
+    Add-Content -LiteralPath $csvPath -Encoding utf8 -Value 'seg,total_step,samples,ms,per_sec,train_nats,eval_nats,lock,fp,off_sample,part'
 }
 
 $savedState = {
     param($mdlp)
     $o = [ordered]@{
         seg        = $script:seg + 1     # 下一段从哪开始，已完成的段不重跑
+        cursors    = $script:cursors
         cursor     = $script:cursor
-        baseStep   = $script:baseStep
+        baseStep   = $script:stepBase
         bestNats   = $script:bestNats
         bestFile   = $script:bestFile
-        model      = [System.IO.Path]::GetRelativePath($repo, $mdlp)
+        # 5.1 没有 Path.GetRelativePath，直接存绝对路径；读取处 Res 对绝对路径原样返回。
+        model      = $mdlp
         startedAt  = $t0.ToString('s')
         updatedAt  = (Get-Date).ToString('s')
     }
@@ -118,20 +186,31 @@ $stopReason = '完成预设段数'
 for (; $seg -lt $Segments; $seg++) {
     if ((Get-Date) -ge $deadline) { $stopReason = '到时间预算'; break }
 
+    # 段号决定读哪一片：段 0 读片 0、段 1 读片 1……轮完一圈再回片 0。
+    # 这样一趟预算里读到的都是没见过的字序，而不是同一片反复背。
+    $pi = $seg % $CorpusList.Count
+    $corpusNow = $CorpusList[$pi]
+    $maxNow = $maxPer[$pi]
+    $cursor = $cursors[$pi]
+
     # 光标越过片尾就回到片头，从头再来一遍。
-    if ($cursor -ge $maxSamples) { $cursor = 0 }
-    $n = [long][Math]::Min([long]$SegSamples, $maxSamples - $cursor)
-    if ($n -le 0) { $cursor = 0; $n = [long][Math]::Min([long]$SegSamples, $maxSamples) }
+    if ($cursor -ge $maxNow) { $cursor = 0 }
+    $n = [long][Math]::Min([long]$SegSamples, $maxNow - $cursor)
+    if ($n -le 0) { $cursor = 0; $n = [long][Math]::Min([long]$SegSamples, $maxNow) }
 
     $segOut = Join-Path $OutDirPath ('ckpt_{0:d5}.act' -f $seg)
-    $args = @('train', $ModelPath, $CorpusPath, "$($cursor * 8)", "$n",
-        "$Block", "$Nblk", '0', "$Nsh", "$Batch", $segOut, '0', '0', '0', "$baseStep")
+    $args = @('train', $ModelPath, $corpusNow, "$($cursor * 8)", "$n",
+        "$Block", "$Nblk", '0', "$Nsh", "$Batch", $segOut, '0', '0', '0', "$stepBase")
 
     $out = $null
     $code = 1
     for ($try = 1; $try -le 2; $try++) {
+        # 5.1 把原生程序的 stderr 包成 ErrorRecord，脚本级 Stop 会直接抛；这里临时降到 Continue。
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
         $out = & $ExePath @args 2>&1
         $code = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
         if ($code -eq 0) { break }
         Write-Host "段 $seg 第 $try 次失败（exit $code），重试" -ForegroundColor Yellow
     }
@@ -155,8 +234,9 @@ for (; $seg -lt $Segments; $seg++) {
     $fp = $mSeg.Groups[5].Value
     $lock = $mSeg.Groups[6].Value
     $perSec = $n / ($ms / 1000.0)
-    $baseStep = [long]$mSeg.Groups[2].Value
+    $stepBase = [long]$mSeg.Groups[2].Value
     $cursor = $cursor + $n
+    $cursors[$pi] = $cursor
 
     # 先落盘，再拿这一段的产物去测留出——测的必须是刚训出来的那份，
     # 不是段首读进来的那份（否则日志里的"留出"会滞后一段）。
@@ -167,7 +247,10 @@ for (; $seg -lt $Segments; $seg++) {
 
     $evalNats = [double]::NaN
     if ($EvalN -gt 0) {
-        $eout = & $ExePath eval $latest $CorpusPath "$($EvalSample * 8)" "$EvalN" 256 64 2>&1
+        $prevEap2 = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $eout = & $ExePath eval $latest $EvalCorpusPath "$($EvalSample * 8)" "$EvalN" 256 64 2>&1
+        $ErrorActionPreference = $prevEap2
         $eLine = ($eout | Where-Object { $_ -match '^EVAL ' } | Select-Object -Last 1)
         if ($eLine) {
             $evalNats = [double]([regex]::Match($eLine, 'nats=([\d.]+)').Groups[1].Value)
@@ -181,11 +264,11 @@ for (; $seg -lt $Segments; $seg++) {
         Copy-Item -LiteralPath $latest -Destination (Join-Path $OutDirPath 'best.act') -Force
     }
 
-    $line = "[{0}] {1:N0} 样本  {2:N0} 样本/秒  训练 {3:f4}  留出 {4:f4}  step {5:N0}  lock {6}" -f `
-        $seg, $n, $perSec, $trainNats, $evalNats, $baseStep, $lock
+    $line = "[{0}] 片{1} {2}  {3:N0} 样本  {4:N0} 样本/秒  训练 {5:f4}  留出 {6:f4}  step {7:N0}  lock {8}  off {9:N0}" -f `
+        $seg, $pi, [System.IO.Path]::GetFileName($corpusNow), $n, $perSec, $trainNats, $evalNats, $stepBase, $lock, $cursor
     Add-Content -LiteralPath $logPath -Encoding utf8 -Value $line
     Add-Content -LiteralPath $csvPath -Encoding utf8 -Value (
-        "$seg,$baseStep,$n,$([math]::Round($ms,1)),$([math]::Round($perSec,0)),$trainNats,$evalNats,$lock,$fp,$cursor")
+        "$seg,$stepBase,$n,$([math]::Round($ms,1)),$([math]::Round($perSec,0)),$trainNats,$evalNats,$lock,$fp,$cursor,$pi")
     Write-Host $line
 
     & $savedState $ModelPath
