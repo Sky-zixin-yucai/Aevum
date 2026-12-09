@@ -1469,6 +1469,28 @@ int main(int argc, char **argv)
     }
 
     if (is_eval) {
+        /* 留出集必须和训练报的 loss 走同一条前向：训练用 spk 稀疏前向，
+         * 这里不设 g_spk 就会退回稠密全通道，两个数不可比。 */
+        int espk = argc > 14 ? atoi(argv[14]) : 0;
+
+        if (espk > 0) {
+            unsigned short *dspi = NULL;
+            int *esub = NULL, *esgb = NULL, *esn = NULL;
+            unsigned short *esul = NULL;
+
+            cudaMalloc((void **)&dspi,
+                       (size_t)nblk * BP_TILE * BP_SK * sizeof(unsigned short));
+            cudaMemset(dspi, 0,
+                       (size_t)nblk * BP_TILE * BP_SK * sizeof(unsigned short));
+            cudaMalloc((void **)&esub, (size_t)nblk * (BP_HID / 32 + 1) * sizeof(int));
+            cudaMalloc((void **)&esgb, (size_t)nblk * (BP_OUT / 32 + 1) * sizeof(int));
+            cudaMalloc((void **)&esn, (size_t)nblk * sizeof(int));
+            cudaMalloc((void **)&esul,
+                       (size_t)nblk * BP_HID * sizeof(unsigned short));
+            k_setspk<<<1, 1>>>(espk, dspi);
+            k_setspb<<<1, 1>>>(esub, esgb, esn, esul);
+            fprintf(stderr, "eval: spk=%d 稀疏前向\n", espk);
+        }
         long long done = 0;
         long long lsum = 0;
         FILE *cf = fopen(ip, "rb");
