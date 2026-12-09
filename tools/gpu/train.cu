@@ -100,6 +100,56 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
 }
 
 /*
+ * 学习式一步：前向照旧（权重驻留），但学习只落在被激活的行上——
+ * 这一步只改输出层 e 的两行：本窗那个字（拉高）和本窗概率最大的错字（压下去）。
+ * 一条窗动 2×BP_EMB 个参数，和模型多大无关，也不建账本、不做全量反传。
+ */
+__global__ void __launch_bounds__(256, 4)
+k_hebb(const unsigned short *ctxs, const unsigned int *tgts, int n,
+       int *loss, mem_i32 lr)
+{
+    int s, t, k;
+    __shared__ int smn[BP_TILE];
+
+    for (s = (int)blockIdx.x * BP_TILE; s < n; s += (int)gridDim.x * BP_TILE) {
+        int nt = (n - s) < BP_TILE ? (n - s) : BP_TILE;
+
+        pp_run_batch(ctxs + (size_t)s * BP_CTX, nt);
+        pp_grad_batch<BP_TILE>(tgts + s, loss != NULL ? loss + s : NULL, NULL,
+                               NULL, 0);
+        if (threadIdx.x < (unsigned int)nt) {
+            int bi = 0;
+            int i;
+
+            t = (int)threadIdx.x;
+            for (i = 1; i < BP_OUT; i++)
+                if (g_bst[(size_t)blockIdx.x * BP_TILE + t].l[i] >
+                    g_bst[(size_t)blockIdx.x * BP_TILE + t].l[bi])
+                    bi = i;
+            smn[t] = bi;
+        }
+        __syncthreads();
+        if (lr == 0)
+            continue;
+        for (t = 0; t < nt; t++) {
+            int pos = (int)tgts[s + t];
+            int neg = smn[t];
+
+            if (neg == pos)
+                neg = (pos + 1) % BP_OUT;
+            for (k = threadIdx.x; k < BP_EMB; k += blockDim.x) {
+                mem_i64 g = ((mem_i64)g_bst[(size_t)blockIdx.x * BP_TILE + t].zp[k] *
+                             (mem_i64)lr) >> BSHIFT;
+
+                atomicAdd(&bpe[(size_t)pos * BP_EMB + k], (int)g);
+                atomicAdd(&bpe[(size_t)neg * BP_EMB + k], -(int)g);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/*
  * 各块自己的账并成一本总账，顺手把各块清零——下一批不用再 memset。
  * 整数加法没有舍入，按什么次序并都是同一个数，所以这里怎么切块都不改结果。
  */
@@ -285,6 +335,7 @@ int main(int argc, char **argv)
     int batch;
     int is_flow;
     int is_train;
+    int is_learn;
     int is_eval;
     long total = 0;
     long long base_step = 0;   /* 续训起点步数：只用于学习率与落盘 step */
@@ -334,6 +385,7 @@ int main(int argc, char **argv)
               strcmp(mode, "rd") == 0;
     is_train = strcmp(mode, "train") == 0;
     is_eval = strcmp(mode, "eval") == 0;
+    is_learn = strcmp(mode, "learn") == 0;
     batch = is_flow ? 1024 : nwin;
     if (argc > 10)
         batch = atoi(argv[10]);
@@ -344,7 +396,7 @@ int main(int argc, char **argv)
     if (is_flow && argc <= 7 && nblk > 64)
         nblk = 64;
     /* 整步训练：argv[4]=起点，argv[5]=共吃几个样本，argv[10]=一批几个，argv[11]=落盘。 */
-    if (is_train || is_eval) {
+    if (is_train || is_eval || is_learn) {
         total = third > 0 ? third : 4096;
         nwin = 1;
         batch = argc > 10 ? atoi(argv[10]) : 256;
@@ -547,6 +599,66 @@ int main(int argc, char **argv)
     cudaMemset(dgr, 0, (size_t)nblk * sizeof(struct bp_dev_gr));
     cudaMalloc((void **)&dchk, 11 * sizeof(mem_i64));
     cudaMemset(dchk, 0, 11 * sizeof(mem_i64));
+
+    if (is_learn) {
+        long long done = 0;
+        int lr = argc > 12 ? atoi(argv[12]) : 2048;
+        FILE *lf = fopen(ip, "rb");
+        unsigned short *lbuf;
+        double mloss = 0.0;
+        double wbase = 0.0;
+        long long cnt = 0;
+        long long wcnt = 0;
+        int nb = 0;
+
+        if (!lf) {
+            fprintf(stderr, "no ids %s\n", ip);
+            return 1;
+        }
+        lbuf = (unsigned short *)malloc((size_t)batch * (BP_CTX + 1) * 2);
+        while (done < total) {
+            int bt = (int)(total - done) < batch ? (int)(total - done) : batch;
+            int q;
+
+            if (fseek(lf, (off + done) * 2, SEEK_SET) != 0) {
+                fprintf(stderr, "seek 失败\n");
+                break;
+            }
+            for (q = 0; q < bt; q++)
+                if (fread(lbuf + (size_t)q * (BP_CTX + 1), 2, BP_CTX + 1, lf) !=
+                    BP_CTX + 1) {
+                    fprintf(stderr, "short read\n");
+                    break;
+                }
+            for (q = 0; q < bt; q++) {
+                memcpy(hctx + (size_t)q * BP_CTX,
+                       lbuf + (size_t)q * (BP_CTX + 1), BP_CTX * 2);
+                htgt[q] = lbuf[(size_t)q * (BP_CTX + 1) + BP_CTX];
+            }
+            cudaMemcpy(dctx, hctx, (size_t)bt * BP_CTX * 2,
+                       cudaMemcpyHostToDevice);
+            cudaMemcpy(dtgt, htgt, (size_t)bt * 4, cudaMemcpyHostToDevice);
+            k_hebb<<<grid, block>>>(dctx, dtgt, bt, dloss,
+                                    (mem_i32)((long long)lr * (total - done) / total));
+            cudaMemcpy(hloss, dloss, (size_t)bt * 4, cudaMemcpyDeviceToHost);
+            for (q = 0; q < bt; q++) {
+                mloss += hloss[q];
+                cnt++;
+            }
+            done += bt;
+            nb++;
+            if (nb % 10 == 0 || done >= total) {
+                fprintf(stderr, "learn %lld/%lld 本段十批均损 %.4f 全程 %.4f (lr=%d)\n",
+                        done, total, (mloss - wbase) / (double)(cnt - wcnt),
+                        mloss / (double)cnt, lr);
+                wbase = mloss;
+                wcnt = cnt;
+            }
+        }
+        fclose(lf);
+        free(lbuf);
+        return 0;
+    }
 
     if (is_train) {
         const char *op = argc > 11 ? argv[11] : "build/out_gpu.act";
