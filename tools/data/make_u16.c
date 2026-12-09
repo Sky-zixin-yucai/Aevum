@@ -125,7 +125,6 @@ static unsigned char *slurp(wchar_t *path, long long *psz) {
 }
 
 static void cb_stat(uint32_t cp, void *ctx) { (void)ctx; v_add(cp); }
-
 /* ---------- 词表装载 ---------- */
 #define MCAP (1u << 19)
 typedef struct { uint32_t cp; uint32_t id1; } ment;   /* id1 = id+1，0 表示空槽 */
@@ -175,6 +174,9 @@ static int map_id(uint32_t cp) {
     return (int)mtab[i].id1;
 }
 
+/* extend 用：只统计现词表里没有的字。 */
+static void cb_new(uint32_t cp, void *ctx) { (void)ctx; if (!map_id(cp)) v_add(cp); }
+
 /* ---------- 编码 ---------- */
 static FILE *g_out;
 static uint16_t g_buf[65536];
@@ -217,6 +219,71 @@ int wmain(int argc, wchar_t **argv) {
     if (argc < 4) {
         fwprintf(stderr, L"用法:\n  make_u16 vocab  <in.jsonl> <vocab.txt>\n  make_u16 encode <vocab.txt> <in.jsonl> <out.u16>\n  make_u16 verify <vocab.txt> <in.jsonl> <out.u16>\n");
         return 1;
+    }
+
+    if (wcscmp(argv[1], L"extend") == 0) {
+        /* extend <vocab.txt> <out_vocab.txt> <in.jsonl>...  —— 只读旧表，往空槽里补新字 */
+        uint32_t vlines = 0;
+        uint32_t cap = 16384;          /* u16 上限 */
+        uint32_t room;
+        uint64_t kinds = 0;
+        int a;
+
+        if (argc < 5) {
+            fwprintf(stderr, L"用法: make_u16 extend <vocab.txt> <out_vocab.txt> <in.jsonl>...\n");
+            return 1;
+        }
+        if (load_vocab(argv[2], &vlines)) return 1;
+        vtab = calloc(VCAP, sizeof(vent));
+        if (!vtab) { fprintf(stderr, "内存不够\n"); return 1; }
+        for (a = 4; a < argc; a++) {
+            long long sz = 0;
+            unsigned char *b = slurp(argv[a], &sz);
+            if (!b) return 1;
+            scan_text(b, sz, cb_new, NULL);
+            free(b);
+        }
+
+        {
+            vent *arr = malloc((size_t)(vused ? vused : 1) * sizeof(vent));
+            uint32_t m = 0;
+            uint32_t i;
+            uint32_t wrote = 0;
+            uint64_t newchars = 0;
+            FILE *o;
+            FILE *vf;
+
+            for (i = 0; i < VCAP; i++) if (vtab[i].n) arr[m++] = vtab[i];
+            qsort(arr, m, sizeof(vent), cmp_desc);
+            kinds = m;
+
+            room = cap - 2 - vlines;   /* id 16383 留给 BP_UNK，能用到的最后一行是 16382 */
+            /* 先把旧表原样抄过去，保 id 不变。 */
+            o = _wfopen(argv[3], L"wb");
+            vf = _wfopen(argv[2], L"rb");
+            if (!o || !vf) { fprintf(stderr, "文件打不开\n"); return 1; }
+            {
+                char line[64];
+                while (fgets(line, sizeof line, vf)) fputs(line, o);
+            }
+            fclose(vf);
+            for (i = 0; i < m && wrote < room; i++, wrote++) {
+                if (arr[i].cp == 10) fputs("\\n", o);
+                else if (arr[i].cp == 13) fputs("\\r", o);
+                else if (arr[i].cp == '\\') fputs("\\\\", o);
+                else utf8_put(o, arr[i].cp);
+                fputc('\n', o);
+                newchars += arr[i].n;
+            }
+            fclose(o);
+            printf("old=%u kinds=%llu room=%u added=%u left_out=%llu covered_chars=%llu\n",
+                   vlines, (unsigned long long)kinds, room, wrote,
+                   (unsigned long long)(m - wrote),
+                   (unsigned long long)newchars);
+            printf("新词表行数 %u，最后一行的 id 是 %u\n", vlines + wrote, vlines + wrote);
+            free(arr);
+        }
+        return 0;
     }
 
     if (wcscmp(argv[1], L"vocab") == 0) {
