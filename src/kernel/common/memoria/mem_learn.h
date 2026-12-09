@@ -53,6 +53,10 @@ struct mem_learn {
     mem_u32 act_meta_down;   /* 1 */
     mem_u32 act_meta_event;  /* 8192   0.125：|adv| 够大才算有事 */
     mem_u32 act_meta_trace;  /* 8192   0.125：真被推过才记账 */
+    /* 语言：学习率与退火。以前这两个数写死在 train.cu，语言训练看不到
+     * 权重是什么状态；现在它们跟权重一起走。 */
+    mem_u32 lang_lr;         /* 2048   基准学习率 */
+    mem_u32 lang_lr_horizon; /* 40000  lr = lr/(1+step/H) */
 };
 
 /* 段头 magic：'L' 'P' 'R' 'M'，与主件各段同一套规则。 */

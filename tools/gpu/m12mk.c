@@ -10,7 +10,11 @@
  *   段 1 WEIGHTS   行为核权重（从 forest.state 原样继承，驾驶那条线）
  *   段 2 STATUS    行为核工作记忆与相位（原样继承）
  *   段 3 PLASTIC   可塑性账（原样继承）
- *   段 4 语言头    13 张表（BPRR 自带头 + 步数），文本能力
+ *   段 4 LANG      语言头 13 张表（BPRR 自带头 + 步数），文本能力
+ *   段 5 LEARN     学习参数（LPRM，26 个 32 位字段，两种能力共用）
+ *
+ * 段号是全族唯一的：段 4 一直是语言头，学习参数排在它后面，免得同一个
+ * 号在两个写件的地方各指一样东西。
  *
  * MCPK 的读侧对未知段是跳过的，所以老的固件读这个文件仍然只认前三段，
  * 行为核照旧；新的读侧多认一段语言头。
@@ -22,6 +26,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stddef.h>
+/* 段 5 的字段顺序只在 mem_learn.h 里写一遍，这里按偏移取，不抄第二份。 */
+#include "mem_learn.h"
 
 #define MCPK 0x4B50434Du
 
@@ -51,11 +58,14 @@ static unsigned char *slurp(const char *p, long *n)
 }
 
 /* 单独一份 .state：头 + 一个 WEIGHTS 段。给"另一个器官"用——
-   行为核与语言头各自一份主件，后缀都是 .state，段 1 都是权重。 */
-static int mk_one(const unsigned char *pay, uint32_t n, const char *outp, uint32_t steps)
+   行为核与语言头各自一份主件，后缀都是 .state，段 1 都是权重。
+   头里的 dim 是这个器官自己的维度：行为核 16，语言头 128。以前这里写死
+   16，读侧拿它去对维度会把语言件当成尺寸不对的东西丢掉。 */
+static int mk_one(const unsigned char *pay, uint32_t n, const char *outp, uint32_t steps,
+                  uint32_t dim)
 {
     unsigned char *out;
-    uint32_t magic = MCPK, version = 5u, bytes, dim = 16u, secs = 1u, flags = 0u, crc;
+    uint32_t magic = MCPK, version = 5u, bytes, secs = 1u, flags = 0u, crc;
     uint32_t id = 1u, total = 32u + 8u + n;
     FILE *f;
 
@@ -81,6 +91,121 @@ static int mk_one(const unsigned char *pay, uint32_t n, const char *outp, uint32
     printf("state bytes  = %u\n", total);
     printf("payload      = %u  sections = %u\n", bytes, secs);
     printf("  seg id=1 bytes=%u (weights)\n", n);
+    printf("dim          = %u\n", dim);
+    printf("crc          = %08x\n", crc);
+    return 0;
+}
+
+/*
+ * -learn <src.state> <out.state> <lr> <horizon>
+ *
+ * 只改段 5 里的语言学习率与退火除数，其余段原样搬。段 5 必须已经在源件
+ * 里——先让 driver 按默认写出一份，再来调它。不在这里凭空补一段，否则
+ * 就又成了"另一处自己拼文件"。
+ */
+static int learn_patch(const unsigned char *src, uint32_t sn, const char *outp,
+                       uint32_t lr, uint32_t hor)
+{
+    struct {
+        uint32_t magic;
+        uint32_t bytes;
+        unsigned char v[sizeof(struct mem_learn)];
+    } seg;
+    const unsigned char *sl = 0;
+    uint32_t sl_len = 0;
+    uint32_t magic, bytes, dim, steps, secs, flags, crc, i, off = 32u, ooff, total;
+    unsigned char *out;
+    FILE *f;
+    uint32_t tmp;
+
+    if (sn < 32u) { fprintf(stderr, "源件太短\n"); return 1; }
+    memcpy(&magic, src, 4);
+    memcpy(&bytes, src + 8, 4);
+    memcpy(&dim, src + 12, 4);
+    memcpy(&steps, src + 16, 4);
+    memcpy(&secs, src + 24, 4);
+    memcpy(&flags, src + 28, 4);
+    if (magic != MCPK) { fprintf(stderr, "源件不是 MCPK\n"); return 1; }
+
+    total = 32u;
+    for (i = 0; i < secs && off + 8u <= 32u + bytes; i++) {
+        uint32_t id, len;
+
+        memcpy(&id, src + off, 4);
+        memcpy(&len, src + off + 4, 4);
+        if (id == 5u) {
+            sl = src + off + 8u;
+            sl_len = len;
+        } else {
+            total += 8u + len;
+        }
+        off += 8u + len;
+    }
+    if (!sl || sl_len < 8u + (uint32_t)sizeof(struct mem_learn)) {
+        fprintf(stderr, "源件没有段 5：先用 driver 写一份，再来调\n");
+        return 1;
+    }
+
+    seg.magic = 0x4D52504Cu;                 /* LPRM */
+    seg.bytes = (uint32_t)sizeof(seg);
+    memcpy(seg.v, sl + 8, sizeof(struct mem_learn));
+    tmp = lr;
+    memcpy(seg.v + offsetof(struct mem_learn, lang_lr), &tmp, 4);
+    tmp = hor;
+    memcpy(seg.v + offsetof(struct mem_learn, lang_lr_horizon), &tmp, 4);
+
+    total += 8u + (uint32_t)sizeof(seg);
+    out = (unsigned char *)calloc(1, total);
+    if (!out) { fprintf(stderr, "内存不够\n"); return 1; }
+
+    ooff = 32u;
+    off = 32u;
+    for (i = 0; i < secs && off + 8u <= 32u + bytes; i++) {
+        uint32_t id, len;
+
+        memcpy(&id, src + off, 4);
+        memcpy(&len, src + off + 4, 4);
+        if (id != 5u) {
+            memcpy(out + ooff, src + off, 8u + len);
+            ooff += 8u + len;
+        }
+        off += 8u + len;
+    }
+    {
+        uint32_t sid = 5u, slen = (uint32_t)sizeof(seg);
+
+        memcpy(out + ooff, &sid, 4);
+        memcpy(out + ooff + 4, &slen, 4);
+        ooff += 8u;
+    }
+    memcpy(out + ooff, &seg, sizeof(seg));
+    ooff += (uint32_t)sizeof(seg);
+
+    magic = MCPK;
+    bytes = ooff - 32u;
+    crc = crc32(out + 32, bytes);
+    {
+        uint32_t version = 5u;
+        uint32_t nsec_out = secs;   /* 段 5 换了内容，段数不变 */
+
+        memcpy(out, &magic, 4);
+        memcpy(out + 4, &version, 4);
+        memcpy(out + 8, &bytes, 4);
+        memcpy(out + 12, &dim, 4);
+        memcpy(out + 16, &steps, 4);
+        memcpy(out + 20, &crc, 4);
+        memcpy(out + 24, &nsec_out, 4);
+        memcpy(out + 28, &flags, 4);
+    }
+
+    f = fopen(outp, "wb");
+    if (!f) { fprintf(stderr, "写不开 %s\n", outp); return 1; }
+    if (fwrite(out, 1, ooff, f) != ooff) { fclose(f); fprintf(stderr, "写入不完整\n"); return 1; }
+    fclose(f);
+
+    printf("state bytes  = %u\n", ooff);
+    printf("payload      = %u  sections = %u\n", bytes, secs);
+    printf("  learn lang_lr=%u horizon=%u\n", lr, hor);
     printf("crc          = %08x\n", crc);
     return 0;
 }
@@ -96,10 +221,19 @@ int main(int argc, char **argv)
     uint32_t nsec = 0;
     FILE *f;
 
+    if (argc >= 6 && strcmp(argv[1], "-learn") == 0) {
+        src = slurp(argv[2], &sn);
+        if (!src) { fprintf(stderr, "读不到输入\n"); return 1; }
+        return learn_patch(src, (uint32_t)sn, argv[3],
+                           (uint32_t)strtoul(argv[4], NULL, 10),
+                           (uint32_t)strtoul(argv[5], NULL, 10));
+    }
+
     if (argc >= 5 && strcmp(argv[1], "-lang") == 0) {
         lang = slurp(argv[2], &ln);
         if (!lang) { fprintf(stderr, "读不到输入\n"); return 1; }
-        return mk_one(lang, (uint32_t)ln, argv[3], (uint32_t)atoll(argv[4]));
+        /* 语言头的维度是 128，不是行为核的 16。段 id 仍是 1，和另一份主件同一条规则。 */
+        return mk_one(lang, (uint32_t)ln, argv[3], (uint32_t)atoll(argv[4]), 128u);
     }
 
     if (argc < 5) {
@@ -158,7 +292,7 @@ int main(int argc, char **argv)
         magic = MCPK;
         version = 5u;
         bytes = ooff - 32u;
-        dim = 16u;
+        /* dim 从源件继承，不写死：合并件的维度就是行为核的维度。 */
         steps = (uint32_t)atoll(argv[4]);
         secs = nsec + 1u;
         flags = 0u;

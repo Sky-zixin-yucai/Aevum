@@ -16,6 +16,7 @@
 
 #define BP_DEVICE 1
 #include "../../src/kernel/common/skill/bp.c"
+#include "../../src/kernel/common/memoria/mem_learn.h"
 
 
 /* 把批版算好的某窗状态搬进本块的常驻那份，交给 pp_grad/pp_back 用。 */
@@ -767,6 +768,64 @@ static int save_act(const char *path, unsigned char *blob, long sz,
     return 1;
 }
 
+/*
+ * 从主件里读段 5（学习参数）。读不到就当没有，返回 -1，调用方保持命令行
+ * 的取值。段号与 memoria.h 的 MEM_CKPT_SECTION_LEARN 对齐：段 4 一直是
+ * 语言头，学习参数排在它后面。
+ *
+ * 这不是第二个模型在借参数，是同一个模型的参数跟着权重一起走：主件里
+ * 写着什么学习率，语言训练就按什么节奏学，不再由步数一个人说了算。
+ */
+static uint32_t learn_u32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int learn_from(const char *p, struct mem_learn *ml)
+{
+    FILE *f;
+    unsigned char h[32], b[160];
+    uint32_t bytes, secs, off, end;
+    int i;
+
+    if (p == 0 || *p == 0)
+        return -1;
+    f = fopen(p, "rb");
+    if (!f)
+        return -1;
+    if (fread(h, 1, 32, f) != 32) { fclose(f); return -1; }
+    if (learn_u32(h) != 0x4B50434Du) { fclose(f); return -1; }
+    bytes = learn_u32(h + 8);
+    secs = learn_u32(h + 24);
+    off = 32u;
+    end = 32u + bytes;
+    for (i = 0; i < (int)secs && off + 8u <= end; i++) {
+        uint32_t id, len;
+
+        if (fseek(f, (long)off, SEEK_SET) != 0)
+            break;
+        if (fread(b, 1, 8, f) != 8)
+            break;
+        id = learn_u32(b);
+        len = learn_u32(b + 4);
+        off += 8u;
+        if (id == 5u && len >= 8u + (uint32_t)sizeof(struct mem_learn) && len <= 160u) {
+            if (fread(b, 1, len, f) != len)
+                break;
+            if (learn_u32(b) == 0x4D52504Cu) {
+                memcpy(ml, b + 8, sizeof(struct mem_learn));
+                fclose(f);
+                return 0;
+            }
+            break;
+        }
+        off += len;
+    }
+    fclose(f);
+    return -1;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode;
@@ -1144,6 +1203,21 @@ int main(int argc, char **argv)
         /* argv[15] 是续训起点步数（base_step），学习率基准得单独占一位，
          * 否则传 lrbase 会顺手把 base_step 也改掉。 */
         int lrbase = argc > 17 ? atoi(argv[17]) : 2048;
+        /* argv[18] 可选：主件路径。段 5 里写着学习率与退火除数，读到就用
+         * 它。不传这个参数，行为跟以前逐字一样。 */
+        int lrhor = 40000;
+        {
+            struct mem_learn ml;
+
+            if (learn_from(argc > 18 ? argv[18] : NULL, &ml) == 0) {
+                lrbase = (int)ml.lang_lr;
+                lrhor = (int)ml.lang_lr_horizon;
+                if (lrhor < 1)
+                    lrhor = 1;
+            } else if (argc > 18) {
+                printf("LEARN 段 5 没读到，用命令行参数\n");
+            }
+        }
         int lst = argc > 16 ? atoi(argv[16]) : 1;
         int *dsub = NULL, *dsgb = NULL, *dsn = NULL;
         unsigned short *dsul = NULL;
@@ -1287,11 +1361,11 @@ int main(int argc, char **argv)
                 avgq += (advq * 2) / 1000;
             }
             /* 学习率按批开始时的步数算，和 bp_train_par 同一口径。
-             * 下限不能写死 256：那会让 24 万样本后的衰减全部失效，lr 一直
-             * 停在 256 上推到过冲（40 万样本末段 5,998）。下限跟着 lrbase
-             * 走十六分之一，既能一直衰减，也不至于掉到 0 停学。 */
+             * 下限不能写死：那会让长训练后的衰减全部失效，lr 一直停在
+             * 下限上推到过冲。下限跟着 lrbase 走十六分之一，既能一直
+             * 衰减，也不至于掉到 0 停学。退火除数 lrhor 来自主件段 5。 */
             last = base_step + done;
-            lr = (mem_i32)(lrbase / (1 + last / 40000));
+            lr = (mem_i32)(lrbase / (1 + last / lrhor));
             if (lr < lrbase / 16)
                 lr = lrbase / 16;
             lr_last = lr;

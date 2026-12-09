@@ -11,12 +11,12 @@
 #
 # 看效果：另开一个窗口 Get-Content build\run_long\train.log -Wait
 param(
-    [string]$Model = 'dist\models\best_5.7196.act',
-    [string[]]$Corpus = @('build\part0.u16'),
+    [string]$Model = '',       # 必填：被训的权重档（裸 .act），不写死具体文件
+    [string[]]$Corpus = @(),   # 必填：语料片，可写一个、一串或通配
     [string]$Exclude = '',     # 按文件名排除，逗号或分号分隔（配合 -Corpus 的通配用）
     [string]$Holdout = '',
-    [string]$OutDir = 'build\run_long',
-    [string]$Exe = 'dist\bin\train16k.exe',
+    [string]$OutDir = 'build\run',
+    [string]$Exe = '',         # 必填：训练可执行文件，由调用方指
     [int]$SegSamples = 0,      # 0 = 一段正好走一遍语料（推荐，段长恒定、无碎片）
     [int]$Segments = 200,
     [long]$StartSample = 0,
@@ -29,6 +29,9 @@ param(
     [int]$Block = 256,
     [int]$KeepCkpt = 3,
     [double]$Minutes = 240,
+    [string]$State = '',       # 通用主件（可选）：给了就从它的段 5 取学习参数
+    [int]$Lst = 1,
+    [int]$LrBase = 2048,
     [switch]$Fresh
 )
 
@@ -49,6 +52,9 @@ function Get-ActStep([string]$p) {
     return [long][BitConverter]::ToUInt32($b, 4)
 }
 
+if (-not $Model) { throw "缺 -Model：传入被训的权重档" }
+if (-not $Exe) { throw "缺 -Exe：传入训练可执行文件" }
+
 $ModelPath = Res $Model
 $ExePath = Res $Exe
 $OutDirPath = Res $OutDir
@@ -56,8 +62,14 @@ $OutDirPath = Res $OutDir
 foreach ($p in @($ModelPath, $ExePath)) {
     if (-not (Test-Path -LiteralPath $p)) { throw "缺文件 $p" }
 }
+# 通用主件是可选的；给了就必须在，不然学习参数取不到还以为取到了。
+if ($State) {
+    $StatePath = Res $State
+    if (-not (Test-Path -LiteralPath $StatePath)) { throw "缺通用主件 $StatePath" }
+    $State = $StatePath
+}
 
-# 语料可以写一个、写一串，也可以写通配（如 dist\corpus\part*.v16384.u16）。
+# 语料可以写一个、写一串，也可以写通配（如 <语料目录>\part*.u16）。
 $CorpusList = @()
 foreach ($c in $Corpus) {
     $cp = Res $c
@@ -200,7 +212,11 @@ for (; $seg -lt $Segments; $seg++) {
 
     $segOut = Join-Path $OutDirPath ('ckpt_{0:d5}.act' -f $seg)
     $args = @('train', $ModelPath, $corpusNow, "$($cursor * 8)", "$n",
-        "$Block", "$Nblk", '0', "$Nsh", "$Batch", $segOut, '0', '0', '0', "$stepBase")
+        "$Block", "$Nblk", '0', "$Nsh", "$Batch", $segOut, '0', '0', '0', "$stepBase",
+        "$Lst", "$LrBase")
+    # 给了通用主件就把它接在后面：训练程序从段 5 取学习率，命令行给的只是
+    # 读不到时的后备。不给就与以前完全一样。
+    if ($State) { $args += (Res $State) }
 
     $out = $null
     $code = 1

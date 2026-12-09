@@ -1234,6 +1234,8 @@ void mem_learn_default(struct mem_learn *p)
     p->act_meta_down = 1u;
     p->act_meta_event = 8192u;  /* 0.125 */
     p->act_meta_trace = 8192u;  /* 0.125 */
+    p->lang_lr = 2048u;         /* train.cu 原 lrbase 默认 */
+    p->lang_lr_horizon = 40000u;/* train.cu 原退火除数 */
 }
 
 struct mem_learn_ckpt {
