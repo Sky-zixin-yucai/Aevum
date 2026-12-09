@@ -1362,6 +1362,57 @@ int main(int argc, char **argv)
                         cudaGetErrorString(cudaGetLastError()));
                 return 1;
             }
+            /*
+             * 夹子自适应：本批有多少次被夹住就决定天花板怎么动。
+             * 贴得勤说明能力顶到边了，抬一档；连续很多批一次不贴，
+             * 说明表安静下来，慢慢收回，别把动态范围白扔。
+             */
+            {
+                static mem_i64 cap_w = BP_WCAP0, cap_e = BP_ECAP0;
+                static int calm = 0;
+                unsigned int hw = 0, he = 0, hit;
+                void *pw = NULL, *pe = NULL;
+                mem_i64 nw = cap_w, ne = cap_e;
+
+                cudaMemcpyFromSymbol(&hw, bp_hit_w, sizeof hw);
+                cudaMemcpyFromSymbol(&he, bp_hit_e, sizeof he);
+                cudaGetSymbolAddress(&pw, bp_hit_w);
+                cudaGetSymbolAddress(&pe, bp_hit_e);
+                cudaMemset(pw, 0, sizeof hw);
+                cudaMemset(pe, 0, sizeof he);
+                hit = hw + he;
+                if (getenv("BP_CD"))
+                    fprintf(stderr, "CD hit %u (w %u e %u) cap %.2f/%.2f\n",
+                            hit, hw, he, (double)cap_w / (double)BONE,
+                            (double)cap_e / (double)BONE);
+                if (hit > 200u) {
+                    nw = nw * 6 / 5;
+                    ne = ne * 6 / 5;
+                    if (nw > BP_CAP_MAX)
+                        nw = BP_CAP_MAX;
+                    if (ne > BP_CAP_MAX)
+                        ne = BP_CAP_MAX;
+                    calm = 0;
+                } else if (hit == 0 && ++calm > 40) {
+                    nw = nw * 19 / 20;
+                    ne = ne * 19 / 20;                    if (nw < BP_WCAP0)
+                        nw = BP_WCAP0;
+                    if (ne < BP_ECAP0)
+                        ne = BP_ECAP0;
+                    calm = 0;
+                } else if (hit != 0) {
+                    calm = 0;
+                }
+                if (nw != cap_w) {
+                    cap_w = nw;
+                    cap_e = ne;
+                    cudaMemcpyToSymbol(bp_wcap, &cap_w, sizeof cap_w);
+                    cudaMemcpyToSymbol(bp_ecap, &cap_e, sizeof cap_e);
+                    fprintf(stderr, "cap: 命中 %u -> 权重 %.2f 嵌入 %.2f\n",
+                            hit, (double)cap_w / (double)BONE,
+                            (double)cap_e / (double)BONE);
+                }
+            }
             done += bt;
         }
         cudaEventRecord(e1);

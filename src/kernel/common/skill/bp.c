@@ -47,19 +47,36 @@
  * 收到 ±0.1 又一动就顶到上限，所有类拉平。中间这一段才留得住梯度。
  */
 /*
- * 两个上限分开。权重给 4.0，够摆出有区分度的方向；激活给 64，
+ * 两个上限分开。权重起步 16，够摆出有区分度的方向；激活给 64，
  * 只是防溢出——真正管住激活的是软饱和，不是这里。
- * 早先两者共用一个 0.5，等于把每一层都压在天花板下，softmax 永远均匀。
+ *
+ * 夹子不再是常数：每批统计"被夹住的次数"，贴得勤就把上限抬一档，
+ * 连续很多批一次没贴就慢慢收回来。能力往上长的时候，天花板跟着长；
+ * 表安静下来时，天花板回落，免得把动态范围白扔掉。
+ * BP_CAP_MAX 只是防溢出，离 int32 满值还有八倍。
  */
-#define BP_WCLAMP ((mem_i64)4 * BONE)
+#define BP_WCAP0 ((mem_i64)16 * BONE)
+#define BP_ECAP0 ((mem_i64)8 * BONE)
+#define BP_PCAP0 ((mem_i64)2 * BONE)
+#define BP_CAP_MAX ((mem_i64)256 * BONE)
+/* 激活的夹子不动：它挡的是溢出，不是能力。 */
 #define BP_ACLAMP ((mem_i64)64 * BONE)
-/*
- * 嵌入和位置单独收窄。它们带着残差直通输出，梯度方向长期同号，
- * 给 4.0 就会一路顶到顶；顶住以后输入向量尺度统一，注意力分数被
- * 推到 ±90，softmax 变独热，只剩一个位置可看，这一层就白加了。
- */
-#define BP_ECLAMP (BONE)
-#define BP_PCLAMP (BONE / 2)
+
+#if defined(BP_DEVICE)
+__device__ mem_i64 bp_wcap = BP_WCAP0;
+__device__ mem_i64 bp_ecap = BP_ECAP0;
+__device__ mem_i64 bp_pcap = BP_PCAP0;
+__device__ unsigned int bp_hit_w = 0;
+__device__ unsigned int bp_hit_e = 0;
+#else
+static mem_i64 bp_wcap = BP_WCAP0;
+static mem_i64 bp_ecap = BP_ECAP0;
+static mem_i64 bp_pcap = BP_PCAP0;
+static unsigned int bp_hit_w = 0;
+static unsigned int bp_hit_e = 0;
+#endif
+
+/* 夹子函数要等 BP_PPF 定好才能写，放到 bp_aclamp 旁边。 */
 
 /*
  * 同一段数学，两种跑法。
@@ -88,10 +105,12 @@ BP_PPF mem_i64 bp_adam(double *m, double *v, mem_i64 grad, mem_i32 lr)
 {
     double g = (double)grad / (double)BONE;
 
-    if (g > 64.0)
-        g = 64.0;
-    else if (g < -64.0)
-        g = -64.0;
+    /* 梯度夹子是步长的天花板。64 这一档在长训里会把真梯度截掉，
+     * 表现得像"学不动"。放到 256，仍在 double 里没有精度问题。 */
+    if (g > 256.0)
+        g = 256.0;
+    else if (g < -256.0)
+        g = -256.0;
     *m = *m * 0.9 + g * 0.1;
     *v = *v * 0.999 + g * g * 0.001;
     return (mem_i64)((*m / (sqrt(*v) + 1e-6)) * (double)lr);
@@ -357,11 +376,46 @@ static int bp_rand(void)
 
 BP_PPF int bp_wclamp(mem_i64 v)
 {
-    if (v > BP_WCLAMP)
-        return (int)BP_WCLAMP;
-    if (v < -BP_WCLAMP)
-        return (int)-BP_WCLAMP;
+    if (v > bp_wcap) {
+#if defined(BP_DEVICE)
+        atomicAdd(&bp_hit_w, 1u);
+#endif
+        return (int)bp_wcap;
+    }
+    if (v < -bp_wcap) {
+#if defined(BP_DEVICE)
+        atomicAdd(&bp_hit_w, 1u);
+#endif
+        return (int)-bp_wcap;
+    }
     return (int)v;
+}
+
+/* 嵌入与位置的夹子走这一套，顺手记一次命中。 */
+BP_PPF mem_i64 bp_eclamp(mem_i64 v)
+{
+    if (v > bp_ecap) {
+#if defined(BP_DEVICE)
+        atomicAdd(&bp_hit_e, 1u);
+#endif
+        return bp_ecap;
+    }
+    if (v < -bp_ecap) {
+#if defined(BP_DEVICE)
+        atomicAdd(&bp_hit_e, 1u);
+#endif
+        return -bp_ecap;
+    }
+    return v;
+}
+
+BP_PPF mem_i64 bp_pclamp(mem_i64 v)
+{
+    if (v > bp_pcap)
+        return bp_pcap;
+    if (v < -bp_pcap)
+        return -bp_pcap;
+    return v;
 }
 
 BP_PPF int bp_aclamp(mem_i64 v)
@@ -815,10 +869,7 @@ static void bp_back_head(int base, mem_fx *dlog)
                             bp_lim(mw[k]) / 255;
                 mem_i64 v = (mem_i64)w[k] + d;
 
-                if (v > BP_ECLAMP)
-                    v = BP_ECLAMP;
-                else if (v < -BP_ECLAMP)
-                    v = -BP_ECLAMP;
+        v = bp_eclamp(v);
                 w[k] = (mem_fx)v;
                 bp_touch(&mw[k], d, bp_advq);
             }
@@ -1074,14 +1125,8 @@ static void bp_back_input(mem_i32 lr)
                 mem_i64 v = (mem_i64)row[k] + d;
                 mem_i64 p = (mem_i64)bppos[(size_t)t * BP_EMB + k] + step;
 
-                if (v > BP_ECLAMP)
-                    v = BP_ECLAMP;
-                else if (v < -BP_ECLAMP)
-                    v = -BP_ECLAMP;
-                if (p > BP_PCLAMP)
-                    p = BP_PCLAMP;
-                else if (p < -BP_PCLAMP)
-                    p = -BP_PCLAMP;
+        v = bp_eclamp(v);
+        p = bp_pclamp(p);
                 row[k] = (mem_fx)v;
                 bppos[(size_t)t * BP_EMB + k] = (mem_fx)p;
                 bp_touch(&mrow[k], d, bp_advq);
@@ -1194,10 +1239,7 @@ BP_PPF void bp_settle_one(unsigned int k, int n, mem_i32 lr, mem_i64 advq)
         bpge[i] = 0;
         d = bp_adam(&bpame[i], &bpave[i], grad, lr) * bp_lim(bpme[i]) / 255;
         v = (mem_i64)bpe[i] + d;
-        if (v > BP_ECLAMP)
-            v = BP_ECLAMP;
-        else if (v < -BP_ECLAMP)
-            v = -BP_ECLAMP;
+        v = bp_eclamp(v);
         bpe[i] = (mem_fx)v;
         bp_touch(&bpme[i], d, advq);
         return;
@@ -1294,11 +1336,8 @@ BP_PPF void bp_settle_one(unsigned int k, int n, mem_i32 lr, mem_i64 advq)
     if (i < BPSZ_POS) {
         if (!bpgpos[i])
             return;
-        v = (mem_i64)bppos[i] + (((bpgpos[i] / n) * (mem_i64)lr) >> BSHIFT);
-        if (v > BP_PCLAMP)
-            v = BP_PCLAMP;
-        else if (v < -BP_PCLAMP)
-            v = -BP_PCLAMP;
+        v = bp_pclamp((mem_i64)bppos[i] +
+                      (((bpgpos[i] / n) * (mem_i64)lr) >> BSHIFT));
         bppos[i] = (mem_fx)v;
         bpgpos[i] = 0;
         return;
@@ -3595,6 +3634,8 @@ int bp_set(const void *in, mem_u32 n)
 }
 
 #endif  /* BP_DEVICE：装载、落盘、批结算都是主机侧的活 */
+
+
 
 
 
