@@ -17,6 +17,13 @@
 | [architecture/code-map.md](architecture/code-map.md) | 入口、领域模块与拆分规则 |
 | [audit/2026-11-18-code-audit.md](audit/2026-11-18-code-audit.md) | 本轮全仓审计、指标与风险 |
 
+## 训练与权重
+
+| 文档 | 内容 |
+| --- | --- |
+| [train.md](train.md) | 训练：一个行为模型加能力参数、统一入口 `train.ps1`、参数位，以及“通用权重带强语言能力”尚未接通的通路 |
+| [weights-family.md](weights-family.md) | 权重族：主件与旁注的命名、器官主件、原位落盘与归档 |
+
 ## 机器人控制
 
 | 文档 | 内容 |
