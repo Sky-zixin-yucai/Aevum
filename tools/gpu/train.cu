@@ -679,6 +679,9 @@ int main(int argc, char **argv)
         mem_i32 lr_last = 0;
         int dbg = argc > 12 ? atoi(argv[12]) : 0;
         long long lsum = 0;
+        long long lseg = 0;
+        int nbatch = 0;
+        long long lsegcnt = 0;
 
         if (!cf) {
             fprintf(stderr, "no ids %s\n", ip);
@@ -710,6 +713,14 @@ int main(int argc, char **argv)
             cudaMemcpy(hloss, dloss, (size_t)bt * 4, cudaMemcpyDeviceToHost);
             for (k = 0; k < bt; k++)
                 lsum += hloss[k];
+            nbatch++;
+            lsegcnt += bt;
+            if (nbatch % 10 == 0) {
+                fprintf(stderr, "批 %d 样本 %lld 本段均损 %.4f\n", nbatch, done + bt,
+                        (double)(lsum - lseg) / (double)lsegcnt);
+                lseg = lsum;
+                lsegcnt = 0;
+            }
             /* 各块的账并成一本，并的过程把各块清零。 */
             k_led<<<grid, block>>>(nblk);
             cudaMemcpy(hlp, dlp, (size_t)bt * sizeof(double),
