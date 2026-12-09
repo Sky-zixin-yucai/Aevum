@@ -344,7 +344,14 @@ int main(int argc, char **argv)
     int is_flow;
     int is_train;
     int is_learn;
+    int shb = BP_TILE * BP_IN * (int)sizeof(int);   /* 批前向的动态共享内存，每窗 BP_IN 个 int */
     int is_eval;
+
+    if (shb > 48 * 1024) {
+        /* BP_TILE 16 时每块要 64 KB 动态共享，超过静态 48 KB 上限，得显式放开。 */
+        cudaFuncSetAttribute(k_run, cudaFuncAttributeMaxDynamicSharedMemorySize, shb);
+        cudaFuncSetAttribute(k_hebb, cudaFuncAttributeMaxDynamicSharedMemorySize, shb);
+    }
     long total = 0;
     long long base_step = 0;   /* 续训起点步数：只用于学习率与落盘 step */
     unsigned short *hctx = NULL;
@@ -646,7 +653,7 @@ int main(int argc, char **argv)
             cudaMemcpy(dctx, hctx, (size_t)bt * BP_CTX * 2,
                        cudaMemcpyHostToDevice);
             cudaMemcpy(dtgt, htgt, (size_t)bt * 4, cudaMemcpyHostToDevice);
-            k_hebb<<<grid, block>>>(dctx, dtgt, bt, dloss, (mem_i32)lr);
+            k_hebb<<<grid, block, shb>>>( dctx, dtgt, bt, dloss, (mem_i32)lr);
             cudaMemcpy(hloss, dloss, (size_t)bt * 4, cudaMemcpyDeviceToHost);
             for (q = 0; q < bt; q++) {
                 mloss += hloss[q];
@@ -678,6 +685,7 @@ int main(int argc, char **argv)
         int k;
         mem_i32 lr_last = 0;
         int dbg = argc > 12 ? atoi(argv[12]) : 0;
+        int shuf = argc > 13 ? atoi(argv[13]) : 0;
         long long lsum = 0;
         long long lseg = 0;
         int nbatch = 0;
@@ -698,7 +706,10 @@ int main(int argc, char **argv)
             int sg;
 
             for (k = 0; k < bt; k++) {
-                if (fseek(cf, (off + (done + k) * 8) * 2, SEEK_SET) != 0 ||
+                /* 打乱：同一段 total 个窗口取个排列（4051 与样本数互质），样本集不变、顺序变。 */
+                long long ix = shuf ? ((done + k) * 4051) % total : (done + k);
+
+                if (fseek(cf, (off + ix * 8) * 2, SEEK_SET) != 0 ||
                     fread(buf, 2, BP_CTX + 1, cf) != BP_CTX + 1) {
                     fprintf(stderr, "short read at %lld\n", done + k);
                     return 1;
@@ -709,7 +720,7 @@ int main(int argc, char **argv)
             cudaMemcpy(dctx, hctx, (size_t)bt * BP_CTX * 2,
                        cudaMemcpyHostToDevice);
             cudaMemcpy(dtgt, htgt, (size_t)bt * 4, cudaMemcpyHostToDevice);
-            k_run<<<grid, block>>>(dctx, dtgt, bt, dloss, NULL, 0, dlp);
+            k_run<<<grid, block, shb>>>( dctx, dtgt, bt, dloss, NULL, 0, dlp);
             cudaMemcpy(hloss, dloss, (size_t)bt * 4, cudaMemcpyDeviceToHost);
             for (k = 0; k < bt; k++)
                 lsum += hloss[k];
@@ -851,7 +862,7 @@ int main(int argc, char **argv)
             }
             cudaMemcpy(dctx, hctx, (size_t)bt * BP_CTX * 2, cudaMemcpyHostToDevice);
             cudaMemcpy(dtgt, htgt, (size_t)bt * 4, cudaMemcpyHostToDevice);
-            k_run<<<grid, block>>>(dctx, dtgt, bt, dloss, NULL, 2, NULL);
+            k_run<<<grid, block, shb>>>( dctx, dtgt, bt, dloss, NULL, 2, NULL);
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 fprintf(stderr, "kernel: %s\n",
                         cudaGetErrorString(cudaGetLastError()));
@@ -913,7 +924,7 @@ int main(int argc, char **argv)
                     cudaMemcpy(dtgt, htgt, (size_t)cnt * 4,
                                cudaMemcpyHostToDevice);
                     cudaMemset(dgr, 0, (size_t)nblk * sizeof(struct bp_dev_gr));
-                    k_run<<<grid, block>>>(dctx, dtgt, cnt, dloss, dchk, 0, NULL);
+                    k_run<<<grid, block, shb>>>( dctx, dtgt, cnt, dloss, dchk, 0, NULL);
                     if (cudaDeviceSynchronize() != cudaSuccess) {
                         fprintf(stderr, "kernel: %s\n",
                                 cudaGetErrorString(cudaGetLastError()));
@@ -952,7 +963,7 @@ int main(int argc, char **argv)
                            cudaMemcpyHostToDevice);
                 ae_flow_ack(&fl, cnt);
                 cudaMemset(dgr, 0, (size_t)nblk * sizeof(struct bp_dev_gr));
-                k_run<<<grid, block>>>(dctx, dtgt, cnt, dloss, dchk, 0, NULL);
+                k_run<<<grid, block, shb>>>( dctx, dtgt, cnt, dloss, dchk, 0, NULL);
                 if (cudaDeviceSynchronize() != cudaSuccess) {
                     fprintf(stderr, "kernel: %s\n",
                             cudaGetErrorString(cudaGetLastError()));
@@ -986,7 +997,7 @@ int main(int argc, char **argv)
             cudaEventCreate(&e1);
             cudaEventRecord(e0);
             for (int r = 0; r < reps; r++)
-                k_run<<<grid, block>>>(dctx, dtgt, nwin, NULL, NULL, 1, NULL);
+                k_run<<<grid, block, shb>>>( dctx, dtgt, nwin, NULL, NULL, 1, NULL);
             cudaEventRecord(e1);
             cudaEventSynchronize(e1);
             cudaEventElapsedTime(&ms, e0, e1);
@@ -1008,7 +1019,7 @@ int main(int argc, char **argv)
         cudaEventCreate(&e0);
         cudaEventCreate(&e1);
         cudaEventRecord(e0);
-        k_run<<<grid, block>>>(dctx, dtgt, nwin, dloss,
+        k_run<<<grid, block, shb>>>( dctx, dtgt, nwin, dloss,
                                want_grad ? dchk : NULL, 0, NULL);
         cudaEventRecord(e1);
         cudaEventSynchronize(e1);

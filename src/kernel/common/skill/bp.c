@@ -1541,7 +1541,7 @@ template <int NT>
 static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
 {
     struct bp_dev_st *bs = &g_bst[(size_t)blockIdx.x * BP_TILE + off];
-    __shared__ int sh[NT * BP_IN];
+    extern __shared__ int sh[];
     int t, n, m, u, i, k, j2;
     unsigned int tt, kk;
 
