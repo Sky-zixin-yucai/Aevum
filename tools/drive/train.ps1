@@ -17,6 +17,7 @@ param(
     [ValidateSet('behavior', 'lang')][string]$Ability = 'behavior',
     [string]$Exe = '',          # 必填：训练程序
     [string]$ShareExe = '',      # lang 可选：把这一轮数据过一遍共享段 1 的程序
+    [string]$SegPutExe = 'dist\bin\segput.exe',  # lang 装回：只搬段 4 的段级工具
     [int]$ShareSteps = 0,       # 0 = 不做共享；>0 时按这么多步喂核
     [string[]]$Corpus = @(),    # lang 必填：语料片，可写一个、一串或通配
     [string]$Holdout = '',
@@ -113,6 +114,19 @@ function Get-SegHash([string]$p, [int]$off, [int]$len) {
     } finally { $fs.Close() }
 }
 
+# 段内自带步数（段 4 是 BPRR 自描述块，步数在 payload 第 5 个字节起）。
+function Get-SegStep([string]$p, [int]$id) {
+    $t = @(Get-SegTable $p | Where-Object { $_.Id -eq $id })
+    if ($t.Count -ne 1 -or $t[0].Len -lt 8) { return -1 }
+    $fs = [System.IO.File]::OpenRead($p)
+    try {
+        [void]$fs.Seek([int64]($t[0].Off + 4), 'Begin')
+        $b = New-Object byte[] 4
+        [void]$fs.Read($b, 0, 4)
+        return [long][BitConverter]::ToUInt32($b, 0)
+    } finally { $fs.Close() }
+}
+
 # 通用主件是三段 MCPK：段 1 权重、段 2 状态、段 3 可塑性。
 # 能力文件是二进制的单项权重；训练只改它，不动主件的状态与可塑性。
 if ($Ability -eq 'behavior') {
@@ -167,9 +181,10 @@ if (-not (Test-Path -LiteralPath $best)) {
     return
 }
 
-# 装回前核对：段 1 行为核、段 2 状态、段 3 可塑性、段 5 学习参数必须一字未动。
-# 动了说明训练越了界，宁可停下也不覆盖别一路的进展。
-$keep = @(1, 2, 3, 5)
+# 装回前只核对段 5：学习参数这一层两路都不该碰，动了就是越界。
+# 段 1/2/3 归小车在线改、段 4 归这一轮——装回只搬段 4，别的段按段号原位保留，
+# 所以这里不能再用"其余段一字未动"当门槛：那条件在同时训练时永远不成立。
+$keep = @(5)
 $bestSegs = Get-SegTable $best
 foreach ($id in $keep) {
     $a = @($segs | Where-Object { $_.Id -eq $id })
@@ -188,8 +203,25 @@ if (-not (Test-Path -LiteralPath $bakDir)) { [void](New-Item -ItemType Directory
 $bak = Join-Path $bakDir ((Split-Path -Leaf $StatePath) + '.bak')
 Copy-Item -LiteralPath $StatePath -Destination $bak -Force
 
-Write-Host ("装回 {0}：step={1}，旧件备份 {2}" -f $StatePath, $step, $bak)
-Copy-Item -LiteralPath $best -Destination $StatePath -Force
+# 只搬段 4：这一段是语言专家的，段 1/2/3 是小车这几分钟里刚写进去的。
+$segPut = Res $SegPutExe
+if (-not (Test-Path -LiteralPath $segPut)) { throw "缺段级装回程序 $segPut" }
+Write-Host ("装回 {0}：只搬段 4，step={1}，旧件备份 {2}" -f $StatePath, $step, $bak)
+& $segPut $best $StatePath 4
+if ($LASTEXITCODE -ne 0) { throw "段级装回退出 $LASTEXITCODE" }
+
+# 装回后再验一次：段 4 里的步数得是这一轮训出来的那个。
+# 驾驶那边正五秒一次整份重写主件，万一它读到的还是替换前的旧件、又把旧的
+# 段 4 写回去了，这里能看出来并重装。
+$wantStep = Get-SegStep $best 4
+if ($wantStep -ge 0) {
+    for ($i = 0; $i -lt 3; $i++) {
+        if ((Get-SegStep $StatePath 4) -eq $wantStep) { break }
+        Write-Host ("段 4 没落上去（要 {0}），重试第 {1} 次" -f $wantStep, ($i + 1)) -ForegroundColor Yellow
+        & $segPut $best $StatePath 4
+    }
+    if ((Get-SegStep $StatePath 4) -ne $wantStep) { throw "段 4 装回后步数仍是旧的，主件不再被这一轮更新" }
+}
 
 # 共享段 1：语言这轮的梯度进不了核，但数据与质量能进它的通道。
 # 核按自己的规则长，只改段 1，别的段（含刚装回的段 4）原样。
