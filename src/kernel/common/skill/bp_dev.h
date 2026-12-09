@@ -133,6 +133,8 @@ extern __device__ struct bp_dev_st *g_bst;
  */
 #define BP_SK 32
 extern __device__ int g_spk;
+/* 每窗一张活跃通道表，占 [blockIdx*BP_TILE+t]*BP_SK .. +g_spk，反向只走这几行。 */
+extern __device__ unsigned short *g_spi;
 #if defined(__CUDACC__)
 #pragma nv_diag_default 20044
 #endif

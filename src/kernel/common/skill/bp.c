@@ -1527,6 +1527,9 @@ BP_PPF void pp_run(void)
  * 结果落在 g_bst[blockIdx.x * BP_TILE + t]，逐窗状态与 g_st 同构，
  * 交给 pp_back 时回拷即可。
  */
+__device__ unsigned long long g_tm[16];
+#define __TMARK(i) __syncthreads(); if (threadIdx.x == 0) { unsigned long long _c = clock64(); atomicAdd((unsigned long long *)&g_tm[i], _c - g_tc); g_tc = _c; }
+
 static __device__ mem_fx bp_soft(mem_i64 v)
 {
     mem_i64 a = v < 0 ? -v : v;
@@ -1740,6 +1743,9 @@ static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
                 }
                 for (j = 0; j < nk; j++)
                     sh[SPIOFF + t * BP_SK + j] = ix[j];
+                for (j = 0; j < nk; j++)
+                    g_spi[((size_t)(blockIdx.x * BP_TILE + t)) * BP_SK + j] =
+                        (unsigned short)ix[j];
             }
         }
         __syncthreads();
@@ -2238,6 +2244,411 @@ static __device__ void pp_back_batch(int off)
     }
     __syncthreads();
     /* 位置与嵌入：同一个字既是输入又是输出，两本账落到同一张表上。 */
+    for (n = threadIdx.x; n < (long long)NT * BP_CTX * BP_EMB;
+         n += blockDim.x) {
+        unsigned int q = (unsigned int)(n % (long long)(BP_CTX * BP_EMB));
+        mem_i64 gw;
+
+        t = (int)(n / (long long)(BP_CTX * BP_EMB));
+        gw = bs[t].dax[q];
+        if (!gw)
+            continue;
+        atomicAdd((unsigned long long *)&pbpge[(size_t)bs[t].ctx[q / BP_EMB] *
+                                                   BP_EMB + q % BP_EMB],
+                  (unsigned long long)gw);
+        atomicAdd((unsigned long long *)&pbpgpos[q], (unsigned long long)gw);
+    }
+    __syncthreads();
+}
+/*
+ * 稀疏反向：前向只有 g_spk 个通道非零，dh 就只在同几行非零，
+ * 所有以 u 为索引的账只算并集里的行，第一层只算活跃 (u,i) 对应的 ai。
+ * 这是真梯度而不是近似——其余通道的 dh 本来就是 0。
+ *
+ * 省下来的量：cf 段 340 万次/窗 → nuc×BP_IN，cvk 250 万 → nuc×768，
+ * g1 与输入账 200 万 → nuc×BP_L2W×BP_L1W。nuc=16 时各自降两个量级。
+ * din 落在共享内存里，散列累加用共享原子，避开跨步读。
+ */
+template <int NT>
+static __device__ void pp_back_sp(int off, const unsigned int *tgts)
+{
+    struct bp_dev_st *bs = &g_bst[(size_t)blockIdx.x * BP_TILE + off];
+    extern __shared__ int sh[];
+    __shared__ int sp_pos[BP_TILE];
+    __shared__ int sp_neg[BP_TILE];
+    int *bm = &sh[SPIOFF];              /* 位图 BP_HID/32 字 + 末尾一个计数 */
+    int *tb = &sh[SPIOFF + 112];        /* 活跃 u 并集表，最多 BP_TILE*BP_SK 项 */
+    int *sdin = sh;                     /* 每窗 BP_IN 份输入账 */
+    unsigned u, i, k, ii, n2, j2, idx;
+    int t, ju, nuc;
+    long long n;
+    unsigned long long g_tc = clock64();
+
+    for (i = threadIdx.x; i < (unsigned)(BP_HID / 32 + 1); i += blockDim.x)
+        bm[i] = 0;
+    __syncthreads();
+    for (t = 0; t < NT; t++)
+        for (j2 = threadIdx.x; j2 < (unsigned)g_spk; j2 += blockDim.x) {
+            unsigned u2 =
+                g_spi[((size_t)(blockIdx.x * BP_TILE + t)) * BP_SK + j2];
+
+            if (u2 < (unsigned)BP_HID)
+                atomicOr(&bm[u2 >> 5], 1 << (u2 & 31));
+        }
+    __syncthreads();
+    for (u = threadIdx.x; u < (unsigned)BP_HID; u += blockDim.x)
+        if ((bm[u >> 5] >> (u & 31)) & 1) {
+            int pos = atomicAdd(&bm[BP_HID / 32], 1);
+
+            if (pos < BP_TILE * BP_SK)
+                tb[pos] = (int)u;
+        }
+    __syncthreads();
+    nuc = bm[BP_HID / 32];
+    if (nuc > BP_TILE * BP_SK)
+        nuc = BP_TILE * BP_SK;
+    __TMARK(0); /* ── 输出层回传到嵌入宽：dlog 只有两行非零，只取这两行 ── */
+    {
+        int w = (int)(threadIdx.x >> 5), ln = (int)(threadIdx.x & 31);
+
+        if (w < NT) {
+            mem_fx bv = bs[w].l[ln];
+            int bi = ln;
+            int o;
+
+            for (int i3 = ln + 32; i3 < BP_OUT; i3 += 32)
+                if (bs[w].l[i3] > bv) {
+                    bv = bs[w].l[i3];
+                    bi = (int)i3;
+                }
+            for (o = 16; o > 0; o >>= 1) {
+                mem_fx ov = __shfl_down_sync(0xffffffffu, bv, o);
+                int oi = __shfl_down_sync(0xffffffffu, bi, o);
+
+                if (ov > bv) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (ln == 0) {
+                sp_neg[w] = bi;
+                sp_pos[w] = (int)tgts[w];
+            }
+        }
+    }
+    __syncthreads();
+    for (k = threadIdx.x; k < (unsigned)BP_EMB; k += blockDim.x) {
+        mem_i64 s[NT];
+
+#pragma unroll
+        for (t = 0; t < NT; t++) {
+            int ip = sp_pos[t];
+            int in = sp_neg[t];
+
+            s[t] = (mem_i64)bpe[(size_t)ip * BP_EMB + k] * bs[t].dlog[ip];
+            if (in != ip)
+                s[t] += (mem_i64)bpe[(size_t)in * BP_EMB + k] * bs[t].dlog[in];
+        }
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            bs[t].dz[k] = (mem_fx)bp_aclamp(s[t] >> BSHIFT);
+    }
+    __syncthreads();
+    __TMARK(1); /* ── 嵌入宽回传到隐层，只走活跃行；warp 协作，读合并 ── */
+    {
+        int w = (int)(threadIdx.x >> 5), l = (int)(threadIdx.x & 31);
+        int nw = (int)(blockDim.x >> 5);
+
+        for (idx = (unsigned)w; idx < (unsigned)(nuc * NT); idx += (unsigned)nw) {
+            int t2 = (int)(idx / (unsigned)nuc);
+            mem_i64 s = 0;
+
+            u = (unsigned)tb[idx % (unsigned)nuc];
+            for (k = (unsigned)l; k < (unsigned)BP_EMB; k += 32)
+                if (k < (unsigned)BP_EMB)
+                    s += (mem_i64)bpwp[(size_t)u * BP_EMB + k] * bs[t2].dz[k];
+            for (int o = 16; o > 0; o >>= 1)
+                s += __shfl_down_sync(0xffffffffu, s, o);
+            if (l == 0)
+                bs[t2].dh[u] = (mem_fx)bp_aclamp(s >> BSHIFT);
+        }
+    }
+    __syncthreads();
+    __TMARK(2); /* ── 饱和导数与 satv，同样按 (通道,窗) 摊开 ── */
+    for (idx = threadIdx.x; idx < (unsigned)(nuc * NT); idx += blockDim.x) {
+        int t2 = (int)(idx / (unsigned)nuc);
+
+        u = (unsigned)tb[idx % (unsigned)nuc];
+        {
+            mem_i64 a = bs[t2].z[u] < 0 ? -(mem_i64)bs[t2].z[u]
+                                        : (mem_i64)bs[t2].z[u];
+
+            bs[t2].dh[u] = (mem_fx)(bs[t2].dh[u] /
+                                    ((1.0 + (double)a / (double)BONE) *
+                                     (1.0 + (double)a / (double)BONE)));
+        }
+        for (n2 = 0; n2 < (unsigned)BPCV_N; n2++) {
+            size_t ib = (size_t)u * BPCV_N + n2;
+            mem_i64 a = bs[t2].cv_n[ib] < 0 ? -(mem_i64)bs[t2].cv_n[ib]
+                                            : (mem_i64)bs[t2].cv_n[ib];
+            mem_i64 g = ((mem_i64)bpcn[ib] * bs[t2].dh[u]) >> BSHIFT;
+
+            bs[t2].satv[ib] = (g * BONE * BONE) / ((BONE + a) * (BONE + a));
+        }
+    }
+    __syncthreads();
+    __TMARK(3); /* ── 输出层权重账：dlog 只有两行非零，只算这两行 ── */
+    for (k = threadIdx.x; k < (unsigned)BP_EMB; k += blockDim.x)
+#pragma unroll
+        for (t = 0; t < NT; t++) {
+            int ip = sp_pos[t];
+            int in = sp_neg[t];
+            mem_i64 zp = (mem_i64)bs[t].zp[k];
+
+            if (!bs[t].dlog[ip] && !bs[t].dlog[in])
+                continue;
+            if (bs[t].dlog[ip])
+                atomicAdd((unsigned long long *)&pbpge[(size_t)ip * BP_EMB + k],
+                          (unsigned long long)((zp * bs[t].dlog[ip]) >> BSHIFT));
+            if (in != ip && bs[t].dlog[in])
+                atomicAdd((unsigned long long *)&pbpge[(size_t)in * BP_EMB + k],
+                          (unsigned long long)((zp * bs[t].dlog[in]) >> BSHIFT));
+        }
+    for (t = 0; t < NT; t++)
+        if ((int)threadIdx.x == t) {
+            int ip = sp_pos[t];
+            int in = sp_neg[t];
+
+            atomicAdd((unsigned long long *)&pbpga2[ip], (unsigned long long)bs[t].dlog[ip]);
+            if (in != ip)
+                atomicAdd((unsigned long long *)&pbpga2[in], (unsigned long long)bs[t].dlog[in]);
+        }
+    __TMARK(4); /* ── 隐层到嵌入宽（gs），只走活跃行，按 (通道,维) 摊开 ── */
+    for (idx = threadIdx.x; idx < (unsigned)(nuc * BP_EMB); idx += blockDim.x) {
+        mem_i64 g = 0;
+        int t2;
+
+        u = (unsigned)tb[idx / (unsigned)BP_EMB];
+        k = idx % (unsigned)BP_EMB;
+        for (t2 = 0; t2 < NT; t2++)
+            g += ((mem_i64)bs[t2].h[u] * bs[t2].dz[k]) >> BSHIFT;
+        pbpgs[(size_t)u * BP_EMB + k] += g;
+    }
+    /* da1 与 din 清零：din 落共享内存，避开跨步读 */
+    for (n = threadIdx.x; n < (long long)NT * BP_L1; n += blockDim.x) {
+        t = (int)(n / BP_L1);
+        bs[t].da1[n % BP_L1] = 0;
+    }
+    for (n = threadIdx.x; n < (long long)NT * BP_IN; n += blockDim.x)
+        sdin[n] = 0;
+    __syncthreads();
+    __TMARK(5); /* ── 组合层：w2 权重账、da1、偏置账，只走活跃行 ── */
+    for (ju = threadIdx.x; ju < nuc; ju += blockDim.x) {
+        const mem_fx *w;
+        mem_i64 ga = 0;
+
+        u = (unsigned)tb[ju];
+        w = &bpw2[(size_t)u * BP_L2W];
+        for (i = 0; i < (unsigned)BP_L2W; i++) {
+            size_t ia = (size_t)((i * BP_HID + u) & (BP_L1 - 1));
+            mem_i64 g2 = 0;
+
+#pragma unroll
+            for (t = 0; t < NT; t++) {
+                g2 += ((mem_i64)bs[t].a1[ia] * bs[t].dh[u]) >> BSHIFT;
+                bs[t].da1[ia] = (mem_fx)bp_aclamp(
+                    (mem_i64)bs[t].da1[ia] +
+                    (((mem_i64)w[i] * bs[t].dh[u]) >> BSHIFT));
+            }
+            pbpg2w[(size_t)u * BP_L2W + i] += g2;
+        }
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            ga += bs[t].dh[u];
+        pbpga1[u] += ga;
+    }
+    __syncthreads();
+    __TMARK(6); /* ── 第一层：只看活跃 (u,i) 对应的 ai，算 sat1、g1 权重账与 din ── */
+    for (ju = threadIdx.x; ju < nuc * BP_L2W; ju += blockDim.x) {
+        int m = ju / BP_L2W;
+        int i3 = ju % BP_L2W;
+        size_t ai;
+        mem_i64 s1[NT];
+
+        u = (unsigned)tb[m];
+        ai = (size_t)((i3 * BP_HID + u) & (BP_L1 - 1));
+#pragma unroll
+        for (t = 0; t < NT; t++) {
+            mem_i64 a = bs[t].a1n[ai] < 0 ? -(mem_i64)bs[t].a1n[ai]
+                                          : (mem_i64)bs[t].a1n[ai];
+
+            s1[t] = ((mem_i64)bs[t].da1[ai] * BONE * BONE) /
+                    ((BONE + a) * (BONE + a));
+        }
+        for (j2 = 0; j2 < (unsigned)BP_L1W; j2++) {
+            size_t ix = (size_t)((ai * BP_L1W + j2) & (BP_IN - 1));
+            mem_i64 g = 0;
+            mem_fx wv = bpw1[(size_t)ai * BP_L1W + j2];
+
+#pragma unroll
+            for (t = 0; t < NT; t++) {
+                g += ((mem_i64)bs[t].px[ix] * s1[t]) >> BSHIFT;
+            }
+            pbpg1[(size_t)ai * BP_L1W + j2] += g;
+#pragma unroll
+            for (t = 0; t < NT; t++) {
+                mem_i64 d = ((mem_i64)wv * s1[t]) >> BSHIFT;
+
+                if (d != 0)
+                    atomicAdd(&sdin[(size_t)t * BP_IN + ix], (int)d);
+            }
+        }
+    }
+    __syncthreads();
+    __TMARK(7); /* ── 差分通路：权重账只走活跃行，按 (通道,维) 摊开 ── */
+    for (idx = threadIdx.x; idx < (unsigned)(nuc * BP_IN); idx += blockDim.x) {
+        mem_i64 g = 0;
+        int t2;
+
+        u = (unsigned)tb[idx / (unsigned)BP_IN];
+        ii = idx % (unsigned)BP_IN;
+        for (t2 = 0; t2 < NT; t2++) {
+            mem_i64 dhe = ((mem_i64)bpcs[u] * bs[t2].dh[u]) >> BSHIFT;
+
+            g += ((mem_i64)bs[t2].cf_d[ii] * dhe) >> BSHIFT;
+        }
+        pbcgcf[(size_t)u * BP_IN + ii] += g;
+    }
+    __syncthreads();
+    __TMARK(8); /* ── 差分输入账：每格按活跃集求和，再走饱和修正 ── */
+    for (ii = threadIdx.x; ii < (unsigned)BP_IN; ii += blockDim.x) {
+        mem_i64 cg[NT];
+        int jj;
+
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            cg[t] = 0;
+        for (jj = 0; jj < nuc; jj++) {
+            unsigned u2 = (unsigned)tb[jj];
+            mem_fx wv = bpcfw[(size_t)u2 * BP_IN + ii];
+            mem_i64 dhe[NT];
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                dhe[t] = ((mem_i64)bpcs[u2] * bs[t].dh[u2]) >> BSHIFT;
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                cg[t] += ((mem_i64)wv * dhe[t]) >> BSHIFT;
+        }
+#pragma unroll
+        for (t = 0; t < NT; t++) {
+            mem_i64 a = bs[t].cf_n[ii] < 0 ? -(mem_i64)bs[t].cf_n[ii]
+                                           : (mem_i64)bs[t].cf_n[ii];
+            mem_i64 g = (cg[t] * BONE) / ((BONE + a) * (BONE + a));
+
+            bs[t].de[ii] = (mem_fx)(g * 4);
+        }
+    }
+    __syncthreads();
+    for (ii = threadIdx.x; ii < (unsigned)BP_IN; ii += blockDim.x) {
+#pragma unroll
+        for (t = 0; t < NT; t++) {
+            mem_fx v = (mem_fx)bp_aclamp((mem_i64)sdin[(size_t)t * BP_IN + ii] +
+                                         bs[t].de[ii]);
+
+            if (ii + (unsigned int)BP_EMB < (unsigned int)BP_IN)
+                v = (mem_fx)bp_aclamp((mem_i64)v -
+                                      bs[t].de[ii + (unsigned int)BP_EMB]);
+            sdin[(size_t)t * BP_IN + ii] = (int)v;
+        }
+    }
+    __syncthreads();
+    __TMARK(9); /* ── 卷积项：权重账走活跃行，按 (通道,子核,框位,维) 摊开 ── */
+    for (idx = threadIdx.x;
+         idx < (unsigned)(nuc * BPCV_N * BPCV_W * BP_EMB); idx += blockDim.x) {
+        mem_i64 g = 0;
+        int t2;
+        size_t ib, ik, it;
+        unsigned rem = idx % (unsigned)(BPCV_N * BPCV_W * BP_EMB);
+
+        u = (unsigned)tb[idx / (unsigned)(BPCV_N * BPCV_W * BP_EMB)];
+        n2 = rem / (unsigned)(BPCV_W * BP_EMB);
+        j2 = (rem / (unsigned)BP_EMB) % (unsigned)BPCV_W;
+        i = rem % (unsigned)BP_EMB;
+        ib = (size_t)u * BPCV_N + n2;
+        ik = ib * BPCV_W * BP_EMB + (size_t)j2 * BP_EMB + i;
+        it = (size_t)BPCV_FRAME(n2, j2) * BP_EMB + i;
+        for (t2 = 0; t2 < NT; t2++)
+            g += (mem_i64)bs[t2].px[it] * bs[t2].satv[ib];
+        pbcgck[ik] += g;
+    }
+    for (ju = threadIdx.x; ju < nuc; ju += blockDim.x) {
+        mem_i64 gs = 0;
+
+        u = (unsigned)tb[ju];
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            gs += ((mem_i64)bs[t].cs_n[u] * bs[t].dh[u]) >> BSHIFT;
+        pbcgcs[u] += gs;
+        for (n2 = 0; n2 < (unsigned)BPCV_N; n2++) {
+            size_t ib = (size_t)u * BPCV_N + n2;
+            mem_i64 gcn = 0;
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                gcn += ((mem_i64)bs[t].cv_c[ib] * bs[t].dh[u]) >> BSHIFT;
+            pbcgcn[ib] += gcn;
+        }
+    }
+    __syncthreads();
+    __TMARK(10); /* ── 卷积输入账：一格 (n2,j2,i) 一个主人，按活跃集求和 ── */
+    for (ii = threadIdx.x; ii < (unsigned)(BPCV_N * BPCV_W * BP_EMB);
+         ii += blockDim.x) {
+        unsigned int ddd = ii % (unsigned int)BP_EMB;
+        unsigned int jjj = (ii / (unsigned int)BP_EMB) % (unsigned int)BPCV_W;
+        unsigned int nnn = ii / (unsigned int)(BP_EMB * BPCV_W);
+        size_t it = (size_t)BPCV_FRAME(nnn, jjj) * BP_EMB + ddd;
+        mem_fx acc[NT];
+        int jj;
+
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            acc[t] = (mem_fx)sdin[(size_t)t * BP_IN + it];
+        for (jj = 0; jj < nuc; jj++) {
+            unsigned u2 = (unsigned)tb[jj];
+            size_t ib = (size_t)u2 * BPCV_N + nnn;
+            size_t ik = ib * BPCV_W * BP_EMB + (size_t)jjj * BP_EMB + ddd;
+            mem_fx wv = bpcvk[ik];
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                acc[t] = (mem_fx)bp_aclamp(
+                    ((mem_i64)acc[t] + (((mem_i64)wv * bs[t].satv[ib]) >> BSHIFT)));
+        }
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            sdin[(size_t)t * BP_IN + it] = (int)acc[t];
+    }
+    __syncthreads();
+    __TMARK(11); /* ── 窗口那一路：差分落到注意力表的账上 ── */
+    {
+        int t0 = BP_CTX - 1 - (ATT_TAIL - 1);
+
+        for (n = threadIdx.x; n < (long long)NT * ATT_TAIL * BP_EMB;
+             n += blockDim.x) {
+            int kk2 = (int)((n % (long long)(ATT_TAIL * BP_EMB)) / BP_EMB);
+            int tt = t0 + kk2;
+            int idx = (int)(n % BP_EMB);
+
+            t = (int)(n / (long long)(ATT_TAIL * BP_EMB));
+            if (tt < 0 || tt >= BP_CTX)
+                continue;
+            bs[t].dax[(size_t)tt * BP_EMB + idx] +=
+                sdin[(size_t)t * BP_IN + (size_t)kk2 * BP_EMB + idx];
+        }
+    }
+    __syncthreads();
+    __TMARK(12); /* ── 位置与嵌入 ── */
     for (n = threadIdx.x; n < (long long)NT * BP_CTX * BP_EMB;
          n += blockDim.x) {
         unsigned int q = (unsigned int)(n % (long long)(BP_CTX * BP_EMB));
@@ -3162,3 +3573,6 @@ int bp_set(const void *in, mem_u32 n)
 }
 
 #endif  /* BP_DEVICE：装载、落盘、批结算都是主机侧的活 */
+
+
+

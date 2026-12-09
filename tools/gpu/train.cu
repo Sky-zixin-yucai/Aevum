@@ -53,15 +53,23 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
         if (nt == BP_TILE) {
             pp_grad_batch<BP_TILE>(tgts + s, loss != NULL ? loss + s : NULL,
                                    NULL, lps != NULL ? lps + s : NULL, 0);
-            if (fwd_only != 2)
-                pp_back_batch<BP_TILE>(0);
+            if (fwd_only != 2) {
+                if (g_spk > 0)
+                    pp_back_sp<BP_TILE>(0, tgts + s);
+                else
+                    pp_back_batch<BP_TILE>(0);
+            }
         } else {
             for (t = 0; t < nt; t++) {
                 pp_grad_batch<1>(tgts + s + t,
                                  loss != NULL ? loss + s + t : NULL, NULL,
                                  lps != NULL ? lps + s + t : NULL, t);
-                if (fwd_only != 2)
-                    pp_back_batch<1>(t);
+                if (fwd_only != 2) {
+                    if (g_spk > 0)
+                        pp_back_sp<1>(t, tgts + s + t);
+                    else
+                        pp_back_batch<1>(t);
+                }
             }
         }
     }
@@ -444,6 +452,8 @@ k_emb(const unsigned short *ctxs, const unsigned int *tgts, int n,
  * 各块自己的账并成一本总账，顺手把各块清零——下一批不用再 memset。
  * 整数加法没有舍入，按什么次序并都是同一个数，所以这里怎么切块都不改结果。
  */
+__global__ void k_tm(unsigned long long *o) { int i; for (i = 0; i < 16; i++) o[i] = g_tm[i]; }
+
 __global__ void k_led(int nblk)
 {
     int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);
@@ -505,9 +515,10 @@ __global__ void k_set(struct bp_dev_net n, struct bp_dev_st *s,
 }
 
 /* 稀疏度也得靠 kernel 设：extern __device__ 在单 TU 下是 static，按名字拷不到。 */
-__global__ void k_setspk(int v)
+__global__ void k_setspk(int v, unsigned short *spi)
 {
     g_spk = v;
+    g_spi = spi;
 }
 
 #define SZ_E ((size_t)BP_OUT * BP_EMB)
@@ -633,7 +644,7 @@ int main(int argc, char **argv)
     int is_flow;
     int is_train;
     int is_learn;
-    int shb = (BP_TILE * BP_IN + BP_TILE * BP_SK) * (int)sizeof(int);   /* 每窗 BP_IN 份 px/din + 每窗一张通道索引表 */
+    int shb = (BP_TILE * BP_IN + 112 + BP_TILE * BP_SK) * (int)sizeof(int);   /* 每窗 BP_IN 份 px/din + 位图与并集表 */
     int is_eval;
 
     if (shb > 48 * 1024) {
@@ -982,15 +993,25 @@ int main(int argc, char **argv)
         FILE *cf = fopen(ip, "rb");
         unsigned short buf[BP_CTX + 1];
         cudaEvent_t e0, e1;
+        cudaEvent_t ev2, ev3, ev2b;
+        float t_led = 0.0f, t_set = 0.0f;
         float ms = 0.0f;
         int k;
         mem_i32 lr_last = 0;
         int dbg = argc > 12 ? atoi(argv[12]) : 0;
         int shuf = argc > 13 ? atoi(argv[13]) : 0;
         int spk = argc > 14 ? atoi(argv[14]) : 0;
+        int lrbase = argc > 15 ? atoi(argv[15]) : 2048;
 
-        if (spk > 0)
-            k_setspk<<<1, 1>>>(spk);
+        if (spk > 0) {
+            unsigned short *dspi = NULL;
+
+            cudaMalloc((void **)&dspi,
+                       (size_t)nblk * BP_TILE * BP_SK * sizeof(unsigned short));
+            cudaMemset(dspi, 0,
+                       (size_t)nblk * BP_TILE * BP_SK * sizeof(unsigned short));
+            k_setspk<<<1, 1>>>(spk, dspi);
+        }
         long long lsum = 0;
         long long lseg = 0;
         int nbatch = 0;
@@ -1002,13 +1023,18 @@ int main(int argc, char **argv)
         }
         cudaEventCreate(&e0);
         cudaEventCreate(&e1);
+        cudaEventCreate(&ev2);
+        cudaEventCreate(&ev3);
+        cudaEventCreate(&ev2b);
         cudaEventRecord(e0);
         while (done < total) {
             int bt = (int)(total - done) < batch ? (int)(total - done) : batch;
             mem_i64 advq = 0;
             long long last;
             mem_i32 lr;
+            mem_i32 lrb;
             int sg;
+            float dml = 0.0f;
 
             for (k = 0; k < bt; k++) {
                 /* 打乱：同一段 total 个窗口取个排列（4051 与样本数互质），样本集不变、顺序变。 */
@@ -1038,9 +1064,14 @@ int main(int argc, char **argv)
                 lsegcnt = 0;
             }
             /* 各块的账并成一本，并的过程把各块清零。 */
-            k_led<<<grid, block>>>(nblk);
+            cudaEventRecord(ev2);
+            k_led<<<4096, block>>>(nblk);
             cudaMemcpy(hlp, dlp, (size_t)bt * sizeof(double),
                        cudaMemcpyDeviceToHost);
+            cudaEventRecord(ev3);
+            cudaEventSynchronize(ev3);
+            cudaEventElapsedTime(&dml, ev2, ev3);
+            t_led += dml;
             /* 基线一步一样地跟：这一批的最后一步给的 adv 才是结算用的那个。 */
             for (k = 0; k < bt; k++) {
                 mem_i64 lpq = (mem_i64)(hlp[k] * (double)BONE);
@@ -1050,7 +1081,7 @@ int main(int argc, char **argv)
             }
             /* 学习率按批开始时的步数算，和 bp_train_par 同一口径。 */
             last = base_step + done;
-            lr = (mem_i32)(2048 / (1 + last / 40000));
+            lr = (mem_i32)(lrbase / (1 + last / 40000));
             if (lr < 256)
                 lr = 256;
             lr_last = lr;
@@ -1106,7 +1137,16 @@ int main(int argc, char **argv)
             sg = (int)(((unsigned int)BPSZ_TOT + 255u) / 256u);
             if (sg > 1024)
                 sg = 1024;
-            k_settle<<<sg, 256>>>(bt, lr, advq);
+            /* 账本是整批累加，批越大单步越长；按 512 样本一步的口径缩回去。 */
+            lrb = lr;
+            if (bt > 512)
+                lrb = (mem_i32)((mem_i64)lr * 512 / bt);
+            cudaEventRecord(ev2b);
+            k_settle<<<sg, 256>>>(bt, lrb, advq);
+            cudaEventRecord(ev3);
+            cudaEventSynchronize(ev3);
+            cudaEventElapsedTime(&dml, ev2b, ev3);
+            t_set += dml;
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 fprintf(stderr, "kernel: %s\n",
                         cudaGetErrorString(cudaGetLastError()));
@@ -1120,6 +1160,37 @@ int main(int argc, char **argv)
         fclose(cf);
         fprintf(stderr, "整步 %lld 样本，%.1f ms，%.0f 样本/秒\n", done, ms,
                 (double)done / (ms / 1000.0));
+        fprintf(stderr, "批间：账本合并 %.1f ms，结算 %.1f ms，共 %.1f ms\n",
+                t_led, t_set, t_led + t_set);
+        if (getenv("BP_TM")) {
+            unsigned long long ht[16];
+            unsigned long long *dtt = NULL;
+            double ghz = 0.0;
+            int i;
+
+            for (i = 0; i < 16; i++)
+                ht[i] = 0;
+            cudaMalloc((void **)&dtt, 16 * sizeof(unsigned long long));
+            cudaMemset(dtt, 0, 16 * sizeof(unsigned long long));
+            k_tm<<<1, 1>>>(dtt);
+            cudaMemcpy(ht, dtt, 16 * sizeof(unsigned long long),
+                       cudaMemcpyDeviceToHost);
+            cudaFree(dtt);
+            {
+                cudaDeviceProp pr;
+
+                cudaGetDeviceProperties(&pr, 0);
+                ghz = (double)pr.clockRate / 1.0e6;
+            }
+            fprintf(stderr, "TM 每块每批毫秒 (ghz=%.2f, nblk=%d):\n", ghz, nblk);
+            for (i = 0; i < 16; i++) {
+                double per = (double)ht[i] / 1.0e6 / ghz / (double)nblk /
+                             (double)(nbatch > 0 ? nbatch : 1);
+                if (per < 0)
+                    per = 0;
+                fprintf(stderr, "  [%2d] %.2f ms\n", i, per);
+            }
+        }
         if (!save_act(op, blob, sz, &net, (mem_u32)(base_step + done)))
             return 1;
         {
@@ -1297,6 +1368,15 @@ int main(int argc, char **argv)
             int reps = 5;
             cudaEvent_t e0, e1;
             float ms = 0.0f;
+            int sp = argc > 8 ? atoi(argv[8]) : 0;
+
+            if (sp > 0) {
+                unsigned short *ds = NULL;
+
+                cudaMalloc((void **)&ds, (size_t)nblk * BP_TILE * BP_SK * 2);
+                cudaMemset(ds, 0, (size_t)nblk * BP_TILE * BP_SK * 2);
+                k_setspk<<<1, 1>>>(sp, ds);
+            }
 
             cudaEventCreate(&e0);
             cudaEventCreate(&e1);
@@ -1352,6 +1432,11 @@ int main(int argc, char **argv)
         printf("gpu %d %d\n", w, hloss[w]);
     return 0;
 }
+
+
+
+
+
 
 
 
