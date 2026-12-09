@@ -1,0 +1,190 @@
+/*
+ * 12M 行为模型的落盘：与小车同一套规则。
+ *
+ * 小车那一族是 forest.state（MCPK 二进制，行为核的权重/状态/可塑性三段）
+ * 加 forest.state.act/.rig/.v/.w（纯文本旁注）。二进制主件用 .state，不用
+ * .act；.act 是动作头那串文本定点。
+ *
+ * 12M 是一个行为模型，文本与驾驶是它的两种能力，不是两个模型。所以落盘
+ * 也只该是一个 .state：
+ *   段 1 WEIGHTS   行为核权重（从 forest.state 原样继承，驾驶那条线）
+ *   段 2 STATUS    行为核工作记忆与相位（原样继承）
+ *   段 3 PLASTIC   可塑性账（原样继承）
+ *   段 4 语言头    13 张表（BPRR 自带头 + 步数），文本能力
+ *
+ * MCPK 的读侧对未知段是跳过的，所以老的固件读这个文件仍然只认前三段，
+ * 行为核照旧；新的读侧多认一段语言头。
+ *
+ * 头 32 字节：magic/version/bytes/dim/steps/crc/sections/flags，CRC 覆盖
+ * 头之后全部负载，与 memoria.c 的 mem_crc32 同一个多项式。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#define MCPK 0x4B50434Du
+
+static uint32_t crc32(const unsigned char *p, uint32_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu, i;
+    int b;
+    for (i = 0; i < len; i++) {
+        crc ^= (uint32_t)p[i];
+        for (b = 0; b < 8; b++)
+            crc = (crc & 1u) ? (crc >> 1) ^ 0xEDB88320u : (crc >> 1);
+    }
+    return ~crc;
+}
+
+static unsigned char *slurp(const char *p, long *n)
+{
+    FILE *f = fopen(p, "rb");
+    unsigned char *b;
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END); *n = ftell(f); fseek(f, 0, SEEK_SET);
+    b = (unsigned char *)malloc((size_t)*n);
+    if (!b) { fclose(f); return 0; }
+    if (fread(b, 1, (size_t)*n, f) != (size_t)*n) { fclose(f); free(b); return 0; }
+    fclose(f);
+    return b;
+}
+
+/* 单独一份 .state：头 + 一个 WEIGHTS 段。给"另一个器官"用——
+   行为核与语言头各自一份主件，后缀都是 .state，段 1 都是权重。 */
+static int mk_one(const unsigned char *pay, uint32_t n, const char *outp, uint32_t steps)
+{
+    unsigned char *out;
+    uint32_t magic = MCPK, version = 5u, bytes, dim = 16u, secs = 1u, flags = 0u, crc;
+    uint32_t id = 1u, total = 32u + 8u + n;
+    FILE *f;
+
+    out = (unsigned char *)calloc(1, total);
+    if (!out) { fprintf(stderr, "内存不够\n"); return 1; }
+    memcpy(out + 32, &id, 4);
+    memcpy(out + 36, &n, 4);
+    memcpy(out + 40, pay, n);
+    bytes = total - 32u;
+    crc = crc32(out + 32, bytes);
+    memcpy(out, &magic, 4);
+    memcpy(out + 4, &version, 4);
+    memcpy(out + 8, &bytes, 4);
+    memcpy(out + 12, &dim, 4);
+    memcpy(out + 16, &steps, 4);
+    memcpy(out + 20, &crc, 4);
+    memcpy(out + 24, &secs, 4);
+    memcpy(out + 28, &flags, 4);
+    f = fopen(outp, "wb");
+    if (!f) { fprintf(stderr, "写不开 %s\n", outp); return 1; }
+    if (fwrite(out, 1, total, f) != total) { fclose(f); fprintf(stderr, "写入不完整\n"); return 1; }
+    fclose(f);
+    printf("state bytes  = %u\n", total);
+    printf("payload      = %u  sections = %u\n", bytes, secs);
+    printf("  seg id=1 bytes=%u (weights)\n", n);
+    printf("crc          = %08x\n", crc);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    unsigned char *src, *lang, *out;
+    long sn = 0, ln = 0;
+    uint32_t magic, version, bytes, dim, steps, secs, flags, crc;
+    uint32_t i, off = 32, ooff;
+    uint32_t id[8], len[8];
+    const unsigned char *pay[8];
+    uint32_t nsec = 0;
+    FILE *f;
+
+    if (argc >= 5 && strcmp(argv[1], "-lang") == 0) {
+        lang = slurp(argv[2], &ln);
+        if (!lang) { fprintf(stderr, "读不到输入\n"); return 1; }
+        return mk_one(lang, (uint32_t)ln, argv[3], (uint32_t)atoll(argv[4]));
+    }
+
+    if (argc < 5) {
+        fprintf(stderr, "用法: m12mk <forest.state> <lang.act> <out.state> <steps>\n");
+        return 1;
+    }
+
+    src = slurp(argv[1], &sn);
+    lang = slurp(argv[2], &ln);
+    if (!src || !lang) { fprintf(stderr, "读不到输入\n"); return 1; }
+
+    memcpy(&magic, src, 4);
+    memcpy(&version, src + 4, 4);
+    memcpy(&bytes, src + 8, 4);
+    memcpy(&dim, src + 12, 4);
+    memcpy(&steps, src + 16, 4);
+    memcpy(&secs, src + 24, 4);
+    memcpy(&flags, src + 28, 4);
+    if (magic != MCPK) { fprintf(stderr, "forest.state 不是 MCPK\n"); return 1; }
+
+    for (i = 0; i < secs && nsec < 8u; i++) {
+        memcpy(&id[nsec], src + off, 4);
+        memcpy(&len[nsec], src + off + 4, 4);
+        off += 8;
+        pay[nsec] = src + off;
+        off += len[nsec];
+        nsec++;
+    }
+
+    /* 新文件 = 头 + 原三段 + 语言头一段 */
+    {
+        uint32_t total = 32u;
+        for (i = 0; i < nsec; i++) total += 8u + len[i];
+        total += 8u + (uint32_t)ln;
+
+        out = (unsigned char *)calloc(1, total);
+        if (!out) { fprintf(stderr, "内存不够\n"); return 1; }
+
+        ooff = 32u;
+        for (i = 0; i < nsec; i++) {
+            memcpy(out + ooff, &id[i], 4);
+            memcpy(out + ooff + 4, &len[i], 4);
+            ooff += 8u;
+            memcpy(out + ooff, pay[i], len[i]);
+            ooff += len[i];
+        }
+        {
+            uint32_t lid = 4u, llen = (uint32_t)ln;
+            memcpy(out + ooff, &lid, 4);
+            memcpy(out + ooff + 4, &llen, 4);
+            ooff += 8u;
+            memcpy(out + ooff, lang, (size_t)ln);
+            ooff += (uint32_t)ln;
+        }
+
+        magic = MCPK;
+        version = 5u;
+        bytes = ooff - 32u;
+        dim = 16u;
+        steps = (uint32_t)atoll(argv[4]);
+        secs = nsec + 1u;
+        flags = 0u;
+        crc = crc32(out + 32, bytes);
+
+        memcpy(out, &magic, 4);
+        memcpy(out + 4, &version, 4);
+        memcpy(out + 8, &bytes, 4);
+        memcpy(out + 12, &dim, 4);
+        memcpy(out + 16, &steps, 4);
+        memcpy(out + 20, &crc, 4);
+        memcpy(out + 24, &secs, 4);
+        memcpy(out + 28, &flags, 4);
+
+        f = fopen(argv[3], "wb");
+        if (!f) { fprintf(stderr, "写不开 %s\n", argv[3]); return 1; }
+        if (fwrite(out, 1, ooff, f) != ooff) { fclose(f); fprintf(stderr, "写入不完整\n"); return 1; }
+        fclose(f);
+
+        printf("state bytes  = %u\n", ooff);
+        printf("payload      = %u  sections = %u\n", bytes, secs);
+        for (i = 0; i < nsec; i++)
+            printf("  seg id=%u bytes=%u\n", id[i], len[i]);
+        printf("  seg id=4 bytes=%ld (language)\n", ln);
+        printf("crc          = %08x\n", crc);
+        printf("steps        = %u\n", steps);
+    }
+    return 0;
+}

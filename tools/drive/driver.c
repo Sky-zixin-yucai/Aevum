@@ -34,6 +34,7 @@
 
 #include "mem_npc.h"
 #include "mem_math.h"
+#include "mem_family.h"
 #include "memoria.h"
 #include "roam.h"
 #include "skill.h"
@@ -331,7 +332,7 @@ static void state_save(const struct rig *g)
     fwrite(g_blob, 1u, n, f);
     fclose(f);
 
-    snprintf(side, sizeof side, "%s.rig", g_state);
+    mem_side(side, sizeof side, g_state, MEM_SIDE_RIG);
     f = fopen(side, "w");
     if (!f)
         return;
@@ -345,7 +346,7 @@ static void state_save(const struct rig *g)
 
     /* 评分权重单独一份：它学的是"什么感觉配什么心情"，跟着车走，
        不塞进 v5 快照的二进制布局里，换版本不用迁移。 */
-    snprintf(side, sizeof side, "%s.w", g_state);
+    mem_side(side, sizeof side, g_state, MEM_SIDE_W);
     f = fopen(side, "w");
     if (f) {
         const mem_i32 *w = mem_npc_w();
@@ -358,7 +359,7 @@ static void state_save(const struct rig *g)
     }
 
     /* 动作头二十个参数，单独一份：它学的是"看见什么该怎么动"。 */
-    snprintf(side, sizeof side, "%s.act", g_state);
+    mem_side(side, sizeof side, g_state, MEM_SIDE_ACT);
     f = fopen(side, "w");
     if (f) {
         mem_fx *w = act_w();
@@ -374,7 +375,7 @@ static void state_save(const struct rig *g)
 
     /* 整张专家表：.act 只装得下当前那一个，增长出来的其余专家若不单独
        存，重启就退回一位——可增长性就断在这儿。 */
-    snprintf(side, sizeof side, "%s.exps", g_state);
+    mem_side(side, sizeof side, g_state, MEM_SIDE_EXPS);
     f = fopen(side, "w");
     if (f) {
         mem_u32 rec = act_expert_rec();
@@ -395,7 +396,8 @@ static void state_save(const struct rig *g)
     }
 
     /* 价值头：11 个权重 + 1 个偏置。单独一份，不塞进 .act——
-       那边是全有或全无，多一个数旧权重就整个作废。 */    snprintf(side, sizeof side, "%s.v", g_state);
+       那边是全有或全无，多一个数旧权重就整个作废。 */
+    mem_side(side, sizeof side, g_state, MEM_SIDE_V);
     f = fopen(side, "w");
     if (f) {
         mem_fx *vw = act_v();
@@ -420,6 +422,14 @@ static void state_load(struct rig *g)
 
     if (g_state[0] == 0)
         return;
+    /*
+     * 族名守卫：主件必须是 .state 结尾，旁注才派得出名字。传进来一个
+     * 老式的 m12.rig 这类名字，主件还能读，但五份旁注会全部静默跳过——
+     * 所以宁可先报一声，别让它以为是"新个体"。
+     */
+    if (!mem_is_main(g_state))
+        fprintf(stderr, "weights: %s 不合族规范——主件必须以 .state 结尾，"
+                        "旁注按 <主件>.<后缀> 派生\n", g_state);
     f = fopen(g_state, "rb");
     if (!f) {
         fprintf(stderr, "state: %s not there, starting from nothing\n", g_state);
@@ -456,7 +466,7 @@ static void state_load(struct rig *g)
             mem_units(), mem_hid(), mem_plasticity_get()->hebb_steps,
             (double)mem_plasticity_get()->habituation / 65536.0);
 
-    snprintf(side, sizeof side, "%s.rig", g_state);
+    mem_side(side, sizeof side, g_state, MEM_SIDE_RIG);
     f = fopen(side, "r");
     if (!f)
         return;
@@ -478,7 +488,7 @@ static void state_load(struct rig *g)
     fclose(f);
 
     /* 评分权重：读得到就接着学。读不到就留在原表上，不算错。 */
-    snprintf(side, sizeof side, "%s.w", g_state);
+    mem_side(side, sizeof side, g_state, MEM_SIDE_W);
     f = fopen(side, "r");
     if (f) {
         mem_i32 *w = mem_npc_w();
@@ -495,7 +505,7 @@ static void state_load(struct rig *g)
     }
 
     /* 动作头：读得到就接着学，读不到就留在粗解上。 */
-    snprintf(side, sizeof side, "%s.act", g_state);
+    mem_side(side, sizeof side, g_state, MEM_SIDE_ACT);
     f = fopen(side, "r");
     if (f) {
         mem_fx tmp[ACT_OUT * ACT_IN + ACT_OUT];
@@ -583,7 +593,7 @@ static void state_load(struct rig *g)
     }
 
     /* 整张专家表：有就整表还原，没有就停在 .act 那一位上，不报错。 */
-    snprintf(side, sizeof side, "%s.exps", g_state);
+    mem_side(side, sizeof side, g_state, MEM_SIDE_EXPS);
     f = fopen(side, "r");
     if (f) {
         mem_fx *tab = NULL;
@@ -613,7 +623,7 @@ static void state_load(struct rig *g)
     }
 
     /* 价值头：十二个数。读不到就从零开始，几百拍就跟上来了。 */
-    snprintf(side, sizeof side, "%s.v", g_state);
+    mem_side(side, sizeof side, g_state, MEM_SIDE_V);
     f = fopen(side, "r");
     if (f) {
         mem_fx vtmp[ACT_IN + 1];
