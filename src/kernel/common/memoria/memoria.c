@@ -2,6 +2,15 @@
 
 #include "mem_math.h"
 #include "mem_predict.h"
+#include "mem_learn.h"
+
+/*
+ * 学习参数的单例。整份定义在 mem_learn.h，默认值在 mem_learn_default。
+ * 只在第一次 mem_init 时铺一次：之后训练改过的数不能被下一次 mem_init
+ * 抹回默认，否则"学到的学习能力"在每次重启时归零。
+ */
+struct mem_learn mem_lr;
+static int learn_ready = 0;
 
 /*
  * One chain unit, three subnets, three processors each -- the shape memora
@@ -20,23 +29,25 @@
 
 /* Habituation: one second at 10 Hz, and a sustained channel keeps half of its
  * apparent magnitude.  Fast enough to see, slow enough not to chase noise. */
-#define MEM_ADAPT_RATE 6554           /* 0.1 per step */
-#define MEM_ADAPT_GAIN 32768          /* 0.5 */
+/* 下面这些数的默认值都在 mem_learn.h 里，是字段不是常量。宏留着名字，
+ * 是为了让用它的人不用改一行：值从 mem_lr 取，训练改一处，全场生效。 */
+#define MEM_ADAPT_RATE ((mem_fx)mem_lr.adapt_rate)
+#define MEM_ADAPT_GAIN ((mem_fx)mem_lr.adapt_gain)
 
 /* Readout Hebbian: tiny per step, gated on novelty, rows held at prior L1. */
-#define MEM_HEBB_LR 16                /* 1/4096 */
-#define MEM_HEBB_GATE 1311            /* novelty 0.02 */
-#define MEM_HEBB_CAP 262144           /* 4.0 */
+#define MEM_HEBB_LR ((mem_fx)mem_lr.hebb_lr)
+#define MEM_HEBB_GATE ((mem_fx)mem_lr.hebb_gate)
+#define MEM_HEBB_CAP ((mem_fx)mem_lr.hebb_cap)
 
-/* Homeostatic pull back toward the structural prior.  It runs once every 64
- * steps at 1/32, which averages to 1/2048 per step (~3.5 min at 10 Hz): doing
- * it every step at 1/2048 would truncate to zero in Q16.16, because a typical
- * prior weight is only ~1/50 of a unit.  Learning wins in the short term, the
- * prior wins in the long term, so a habit that keeps being reinforced
- * survives, an unreinforced one fades, and drift settles instead of walking
- * to the cap. */
-#define MEM_PULL_EVERY 64u
-#define MEM_PULL_STEP 2048            /* 1/32 of the way back, every 64 steps */
+/* Homeostatic pull back toward the structural prior.  It runs once every
+ * pull_every steps at pull_step, which averages to 1/2048 per step (~3.5 min
+ * at 10 Hz): doing it every step at 1/2048 would truncate to zero in Q16.16,
+ * because a typical prior weight is only ~1/50 of a unit.  Learning wins in
+ * the short term, the prior wins in the long term, so a habit that keeps being
+ * reinforced survives, an unreinforced one fades, and drift settles instead of
+ * walking to the cap. */
+#define MEM_PULL_EVERY ((mem_u32)mem_lr.pull_every)
+#define MEM_PULL_STEP ((mem_fx)mem_lr.pull_step)
 
 enum subnet_order {
     ORDER_VKQ = 0,
@@ -799,6 +810,12 @@ static void readout_capture(void)
 
 void mem_init(void)
 {
+    /* 学习参数只在第一次铺默认。读档时 mem_restore 会把文件里的那段盖
+     * 上来；之后再调 mem_init 也不许把训练改过的数抹回去。 */
+    if (!learn_ready) {
+        mem_learn_default(&mem_lr);
+        learn_ready = 1;
+    }
     mem_weights_init(mem_w);
     readout_capture();
     mem_reset();
@@ -993,8 +1010,8 @@ static void drift_measure(void)
  * 奖励电平走 ch[11]：基线是 1.0，抬起来的部分才算奖励。惩罚以后走错误
  * 压力那条通道，符号一翻就行，这里先把正向的做通。
  */
-#define MEM_TRACE_DECAY 61604    /* 0.94：十赫兹下约两秒 */
-#define MEM_TRACE_LR 164         /* 1/400：比无监督那一步小，别盖掉基线 */
+#define MEM_TRACE_DECAY ((mem_fx)mem_lr.trace_decay)
+#define MEM_TRACE_LR ((mem_fx)mem_lr.trace_lr)
 
 static mem_fx hebb_tr[MEM_DRIVES][MEM_DIM];
 /* 奖励真的按下过多少次改善：不落盘，只用来核对这条路径通没通。 */
@@ -1181,13 +1198,90 @@ static void blob_get(void *dst, const unsigned char *src, mem_u32 n)
         d[i] = src[i];
 }
 
+/*
+ * 学习参数段。位置在这里，是因为它和权重、状态、可塑性一样，都是主件
+ * 的一部分：谁要落盘就调 mem_checkpoint，没人再在外面另写一段。头 8 字节
+ * 自述长度，读的时候先认 magic 再认长度，短了不当真、长了不认识的多出来
+ * 的部分也不当真，跟主件各段同一个规矩。
+ */
+void mem_learn_default(struct mem_learn *p)
+{
+    if (p == 0)
+        return;
+    p->adapt_rate = 6554u;      /* 0.1/拍 */
+    p->adapt_gain = 32768u;     /* 0.5 */
+    p->hebb_lr = 16u;           /* 1/4096 */
+    p->hebb_gate = 1311u;       /* novelty 0.02 */
+    p->hebb_cap = 262144u;      /* ±4.0 */
+    p->pull_every = 64u;
+    p->pull_step = 2048u;       /* 1/32 */
+    p->trace_decay = 61604u;    /* 0.94 */
+    p->trace_lr = 164u;         /* 1/400 */
+    p->act_lr = 1966u;          /* 3/100 */
+    p->act_lr_horizon = 3000u;
+    p->act_noise = 6554u;       /* 0.10 */
+    p->act_cap = 131072u;       /* ±2.0 */
+    p->act_trace_decay = 58982u;/* 0.90 */
+    p->act_gamma = 58982u;      /* 0.90 */
+    p->act_trace_cap = 196608u; /* ±3.0 */
+    p->act_vlr = 3277u;         /* 0.05 */
+    p->act_vcap = 262144u;      /* ±4.0 */
+    p->act_gate_lr = 983u;      /* 0.015 */
+    p->act_gate_neg = 32768u;   /* 落选半价 */
+    p->act_meta_cap = 160u;
+    p->act_meta_floor = 32u;
+    p->act_meta_up = 1u;
+    p->act_meta_down = 1u;
+    p->act_meta_event = 8192u;  /* 0.125 */
+    p->act_meta_trace = 8192u;  /* 0.125 */
+}
+
+struct mem_learn_ckpt {
+    mem_u32 magic;
+    mem_u32 bytes;
+    struct mem_learn v;
+};
+
+mem_u32 mem_learn_bytes(void)
+{
+    return (mem_u32)sizeof(struct mem_learn_ckpt);
+}
+
+mem_u32 mem_learn_write(void *dst, const struct mem_learn *p)
+{
+    struct mem_learn_ckpt c;
+    mem_u32 n = mem_learn_bytes();
+
+    if (dst == 0 || p == 0)
+        return 0;
+    c.magic = MEM_LEARN_MAGIC;
+    c.bytes = n;
+    blob_put((unsigned char *)&c.v, p, (mem_u32)sizeof(struct mem_learn));
+    blob_put((unsigned char *)dst, &c, n);
+    return n;
+}
+
+int mem_learn_read(struct mem_learn *p, const void *src, mem_u32 len)
+{
+    struct mem_learn_ckpt c;
+
+    if (p == 0 || src == 0 || len < mem_learn_bytes())
+        return -1;
+    blob_get(&c, (const unsigned char *)src, mem_learn_bytes());
+    if (c.magic != MEM_LEARN_MAGIC || c.bytes != mem_learn_bytes())
+        return -1;
+    blob_get(p, (const unsigned char *)&c.v, (mem_u32)sizeof(struct mem_learn));
+    return 0;
+}
+
 mem_u32 mem_checkpoint_bytes(void)
 {
     return (mem_u32)(sizeof(struct mem_ckpt_head) +
-                     3u * sizeof(struct mem_ckpt_section) +
+                     4u * sizeof(struct mem_ckpt_section) +
                      sizeof(struct mem_weights) +
                      sizeof(struct mem_persist) +
-                     sizeof(struct mem_plasticity));
+                     sizeof(struct mem_plasticity) +
+                     mem_learn_bytes());
 }
 
 /*
@@ -1241,12 +1335,19 @@ mem_u32 mem_checkpoint(void *dst, mem_u32 cap)
     blob_put(p + off, &mem_pl, sec.bytes);
     off += sec.bytes;
 
+    /* 学习参数。核和头共用这一份，不另开文件、不另写段。 */
+    sec.id = MEM_CKPT_SECTION_LEARN;
+    sec.bytes = mem_learn_bytes();
+    blob_put(p + off, &sec, (mem_u32)sizeof(sec));
+    off += (mem_u32)sizeof(sec);
+    off += mem_learn_write(p + off, &mem_lr);
+
     head.magic = MEM_CKPT_MAGIC;
     head.version = MEM_CKPT_VERSION;
     head.bytes = off - (mem_u32)sizeof(head);
     head.dim = (mem_u32)MEM_DIM;
     head.steps = mem_st.steps;
-    head.sections = 3u;
+    head.sections = 4u;
     head.flags = 0u;   /* nothing left behind: weights, working memory, adapt */
     head.crc = mem_crc32(p + sizeof(head), head.bytes);
     blob_put(p, &head, (mem_u32)sizeof(head));
@@ -1314,6 +1415,7 @@ int mem_restore(const void *src, mem_u32 len)
     mem_u32 got_weights = 0;
     mem_u32 got_status = 0;
     mem_u32 got_plastic = 0;
+    mem_u32 got_learn = 0;
 
     if (src == 0 || len < (mem_u32)sizeof(head))
         return -1;
@@ -1365,6 +1467,14 @@ int mem_restore(const void *src, mem_u32 len)
                    sec.bytes == (mem_u32)sizeof(struct mem_plasticity)) {
             blob_get(&mem_pl, p + off, sec.bytes);
             got_plastic = 1u;
+        } else if (sec.id == MEM_CKPT_SECTION_LEARN &&
+                   sec.bytes == mem_learn_bytes()) {
+            /*
+             * 学习参数。读不到这段的老件不是错：默认值就是老件的值，
+             * 行为逐位不变；读到了才盖上来。
+             */
+            if (mem_learn_read(&mem_lr, p + off, sec.bytes) == 0)
+                got_learn = 1u;
         }
         /* Unknown sections are skipped: a newer build may write more. */
         off += sec.bytes;
@@ -1372,6 +1482,10 @@ int mem_restore(const void *src, mem_u32 len)
     }
     if (!got_weights)
         return -1;
+
+    /* 老件没有学习参数段：退回默认，也就是老版的那些数。 */
+    if (!got_learn)
+        mem_learn_default(&mem_lr);
 
     mem_rinfo.version_in = MEM_CKPT_VERSION;
     mem_rinfo.version_out = MEM_CKPT_VERSION;

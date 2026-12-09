@@ -124,6 +124,7 @@ int mem_widen_hidden(void);  /* new hidden width, or -1 at the ceiling */
 #define MEM_CKPT_SECTION_WEIGHTS 1u
 #define MEM_CKPT_SECTION_STATUS  2u
 #define MEM_CKPT_SECTION_PLASTIC 3u
+#define MEM_CKPT_SECTION_LEARN   4u   /* 学习参数：核与技能头共用一份 */
 
 struct mem_ckpt_head {
     mem_u32 magic;

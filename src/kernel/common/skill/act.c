@@ -3,26 +3,31 @@
 
 #include "mem_math.h"
 #include "mem_types.h"
+#include "mem_learn.h"
 
 /*
  * 初值不是零。零输出等于停着不动，车永远拿不到第一次奖励，学习就无从开始。
  * 这里给的是一个粗解：油门随前方净空减小而减小，方向朝目标方位打。
  * 学习要做的是把这个粗解改好，而不是从一片空白里赌出来。
  */
-#define ACT_LR 1966       /* 3/100：迹把十拍的梯度攒起来，单拍步长跟着放大，但不能大到漂 */
-#define ACT_NOISE 6554    /* 0.10：加了才探索得到，太大车会抖 */
-#define ACT_CAP 131072    /* ±2.0：留出翻转余地，不许吃满 */
-#define ACT_TRACE_DECAY 58982 /* γλ = 0.90：一拍的奖励能追到前六拍的动作上 */
-#define ACT_GAMMA 58982       /* γ = 0.90：下一状态价值的折扣，和迹同一个数 */
-#define ACT_TRACE_CAP 196608  /* ±3.0：迹不许无限攒 */
-#define ACT_VLR 3277      /* 5/100：价值头学得比策略快一点，baseline 才跟得上 */
-#define ACT_VCAP 262144   /* ±4.0：价值就这个量级，不许再大 */
+/*
+ * 这些数的默认值都在 mem_learn.h。宏留着名字是为了不动用它的地方：值从
+ * mem_lr 取，核那边改一个数，这里同一步就看到。
+ */
+#define ACT_LR ((mem_fx)mem_lr.act_lr)       /* 3/100：迹把十拍的梯度攒起来，单拍步长跟着放大，但不能大到漂 */
+#define ACT_NOISE ((mem_fx)mem_lr.act_noise) /* 0.10：加了才探索得到，太大车会抖 */
+#define ACT_CAP ((mem_fx)mem_lr.act_cap)     /* ±2.0：留出翻转余地，不许吃满 */
+#define ACT_TRACE_DECAY ((mem_fx)mem_lr.act_trace_decay) /* γλ = 0.90：一拍的奖励能追到前六拍的动作上 */
+#define ACT_GAMMA ((mem_fx)mem_lr.act_gamma)             /* γ = 0.90：下一状态价值的折扣 */
+#define ACT_TRACE_CAP ((mem_fx)mem_lr.act_trace_cap)     /* ±3.0：迹不许无限攒 */
+#define ACT_VLR ((mem_fx)mem_lr.act_vlr)     /* 5/100：价值头学得比策略快一点 */
+#define ACT_VCAP ((mem_fx)mem_lr.act_vcap)   /* ±4.0：价值就这个量级 */
 /*
  * 学习率衰减：lr = ACT_LR / (1 + t/HORIZON)。固定学习率跑一万拍会把学到的
  * 东西又推走——策略一直在动，它没有"停在一个好解上"的机会。前三千拍按满速
  * 学，之后越来越慢，最后基本停住。
  */
-#define ACT_LR_HORIZON 3000
+#define ACT_LR_HORIZON ((mem_i64)mem_lr.act_lr_horizon)
 
 /*
  * 专家。一个专家就是一套 15→2 的线性头。初始只有一个，用满之后才分裂，
@@ -77,9 +82,9 @@ static mem_u32 act_cur;        /* 这一拍被门控选中的那个 */
  * 两个专家交界处每拍跳一次，迹就散成两半，谁都学不动。
  */
 #define ACT_GATE_HOLD 5
-#define ACT_GATE_LR 983        /* ACT_LR 的一半，门控比动作慢 */
+#define ACT_GATE_LR ((mem_fx)mem_lr.act_gate_lr)   /* 门控比动作慢 */
 /* 门控给落选者的反向推力只算一半：选错要罚，但别把另一个彻底掐死。 */
-#define ACT_GATE_NEG 32768
+#define ACT_GATE_NEG ((mem_fx)mem_lr.act_gate_neg)
 /*
  * 分裂：某个专家在自己负责的局面里持续吃负优势，说明这一片它一个线性
  * 头罩不住了，才长出第二个。阈值取得很保守——容量从来不是瓶颈，乱长
@@ -201,12 +206,12 @@ static mem_u32 act_naug;
  * 跑下来自己就硬了。吃亏的地方会往回软一点，所以错的东西还改得动——
  * 只硬不软就成了化石。
  */
-#define ACT_META_CAP 160     /* 再硬也留三成可塑性，别把主干变成化石 */
-#define ACT_META_FLOOR 32      /* 最硬也留一点可塑性，别变成彻底不动 */
-#define ACT_META_UP 1          /* 占便宜：一次涨这么多 */
-#define ACT_META_DOWN 1        /* 吃了亏：往回退一点 */
-#define ACT_META_EVENT 8192    /* |adv| 超过这个才算"有事发生"，普通拍不算 */
-#define ACT_META_TRACE 8192    /* 只有真被推过的参数才记账 */
+#define ACT_META_CAP ((mem_u32)mem_lr.act_meta_cap)   /* 再硬也留三成可塑性，别把主干变成化石 */
+#define ACT_META_FLOOR ((mem_i64)mem_lr.act_meta_floor) /* 最硬也留一点可塑性，别变成彻底不动 */
+#define ACT_META_UP ((mem_u32)mem_lr.act_meta_up)     /* 占便宜：一次涨这么多 */
+#define ACT_META_DOWN ((mem_u32)mem_lr.act_meta_down) /* 吃了亏：往回退一点 */
+#define ACT_META_EVENT ((mem_fx)mem_lr.act_meta_event) /* |adv| 超过这个才算"有事发生" */
+#define ACT_META_TRACE ((mem_fx)mem_lr.act_meta_trace) /* 只有真被推过的参数才记账 */
 static mem_u32 *act_m;   /* cap * nout * act_nin，成熟度 */
 static mem_u32 act_meta;
 
