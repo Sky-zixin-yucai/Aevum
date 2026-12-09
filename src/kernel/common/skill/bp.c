@@ -1760,6 +1760,439 @@ static __device__ void pp_run_batch(const unsigned short *ctxs, int nt)
     for (i = 0; i < nt; i++)
         pp_batch_t<1>(ctxs + (size_t)i * BP_CTX, i);
 }
+
+/*
+ * 批版输出层梯度：NT 窗各一张概率表。
+ * 最大值与指数按窗并行；归一化那一步仍由每窗一个线程按 0..BP_OUT-1
+ * 顺序走，与单窗实现逐位同序；dlog 落在 g_bst 的每窗状态里。
+ */
+template <int NT>
+static __device__ void pp_grad_batch(const unsigned int *tgts, int *loss,
+                                     mem_fx *dlogs, double *lps, int off)
+{
+    struct bp_dev_st *bs = &g_bst[(size_t)blockIdx.x * BP_TILE + off];
+    __shared__ double ssum[NT];
+    int t, i;
+    long long n;
+
+    if (threadIdx.x < (unsigned int)NT) {
+        t = (int)threadIdx.x;
+        bs[t].lmx = (int)bs[t].l[0];
+    }
+    __syncthreads();
+    for (n = threadIdx.x; n < (long long)NT * BP_OUT; n += blockDim.x) {
+        t = (int)(n / BP_OUT);
+        i = (int)(n % BP_OUT);
+        atomicMax(&bs[t].lmx, (int)bs[t].l[i]);
+    }
+    __syncthreads();
+    for (n = threadIdx.x; n < (long long)NT * BP_OUT; n += blockDim.x) {
+        t = (int)(n / BP_OUT);
+        i = (int)(n % BP_OUT);
+        bs[t].sp[i] = exp((double)bs[t].l[i] / (double)BONE -
+                          (double)bs[t].lmx / (double)BONE);
+    }
+    __syncthreads();
+    if (threadIdx.x < (unsigned int)NT) {
+        t = (int)threadIdx.x;
+        {
+            double s = 0.0;
+
+            for (i = 0; i < BP_OUT; i++)
+                s += bs[t].sp[i];
+            ssum[t] = s;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < (unsigned int)NT) {
+        t = (int)threadIdx.x;
+        {
+            double pt = bs[t].sp[tgts[t]] / ssum[t];
+            double lp = log(pt > 1e-12 ? pt : 1e-12);
+            int l = (int)(-lp * 1000.0);
+
+            if (l > 6000)
+                l = 6000;
+            if (loss != NULL)
+                loss[t] = l;
+            if (lps != NULL)
+                lps[t] = lp;
+        }
+    }
+    __syncthreads();
+    for (n = threadIdx.x; n < (long long)NT * BP_OUT; n += blockDim.x) {
+        t = (int)(n / BP_OUT);
+        i = (int)(n % BP_OUT);
+        {
+            double pi = bs[t].sp[i] / ssum[t];
+
+            bs[t].dlog[i] =
+                (mem_fx)(((i == (int)(tgts[t] & 0xFFFFFFFFu) ? 1.0 : 0.0) - pi) *
+                         32768.0);
+        }
+    }
+    __syncthreads();
+    if (dlogs != NULL) {
+        for (n = threadIdx.x; n < (long long)NT * BP_OUT; n += blockDim.x) {
+            t = (int)(n / BP_OUT);
+            i = (int)(n % BP_OUT);
+            dlogs[(size_t)t * BP_OUT + i] = bs[t].dlog[i];
+        }
+        __syncthreads();
+    }
+}
+/*
+ * 批版反向：与 pp_back 同一份公式，同样"一格一个主人"，只是主人手里
+ * 循环 NT 个窗——一份权重读一次，喂满整批。
+ *
+ * 中间量（dz / dh / da1 / din / de / sat1 / satv）是每窗各自的，按窗分开
+ * 存在 g_bst 里，每窗内部的累加次序仍是原来的 u 升序 / k 升序，所以截断
+ * 位置一致；账本是 int64 整数加，跨窗谁先谁后不影响结果。
+ */
+template <int NT>
+static __device__ void pp_back_batch(int off)
+{
+    struct bp_dev_st *bs = &g_bst[(size_t)blockIdx.x * BP_TILE + off];
+    unsigned int u, i, k, ii, n2, j2, kk, uu, dd, jj, nn;
+    long long n;
+    int t;
+
+    /* 输出层回传到嵌入宽。 */
+    for (k = threadIdx.x; k < (unsigned int)BP_EMB; k += blockDim.x) {
+        mem_i64 s[NT];
+
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            s[t] = 0;
+        for (i = 0; i < (unsigned int)BP_OUT; i++) {
+            mem_i64 wv = bpe[(size_t)i * BP_EMB + k];
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                s[t] += wv * bs[t].dlog[i];
+        }
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            bs[t].dz[k] = (mem_fx)bp_aclamp(s[t] >> BSHIFT);
+    }
+    __syncthreads();
+    /* 嵌入宽回传到隐层。 */
+    for (u = threadIdx.x; u < (unsigned int)BP_HID; u += blockDim.x) {
+        mem_i64 s[NT];
+
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            s[t] = 0;
+        for (k = 0; k < (unsigned int)BP_EMB; k++) {
+            mem_i64 wv = bpwp[(size_t)u * BP_EMB + k];
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                s[t] += wv * bs[t].dz[k];
+        }
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            bs[t].dh[u] = (mem_fx)bp_aclamp(s[t] >> BSHIFT);
+    }
+    __syncthreads();
+    /* 饱和导数。 */
+    for (u = threadIdx.x; u < (unsigned int)BP_HID; u += blockDim.x) {
+#pragma unroll
+        for (t = 0; t < NT; t++) {
+            mem_i64 a = bs[t].z[u] < 0 ? -(mem_i64)bs[t].z[u]
+                                      : (mem_i64)bs[t].z[u];
+            double q = 1.0 + (double)a / (double)BONE;
+
+            bs[t].dh[u] = (mem_fx)(bs[t].dh[u] / (q * q));
+        }
+        for (n2 = 0; n2 < (unsigned int)BPCV_N; n2++) {
+            size_t ib = (size_t)u * BPCV_N + n2;
+
+#pragma unroll
+            for (t = 0; t < NT; t++) {
+                mem_i64 a = bs[t].cv_n[ib] < 0 ? -(mem_i64)bs[t].cv_n[ib]
+                                               : (mem_i64)bs[t].cv_n[ib];
+                mem_i64 g = ((mem_i64)bpcn[ib] * bs[t].dh[u]) >> BSHIFT;
+
+                bs[t].satv[ib] = (g * BONE * BONE) / ((BONE + a) * (BONE + a));
+            }
+        }
+    }
+    __syncthreads();
+    /* 输出层的权重账与偏置账。 */
+    for (i = threadIdx.x; i < (unsigned int)BP_OUT; i += blockDim.x) {
+        mem_i64 d[NT];
+        mem_i64 a2 = 0;
+
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            d[t] = bs[t].dlog[i];
+        for (k = 0; k < (unsigned int)BP_EMB; k++) {
+            mem_i64 g = 0;
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                g += ((mem_i64)bs[t].zp[k] * d[t]) >> BSHIFT;
+            pbpge[(size_t)i * BP_EMB + k] += g;
+        }
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            a2 += d[t];
+        pbpga2[i] += a2;
+    }
+    /* 隐层到嵌入宽的权重账。 */
+    for (u = threadIdx.x; u < (unsigned int)BP_HID; u += blockDim.x) {
+        mem_i64 hh[NT];
+
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            hh[t] = bs[t].h[u];
+        for (k = 0; k < (unsigned int)BP_EMB; k++) {
+            mem_i64 g = 0;
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                g += ((mem_i64)hh[t] * bs[t].dz[k]) >> BSHIFT;
+            pbpgs[(size_t)u * BP_EMB + k] += g;
+        }
+    }
+    /* 每窗的 da1 与 din 从零起。 */
+    for (n = threadIdx.x; n < (long long)NT * BP_L1; n += blockDim.x) {
+        t = (int)(n / BP_L1);
+        bs[t].da1[n % BP_L1] = 0;
+    }
+    for (n = threadIdx.x; n < (long long)NT * BP_IN; n += blockDim.x) {
+        t = (int)(n / BP_IN);
+        bs[t].din[n % BP_IN] = 0;
+    }
+    __syncthreads();
+    /* 组合层：权重账、第一层的那份 da1、偏置账。 */
+    for (u = threadIdx.x; u < (unsigned int)BP_HID; u += blockDim.x) {
+        const mem_fx *w = &bpw2[(size_t)u * BP_L2W];
+        mem_i64 ga = 0;
+
+        for (i = 0; i < (unsigned int)BP_L2W; i++) {
+            size_t ia = (size_t)((i * BP_HID + u) & (BP_L1 - 1));
+            mem_i64 g2 = 0;
+
+#pragma unroll
+            for (t = 0; t < NT; t++) {
+                g2 += ((mem_i64)bs[t].a1[ia] * bs[t].dh[u]) >> BSHIFT;
+                bs[t].da1[ia] = (mem_fx)bp_aclamp(
+                    (mem_i64)bs[t].da1[ia] +
+                    (((mem_i64)w[i] * bs[t].dh[u]) >> BSHIFT));
+            }
+            pbpg2w[(size_t)u * BP_L2W + i] += g2;
+        }
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            ga += bs[t].dh[u];
+        pbpga1[u] += ga;
+    }
+    /* 第一层饱和导数，权重账与输入账共用。 */
+    for (k = threadIdx.x; k < (unsigned int)BP_L1; k += blockDim.x) {
+#pragma unroll
+        for (t = 0; t < NT; t++) {
+            mem_i64 a = bs[t].a1n[k] < 0 ? -(mem_i64)bs[t].a1n[k]
+                                        : (mem_i64)bs[t].a1n[k];
+
+            bs[t].sat1[k] = ((mem_i64)bs[t].da1[k] * BONE * BONE) /
+                            ((BONE + a) * (BONE + a));
+        }
+    }
+    __syncthreads();
+    /* 第一层切片的权重账。 */
+    for (k = threadIdx.x; k < (unsigned int)BP_L1; k += blockDim.x) {
+        const mem_fx *w = &bpw1[(size_t)k * BP_L1W];
+
+        for (j2 = 0; j2 < (unsigned int)BP_L1W; j2++) {
+            size_t ix = (size_t)((k * BP_L1W + j2) & (BP_IN - 1));
+            mem_i64 g = 0;
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                g += ((mem_i64)bs[t].px[ix] * bs[t].sat1[k]) >> BSHIFT;
+            pbpg1[(size_t)k * BP_L1W + j2] += g;
+        }
+    }
+    __syncthreads();
+    /* 第一层切片的输入账：ii 只有一个 j2 与它同余，k 每 BP_IN/BP_L1W 一次。 */
+    for (ii = threadIdx.x; ii < (unsigned int)BP_IN; ii += blockDim.x) {
+        unsigned int j = ii % (unsigned int)BP_L1W;
+        unsigned int k0 = (ii - j) / (unsigned int)BP_L1W;
+        unsigned int step = (unsigned int)(BP_IN / BP_L1W);
+        mem_fx acc[NT];
+
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            acc[t] = bs[t].din[ii];
+        for (kk = k0; kk < (unsigned int)BP_L1; kk += step) {
+            mem_fx wv = bpw1[(size_t)kk * BP_L1W + j];
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                acc[t] = (mem_fx)bp_aclamp(((mem_i64)acc[t] +
+                                            (((mem_i64)wv * bs[t].sat1[kk]) >> BSHIFT)));
+        }
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            bs[t].din[ii] = acc[t];
+    }
+    __syncthreads();
+    if (!bp_cf_off) {
+        /* 差分通路的权重账。 */
+        for (u = threadIdx.x; u < (unsigned int)BP_HID; u += blockDim.x) {
+            mem_i64 dhe[NT];
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                dhe[t] = ((mem_i64)bpcs[u] * bs[t].dh[u]) >> BSHIFT;
+            for (ii = 0; ii < (unsigned int)BP_IN; ii++) {
+                mem_i64 g = 0;
+
+#pragma unroll
+                for (t = 0; t < NT; t++)
+                    g += ((mem_i64)bs[t].cf_d[ii] * dhe[t]) >> BSHIFT;
+                pbcgcf[(size_t)u * BP_IN + ii] += g;
+            }
+        }
+        __syncthreads();
+        /* 与 u 无关的那一部分：每格自己按 u 升序加。 */
+        for (ii = threadIdx.x; ii < (unsigned int)BP_IN; ii += blockDim.x) {
+            mem_i64 cg[NT];
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                cg[t] = 0;
+            for (uu = 0; uu < (unsigned int)BP_HID; uu++) {
+                mem_fx wv = bpcfw[(size_t)uu * BP_IN + ii];
+                mem_i64 dhe[NT];
+
+#pragma unroll
+                for (t = 0; t < NT; t++)
+                    dhe[t] = ((mem_i64)bpcs[uu] * bs[t].dh[uu]) >> BSHIFT;
+#pragma unroll
+                for (t = 0; t < NT; t++)
+                    cg[t] += ((mem_i64)wv * dhe[t]) >> BSHIFT;
+            }
+#pragma unroll
+            for (t = 0; t < NT; t++) {
+                mem_i64 a = bs[t].cf_n[ii] < 0 ? -(mem_i64)bs[t].cf_n[ii]
+                                               : (mem_i64)bs[t].cf_n[ii];
+                mem_i64 g = (cg[t] * BONE) / ((BONE + a) * (BONE + a));
+
+                bs[t].de[ii] = (mem_fx)(g * 4);
+            }
+        }
+        __syncthreads();
+        for (ii = threadIdx.x; ii < (unsigned int)BP_IN; ii += blockDim.x) {
+#pragma unroll
+            for (t = 0; t < NT; t++) {
+                mem_fx v = (mem_fx)bp_aclamp((mem_i64)bs[t].din[ii] +
+                                             bs[t].de[ii]);
+
+                if (ii + (unsigned int)BP_EMB < (unsigned int)BP_IN)
+                    v = (mem_fx)bp_aclamp((mem_i64)v -
+                                          bs[t].de[ii + (unsigned int)BP_EMB]);
+                bs[t].din[ii] = v;
+            }
+        }
+        __syncthreads();
+        /* 卷积项的权重账与偏置账。 */
+        for (u = threadIdx.x; u < (unsigned int)BP_HID; u += blockDim.x) {
+            mem_i64 gs = 0;
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                gs += ((mem_i64)bs[t].cs_n[u] * bs[t].dh[u]) >> BSHIFT;
+            pbcgcs[u] += gs;
+            for (n2 = 0; n2 < (unsigned int)BPCV_N; n2++) {
+                size_t ib = (size_t)u * BPCV_N + n2;
+                mem_i64 gcn = 0;
+
+#pragma unroll
+                for (t = 0; t < NT; t++)
+                    gcn += ((mem_i64)bs[t].cv_c[ib] * bs[t].dh[u]) >> BSHIFT;
+                pbcgcn[ib] += gcn;
+                for (j2 = 0; j2 < (unsigned int)BPCV_W; j2++)
+                    for (i = 0; i < (unsigned int)BP_EMB; i++) {
+                        size_t ik = ib * BPCV_W * BP_EMB +
+                                    (size_t)j2 * BP_EMB + i;
+                        size_t it = (size_t)BPCV_FRAME(n2, j2) * BP_EMB + i;
+                        mem_i64 g = 0;
+
+#pragma unroll
+                        for (t = 0; t < NT; t++)
+                            g += (mem_i64)bs[t].px[it] * bs[t].satv[ib];
+                        pbcgck[ik] += g;
+                    }
+            }
+        }
+        __syncthreads();
+        /* 卷积项的输入账：一格 (n2,j2,i) 一个主人，u 升序。 */
+        for (ii = threadIdx.x; ii < (unsigned int)(BPCV_N * BPCV_W * BP_EMB);
+             ii += blockDim.x) {
+            unsigned int ddd = ii % (unsigned int)BP_EMB;
+            unsigned int jjj =
+                (ii / (unsigned int)BP_EMB) % (unsigned int)BPCV_W;
+            unsigned int nnn = ii / (unsigned int)(BP_EMB * BPCV_W);
+            size_t it = (size_t)BPCV_FRAME(nnn, jjj) * BP_EMB + ddd;
+            mem_fx acc[NT];
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                acc[t] = bs[t].din[it];
+            for (uu = 0; uu < (unsigned int)BP_HID; uu++) {
+                size_t ib = (size_t)uu * BPCV_N + nnn;
+                size_t ik = ib * BPCV_W * BP_EMB + (size_t)jjj * BP_EMB + ddd;
+                mem_fx wv = bpcvk[ik];
+
+#pragma unroll
+                for (t = 0; t < NT; t++)
+                    acc[t] = (mem_fx)bp_aclamp(((mem_i64)acc[t] +
+                                                (((mem_i64)wv * bs[t].satv[ib]) >> BSHIFT)));
+            }
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                bs[t].din[it] = acc[t];
+        }
+        __syncthreads();
+    }
+    /* 窗口那一路：差分落到注意力表的账上。 */
+    {
+        int t0 = BP_CTX - 1 - (ATT_TAIL - 1);
+
+        for (n = threadIdx.x; n < (long long)NT * ATT_TAIL * BP_EMB;
+             n += blockDim.x) {
+            int kk2 = (int)((n % (long long)(ATT_TAIL * BP_EMB)) / BP_EMB);
+            int tt = t0 + kk2;
+            int idx = (int)(n % BP_EMB);
+
+            t = (int)(n / (long long)(ATT_TAIL * BP_EMB));
+            if (tt < 0 || tt >= BP_CTX)
+                continue;
+            bs[t].dax[(size_t)tt * BP_EMB + idx] +=
+                bs[t].din[(size_t)kk2 * BP_EMB + idx];
+        }
+    }
+    __syncthreads();
+    /* 位置与嵌入：同一个字既是输入又是输出，两本账落到同一张表上。 */
+    for (n = threadIdx.x; n < (long long)NT * BP_CTX * BP_EMB;
+         n += blockDim.x) {
+        unsigned int q = (unsigned int)(n % (long long)(BP_CTX * BP_EMB));
+        mem_i64 gw;
+
+        t = (int)(n / (long long)(BP_CTX * BP_EMB));
+        gw = bs[t].dax[q];
+        if (!gw)
+            continue;
+        atomicAdd((unsigned long long *)&pbpge[(size_t)bs[t].ctx[q / BP_EMB] *
+                                                   BP_EMB + q % BP_EMB],
+                  (unsigned long long)gw);
+        atomicAdd((unsigned long long *)&pbpgpos[q], (unsigned long long)gw);
+    }
+    __syncthreads();
+}
 #undef BSOFT
 #endif
 

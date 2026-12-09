@@ -50,22 +50,19 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
         pp_run_batch(ctxs + (size_t)s * BP_CTX, nt);
         if (fwd_only == 1)
             continue;
-        for (t = 0; t < nt; t++) {
-            double lp = 0.0;
-            int l;
-
-            st_move(&g_st[blockIdx.x],
-                    &g_bst[(size_t)blockIdx.x * BP_TILE + t]);
-            l = pp_grad(tgts[s + t], pbpdl, &lp);
-            if (lps != NULL && threadIdx.x == 0u)
-                lps[s + t] = lp;
-            if (fwd_only != 2) {
-                pp_back(pbpdl);
-                pp_ctx_led();
+        if (nt == BP_TILE) {
+            pp_grad_batch<BP_TILE>(tgts + s, loss != NULL ? loss + s : NULL,
+                                   NULL, lps != NULL ? lps + s : NULL, 0);
+            if (fwd_only != 2)
+                pp_back_batch<BP_TILE>(0);
+        } else {
+            for (t = 0; t < nt; t++) {
+                pp_grad_batch<1>(tgts + s + t,
+                                 loss != NULL ? loss + s + t : NULL, NULL,
+                                 lps != NULL ? lps + s + t : NULL, t);
+                if (fwd_only != 2)
+                    pp_back_batch<1>(t);
             }
-            if (loss != NULL && threadIdx.x == 0u)
-                loss[s + t] = l;
-            __syncthreads();
         }
     }
     if (chk != NULL && threadIdx.x == 0u) {
