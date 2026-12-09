@@ -301,6 +301,39 @@ static void on_stop(int sig)
     g_stop = 1;
 }
 
+static mem_u32 le32(const unsigned char *p)
+{
+    return (mem_u32)p[0] | ((mem_u32)p[1] << 8) |
+           ((mem_u32)p[2] << 16) | ((mem_u32)p[3] << 24);
+}
+
+/* 找 MCPK 段表里某个段的 payload 偏移与长度；找不到返回 0。 */
+static int seg_find(const unsigned char *p, mem_u32 n, mem_u32 id,
+                    mem_u32 *off, mem_u32 *len)
+{
+    mem_u32 bytes, secs, at = 32u, i;
+    int found = 0;
+
+    if (n < 40u || le32(p) != 0x4B50434Du)
+        return 0;
+    bytes = le32(p + 8);
+    secs = le32(p + 24);
+    if (bytes > n - 32u || secs > 16u)
+        return 0;
+    for (i = 0; i < secs && at + 8u <= 32u + bytes; i++) {
+        mem_u32 sid = le32(p + at);
+        mem_u32 slen = le32(p + at + 4);
+
+        if (sid == id) {
+            *off = at + 8u;
+            *len = slen;
+            found = 1;
+        }
+        at += 8u + slen;
+    }
+    return found;
+}
+
 /*
  * 快照只装核。车站在哪里是这个世界的事，不是核的事，所以它单独一行落在
  * 快照旁边，换二进制时两边一起读，画面不会跳回原点。
@@ -311,6 +344,10 @@ static void state_save(const struct rig *g)
     FILE *f;
     mem_u32 need;
     mem_u32 n;
+    unsigned char *out;
+    unsigned char *old = NULL;
+    long old_sz = 0;
+    mem_u32 out_sz;
 
     if (g_state[0] == 0)
         return;
@@ -326,11 +363,89 @@ static void state_save(const struct rig *g)
     n = mem_checkpoint(g_blob, need);
     if (n == 0)
         return;
+
+    /*
+     * 主件可能是合并件：段 4 的语言专家不属于核，核的重写不能把它丢掉。
+     * 读一遍原文件，若段 4 在场就把它接在新快照后面，重新拼段表与 CRC。
+     */
+    f = fopen(g_state, "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        old_sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (old_sz >= 40) {
+            old = (unsigned char *)malloc((size_t)old_sz);
+            if (old && fread(old, 1u, (size_t)old_sz, f) != (size_t)old_sz) {
+                free(old);
+                old = NULL;
+            }
+        }
+        fclose(f);
+    }
+
+    out = g_blob;
+    out_sz = n;
+    if (old) {
+        mem_u32 s4off = 0, s4len = 0;
+        mem_u32 ids[3] = { 1u, 2u, 3u };
+        mem_u32 oo, ol, no, nl;
+        mem_u32 i;
+        int ok = seg_find(old, (mem_u32)old_sz, 4u, &s4off, &s4len);
+
+        /*
+         * 合并件：段 1/2/3 归核，长度固定，原位换掉就是；段 4 语言专家与
+         * 段 5 学习参数一个字节都不碰。整份重建段表的写法把表写坏过一次，
+         * 这里不再重建。
+         */
+        for (i = 0; ok && i < 3u; i++) {
+            ok = seg_find(old, (mem_u32)old_sz, ids[i], &oo, &ol) &&
+                 seg_find(g_blob, n, ids[i], &no, &nl) && ol == nl;
+            if (ok)
+                memcpy(old + oo, g_blob + no, nl);
+            else
+                fprintf(stderr, "save: 段 %u 对不齐，保留旧文件不写\n", ids[i]);
+        }
+        if (ok) {
+            out = old;
+            out_sz = (mem_u32)old_sz;
+        }
+        if (!ok)
+            free(old);
+    }
+
+    /* 累计步数取各段里的最大值：两路都写这一格，取大才不会把对方的计数盖小。 */
+    {
+        mem_u32 core_steps = le32(g_blob + 16);  /* 核这一路刚写的 */
+        mem_u32 head_steps = le32(out + 16);     /* 文件里原有的，可能来自语言 */
+        mem_u32 lang_steps = 0;
+        mem_u32 s4off = 0, s4len = 0;
+
+        if (head_steps > core_steps)
+            core_steps = head_steps;
+        if (seg_find(out, out_sz, 4u, &s4off, &s4len) && s4len >= 8u &&
+            le32(out + s4off) == 0x52525042u) {
+            lang_steps = le32(out + s4off + 4);
+        }
+        if (lang_steps > core_steps)
+            core_steps = lang_steps;
+        memcpy(out + 16, &core_steps, 4);
+    }
+    {
+        mem_u32 bytes = le32(out + 8);
+        mem_u32 crc = mem_crc32(out + 32, bytes);
+        memcpy(out + 20, &crc, 4);
+    }
+
     f = fopen(g_state, "wb");
-    if (!f)
+    if (!f) {
+        if (out != g_blob)
+            free(out);
         return;
-    fwrite(g_blob, 1u, n, f);
+    }
+    fwrite(out, 1u, out_sz, f);
     fclose(f);
+    if (out != g_blob)
+        free(out);
 
     mem_side(side, sizeof side, g_state, MEM_SIDE_RIG);
     f = fopen(side, "w");
@@ -438,7 +553,12 @@ static void state_load(struct rig *g)
     fseek(f, 0, SEEK_END);
     sz = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (sz <= 0 || sz > 4L * 1024 * 1024) {
+    /*
+     * 合并件里段 4 是语言专家（54 MB），核从不读它，所以尺寸上限只防病态
+     * 文件，不再按“主件必须 4 MiB 以内”一刀切。核要的部分由 mem_restore
+     * 按段号取，其余段原样留在盘上。
+     */
+    if (sz <= 0 || sz > 256L * 1024 * 1024) {
         fclose(f);
         fprintf(stderr, "state: %s has no sane size, ignored\n", g_state);
         return;

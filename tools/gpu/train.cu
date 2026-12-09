@@ -690,6 +690,34 @@ static uint32_t mcpk_crc(const unsigned char *p, uint32_t len)
 }
 
 /*
+ * 段 4（语言专家）自己的步数。合并件头里的 steps 要跟它取大：两路都写那
+ * 一格，谁后写谁就把对方的计数盖小，取最大才不会把进度抹回去。
+ */
+static uint32_t seg_lang_step(const unsigned char *p, uint32_t n)
+{
+    uint32_t bytes, secs, at = 32u, i;
+
+    if (p == 0 || n < 40u)
+        return 0u;
+    memcpy(&bytes, p + 8, 4);
+    memcpy(&secs, p + 24, 4);
+    if (bytes > n - 32u)
+        return 0u;
+    for (i = 0; i < secs && at + 8u <= 32u + bytes; i++) {
+        uint32_t id, len, st;
+
+        memcpy(&id, p + at, 4);
+        memcpy(&len, p + at + 4, 4);
+        if (id == 4u && len >= 8u) {
+            memcpy(&st, p + at + 8u + 4u, 4);
+            return st;
+        }
+        at += 8u + len;
+    }
+    return 0u;
+}
+
+/*
  * 读模型。两种形状都收：
  *   .state（MCPK）：语言参数在段 4（合并件）或段 1（单段语言件）；
  *   .act（裸档）：整份就是权重，当作段 1。
@@ -846,9 +874,16 @@ static int save_act(const char *path, unsigned char *blob, long sz,
      * 还是完整的一个文件。
      */
     if (g_state) {
-        uint32_t bytes, crc;
+        uint32_t bytes, crc, head, lstep, out_step;
 
-        memcpy(g_state + 16, &step, 4);
+        memcpy(&head, g_state + 16, 4);
+        lstep = seg_lang_step(g_state, (uint32_t)g_state_sz);
+        out_step = step;
+        if (head > out_step)
+            out_step = head;
+        if (lstep > out_step)
+            out_step = lstep;
+        memcpy(g_state + 16, &out_step, 4);
         memcpy(&bytes, g_state + 8, 4);
         crc = mcpk_crc(g_state + 32, bytes);
         memcpy(g_state + 20, &crc, 4);
