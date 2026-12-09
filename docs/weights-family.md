@@ -75,7 +75,7 @@ mem_side(side, sizeof side, main_name, MEM_SIDE_ACT);   /* mything.state.act */
 
 ## 四、二进制只能进 `.state`
 
-`.state` 是 MCPK v5，头 32 字节（magic/version/bytes/dim/steps/crc/sections/flags），其后是段表：`id + bytes`，段 1 必是权重，段 2 是状态，段 3 是可塑性。CRC 覆盖头之后全部负载。
+`.state` 是 MCPK v5，头 32 字节（magic/version/bytes/dim/steps/crc/sections/flags），其后是段表：`id + bytes`，段 1 是权重，段 2 是状态，段 3 是可塑性，段 4 是学习参数（`LPRM`，112 字节）。CRC 覆盖头之后全部负载。
 
 一条硬约束：**运行时的主件不超过 4 MiB，且每 5 秒整份重写一次。**
 
@@ -85,7 +85,7 @@ mem_side(side, sizeof side, main_name, MEM_SIDE_ACT);   /* mything.state.act */
 所以 54 MB 的语言头不能进车的主件。它作为另一个器官，单独一份主件：
 
 ```
-m12.state          465,260    行为核（驾驶）
+m12.state          465,260    小车（驾驶）；带段 4 后 465,380
 m12.lang.state     54,190,132 语言头
 m12.state.act      ...
 ```
