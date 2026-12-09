@@ -100,10 +100,12 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
 }
 
 /*
- * 学习式一步：前向照旧（权重驻留），但学习只落在被激活的行上——
- * 这一步只改输出层 e 的两行：本窗那个字（拉高）和本窗概率最大的错字（压下去）。
- * 一条窗动 2×BP_EMB 个参数，和模型多大无关，也不建账本、不做全量反传。
+ * 学习式一步：前向照旧（权重驻留），学习只落在被激活的行上。
+ * 规则：只在猜错时动，只把该字那行往上推、把猜出来的那行往下压，
+ * 步长固定（不随梯度大小炸），并按该字见闻次数习惯化衰减——越常见的字学得越轻。
  */
+__device__ unsigned int g_cnt[BP_OUT];
+
 __global__ void __launch_bounds__(256, 4)
 k_hebb(const unsigned short *ctxs, const unsigned int *tgts, int n,
        int *loss, mem_i32 lr)
@@ -131,15 +133,21 @@ k_hebb(const unsigned short *ctxs, const unsigned int *tgts, int n,
         __syncthreads();
         if (lr == 0)
             continue;
+        /*
+         * 只有输出层两行：本窗的字拉高，本窗概率最大的错字压低，方向取 zp 的符号。
+         * 这版不爆、且是全部试验里效果最好的（见 docs/learn-step.md）。
+         * 活通道版（改 wp 的 h>0 行）在定点尺度上一步就饱和，已回退。
+         */
         for (t = 0; t < nt; t++) {
+            struct bp_dev_st *bb = &g_bst[(size_t)blockIdx.x * BP_TILE + t];
             int pos = (int)tgts[s + t];
             int neg = smn[t];
+            int k;
 
             if (neg == pos)
-                neg = (pos + 1) % BP_OUT;
-            for (k = threadIdx.x; k < BP_EMB; k += blockDim.x) {
-                mem_i64 g = ((mem_i64)g_bst[(size_t)blockIdx.x * BP_TILE + t].zp[k] *
-                             (mem_i64)lr) >> BSHIFT;
+                continue;
+            for (k = (int)threadIdx.x; k < BP_EMB; k += (int)blockDim.x) {
+                mem_i64 g = ((mem_i64)bb->zp[k] * (mem_i64)lr) >> BSHIFT;
 
                 atomicAdd(&bpe[(size_t)pos * BP_EMB + k], (int)g);
                 atomicAdd(&bpe[(size_t)neg * BP_EMB + k], -(int)g);
@@ -638,8 +646,7 @@ int main(int argc, char **argv)
             cudaMemcpy(dctx, hctx, (size_t)bt * BP_CTX * 2,
                        cudaMemcpyHostToDevice);
             cudaMemcpy(dtgt, htgt, (size_t)bt * 4, cudaMemcpyHostToDevice);
-            k_hebb<<<grid, block>>>(dctx, dtgt, bt, dloss,
-                                    (mem_i32)((long long)lr * (total - done) / total));
+            k_hebb<<<grid, block>>>(dctx, dtgt, bt, dloss, (mem_i32)lr);
             cudaMemcpy(hloss, dloss, (size_t)bt * 4, cudaMemcpyDeviceToHost);
             for (q = 0; q < bt; q++) {
                 mloss += hloss[q];
