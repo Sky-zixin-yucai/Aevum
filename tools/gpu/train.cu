@@ -1141,7 +1141,9 @@ int main(int argc, char **argv)
         int dbg = argc > 12 ? atoi(argv[12]) : 0;
         int shuf = argc > 13 ? atoi(argv[13]) : 0;
         int spk = argc > 14 ? atoi(argv[14]) : 0;
-        int lrbase = argc > 15 ? atoi(argv[15]) : 2048;
+        /* argv[15] 是续训起点步数（base_step），学习率基准得单独占一位，
+         * 否则传 lrbase 会顺手把 base_step 也改掉。 */
+        int lrbase = argc > 17 ? atoi(argv[17]) : 2048;
         int lst = argc > 16 ? atoi(argv[16]) : 1;
         int *dsub = NULL, *dsgb = NULL, *dsn = NULL;
         unsigned short *dsul = NULL;
@@ -1284,11 +1286,14 @@ int main(int argc, char **argv)
                 advq = lpq - avgq;
                 avgq += (advq * 2) / 1000;
             }
-            /* 学习率按批开始时的步数算，和 bp_train_par 同一口径。 */
+            /* 学习率按批开始时的步数算，和 bp_train_par 同一口径。
+             * 下限不能写死 256：那会让 24 万样本后的衰减全部失效，lr 一直
+             * 停在 256 上推到过冲（40 万样本末段 5,998）。下限跟着 lrbase
+             * 走十六分之一，既能一直衰减，也不至于掉到 0 停学。 */
             last = base_step + done;
             lr = (mem_i32)(lrbase / (1 + last / 40000));
-            if (lr < 256)
-                lr = 256;
+            if (lr < lrbase / 16)
+                lr = lrbase / 16;
             lr_last = lr;
             if (dbg && done == 0) {
                 struct bp_dev_gr *hg = (struct bp_dev_gr *)malloc(sizeof(struct bp_dev_gr));
