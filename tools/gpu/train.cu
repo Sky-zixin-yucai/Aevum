@@ -18,8 +18,21 @@
 #include "../../src/kernel/common/skill/bp.c"
 
 
+/* 把批版算好的某窗状态搬进本块的常驻那份，交给 pp_grad/pp_back 用。 */
+static __device__ void st_move(struct bp_dev_st *d, const struct bp_dev_st *s)
+{
+    int *dp = (int *)d;
+    const int *sp = (const int *)s;
+    size_t cnt = sizeof(struct bp_dev_st) / sizeof(int);
+    size_t i;
+
+    for (i = threadIdx.x; i < cnt; i += blockDim.x)
+        dp[i] = sp[i];
+    __syncthreads();
+}
+
 /*
- * 一个块一条一条地吃掉自己的样本：前向 → 输出层梯度 → 反向，账记在块内。
+ * 一块一次吃 BP_TILE 个窗：批前向（权重驻留）→ 逐窗梯度与反向，账记在块内。
  * 全部样本跑完后，块尾把账本各自求一个和，原子加进 chk——用来和 CPU 对拍。
  * fwd_only 为真时只跑前向，那是量吞吐的路径。
  */
@@ -29,38 +42,31 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
 {
     int s;
 
-    for (s = blockIdx.x; s < n; s += gridDim.x) {
-        double lp;
-        int l;
-        unsigned int z;
+    for (s = (int)blockIdx.x * BP_TILE; s < n; s += (int)gridDim.x * BP_TILE) {
+        int nt = (n - s) < BP_TILE ? (n - s) : BP_TILE;
+        int t;
 
-        for (z = threadIdx.x; z < (unsigned int)(BP_CTX * BP_EMB);
-             z += blockDim.x)
-            pbpdax[z] = 0;
-        __syncthreads();
+        /* 一块 BP_TILE 窗共读一遍权重，搬运摊薄 BP_TILE 倍。 */
+        pp_run_batch(ctxs + (size_t)s * BP_CTX, nt);
+        if (fwd_only == 1)
+            continue;
+        for (t = 0; t < nt; t++) {
+            double lp = 0.0;
+            int l;
 
-        pp_put(ctxs + (size_t)s * BP_CTX);
-        pp_run();
-        if (fwd_only == 2) {
-            /* 只算 loss：走前向与归一化，不做反向、不记账。 */
-            l = pp_grad(tgts[s], pbpdl, &lp);
-            if (loss != NULL && threadIdx.x == 0u)
-                loss[s] = l;
+            st_move(&g_st[blockIdx.x],
+                    &g_bst[(size_t)blockIdx.x * BP_TILE + t]);
+            l = pp_grad(tgts[s + t], pbpdl, &lp);
             if (lps != NULL && threadIdx.x == 0u)
-                lps[s] = lp;
+                lps[s + t] = lp;
+            if (fwd_only != 2) {
+                pp_back(pbpdl);
+                pp_ctx_led();
+            }
+            if (loss != NULL && threadIdx.x == 0u)
+                loss[s + t] = l;
             __syncthreads();
-            continue;
         }
-        if (fwd_only)
-            continue;
-        l = pp_grad(tgts[s], pbpdl, &lp);
-        if (lps != NULL && threadIdx.x == 0u)
-            lps[s] = lp;
-        pp_back(pbpdl);
-        pp_ctx_led();
-        if (loss != NULL && threadIdx.x == 0u)
-            loss[s] = l;
-        __syncthreads();
     }
     if (chk != NULL && threadIdx.x == 0u) {
         mem_i64 v[11];
@@ -150,12 +156,14 @@ __global__ void k_settle(int n, mem_i32 lr, mem_i64 advq)
  * 就开一个 1 线程的核把它们填上，一次而已。
  */
 __global__ void k_set(struct bp_dev_net n, struct bp_dev_st *s,
-                      struct bp_dev_gr *g, struct bp_dev_gr *l)
+                      struct bp_dev_gr *g, struct bp_dev_gr *l,
+                      struct bp_dev_st *gb)
 {
     g_net = n;
     g_st = s;
     g_gr = g;
     g_led = l;
+    g_bst = gb;
 }
 
 #define SZ_E ((size_t)BP_OUT * BP_EMB)
@@ -303,6 +311,7 @@ int main(int argc, char **argv)
     mem_i64 hchk[11];
     struct bp_dev_st *dst = NULL;
     struct bp_dev_gr *dgr = NULL;
+    struct bp_dev_st *dbst = NULL;
     FILE *g;
 
     if (argc < 4) {
@@ -516,7 +525,14 @@ int main(int argc, char **argv)
     cudaMalloc((void **)&dgr, (size_t)nblk * sizeof(struct bp_dev_gr));
     cudaMalloc((void **)&dled, sizeof(struct bp_dev_gr));
     cudaMemset(dled, 0, sizeof(struct bp_dev_gr));
-    k_set<<<1, 1>>>(net, dst, dgr, dled);
+    cudaMalloc((void **)&dbst,
+               (size_t)nblk * BP_TILE * sizeof(struct bp_dev_st));
+    if (dbst == NULL) {
+        fprintf(stderr, "批前向状态分配失败：%d 块 × %d 窗 × %zu B\n",
+                nblk, BP_TILE, sizeof(struct bp_dev_st));
+        return 1;
+    }
+    k_set<<<1, 1>>>(net, dst, dgr, dled, dbst);
 
     cudaMalloc((void **)&dctx, (size_t)batch * BP_CTX * 2);
     cudaMalloc((void **)&dtgt, (size_t)batch * 4);

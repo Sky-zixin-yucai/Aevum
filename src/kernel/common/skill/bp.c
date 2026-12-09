@@ -1516,6 +1516,253 @@ BP_PPF void pp_run(void)
     BP_SYNC();
 }
 
+#ifdef BP_DEVICE
+/*
+ * 批前向：一块吃 BP_TILE 个窗，权重外层、窗内层。
+ *
+ * 与 pp_run 同一份公式、同一累加次序（k 升序），只把循环次序反过来：
+ * 一份权重读一次，喂满整块的所有窗，搬运摊薄 BP_TILE 倍。
+ * 结果落在 g_bst[blockIdx.x * BP_TILE + t]，逐窗状态与 g_st 同构，
+ * 交给 pp_back 时回拷即可。
+ */
+static __device__ mem_fx bp_soft(mem_i64 v)
+{
+    mem_i64 a = v < 0 ? -v : v;
+
+    return (mem_fx)((v * BONE) / (BONE + a));
+}
+#define BSOFT(v) bp_soft((mem_i64)(v))
+/*
+ * 模板按窗数实例化：NT 是编译期常量，窗循环可完全展开，
+ * 每窗的累加器（acc/ds）落在寄存器里，不落 local memory。
+ * off 是本批在本块状态池里的起点。
+ */
+template <int NT>
+static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
+{
+    struct bp_dev_st *bs = &g_bst[(size_t)blockIdx.x * BP_TILE + off];
+    __shared__ int sh[NT * BP_IN];
+    int t, n, m, u, i, k, j2;
+    unsigned int tt, kk;
+
+#pragma unroll
+    for (t = 0; t < NT; t++) {
+        for (n = threadIdx.x; n < BP_CTX * BP_EMB; n += blockDim.x)
+            bs[t].dax[n] = 0;
+    }
+    __syncthreads();
+#pragma unroll
+    for (t = 0; t < NT; t++) {
+        for (n = threadIdx.x; n < BP_CTX * BP_EMB; n += blockDim.x) {
+            tt = (unsigned int)n / BP_EMB;
+            kk = (unsigned int)n % BP_EMB;
+            {
+                unsigned short c = ctxs[(size_t)t * BP_CTX + tt];
+
+                bs[t].ctx[tt] = c;
+                bs[t].pxw[n] =
+                    (mem_fx)bp_aclamp((mem_i64)bpe[(size_t)c * BP_EMB + kk] +
+                                      bppos[n]);
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (t = 0; t < NT; t++) {
+        struct bp_dev_st *s = &bs[t];
+
+        for (n = threadIdx.x; n < ATT_TAIL * BP_EMB; n += blockDim.x) {
+            int tt2 = BP_CTX - 1 - (ATT_TAIL - 1) + (int)((unsigned int)n / BP_EMB);
+            unsigned int i2 = (unsigned int)n % BP_EMB;
+
+            s->px[n] = (tt2 >= 0 && tt2 < BP_CTX)
+                           ? s->pxw[(size_t)tt2 * BP_EMB + i2] : 0;
+        }
+        __syncthreads();
+        for (n = threadIdx.x; n < ATT_TAIL * BP_EMB; n += blockDim.x) {
+            unsigned int f = (unsigned int)n / BP_EMB;
+            unsigned int i2 = (unsigned int)n % BP_EMB;
+            const mem_fx *e0 = &s->px[(size_t)f * BP_EMB];
+            const mem_fx *em = f > 0 ? &s->px[(size_t)(f - 1) * BP_EMB] : e0;
+            mem_i64 v = ((mem_i64)e0[i2] - em[i2]) * 4;
+            mem_i64 a = v < 0 ? -v : v;
+
+            s->cf_n[n] = (mem_fx)bp_aclamp(v);
+            s->cf_d[n] = (mem_fx)((v * BONE) / (BONE + a));
+        }
+        __syncthreads();
+        for (n = threadIdx.x; n < BP_IN; n += blockDim.x)
+            sh[t * BP_IN + n] = s->px[n];
+    }
+    __syncthreads();
+    /* 第二段：六个子核的局部卷积，一份 cvk 喂满 NT 个窗。 */
+    for (m = threadIdx.x; m < BP_HID * BPCV_N; m += blockDim.x) {
+        int uu = m / BPCV_N;
+        int n2 = m % BPCV_N;
+        mem_i64 acc[NT];
+
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            acc[t] = 0;
+        for (j2 = 0; j2 < BPCV_W; j2++)
+            for (i = 0; i < BP_EMB; i++) {
+                mem_i64 wv = bpcvk[((size_t)(uu * BPCV_N + n2) * BPCV_W + j2) *
+                                   BP_EMB + i];
+
+#pragma unroll
+                for (t = 0; t < NT; t++)
+                    acc[t] += wv * sh[t * BP_IN + BPCV_FRAME(n2, j2) * BP_EMB + i];
+            }
+#pragma unroll
+        for (t = 0; t < NT; t++) {
+            int v = bp_aclamp(acc[t] >> BSHIFT);
+
+            bs[t].cv_n[m] = (mem_fx)v;
+            bs[t].cv_c[m] = BSOFT(v);
+        }
+    }
+    __syncthreads();
+    /* 第三段：第一层细切片，一份 w1 行喂满 NT 个窗。 */
+    for (k = threadIdx.x; k < BP_L1; k += blockDim.x) {
+        const mem_fx *w = &bpw1[(size_t)k * BP_L1W];
+        mem_i64 acc[NT];
+
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            acc[t] = 0;
+        for (j2 = 0; j2 < BP_L1W; j2++) {
+            int pi = (k * BP_L1W + j2) & (BP_IN - 1);
+            mem_i64 wv = w[j2];
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                acc[t] += (wv * sh[t * BP_IN + pi]) >> BSHIFT;
+        }
+#pragma unroll
+        for (t = 0; t < NT; t++) {
+            bs[t].a1n[k] = (mem_fx)bp_aclamp(acc[t]);
+            bs[t].a1[k] = BSOFT(bp_aclamp(acc[t]));
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (t = 0; t < NT; t++)
+        for (n = threadIdx.x; n < BP_IN; n += blockDim.x)
+            sh[t * BP_IN + n] = bs[t].cf_d[n];
+    __syncthreads();
+    /* 第四段：组合层，一份 w2 行 + 一份 cfw 行喂满 NT 个窗。 */
+    for (u = threadIdx.x; u < BP_HID; u += blockDim.x) {
+        const mem_fx *w = &bpw2[(size_t)u * BP_L2W];
+        mem_i64 acc[NT];
+
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            acc[t] = bpb1[u];
+        for (i = 0; i < BP_L2W; i++) {
+            int ai = (i * BP_HID + u) & (BP_L1 - 1);
+            mem_i64 wv = w[i];
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                acc[t] += (wv * bs[t].a1[ai]) >> BSHIFT;
+        }
+        if (!bp_cf_off) {
+            const mem_fx *c = &bpcfw[(size_t)u * BP_IN];
+            mem_i64 ds[NT];
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                ds[t] = 0;
+            for (i = 0; i < BP_IN; i++) {
+                mem_i64 wv = c[i];
+
+#pragma unroll
+                for (t = 0; t < NT; t++)
+                    ds[t] += (wv * sh[t * BP_IN + i]) >> BSHIFT;
+            }
+#pragma unroll
+            for (t = 0; t < NT; t++) {
+                int csn = bp_aclamp(ds[t]);
+
+                bs[t].cs_n[u] = (mem_fx)csn;
+                acc[t] += ((mem_i64)bpcs[u] * csn) >> BSHIFT;
+            }
+            for (i = 0; i < BPCV_N; i++) {
+                mem_i64 wv = bpcn[(size_t)u * BPCV_N + i];
+
+#pragma unroll
+                for (t = 0; t < NT; t++)
+                    acc[t] += (wv * bs[t].cv_c[(size_t)u * BPCV_N + i]) >> BSHIFT;
+            }
+        }
+#pragma unroll
+        for (t = 0; t < NT; t++) {
+            int z = bp_aclamp(acc[t]);
+
+            bs[t].z[u] = (mem_fx)z;
+            bs[t].h[u] = BSOFT(z);
+        }
+    }
+    __syncthreads();
+    /* 第五段：汇回嵌入宽，一份 wp 列喂满 NT 个窗。 */
+    for (k = threadIdx.x; k < BP_EMB; k += blockDim.x) {
+        mem_i64 acc[NT];
+
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            acc[t] = 0;
+        for (u = 0; u < BP_HID; u++) {
+            mem_i64 wv = bpwp[(size_t)u * BP_EMB + k];
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                acc[t] += wv * bs[t].h[u];
+        }
+#pragma unroll
+        for (t = 0; t < NT; t++) {
+            bs[t].zp[k] = (mem_fx)bp_aclamp(acc[t] >> BSHIFT);
+            sh[t * BP_EMB + k] = (int)bs[t].zp[k];
+        }
+    }
+    __syncthreads();
+    /* 第六段：输出层，一份 e 行喂满 NT 个窗。 */
+    for (i = threadIdx.x; i < BP_OUT; i += blockDim.x) {
+        const mem_fx *w = &bpe[(size_t)i * BP_EMB];
+        mem_i64 acc[NT];
+
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            acc[t] = bpb2[i];
+        for (k = 0; k < BP_EMB; k++) {
+            mem_i64 wv = w[k];
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                acc[t] += (wv * sh[t * BP_EMB + k]) >> BSHIFT;
+        }
+#pragma unroll
+        for (t = 0; t < NT; t++)
+            bs[t].l[i] = (mem_fx)bp_aclamp(acc[t]);
+    }
+    __syncthreads();
+}
+
+static __device__ void pp_run_batch(const unsigned short *ctxs, int nt)
+{
+    int i;
+
+    if (nt <= 0)
+        return;
+    if (nt == BP_TILE) {
+        pp_batch_t<BP_TILE>(ctxs, 0);
+        return;
+    }
+    for (i = 0; i < nt; i++)
+        pp_batch_t<1>(ctxs + (size_t)i * BP_CTX, i);
+}
+#undef BSOFT
+#endif
+
 BP_PPF int pp_grad(unsigned int target, mem_fx *dlog, double *lp_out)
 {
 #ifdef BP_DEVICE

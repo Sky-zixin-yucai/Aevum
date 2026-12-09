@@ -121,6 +121,12 @@ extern __device__ struct bp_dev_st *g_st;
 extern __device__ struct bp_dev_gr *g_gr;
 /* 各块的账并起来的那一本，结算时全卡只读它。 */
 extern __device__ struct bp_dev_gr *g_led;
+/*
+ * 批前向的每窗状态：一块 BP_TILE 窗，权重驻留复用。
+ * 布局 g_bst[blockIdx.x * BP_TILE + t]，与 g_st 同构，逐窗回拷即可交给 pp_back。
+ */
+#define BP_TILE 8
+extern __device__ struct bp_dev_st *g_bst;
 #if defined(__CUDACC__)
 #pragma nv_diag_default 20044
 #endif
