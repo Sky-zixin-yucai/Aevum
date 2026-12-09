@@ -127,6 +127,12 @@ extern __device__ struct bp_dev_gr *g_led;
  */
 #define BP_TILE 8
 extern __device__ struct bp_dev_st *g_bst;
+/*
+ * 激活稀疏度：0 稠密；>0 每窗只保留 |h| 最大的 g_spk 个通道汇回嵌入。
+ * 前向一稀疏，梯度自然只在同几行非零，反传才谈得上「真而少算」。
+ */
+#define BP_SK 32
+extern __device__ int g_spk;
 #if defined(__CUDACC__)
 #pragma nv_diag_default 20044
 #endif

@@ -1517,6 +1517,8 @@ BP_PPF void pp_run(void)
 }
 
 #ifdef BP_DEVICE
+/* 稀疏通道索引表在动态共享内存里的起点，避开每窗 BP_IN 份 px/din。 */
+#define SPIOFF (BP_TILE * BP_IN)
 /*
  * 批前向：一块吃 BP_TILE 个窗，权重外层、窗内层。
  *
@@ -1704,7 +1706,66 @@ static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
         }
     }
     __syncthreads();
-    /* 第五段：汇回嵌入宽，一份 wp 列喂满 NT 个窗。 */
+    /* 第五段：汇回嵌入宽。
+     * 稠密：一份 wp 列喂满 NT 个窗。
+     * 稀疏（g_spk>0）：每窗先选 |h| 最大的 g_spk 个通道，只对这几行求和——
+     * 权重读量从 BP_HID 行降到 g_spk 行，等于把「激活」之外的通道真正关掉。
+     */
+    if (g_spk > 0) {
+        int nk = g_spk > BP_SK ? BP_SK : g_spk;
+
+        __syncthreads();
+        for (t = 0; t < NT; t++) {
+            if ((int)threadIdx.x == t) {
+                mem_i64 hv[BP_SK];
+                int ix[BP_SK];
+                int j, uu;
+
+                for (j = 0; j < nk; j++) {
+                    hv[j] = -1;
+                    ix[j] = -1;
+                }
+                for (uu = 0; uu < BP_HID; uu++) {
+                    mem_i64 a = bs[t].h[uu];
+
+                    a = a < 0 ? -a : a;
+                    if (a <= hv[nk - 1])
+                        continue;
+                    for (j = nk - 1; j > 0 && hv[j - 1] < a; j--) {
+                        hv[j] = hv[j - 1];
+                        ix[j] = ix[j - 1];
+                    }
+                    hv[j] = a;
+                    ix[j] = uu;
+                }
+                for (j = 0; j < nk; j++)
+                    sh[SPIOFF + t * BP_SK + j] = ix[j];
+            }
+        }
+        __syncthreads();
+        for (k = threadIdx.x; k < BP_EMB; k += blockDim.x) {
+            mem_i64 acc[NT];
+            int j;
+
+#pragma unroll
+            for (t = 0; t < NT; t++)
+                acc[t] = 0;
+            for (j = 0; j < nk; j++)
+#pragma unroll
+                for (t = 0; t < NT; t++) {
+                    int u = sh[SPIOFF + t * BP_SK + j];
+
+                    if (u >= 0)
+                        acc[t] += (mem_i64)bpwp[(size_t)u * BP_EMB + k] * bs[t].h[u];
+                }
+#pragma unroll
+            for (t = 0; t < NT; t++) {
+                bs[t].zp[k] = (mem_fx)bp_aclamp(acc[t] >> BSHIFT);
+                sh[t * BP_EMB + k] = (int)bs[t].zp[k];
+            }
+        }
+        __syncthreads();
+    } else {
     for (k = threadIdx.x; k < BP_EMB; k += blockDim.x) {
         mem_i64 acc[NT];
 
@@ -1724,8 +1785,8 @@ static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
             sh[t * BP_EMB + k] = (int)bs[t].zp[k];
         }
     }
-    __syncthreads();
-    /* 第六段：输出层，一份 e 行喂满 NT 个窗。 */
+    }
+    __syncthreads();    /* 第六段：输出层，一份 e 行喂满 NT 个窗。 */
     for (i = threadIdx.x; i < BP_OUT; i += blockDim.x) {
         const mem_fx *w = &bpe[(size_t)i * BP_EMB];
         mem_i64 acc[NT];

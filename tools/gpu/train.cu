@@ -158,6 +158,289 @@ k_hebb(const unsigned short *ctxs, const unsigned int *tgts, int n,
 }
 
 /*
+ * 学习落到表征层：输出层两行之外，再动 wp 的 nk 个活跃通道行。
+ *
+ * 为什么能便宜：dlog 只有两行非零（该字 +1、错字 -1），把它反推到嵌入空间
+ * 只要 dz[k] = e[neg][k] - e[pos][k]，128 次减法，不是 16384×128。
+ * 往下只走 |h| 最大的 nk 个通道，每行 128 次乘——这就是「激活稀疏化」，
+ * 学的是 wp 这一层（隐藏层汇回嵌入空间的那张表），不是输出层那两行。
+ *
+ * 每窗一个 warp：lane 并行 128 维，top-k 由 lane 0 选一次。
+ */
+#define BP_SK 32
+
+__global__ void __launch_bounds__(256, 4)
+k_deep(const unsigned short *ctxs, const unsigned int *tgts, int n,
+       int *loss, mem_i32 lr, mem_i32 lw, int nk)
+{
+    extern __shared__ int sh[];
+    __shared__ int smn[BP_TILE];
+    int s, t;
+    int nk2 = nk > BP_SK ? BP_SK : nk;
+
+    for (s = (int)blockIdx.x * BP_TILE; s < n; s += (int)gridDim.x * BP_TILE) {
+        int nt = (n - s) < BP_TILE ? (n - s) : BP_TILE;
+        int nw = (int)blockDim.x / BP_TILE;
+        int tid = (int)threadIdx.x;
+        int t2 = tid / nw;
+        int lane = tid % nw;
+        struct bp_dev_st *bb;
+
+        pp_run_batch(ctxs + (size_t)s * BP_CTX, nt);
+        pp_grad_batch<BP_TILE>(tgts + s, loss != NULL ? loss + s : NULL,
+                               NULL, NULL, 0);
+        if (threadIdx.x < (unsigned int)nt) {
+            int bi = 0;
+            int i;
+
+            t = (int)threadIdx.x;
+            for (i = 1; i < BP_OUT; i++)
+                if (g_bst[(size_t)blockIdx.x * BP_TILE + t].l[i] >
+                    g_bst[(size_t)blockIdx.x * BP_TILE + t].l[bi])
+                    bi = i;
+            smn[t] = bi;
+        }
+        __syncthreads();
+        if ((lr != 0 || lw != 0) && nw > 0 && t2 < nt) {
+            int pos, neg, k, j;
+
+            bb = &g_bst[(size_t)blockIdx.x * BP_TILE + t2];
+            pos = (int)tgts[s + t2];
+            neg = smn[t2];
+            if (neg != pos) {
+                /* 1) dz = e[neg] - e[pos]：只有两行非零的 dlog 反推 */
+                for (k = lane; k < BP_EMB; k += nw)
+                    bb->dz[k] = bpe[(size_t)neg * BP_EMB + k] -
+                                bpe[(size_t)pos * BP_EMB + k];
+                __syncwarp();
+                /* 2) 输出层两行，与 k_hebb 同一条规则 */
+                if (lr != 0)
+                    for (k = lane; k < BP_EMB; k += nw) {
+                        mem_i64 g = ((mem_i64)bb->zp[k] * (mem_i64)lr) >> BSHIFT;
+
+                        atomicAdd(&bpe[(size_t)pos * BP_EMB + k], (int)g);
+                        atomicAdd(&bpe[(size_t)neg * BP_EMB + k], -(int)g);
+                    }
+                __syncwarp();
+                /* 3) 选 |h| 最大的 nk 个通道，只学这几行 */
+                if (nk2 > 0 && lw != 0) {
+                    if (lane == 0) {
+                        mem_i64 hv[BP_SK];
+                        int ix[BP_SK];
+                        int uu;
+
+                        for (j = 0; j < nk2; j++) {
+                            hv[j] = -1;
+                            ix[j] = -1;
+                        }
+                        for (uu = 0; uu < BP_HID; uu++) {
+                            mem_i64 a = bb->h[uu];
+
+                            a = a < 0 ? -a : a;
+                            if (a <= hv[nk2 - 1])
+                                continue;
+                            for (j = nk2 - 1; j > 0 && hv[j - 1] < a; j--) {
+                                hv[j] = hv[j - 1];
+                                ix[j] = ix[j - 1];
+                            }
+                            hv[j] = a;
+                            ix[j] = uu;
+                        }
+                        for (j = 0; j < nk2; j++)
+                            sh[t2 * BP_SK + j] = ix[j];
+                        sh[BP_TILE * BP_SK + t2] = nk2;
+                    }
+                    __syncwarp();
+                    /* 4) wp[u][k] += lw*dz[k]*h[u]，只走活跃行 */
+                    for (j = 0; j < sh[BP_TILE * BP_SK + t2]; j++) {
+                        int u = sh[t2 * BP_SK + j];
+
+                        if (u < 0)
+                            continue;
+                        for (k = lane; k < BP_EMB; k += nw) {
+                            mem_i64 g = ((mem_i64)bb->dz[k] * (mem_i64)bb->h[u]) >>
+                                        BSHIFT;
+
+                            g = ((mem_i64)lw * g) >> BSHIFT;
+                            if (g != 0)
+                                atomicAdd(&bpwp[(size_t)u * BP_EMB + k], -(int)g);
+                        }
+                    }
+                    __syncwarp();
+                }
+            }
+        }
+    }
+}
+
+/*
+ * 学习落到表征层（第二版）：梯度真的沿 dz → dh → dzu → da1 → w1 → din 走回输入，
+ * 最后落到嵌入行 e[ctx]。这就是「改表征」，不是改输出偏置。
+ *
+ * 只走 |h| 最大的 nk 个通道：dlog 有两行非零，所以
+ *   dz[k]  = e[neg][k] - e[pos][k]            128 次
+ *   dh_u   = Σ_k wp[u][k]*dz[k]               128 次/通道
+ *   da1    = w2[u][i]*dzu                     16 次/通道
+ *   din    = Σ w1[k][j]*sat1                  16×16 次/通道
+ *   e[ctx] -= le*din                          8×128 次
+ * 每窗约 nk*400 + 1024 次，nk=8 时 4 千次，比全量反向的 145 万参数少三个量级。
+ * 跳过 cf/cvk 支路（近似），实测轨迹见 docs/learn-step.md。
+ */
+__global__ void __launch_bounds__(256, 4)
+k_emb(const unsigned short *ctxs, const unsigned int *tgts, int n,
+      int *loss, mem_i32 lr, int nk, mem_i32 le)
+{
+    extern __shared__ int sh[];
+    __shared__ int smn[BP_TILE];
+    int s, t;
+    int nk2 = nk > BP_SK ? BP_SK : (nk < 0 ? 0 : nk);
+
+    for (s = (int)blockIdx.x * BP_TILE; s < n; s += (int)gridDim.x * BP_TILE) {
+        int nt = (n - s) < BP_TILE ? (n - s) : BP_TILE;
+        int nw = (int)blockDim.x / BP_TILE;
+        int tid = (int)threadIdx.x;
+        int t2 = tid / nw;
+        int lane = tid % nw;
+        struct bp_dev_st *bb;
+
+        pp_run_batch(ctxs + (size_t)s * BP_CTX, nt);
+        pp_grad_batch<BP_TILE>(tgts + s, loss != NULL ? loss + s : NULL,
+                               NULL, NULL, 0);
+        if (threadIdx.x < (unsigned int)nt) {
+            int bi = 0;
+            int i;
+
+            t = (int)threadIdx.x;
+            for (i = 1; i < BP_OUT; i++)
+                if (g_bst[(size_t)blockIdx.x * BP_TILE + t].l[i] >
+                    g_bst[(size_t)blockIdx.x * BP_TILE + t].l[bi])
+                    bi = i;
+            smn[t] = bi;
+        }
+        __syncthreads();
+        if (nw > 0 && t2 < nt) {
+            int pos = (int)tgts[s + t2];
+            int neg = smn[t2];
+            int k, j, i2, j2, uu;
+
+            bb = &g_bst[(size_t)blockIdx.x * BP_TILE + t2];
+            if (neg != pos) {
+                /* din 清零，放在共享内存里（BP_TILE*BP_IN 恰好是它的全部） */
+                for (k = lane; k < BP_IN; k += nw)
+                    sh[t2 * BP_IN + k] = 0;
+                /* dz = e[neg] - e[pos] */
+                for (k = lane; k < BP_EMB; k += nw)
+                    bb->dz[k] = bpe[(size_t)neg * BP_EMB + k] -
+                                bpe[(size_t)pos * BP_EMB + k];
+                __syncwarp();
+                /* 输出层两行，照旧 */
+                if (lr != 0)
+                    for (k = lane; k < BP_EMB; k += nw) {
+                        mem_i64 g = ((mem_i64)bb->zp[k] * (mem_i64)lr) >> BSHIFT;
+
+                        atomicAdd(&bpe[(size_t)pos * BP_EMB + k], (int)g);
+                        atomicAdd(&bpe[(size_t)neg * BP_EMB + k], -(int)g);
+                    }
+                __syncwarp();
+                if (le != 0 && nk2 > 0) {
+                    /* 选 |h| 最大的 nk2 个通道 */
+                    int idx[BP_SK];
+                    int nact = nk2;
+
+                    if (lane == 0) {
+                        mem_i64 hv[BP_SK];
+
+                        for (j = 0; j < nk2; j++) {
+                            hv[j] = -1;
+                            idx[j] = -1;
+                        }
+                        for (uu = 0; uu < BP_HID; uu++) {
+                            mem_i64 a = bb->h[uu];
+
+                            a = a < 0 ? -a : a;
+                            if (a <= hv[nk2 - 1])
+                                continue;
+                            for (j = nk2 - 1; j > 0 && hv[j - 1] < a; j--) {
+                                hv[j] = hv[j - 1];
+                                idx[j] = idx[j - 1];
+                            }
+                            hv[j] = a;
+                            idx[j] = uu;
+                        }
+                        for (j = 0; j < nk2; j++)
+                            sh[BP_TILE * BP_IN + j] = idx[j];
+                        sh[BP_TILE * BP_IN + nk2] = nact;
+                    }
+                    __syncwarp();
+                    nact = sh[BP_TILE * BP_IN + nk2];
+                    for (j = 0; j < nact; j++) {
+                        uu = sh[BP_TILE * BP_IN + j];
+                        if (uu < 0)
+                            continue;
+                        /* dh_u = Σ_k wp[u][k]*dz[k]，warp 全和 */
+                        {
+                            mem_i64 part = 0;
+                            mem_i64 dz2;
+                            mem_i64 a;
+
+                            for (k = lane; k < BP_EMB; k += nw)
+                                part += (mem_i64)bpwp[(size_t)uu * BP_EMB + k] *
+                                        (mem_i64)bb->dz[k];
+                            for (i2 = nw >> 1; i2 > 0; i2 >>= 1)
+                                part += __shfl_xor_sync(0xffffffffu, part, i2);
+                            /* dzu = dh * satv(z) */
+                            a = bb->z[uu];
+                            a = a < 0 ? -a : a;
+                            dz2 = (part * BONE) / (BONE + a);
+                            dz2 = (dz2 * BONE) / (BONE + a);
+                            /* 每个活跃通道占 16 个 a1 位置，一个 lane 一个 */
+                            if (lane < (unsigned int)BP_L2W) {
+                                int i3 = lane;
+                                int ai = (i3 * BP_HID + uu) & (BP_L1 - 1);
+                                mem_i64 da = ((mem_i64)bpw2[(size_t)uu * BP_L2W + i3] *
+                                              dz2) >> BSHIFT;
+                                mem_i64 a2 = bb->a1n[ai];
+                                mem_i64 sa;
+
+                                a2 = a2 < 0 ? -a2 : a2;
+                                sa = (da * BONE) / (BONE + a2);
+                                sa = (sa * BONE) / (BONE + a2);
+                                for (j2 = 0; j2 < BP_L1W; j2++) {
+                                    int ix = (ai * BP_L1W + j2) & (BP_IN - 1);
+                                    mem_i64 g = ((mem_i64)bpw1[(size_t)ai * BP_L1W + j2] *
+                                                 sa) >> BSHIFT;
+
+                                    if (g != 0)
+                                        atomicAdd(&sh[t2 * BP_IN + ix], (int)g);
+                                }
+                            }
+                        }
+                        __syncwarp();
+                    }
+                    __syncwarp();
+                    /* din → 嵌入行：px 是 pxw 的最后 ATT_TAIL 帧 */
+                    {
+                        int t0 = BP_CTX - ATT_TAIL;
+
+                        for (j = 0; j < ATT_TAIL; j++)
+                            for (k = lane; k < BP_EMB; k += nw) {
+                                unsigned short c = bb->ctx[t0 + j];
+                                mem_fx g = (mem_fx)sh[t2 * BP_IN + j * BP_EMB + k];
+
+                                if (g == 0)
+                                    continue;
+                                atomicAdd(&bpe[(size_t)c * BP_EMB + k],
+                                          -(mem_fx)(((mem_i64)g * le) >> BSHIFT));
+                            }
+                    }
+                    __syncwarp();
+                }
+            }
+        }
+    }
+}
+
+/*
  * 各块自己的账并成一本总账，顺手把各块清零——下一批不用再 memset。
  * 整数加法没有舍入，按什么次序并都是同一个数，所以这里怎么切块都不改结果。
  */
@@ -219,6 +502,12 @@ __global__ void k_set(struct bp_dev_net n, struct bp_dev_st *s,
     g_gr = g;
     g_led = l;
     g_bst = gb;
+}
+
+/* 稀疏度也得靠 kernel 设：extern __device__ 在单 TU 下是 static，按名字拷不到。 */
+__global__ void k_setspk(int v)
+{
+    g_spk = v;
 }
 
 #define SZ_E ((size_t)BP_OUT * BP_EMB)
@@ -344,13 +633,15 @@ int main(int argc, char **argv)
     int is_flow;
     int is_train;
     int is_learn;
-    int shb = BP_TILE * BP_IN * (int)sizeof(int);   /* 批前向的动态共享内存，每窗 BP_IN 个 int */
+    int shb = (BP_TILE * BP_IN + BP_TILE * BP_SK) * (int)sizeof(int);   /* 每窗 BP_IN 份 px/din + 每窗一张通道索引表 */
     int is_eval;
 
     if (shb > 48 * 1024) {
         /* BP_TILE 16 时每块要 64 KB 动态共享，超过静态 48 KB 上限，得显式放开。 */
         cudaFuncSetAttribute(k_run, cudaFuncAttributeMaxDynamicSharedMemorySize, shb);
         cudaFuncSetAttribute(k_hebb, cudaFuncAttributeMaxDynamicSharedMemorySize, shb);
+        cudaFuncSetAttribute(k_deep, cudaFuncAttributeMaxDynamicSharedMemorySize, shb);
+        cudaFuncSetAttribute(k_emb, cudaFuncAttributeMaxDynamicSharedMemorySize, shb);
     }
     long total = 0;
     long long base_step = 0;   /* 续训起点步数：只用于学习率与落盘 step */
@@ -618,6 +909,9 @@ int main(int argc, char **argv)
     if (is_learn) {
         long long done = 0;
         int lr = argc > 12 ? atoi(argv[12]) : 2048;
+        int nk = argc > 13 ? atoi(argv[13]) : 0;
+        int lw = argc > 14 ? atoi(argv[14]) : 0;
+        int le = argc > 15 ? atoi(argv[15]) : 0;
         FILE *lf = fopen(ip, "rb");
         unsigned short *lbuf;
         double mloss = 0.0;
@@ -653,7 +947,14 @@ int main(int argc, char **argv)
             cudaMemcpy(dctx, hctx, (size_t)bt * BP_CTX * 2,
                        cudaMemcpyHostToDevice);
             cudaMemcpy(dtgt, htgt, (size_t)bt * 4, cudaMemcpyHostToDevice);
-            k_hebb<<<grid, block, shb>>>( dctx, dtgt, bt, dloss, (mem_i32)lr);
+            if (le > 0)
+                k_emb<<<grid, block, shb>>>(dctx, dtgt, bt, dloss, (mem_i32)lr,
+                                            nk, (mem_i32)le);
+            else if (nk > 0 || lw > 0)
+                k_deep<<<grid, block, shb>>>(dctx, dtgt, bt, dloss, (mem_i32)lr,
+                                             (mem_i32)lw, nk);
+            else
+                k_hebb<<<grid, block, shb>>>(dctx, dtgt, bt, dloss, (mem_i32)lr);
             cudaMemcpy(hloss, dloss, (size_t)bt * 4, cudaMemcpyDeviceToHost);
             for (q = 0; q < bt; q++) {
                 mloss += hloss[q];
@@ -686,6 +987,10 @@ int main(int argc, char **argv)
         mem_i32 lr_last = 0;
         int dbg = argc > 12 ? atoi(argv[12]) : 0;
         int shuf = argc > 13 ? atoi(argv[13]) : 0;
+        int spk = argc > 14 ? atoi(argv[14]) : 0;
+
+        if (spk > 0)
+            k_setspk<<<1, 1>>>(spk);
         long long lsum = 0;
         long long lseg = 0;
         int nbatch = 0;
