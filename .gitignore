@@ -82,3 +82,6 @@ src/kernel/host/console/robot/build-*/
 
 # 训练观察台的数据包：由 tools/drive/lab-3d.ps1 与 lab-data.ps1 从 build 里的 dump/CSV 生成
 interface/web/lab/data/
+
+# 本地语法实验目录：原料与中间产物全部留在工作机，不进版本库
+grammar/
