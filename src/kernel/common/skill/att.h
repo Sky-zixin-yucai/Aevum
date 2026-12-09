@@ -22,7 +22,10 @@
  * 因为要对数域做减法，定点做不了；每步只有 ctx×ctx 次，不影响整体。
  */
 #define ATT_CTX 64
+/* 宽度可由外部覆盖：-DATT_DIM=128 编一份宽的，默认 64 的老档不动。 */
+#ifndef ATT_DIM
 #define ATT_DIM 64
+#endif
 #define ATT_TAIL 8
 #define ATT_OUT (ATT_TAIL * ATT_DIM)
 

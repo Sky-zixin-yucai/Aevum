@@ -35,7 +35,10 @@
  * 切片丢掉的跨维关系由第二层（BP_HID 个，每个看 BP_L2W 个第一层神经元）重新拼回。
  * 这就是 depthwise 之后再 pointwise：细可以便宜，但必须有组合层接住。
  */
+/* 细切片条数，只改计算路径不改表长：BP_L1×BP_L1W 必须 ≤ BP_HID×BP_IN。 */
+#ifndef BP_L1
 #define BP_L1 4096
+#endif
 #define BP_L1W 16
 #define BP_L2W 16
 #define BONE (1 << BSHIFT)

@@ -17,7 +17,10 @@
 
 #define BP_CTX ATT_CTX
 #define BP_EMB ATT_DIM
+/* 宽度可由外部覆盖：-DBP_HID=3328 -DATT_DIM=128 编 12M 那份，默认不动。 */
+#ifndef BP_HID
 #define BP_HID 256
+#endif
 /*
  * 词表从 256 个字节换成 4096 个字符。
  *
