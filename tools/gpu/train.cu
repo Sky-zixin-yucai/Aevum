@@ -454,6 +454,137 @@ k_emb(const unsigned short *ctxs, const unsigned int *tgts, int n,
  */
 __global__ void k_tm(unsigned long long *o) { int i; for (i = 0; i < 16; i++) o[i] = g_tm[i]; }
 
+/*
+ * 位图展开：每块把自己碰过的通道理成一串，合并那一步照着搬。
+ */
+__global__ void k_spu(int nblk, int full)
+{
+    __shared__ int sc;
+    int b = (int)blockIdx.x;
+    unsigned u, j;
+
+    if (b >= nblk)
+        return;
+    if (threadIdx.x == 0u)
+        sc = 0;
+    __syncthreads();
+    for (u = threadIdx.x; u < (unsigned)BP_HID; u += blockDim.x)
+        if (full || g_spub[(size_t)b * (BP_HID / 32 + 1) + (u >> 5)] & (1 << (u & 31))) {
+            j = (unsigned)atomicAdd(&sc, 1);
+            g_spul[(size_t)b * BP_HID + j] = (unsigned short)u;
+        }
+    __syncthreads();
+    if (threadIdx.x == 0u)
+        g_spn[b] = sc;
+}
+
+/*
+ * 稀疏账本合并：每块只搬自己真碰过的行。
+ * 碰过同一行的块不止一个，所以并到总账用原子加（整数加，次序无关）。
+ */
+#define LSUA(dst, src)                                                         \
+    {                                                                          \
+        mem_i64 v_ = (src);                                                    \
+        if (v_ != 0)                                                           \
+            atomicAdd((unsigned long long *)&(dst), (unsigned long long)v_);   \
+        (src) = 0;                                                             \
+    }
+
+__global__ void k_led_sp(int nblk, int full)
+{
+    /* 一条 (通道, 项) 対一条线程：把 nblk 份活摊到 PARTS 倍块上，免得只有 32 块。 */
+#define PARTS 8
+    int b = (int)(blockIdx.x / PARTS);
+    unsigned n, j, s, u;
+    unsigned long long t2, total, stride;
+    long long len;
+
+    if (b >= nblk)
+        return;
+    n = (unsigned)g_spn[b];
+    len = (long long)BP_EMB + BP_L2W + 1 + BP_IN +
+          (long long)BPCV_N * BPCV_W * BP_EMB + BPCV_N + 1 +
+          (long long)BP_L2W * BP_L1W;
+    total = (unsigned long long)n * (unsigned long long)len;
+    stride = (unsigned long long)blockDim.x * PARTS;
+    {
+        unsigned long long t0 = (unsigned long long)(blockIdx.x % PARTS) *
+                                    blockDim.x +
+                                threadIdx.x;
+
+        for (t2 = t0; t2 < total; t2 += stride) {
+            j = (unsigned)(t2 / (unsigned long long)len);
+            s = (unsigned)(t2 % (unsigned long long)len);
+            u = (unsigned)g_spul[(size_t)b * BP_HID + j];
+            {
+                size_t dst;
+
+            if (s < (unsigned)BP_EMB) {
+                dst = (size_t)u * BP_EMB + s;
+                LSUA(g_led->gs[dst], g_gr[b].gs[dst]);
+            } else if (s < (unsigned)(BP_EMB + BP_L2W)) {
+                dst = (size_t)u * BP_L2W + (s - BP_EMB);
+                LSUA(g_led->g2w[dst], g_gr[b].g2w[dst]);
+            } else if (s == (unsigned)(BP_EMB + BP_L2W)) {
+                LSUA(g_led->ga1[u], g_gr[b].ga1[u]);
+            } else if (s < (unsigned)(BP_EMB + BP_L2W + 1 + BP_IN)) {
+                dst = (size_t)u * BP_IN + (s - BP_EMB - BP_L2W - 1);
+                LSUA(g_led->gcf[dst], g_gr[b].gcf[dst]);
+            } else if (s < (unsigned)(BP_EMB + BP_L2W + 1 + BP_IN +
+                                       (long long)BPCV_N * BPCV_W * BP_EMB)) {
+                dst = (size_t)u * (BPCV_N * BPCV_W * BP_EMB) +
+                      (s - BP_EMB - BP_L2W - 1 - BP_IN);
+                LSUA(g_led->gck[dst], g_gr[b].gck[dst]);
+            } else if (s < (unsigned)(BP_EMB + BP_L2W + 1 + BP_IN +
+                                      (long long)BPCV_N * BPCV_W * BP_EMB +
+                                      BPCV_N)) {
+                dst = (size_t)u * BPCV_N +
+                      (s - BP_EMB - BP_L2W - 1 - BP_IN -
+                       BPCV_N * BPCV_W * BP_EMB);
+                LSUA(g_led->gcn[dst], g_gr[b].gcn[dst]);
+            } else if (s == (unsigned)(BP_EMB + BP_L2W + 1 + BP_IN +
+                                       (long long)BPCV_N * BPCV_W * BP_EMB +
+                                       BPCV_N)) {
+                LSUA(g_led->gcs[u], g_gr[b].gcs[u]);
+            } else {
+                size_t off = s - (BP_EMB + BP_L2W + 1 + BP_IN +
+                                  (long long)BPCV_N * BPCV_W * BP_EMB +
+                                  BPCV_N + 1);
+                size_t i3 = off / BP_L1W, j2 = off % BP_L1W;
+                size_t ai = ((size_t)i3 * BP_HID + u) & (BP_L1 - 1);
+
+                dst = ai * BP_L1W + j2;
+                LSUA(g_led->g1[dst], g_gr[b].g1[dst]);
+            }
+            }
+        }
+    }
+    if (full) {
+        for (j = (unsigned)(threadIdx.x + (blockIdx.x % PARTS) * blockDim.x); j < (unsigned)(BP_OUT * BP_EMB); j += (unsigned)stride)
+            LSUA(g_led->ge[j], g_gr[b].ge[j]);
+    } else
+    /* 输出层权重账：只看位图里置位的输出行。 */
+    for (j = (unsigned)(threadIdx.x + (blockIdx.x % PARTS) * blockDim.x); j < (unsigned)(BP_OUT / 32); j += (unsigned)stride) {
+        unsigned mask = (unsigned)g_spgb[(size_t)b * (BP_OUT / 32 + 1) + j];
+        int bit;
+
+        for (bit = 0; bit < 32; bit++)
+            if (mask & (1u << bit)) {
+                size_t o = (size_t)j * 32 + bit;
+                unsigned n2;
+
+                for (n2 = 0; n2 < (unsigned)BP_EMB; n2++)
+                    LSUA(g_led->ge[o * BP_EMB + n2], g_gr[b].ge[o * BP_EMB + n2]);
+            }
+    }
+    /* 剩下两个短的，全量搬也不值当再稀疏。 */
+    for (s = (unsigned)(threadIdx.x + (blockIdx.x % PARTS) * blockDim.x); s < (unsigned)BP_OUT; s += (unsigned)stride)
+        LSUA(g_led->ga2[s], g_gr[b].ga2[s]);
+    for (s = (unsigned)(threadIdx.x + (blockIdx.x % PARTS) * blockDim.x); s < (unsigned)(BP_CTX * BP_EMB); s += (unsigned)stride)
+        LSUA(g_led->gpos[s], g_gr[b].gpos[s]);
+}
+#undef LSUA
+
 __global__ void k_led(int nblk)
 {
     int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);
@@ -519,6 +650,15 @@ __global__ void k_setspk(int v, unsigned short *spi)
 {
     g_spk = v;
     g_spi = spi;
+}
+
+/* 稀疏账本的四张表也这么设。 */
+__global__ void k_setspb(int *sub, int *sgb, int *sn, unsigned short *sul)
+{
+    g_spub = sub;
+    g_spgb = sgb;
+    g_spn = sn;
+    g_spul = sul;
 }
 
 #define SZ_E ((size_t)BP_OUT * BP_EMB)
@@ -1002,6 +1142,9 @@ int main(int argc, char **argv)
         int shuf = argc > 13 ? atoi(argv[13]) : 0;
         int spk = argc > 14 ? atoi(argv[14]) : 0;
         int lrbase = argc > 15 ? atoi(argv[15]) : 2048;
+        int lst = argc > 16 ? atoi(argv[16]) : 1;
+        int *dsub = NULL, *dsgb = NULL, *dsn = NULL;
+        unsigned short *dsul = NULL;
 
         if (spk > 0) {
             unsigned short *dspi = NULL;
@@ -1010,7 +1153,13 @@ int main(int argc, char **argv)
                        (size_t)nblk * BP_TILE * BP_SK * sizeof(unsigned short));
             cudaMemset(dspi, 0,
                        (size_t)nblk * BP_TILE * BP_SK * sizeof(unsigned short));
+            cudaMalloc((void **)&dsub, (size_t)nblk * (BP_HID / 32 + 1) * sizeof(int));
+            cudaMalloc((void **)&dsgb, (size_t)nblk * (BP_OUT / 32 + 1) * sizeof(int));
+            cudaMalloc((void **)&dsn, (size_t)nblk * sizeof(int));
+            cudaMalloc((void **)&dsul,
+                       (size_t)nblk * BP_HID * sizeof(unsigned short));
             k_setspk<<<1, 1>>>(spk, dspi);
+            k_setspb<<<1, 1>>>(dsub, dsgb, dsn, dsul);
         }
         long long lsum = 0;
         long long lseg = 0;
@@ -1051,6 +1200,12 @@ int main(int argc, char **argv)
             cudaMemcpy(dctx, hctx, (size_t)bt * BP_CTX * 2,
                        cudaMemcpyHostToDevice);
             cudaMemcpy(dtgt, htgt, (size_t)bt * 4, cudaMemcpyHostToDevice);
+            if (spk > 0 && lst) {
+                cudaMemsetAsync(dsub, 0,
+                                (size_t)nblk * (BP_HID / 32 + 1) * sizeof(int));
+                cudaMemsetAsync(dsgb, 0,
+                                (size_t)nblk * (BP_OUT / 32 + 1) * sizeof(int));
+            }
             k_run<<<grid, block, shb>>>( dctx, dtgt, bt, dloss, NULL, 0, dlp);
             cudaMemcpy(hloss, dloss, (size_t)bt * 4, cudaMemcpyDeviceToHost);
             for (k = 0; k < bt; k++)
@@ -1065,9 +1220,59 @@ int main(int argc, char **argv)
             }
             /* 各块的账并成一本，并的过程把各块清零。 */
             cudaEventRecord(ev2);
-            k_led<<<4096, block>>>(nblk);
+            if (spk > 0 && lst) {
+                cudaMemsetAsync(dled, 0, sizeof(struct bp_dev_gr));
+                k_spu<<<nblk, 256>>>(nblk, lst >= 2 ? 1 : 0);
+                k_led_sp<<<nblk * 8, 256>>>(nblk, lst >= 3 ? 1 : 0);
+            } else {
+                k_led<<<4096, block>>>(nblk);
+            }
             cudaMemcpy(hlp, dlp, (size_t)bt * sizeof(double),
                        cudaMemcpyDeviceToHost);
+            if (getenv("BP_LD")) {
+                struct bp_dev_gr *hg2 = (struct bp_dev_gr *)malloc(sizeof(struct bp_dev_gr));
+                unsigned int q;
+                int w;
+                mem_i64 s2[11];
+
+                cudaMemcpy(hg2, dled, sizeof(struct bp_dev_gr),
+                           cudaMemcpyDeviceToHost);
+                for (w = 0; w < 11; w++)
+                    s2[w] = 0;
+                for (q = 0; q < (unsigned int)(BP_OUT * BP_EMB); q++)
+                    s2[0] += hg2->ge[q];
+                for (q = 0; q < (unsigned int)(BP_HID * BP_IN); q++)
+                    s2[1] += hg2->g1[q];
+                for (q = 0; q < (unsigned int)(BP_HID * BP_L2W); q++)
+                    s2[2] += hg2->g2w[q];
+                for (q = 0; q < (unsigned int)(BP_HID * BP_EMB); q++)
+                    s2[3] += hg2->gs[q];
+                for (q = 0; q < (unsigned int)BP_HID; q++)
+                    s2[4] += hg2->ga1[q];
+                for (q = 0; q < (unsigned int)BP_OUT; q++)
+                    s2[5] += hg2->ga2[q];
+                for (q = 0; q < (unsigned int)(BP_CTX * BP_EMB); q++)
+                    s2[6] += hg2->gpos[q];
+                for (q = 0; q < (unsigned int)(BP_HID * BP_IN); q++)
+                    s2[7] += hg2->gcf[q];
+                for (q = 0; q < (unsigned int)(BP_HID * BPCV_N * BPCV_W * BP_EMB); q++)
+                    s2[8] += hg2->gck[q];
+                for (q = 0; q < (unsigned int)(BP_HID * BPCV_N); q++)
+                    s2[9] += hg2->gcn[q];
+                for (q = 0; q < (unsigned int)BP_HID; q++)
+                    s2[10] += hg2->gcs[q];
+                for (w = 0; w < 11; w++)
+                    fprintf(stderr, "LD %d %lld\n", w, (long long)s2[w]);
+                if (dsn != NULL) {
+                    int hs[64], tot = 0, q2;
+
+                    cudaMemcpy(hs, dsn, (size_t)nblk * sizeof(int), cudaMemcpyDeviceToHost);
+                    for (q2 = 0; q2 < nblk; q2++)
+                        tot += hs[q2];
+                    fprintf(stderr, "SPN nblk=%d tot=%d b0=%d\n", nblk, tot, hs[0]);
+                }
+                free(hg2);
+            }
             cudaEventRecord(ev3);
             cudaEventSynchronize(ev3);
             cudaEventElapsedTime(&dml, ev2, ev3);
@@ -1432,6 +1637,17 @@ int main(int argc, char **argv)
         printf("gpu %d %d\n", w, hloss[w]);
     return 0;
 }
+
+
+
+
+
+
+
+
+
+
+
 
 
 

@@ -135,6 +135,17 @@ extern __device__ struct bp_dev_st *g_bst;
 extern __device__ int g_spk;
 /* 每窗一张活跃通道表，占 [blockIdx*BP_TILE+t]*BP_SK .. +g_spk，反向只走这几行。 */
 extern __device__ unsigned short *g_spi;
+/*
+ * 稀疏账本：整批里某块碰过哪些行，位图留给合并那一步，只搬这些行。
+ * g_spub：按通道的并集，每块 BP_HID/32+1 个字。
+ * g_spgb：输出层权重的并集，每块 BP_OUT/32+1 个字。
+ * 每批清一次，批内跨轮累积。
+ */
+extern __device__ int *g_spub;
+extern __device__ int *g_spgb;
+/* 由位图展开的紧凑表：每块一串通道号，g_spn 记个数。 */
+extern __device__ unsigned short *g_spul;
+extern __device__ int *g_spn;
 #if defined(__CUDACC__)
 #pragma nv_diag_default 20044
 #endif

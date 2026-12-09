@@ -2307,6 +2307,13 @@ static __device__ void pp_back_sp(int off, const unsigned int *tgts)
     nuc = bm[BP_HID / 32];
     if (nuc > BP_TILE * BP_SK)
         nuc = BP_TILE * BP_SK;
+    /* 把这一轮碰到的通道并进本块的账本位图，合并时只搬这些行。 */
+    for (idx = threadIdx.x; idx < (unsigned)nuc; idx += blockDim.x) {
+        unsigned u3 = (unsigned)tb[idx];
+
+        atomicOr(&g_spub[(size_t)blockIdx.x * (BP_HID / 32 + 1) + (u3 >> 5)],
+                 1 << (u3 & 31));
+    }
     __TMARK(0); /* ── 输出层回传到嵌入宽：dlog 只有两行非零，只取这两行 ── */
     {
         int w = (int)(threadIdx.x >> 5), ln = (int)(threadIdx.x & 31);
@@ -2337,6 +2344,14 @@ static __device__ void pp_back_sp(int off, const unsigned int *tgts)
         }
     }
     __syncthreads();
+    /* 输出层权重账这一轮只落在 pos/neg 两行，一并记进本位图。 */
+    if ((int)threadIdx.x < NT) {
+        int pp = sp_pos[threadIdx.x], pn = sp_neg[threadIdx.x];
+        size_t ob = (size_t)blockIdx.x * (BP_OUT / 32 + 1);
+
+        atomicOr(&g_spgb[ob + (pp >> 5)], 1 << (pp & 31));
+        atomicOr(&g_spgb[ob + (pn >> 5)], 1 << (pn & 31));
+    }
     for (k = threadIdx.x; k < (unsigned)BP_EMB; k += blockDim.x) {
         mem_i64 s[NT];
 
@@ -2658,6 +2673,13 @@ static __device__ void pp_back_sp(int off, const unsigned int *tgts)
         gw = bs[t].dax[q];
         if (!gw)
             continue;
+        {
+            int ow = (int)bs[t].ctx[q / BP_EMB];
+
+            atomicOr(&g_spgb[(size_t)blockIdx.x * (BP_OUT / 32 + 1) +
+                             (ow >> 5)],
+                     1 << (ow & 31));
+        }
         atomicAdd((unsigned long long *)&pbpge[(size_t)bs[t].ctx[q / BP_EMB] *
                                                    BP_EMB + q % BP_EMB],
                   (unsigned long long)gw);
