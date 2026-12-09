@@ -1,7 +1,8 @@
-﻿# 长时间训练驱动：按固定样本数分段调用 dist\bin\train16k.exe，天然断点续训。
+﻿# 长时间训练驱动：按固定样本数分段调用训练程序，天然断点续训。
 #
-# 每段读上一段的 .act、跑一段、落盘、把 SEG / EVAL 行追加进日志；
-# 段与段之间不重置学习率（baseStep 用 .act 头里的 step 字段续上）。
+# 训的是完整的一个 .state（段 1 是权重）：读它、改它、写回它，其余段原样带着。
+# 每段落一份段检查点，把 SEG / EVAL 行追加进日志；
+# 段与段之间不重置学习率（baseStep 用 .state 头里的累计步数续上）。
 # 中断后原样重跑本脚本即从 state.json 的检查点继续。
 #
 # 常用：
@@ -46,9 +47,14 @@ function Res([string]$p) {
 function Get-ActStep([string]$p) {
     $fs = [System.IO.File]::OpenRead($p)
     try {
-        $b = New-Object byte[] 8
-        [void]$fs.Read($b, 0, 8)
+        $b = New-Object byte[] 32
+        [void]$fs.Read($b, 0, 32)
     } finally { $fs.Close() }
+    # 完整的一个 .state（MCPK）：累计步数在头的第 16 字节；
+    # 裸档：在第 4 字节。
+    if ([BitConverter]::ToUInt32($b, 0) -eq 0x4B50434D) {
+        return [long][BitConverter]::ToUInt32($b, 16)
+    }
     return [long][BitConverter]::ToUInt32($b, 4)
 }
 
@@ -210,7 +216,7 @@ for (; $seg -lt $Segments; $seg++) {
     $n = [long][Math]::Min([long]$SegSamples, $maxNow - $cursor)
     if ($n -le 0) { $cursor = 0; $n = [long][Math]::Min([long]$SegSamples, $maxNow) }
 
-    $segOut = Join-Path $OutDirPath ('ckpt_{0:d5}.act' -f $seg)
+    $segOut = Join-Path $OutDirPath ('ckpt_{0:d5}.state' -f $seg)
     $args = @('train', $ModelPath, $corpusNow, "$($cursor * 8)", "$n",
         "$Block", "$Nblk", '0', "$Nsh", "$Batch", $segOut, '0', '0', '0', "$stepBase",
         "$Lst", "$LrBase")
@@ -257,7 +263,7 @@ for (; $seg -lt $Segments; $seg++) {
     # 先落盘，再拿这一段的产物去测留出——测的必须是刚训出来的那份，
     # 不是段首读进来的那份（否则日志里的"留出"会滞后一段）。
     $ModelPath = $segOut
-    $latest = Join-Path $OutDirPath 'latest.act'
+    $latest = Join-Path $OutDirPath 'latest.state'
     Copy-Item -LiteralPath $segOut -Destination $latest -Force
     $ModelPath = $latest
 
@@ -275,9 +281,9 @@ for (; $seg -lt $Segments; $seg++) {
 
     if ($evalNats -lt $bestNats) {
         $bestNats = $evalNats
-        $bestFile = Join-Path $OutDirPath ('best_{0:f4}.act' -f $evalNats)
+        $bestFile = Join-Path $OutDirPath ('best_{0:f4}.state' -f $evalNats)
         Copy-Item -LiteralPath $latest -Destination $bestFile -Force
-        Copy-Item -LiteralPath $latest -Destination (Join-Path $OutDirPath 'best.act') -Force
+        Copy-Item -LiteralPath $latest -Destination (Join-Path $OutDirPath 'best.state') -Force
     }
 
     $line = "[{0}] 片{1} {2}  {3:N0} 样本  {4:N0} 样本/秒  训练 {5:f4}  留出 {6:f4}  step {7:N0}  lock {8}  off {9:N0}" -f `
@@ -290,12 +296,12 @@ for (; $seg -lt $Segments; $seg++) {
     & $savedState $ModelPath
 
     # 只留最近 KeepCkpt 份段检查点，best 不动。
-    $ckeys = Get-ChildItem -LiteralPath $OutDirPath -Filter 'ckpt_*.act' |
+    $ckeys = Get-ChildItem -LiteralPath $OutDirPath -Filter 'ckpt_*.state' |
         Sort-Object LastWriteTime -Descending
     if ($ckeys.Count -gt $KeepCkpt) {
         $ckeys | Select-Object -Skip $KeepCkpt | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
     }
-    $bkeys = Get-ChildItem -LiteralPath $OutDirPath -Filter 'best_*.act' |
+    $bkeys = Get-ChildItem -LiteralPath $OutDirPath -Filter 'best_*.state' |
         Sort-Object LastWriteTime -Descending
     if ($bkeys.Count -gt 3) {
         $bkeys | Select-Object -Skip 3 | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }

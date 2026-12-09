@@ -15,10 +15,20 @@
 #include <string.h>
 
 /*
- * 编辑器不装 CUDA、也不按 nvcc 的去查头，那就用本地替身，别让编辑器替一个
- * 它根本没有的运行时发红；真编译这一路仍是原样的 cuda_runtime.h。
+ * 三路判据，保证任何时刻只有一份 cudaDeviceProp、一份 atomicAdd：
+ *
+ *   __CUDACC__        真编译（nvcc）或编辑器把 .cu 按 cuda-cpp 处理。这一路
+ *                     已经带了 CUDA 的 includePath 和 intrinsics，直接真头。
+ *   AE_CUDA_IDE       显式要替身（配置里开关打开，没装 CUDA 的机器读代码）。
+ *   __INTELLISENSE__  别的编辑器默认走替身。
+ *
+ * 优先级必须先判 __CUDACC__。cuda-cpp 模式下扩展自己就把 CUDA 内建声明灌
+ * 进来了，此时再 include 替身就是两份，成员表落在替身那份上，clockRate 这类
+ * 只会越补越红。
  */
-#if defined(__INTELLISENSE__)
+#if defined(__CUDACC__)
+#include <cuda_runtime.h>
+#elif defined(AE_CUDA_IDE) || defined(__INTELLISENSE__)
 #include "cuda_ide.h"
 #else
 #include <cuda_runtime.h>

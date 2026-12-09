@@ -675,22 +675,103 @@ __global__ void k_setspb(int *sub, int *sgb, int *sn, unsigned short *sul)
 #define SZ_M ((size_t)BP_OUT * BP_EMB + (size_t)BP_HID * BP_IN + (size_t)BP_HID * BP_EMB)
 #define SZ_POS ((size_t)BP_CTX * BP_EMB)
 
+/* 与 memoria.c / m12mk 同一个多项式：CRC-32/ISO-HDLC。 */
+static uint32_t mcpk_crc(const unsigned char *p, uint32_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu, i;
+    int b;
+
+    for (i = 0; i < len; i++) {
+        crc ^= (uint32_t)p[i];
+        for (b = 0; b < 8; b++)
+            crc = (crc & 1u) ? (crc >> 1) ^ 0xEDB88320u : (crc >> 1);
+    }
+    return ~crc;
+}
+
+/*
+ * 读模型。两种形状都收：
+ *   .state（MCPK）：语言参数在段 4（合并件）或段 1（单段语言件）；
+ *   .act（裸档）：整份就是权重，当作段 1。
+ *
+ * 段 4 是语言专家：合并主件里它和段 1 的行为核各占一段、互不覆盖，段号在
+ * 全族唯一。所以合并件上训语言要落在段 4，不能再去段 1 上改——那是行为核。
+ *
+ * 训练不再需要“先切成裸档、训完再拼回去”：那等于同一个文件养出两种写法，
+ * 而且装回去那一步谁都可能少写一段。
+ */
+static unsigned char *g_state;      /* 整份 .state 原件；裸档时为空 */
+static long g_state_sz;
+static unsigned int g_seg;          /* 本次训练落在哪个段：1 或 4 */
+
 static int load_act(const char *path, unsigned char **blob, long *sz)
 {
     FILE *f = fopen(path, "rb");
     long n;
+    unsigned char *raw;
 
     if (!f)
         return 0;
     fseek(f, 0, SEEK_END);
     n = ftell(f);
     fseek(f, 0, SEEK_SET);
-    *blob = (unsigned char *)malloc((size_t)n);
-    if (!*blob || fread(*blob, 1, (size_t)n, f) != (size_t)n) {
+    raw = (unsigned char *)malloc((size_t)n);
+    if (!raw || fread(raw, 1, (size_t)n, f) != (size_t)n) {
         fclose(f);
+        free(raw);
         return 0;
     }
     fclose(f);
+
+    g_state = 0;
+    g_state_sz = 0;
+    g_seg = 1u;
+    if (n >= 40) {
+        uint32_t magic, bytes, secs, off = 32u, i;
+        uint32_t p1 = 0, l1 = 0, p4 = 0, l4 = 0;
+
+        memcpy(&magic, raw, 4);
+        memcpy(&bytes, raw + 8, 4);
+        memcpy(&secs, raw + 24, 4);
+        if (magic == 0x4B50434Du) {
+            for (i = 0; i < secs && off + 8u <= 32u + bytes &&
+                        off + 8u <= (uint32_t)n; i++) {
+                uint32_t id, len;
+
+                memcpy(&id, raw + off, 4);
+                memcpy(&len, raw + off + 4, 4);
+                if (id == 1u) {
+                    p1 = off + 8u;
+                    l1 = len;
+                } else if (id == 4u) {
+                    p4 = off + 8u;
+                    l4 = len;
+                }
+                off += 8u + len;
+            }
+            /* 有段 4 就是语言专家，训它；单段语言件退回段 1。 */
+            if (p4 != 0u) {
+                g_state = raw;
+                g_state_sz = n;
+                g_seg = 4u;
+                *blob = raw + p4;
+                *sz = (long)l4;
+                return 1;
+            }
+            if (p1 != 0u) {
+                g_state = raw;
+                g_state_sz = n;
+                g_seg = 1u;
+                *blob = raw + p1;
+                *sz = (long)l1;
+                return 1;
+            }
+            fprintf(stderr, "%s 是 .state 但没有段 1 也没有段 4\n", path);
+            free(raw);
+            return 0;
+        }
+    }
+    *blob = raw;
     *sz = n;
     return 1;
 }
@@ -759,6 +840,29 @@ static int save_act(const char *path, unsigned char *blob, long sz,
                    cudaMemcpyDeviceToHost);
         cudaMemcpy(qpos, n->pos, (size_t)SZ_POS * 4, cudaMemcpyDeviceToHost);
     }
+    /*
+     * 输入是 .state：本次训练的那个段已经在原件里改完，这里只补头（累计步数
+     * 与 CRC）。合并件里另一个专家的段、段 5 学习参数都原样带过去，写出去的
+     * 还是完整的一个文件。
+     */
+    if (g_state) {
+        uint32_t bytes, crc;
+
+        memcpy(g_state + 16, &step, 4);
+        memcpy(&bytes, g_state + 8, 4);
+        crc = mcpk_crc(g_state + 32, bytes);
+        memcpy(g_state + 20, &crc, 4);
+        f = fopen(path, "wb");
+        if (!f || fwrite(g_state, 1, (size_t)g_state_sz, f) != (size_t)g_state_sz) {
+            fprintf(stderr, "写不进 %s\n", path);
+            if (f)
+                fclose(f);
+            return 0;
+        }
+        fclose(f);
+        return 1;
+    }
+
     f = fopen(path, "wb");
     if (!f || fwrite(blob, 1, (size_t)sz, f) != (size_t)sz) {
         fprintf(stderr, "写不进 %s\n", path);
@@ -927,6 +1031,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "no model %s\n", mp);
         return 1;
     }
+    if (g_state)
+        fprintf(stderr, "model: %s 训练落在段 %u\n", mp, g_seg);
     split(blob, &net);
     fprintf(stderr, "st=%zu B, gr=%zu B, per block %zu B\n",
             sizeof(struct bp_dev_st), sizeof(struct bp_dev_gr),

@@ -6,16 +6,16 @@
 #
 # 两种训练写回的都是这套文件，区别只在算力与数据：
 #   -Ability behavior   每拍在线学，driver 直接改主件与旁注
-#   -Ability lang       离线批训，训完装回 <id>.<能力>.state 段 1
+#   -Ability lang       离线批训，直接训主件里的段 4（语言专家），其余段原样
+#                       带着；不再切裸档、不再拼回，训完就是一份完整 .state
 #
 # 例（路径都由调用方给，脚本里不写死任何具体文件名）：
 #   tools\drive\train.ps1 -State <通用主件>.state -Ability behavior -Exe <driver> -Fast 1000000
-#   tools\drive\train.ps1 -State <通用主件>.state -Ability lang -Exe <train12m> -PackExe <m12mk> -Corpus <语料片> -Holdout <留出片>
+#   tools\drive\train.ps1 -State <通用主件>.state -Ability lang -Exe <train12m> -Corpus <语料片> -Holdout <留出片>
 param(
     [Parameter(Mandatory = $true)][string]$State,   # 通用权重主件，必须是 <id>.state
     [ValidateSet('behavior', 'lang')][string]$Ability = 'behavior',
     [string]$Exe = '',          # 必填：训练程序
-    [string]$PackExe = '',      # 必填（lang）：把裸档装回能力主件的程序
     [string[]]$Corpus = @(),    # lang 必填：语料片，可写一个、一串或通配
     [string]$Holdout = '',
     [string]$OutDir = 'build\train',
@@ -45,13 +45,16 @@ function Get-AbilityPath([string]$main, [string]$ability) {
     return "$stem.$ability.state"
 }
 
-# 裸 .act 头的第 4~8 字节是累计步数；装回时原样带回去。
+# 累计步数：完整 .state（MCPK）在头的第 16 字节；裸档在第 4 字节。
 function Get-ActStep([string]$p) {
     $fs = [System.IO.File]::OpenRead($p)
     try {
-        $b = New-Object byte[] 8
-        [void]$fs.Read($b, 0, 8)
+        $b = New-Object byte[] 32
+        [void]$fs.Read($b, 0, 32)
     } finally { $fs.Close() }
+    if ([BitConverter]::ToUInt32($b, 0) -eq 0x4B50434D) {
+        return [long][BitConverter]::ToUInt32($b, 16)
+    }
     return [long][BitConverter]::ToUInt32($b, 4)
 }
 
@@ -63,6 +66,49 @@ if (-not (Test-Path -LiteralPath $ExePath)) { throw "缺训练程序 $ExePath" }
 $OutDirPath = Res $OutDir
 if (-not (Test-Path -LiteralPath $OutDirPath)) {
     [void](New-Item -ItemType Directory -Path $OutDirPath)
+}
+
+# 读出 MCPK 的段表：段号 → payload 起始偏移与长度。
+# 语言专家在段 4，装回时要按段核对比，不能靠“文件大小一样”判断没动过。
+function Get-SegTable([string]$p) {
+    $fs = [System.IO.File]::OpenRead($p)
+    try {
+        $h = New-Object byte[] 32
+        [void]$fs.Read($h, 0, 32)
+        if ([BitConverter]::ToUInt32($h, 0) -ne 0x4B50434D) { throw "$p 不是 MCPK" }
+        $bytes = [BitConverter]::ToUInt32($h, 8)
+        $secs = [BitConverter]::ToUInt32($h, 24)
+        $end = 32 + $bytes
+        $t = @()
+        $off = 32
+        for ($i = 0; $i -lt $secs -and $off + 8 -le $end; $i++) {
+            $b = New-Object byte[] 8
+            [void]$fs.Read($b, 0, 8)
+            $id = [BitConverter]::ToUInt32($b, 0)
+            $len = [BitConverter]::ToUInt32($b, 4)
+            $t += [pscustomobject]@{ Id = $id; Off = $off + 8; Len = $len }
+            # 段体要跳过：段头只有 8 字节，payload 紧跟其后。
+            [void]$fs.Seek([int64]$len, 'Current')
+            $off += 8 + $len
+        }
+        return $t
+    } finally { $fs.Close() }
+}
+
+# 段内容哈希：用来证明训练只动了该动的段。
+function Get-SegHash([string]$p, [int]$off, [int]$len) {
+    $fs = [System.IO.File]::OpenRead($p)
+    try {
+        [void]$fs.Seek([int64]$off, 'Begin')
+        $buf = New-Object byte[] $len
+        $r = 0
+        while ($r -lt $len) {
+            $n = $fs.Read($buf, $r, $len - $r)
+            if ($n -le 0) { break }
+            $r += $n
+        }
+        return [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($buf))
+    } finally { $fs.Close() }
 }
 
 # 通用主件是三段 MCPK：段 1 权重、段 2 状态、段 3 可塑性。
@@ -80,31 +126,24 @@ if ($Ability -eq 'behavior') {
     return
 }
 
-# 语言能力：切裸档 → 离线批训 → 装回能力主件段 1。
-$abilityState = Res (Get-AbilityPath $State $Ability)
-if (-not (Test-Path -LiteralPath $abilityState)) { throw "缺能力主件 $abilityState" }
+# 语言专家：段 4。语言训练不另切裸档——它直接训主件里那一段，其余段原样带着。
+$segs = Get-SegTable $StatePath
+$langSeg = @($segs | Where-Object { $_.Id -eq 4 })
+if ($langSeg.Count -eq 0) {
+    throw "主件没有段 4（语言专家）：先用 m12mk -lang 装一次，再训"
+}
 if ($Corpus.Count -eq 0) { throw "语言能力要 -Corpus：语料片" }
-if (-not $PackExe) { throw "缺 -PackExe：把裸档装回能力主件的程序" }
-$PackPath = Res $PackExe
-if (-not (Test-Path -LiteralPath $PackPath)) { throw "缺装回程序 $PackPath" }
-
-$base = Join-Path $OutDirPath 'base.act'
-Write-Host ("训练 {0}：从 {1} 切裸档 → {2}" -f $abilityState, $Ability, $base)
-
-# 能力主件 = 32 字节头 + 8 字节段表 + 整份裸档，跳过前 40 字节就是裸档。
-$src = [System.IO.File]::OpenRead($abilityState)
-try {
-    [void]$src.Seek(40, 'Begin')
-    $dst = [System.IO.File]::Create($base)
-    try {
-        $buf = New-Object byte[] 4194304
-        while (($r = $src.Read($buf, 0, $buf.Length)) -gt 0) { $dst.Write($buf, 0, $r) }
-    } finally { $dst.Close() }
-} finally { $src.Close() }
 
 $runDir = Join-Path $OutDirPath $Ability
+if (-not (Test-Path -LiteralPath $runDir)) { [void](New-Item -ItemType Directory -Path $runDir) }
+
+# 在副本上训，主件先不动：另一路训练（小车）随时可能在改段 1。
+$model = Join-Path $runDir 'model.state'
+Copy-Item -LiteralPath $StatePath -Destination $model -Force
+Write-Host ("训练 {0}：段 4 语言专家，副本 {1}" -f $StatePath, $model)
+
 $longArgs = @{
-    Model       = $base
+    Model       = $model
     Corpus      = $Corpus
     Holdout     = $Holdout
     Exe         = $ExePath
@@ -120,18 +159,32 @@ $longArgs = @{
 }
 & (Join-Path $PSScriptRoot 'train_long.ps1') @longArgs
 
-$best = Join-Path $runDir 'best.act'
+$best = Join-Path $runDir 'best.state'
 if (-not (Test-Path -LiteralPath $best)) {
-    Write-Host "没有 best.act，能力主件未更新" -ForegroundColor Yellow
+    Write-Host "没有 best.state，主件未更新" -ForegroundColor Yellow
     return
+}
+
+# 装回前核对：段 1 行为核、段 2 状态、段 3 可塑性、段 5 学习参数必须一字未动。
+# 动了说明训练越了界，宁可停下也不覆盖别一路的进展。
+$keep = @(1, 2, 3, 5)
+$bestSegs = Get-SegTable $best
+foreach ($id in $keep) {
+    $a = @($segs | Where-Object { $_.Id -eq $id })
+    $b = @($bestSegs | Where-Object { $_.Id -eq $id })
+    if ($a.Count -ne 1 -or $b.Count -ne 1 -or $a[0].Len -ne $b[0].Len) {
+        throw "段 $id 的段表对不上，拒绝装回"
+    }
+    if ((Get-SegHash $StatePath $a[0].Off $a[0].Len) -ne (Get-SegHash $best $b[0].Off $b[0].Len)) {
+        throw "训练动了段 $id，拒绝装回"
+    }
 }
 
 $step = Get-ActStep $best
 $bakDir = Join-Path $repo 'build\trash\weights'
 if (-not (Test-Path -LiteralPath $bakDir)) { [void](New-Item -ItemType Directory -Path $bakDir) }
-$bak = Join-Path $bakDir ((Split-Path -Leaf $abilityState) + '.bak')
-Copy-Item -LiteralPath $abilityState -Destination $bak -Force
+$bak = Join-Path $bakDir ((Split-Path -Leaf $StatePath) + '.bak')
+Copy-Item -LiteralPath $StatePath -Destination $bak -Force
 
-Write-Host ("装回 {0}：step={1}，旧件备份 {2}" -f $abilityState, $step, $bak)
-& $PackPath -lang $best $abilityState $step
-if ($LASTEXITCODE -ne 0) { throw "装回退出 $LASTEXITCODE" }
+Write-Host ("装回 {0}：step={1}，旧件备份 {2}" -f $StatePath, $step, $bak)
+Copy-Item -LiteralPath $best -Destination $StatePath -Force
