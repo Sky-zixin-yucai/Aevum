@@ -33,6 +33,7 @@ param(
     [string]$State = '',       # 通用主件（必给）：学习率只从它的段 5 取，不接受命令行
     [int]$Lst = 1,
     [int]$Stride = 64,          # 取样步进（词元）：64 = 每窗都不重叠，每次都是新位置
+    [switch]$FullPass,          # 按片顺序读尽整个训练集：读完就停，不回绕、不重复采样
     [switch]$Fresh
 )
 
@@ -139,6 +140,17 @@ $segCap = ($maxPer | Measure-Object -Minimum).Minimum
 if ($segCap -le 0) { throw "语料太短" }
 if ($SegSamples -le 0 -or $SegSamples -gt $segCap) { $SegSamples = [int]$segCap }
 
+# 全遍模式：段数不再手给，按训练集总词元算。一段吃 SegSamples × Stride 个词元，
+# 片内游标一直往前、片间顺序换，读完整个训练集正好一段不差，也不回绕。
+if ($FullPass) {
+    $totalWords = [long]0
+    foreach ($p in $CorpusList) { $totalWords += [long]([long](Get-Item -LiteralPath $p).Length / 2) }
+    $perSeg = [long]$SegSamples * [long]$Stride
+    if ($perSeg -le 0) { throw "段长算成 0" }
+    $Segments = [int][Math]::Ceiling([double]$totalWords / [double]$perSeg)
+    Write-Host ("全遍：训练集 {0:N0} 词元，一段 {1:N0} 词元，共 {2:N0} 段" -f $totalWords, $perSeg, $Segments)
+}
+
 # 每片各自一个光标：一段读一片，轮完一圈回片 0，此时每片都已经往前挪了 10,000。
 # off 列另外报一个累计数，它不受换片影响，每段稳稳加 10,000。
 $cursors = @()
@@ -172,7 +184,7 @@ if ((-not $Fresh) -and (Test-Path -LiteralPath $stateFile)) {
         $cursor = [long]$st.cursor
         $offTotal = [long]$st.cursor
     }
-    $curPi = $seg % $CorpusList.Count
+    $curPi = if ($FullPass -and $st.curPi) { [int]$st.curPi } else { $seg % $CorpusList.Count }
     $curOff = $cursor
     if ($st.model -and (Test-Path -LiteralPath (Res $st.model))) {
         $ModelPath = Res $st.model
@@ -198,6 +210,7 @@ $savedState = {
         seg        = $script:seg + 1     # 下一段从哪开始，已完成的段不重跑
         cursors    = $script:cursors
         offTotal   = $script:offTotal
+        curPi      = $script:curPi
         cursor     = $script:cursor
         baseStep   = $script:stepBase
         bestNats   = $script:bestNats
@@ -214,10 +227,17 @@ $stopReason = '完成预设段数'
 for (; $seg -lt $Segments; $seg++) {
     if ((Get-Date) -ge $deadline) { $stopReason = '到时间预算'; break }
 
-    # 段号决定读哪一片：一段一片，轮完一圈再回片 0。
-    # 每片自己记走到哪，所以每段都换片、同时每片每次进来都往前挪 10,000。
-    # off 报的 $offTotal 是累计样本数：不管片怎么轮，它每段都稳稳加 10,000。
-    $pi = $seg % $CorpusList.Count
+    # 两条读法，由 -FullPass 选：
+    #  全遍：一片读到片尾才换下一片，全部片读完就停——每个词元正好进一次。
+    #  轮转（默认）：段号决定读哪一片，片尾回片头，适合短预算反复看同一批。
+    if ($FullPass) {
+        $pi = $curPi
+        while ($pi -lt $CorpusList.Count -and $cursors[$pi] -ge $maxPer[$pi]) { $pi = $pi + 1 }
+        if ($pi -ge $CorpusList.Count) { $stopReason = '语料读完一遍'; break }
+        $curPi = $pi
+    } else {
+        $pi = $seg % $CorpusList.Count
+    }
     $corpusNow = $CorpusList[$pi]
     $maxNow = $maxPer[$pi]
     $cursor = $cursors[$pi]
