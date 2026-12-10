@@ -11,8 +11,6 @@
  */
 #define BSHIFT 20
 #define BONE ((mem_i64)1 << BSHIFT)
-#define A_WCLAMP ((mem_i64)2 * BONE)
-#define A_ACLAMP ((mem_i64)64 * BONE)
 
 #define AW (ATT_DIM * ATT_DIM)
 #define AX (ATT_CTX * ATT_DIM)
@@ -35,21 +33,14 @@ static double *ada;     /* 权重的梯度，算完即用 */
 static mem_i32 alr = 8192;
 static unsigned int arnd = 0x9e3779b9u;
 
+/* 注意力里的权重/激活帽已经拆掉，只剩 i64 进 32 位定点的截位。 */
 static int aclamp(mem_i64 v)
 {
-    if (v > A_WCLAMP)
-        return (int)A_WCLAMP;
-    if (v < -A_WCLAMP)
-        return (int)-A_WCLAMP;
     return (int)v;
 }
 
 static int aclamp_act(mem_i64 v)
 {
-    if (v > A_ACLAMP)
-        return (int)A_ACLAMP;
-    if (v < -A_ACLAMP)
-        return (int)-A_ACLAMP;
     return (int)v;
 }
 
@@ -350,7 +341,7 @@ const mem_fx *att_dx(void) { return adx; }
 
 void att_set_lr(mem_fx lr)
 {
-    alr = lr > 0 ? lr : 0;
+    alr = lr;
 }
 
 mem_u32 att_size(void)
