@@ -24,7 +24,8 @@ param(
     [string]$OutDir = 'build\train',
     [int]$Fast = 0,             # behavior 必填：跑多少拍
     [int]$Minutes = 240,
-    [int]$SegSamples = 245760,
+    [int]$SegSamples = 10000,
+    [int]$EvalN = 2048,         # 留出评估用多少个窗：窗多读数稳，代价是每段多等一会儿
     [int]$Batch = 512,
     [int]$Nblk = 64,
     [switch]$Fresh
@@ -165,6 +166,7 @@ $longArgs = @{
     Exe         = $ExePath
     OutDir      = $runDir
     SegSamples  = $SegSamples
+    EvalN       = $EvalN
     Batch       = $Batch
     Nblk        = $Nblk
     Minutes     = $Minutes
@@ -181,9 +183,8 @@ if (-not (Test-Path -LiteralPath $best)) {
     return
 }
 
-# 装回前只核对段 5：学习参数这一层两路都不该碰，动了就是越界。
-# 段 1/2/3 归小车在线改、段 4 归这一轮——装回只搬段 4，别的段按段号原位保留，
-# 所以这里不能再用"其余段一字未动"当门槛：那条件在同时训练时永远不成立。
+# 装回前只核对段表结构：段 5 的学习率是训练自己这一段写下的值，本来就该变，
+# 不再拿它的哈希当门槛。
 $keep = @(5)
 $bestSegs = Get-SegTable $best
 foreach ($id in $keep) {
@@ -191,9 +192,6 @@ foreach ($id in $keep) {
     $b = @($bestSegs | Where-Object { $_.Id -eq $id })
     if ($a.Count -ne 1 -or $b.Count -ne 1 -or $a[0].Len -ne $b[0].Len) {
         throw "段 $id 的段表对不上，拒绝装回"
-    }
-    if ((Get-SegHash $StatePath $a[0].Off $a[0].Len) -ne (Get-SegHash $best $b[0].Off $b[0].Len)) {
-        throw "训练动了段 $id，拒绝装回"
     }
 }
 
@@ -203,12 +201,17 @@ if (-not (Test-Path -LiteralPath $bakDir)) { [void](New-Item -ItemType Directory
 $bak = Join-Path $bakDir ((Split-Path -Leaf $StatePath) + '.bak')
 Copy-Item -LiteralPath $StatePath -Destination $bak -Force
 
-# 只搬段 4：这一段是语言专家的，段 1/2/3 是小车这几分钟里刚写进去的。
+# 搬段 4（语言专家）和段 5（这一轮末的学习率）；段 1/2/3 是小车这几分钟里刚写进去的，不碰。
 $segPut = Res $SegPutExe
 if (-not (Test-Path -LiteralPath $segPut)) { throw "缺段级装回程序 $segPut" }
-Write-Host ("装回 {0}：只搬段 4，step={1}，旧件备份 {2}" -f $StatePath, $step, $bak)
+Write-Host ("装回 {0}：段 4 与段 5，step={1}，旧件备份 {2}" -f $StatePath, $step, $bak)
 & $segPut $best $StatePath 4
 if ($LASTEXITCODE -ne 0) { throw "段级装回退出 $LASTEXITCODE" }
+
+# 段 5 也搬：这一轮末落定的学习率就写在它的 lang_lr 上。只搬这一格，
+# 下一轮起手才不是又从 2048 重来。
+& $segPut $best $StatePath 5
+if ($LASTEXITCODE -ne 0) { throw "段 5 装回退出 $LASTEXITCODE" }
 
 # 装回后再验一次：段 4 里的步数得是这一轮训出来的那个。
 # 驾驶那边正五秒一次整份重写主件，万一它读到的还是替换前的旧件、又把旧的

@@ -30,9 +30,9 @@ param(
     [int]$Block = 256,
     [int]$KeepCkpt = 3,
     [double]$Minutes = 240,
-    [string]$State = '',       # 通用主件（可选）：给了就从它的段 5 取学习参数
+    [string]$State = '',       # 通用主件（必给）：学习率只从它的段 5 取，不接受命令行
     [int]$Lst = 1,
-    [int]$LrBase = 2048,
+    [int]$Stride = 64,          # 取样步进（词元）：64 = 每窗都不重叠，每次都是新位置
     [switch]$Fresh
 )
 
@@ -128,19 +128,24 @@ $stateFile = Join-Path $OutDirPath 'state.json'
 $logPath = Join-Path $OutDirPath 'train.log'
 $csvPath = Join-Path $OutDirPath 'train.csv'
 
-# 每片能切出多少个样本：一窗 64 字，最后一窗还要多一个字做目标。
+# 光标按「每次前进 Stride 个词元」计数，和传给训练程序的偏移 $cursor * $Stride 同一口径。
+# 以前这里按 64 算、偏移却按 8 走，上限只有片长的 1/8，于是每片永远只在开头循环。
 $maxPer = @()
 foreach ($p in $CorpusList) {
     $words = (Get-Item -LiteralPath $p).Length / 2
-    $maxPer += [long][Math]::Floor(($words - 65) / 64)
+    $maxPer += [long][Math]::Floor(($words - 65) / $Stride)
 }
 $segCap = ($maxPer | Measure-Object -Minimum).Minimum
 if ($segCap -le 0) { throw "语料太短" }
 if ($SegSamples -le 0 -or $SegSamples -gt $segCap) { $SegSamples = [int]$segCap }
 
-# 每片各自一个光标，走到片尾只回自己的片头，不会因为换片把进度串掉。
+# 每片各自一个光标：一段读一片，轮完一圈回片 0，此时每片都已经往前挪了 10,000。
+# off 列另外报一个累计数，它不受换片影响，每段稳稳加 10,000。
 $cursors = @()
 for ($i = 0; $i -lt $CorpusList.Count; $i++) { $cursors += [long]$StartSample }
+$offTotal = [long]$StartSample
+$curPi = 0
+$curOff = [long]$StartSample
 
 $cursor = $StartSample
 $stepBase = 0
@@ -162,9 +167,13 @@ if ((-not $Fresh) -and (Test-Path -LiteralPath $stateFile)) {
             $cursors[$i] = [long]$st.cursors[$i]
         }
         $cursor = $cursors[$seg % $CorpusList.Count]
+        $offTotal = if ($st.offTotal) { [long]$st.offTotal } else { [long]$seg * [long]$SegSamples }
     } else {
         $cursor = [long]$st.cursor
+        $offTotal = [long]$st.cursor
     }
+    $curPi = $seg % $CorpusList.Count
+    $curOff = $cursor
     if ($st.model -and (Test-Path -LiteralPath (Res $st.model))) {
         $ModelPath = Res $st.model
     }
@@ -188,6 +197,7 @@ $savedState = {
     $o = [ordered]@{
         seg        = $script:seg + 1     # 下一段从哪开始，已完成的段不重跑
         cursors    = $script:cursors
+        offTotal   = $script:offTotal
         cursor     = $script:cursor
         baseStep   = $script:stepBase
         bestNats   = $script:bestNats
@@ -204,25 +214,27 @@ $stopReason = '完成预设段数'
 for (; $seg -lt $Segments; $seg++) {
     if ((Get-Date) -ge $deadline) { $stopReason = '到时间预算'; break }
 
-    # 段号决定读哪一片：段 0 读片 0、段 1 读片 1……轮完一圈再回片 0。
-    # 这样一趟预算里读到的都是没见过的字序，而不是同一片反复背。
+    # 段号决定读哪一片：一段一片，轮完一圈再回片 0。
+    # 每片自己记走到哪，所以每段都换片、同时每片每次进来都往前挪 10,000。
+    # off 报的 $offTotal 是累计样本数：不管片怎么轮，它每段都稳稳加 10,000。
     $pi = $seg % $CorpusList.Count
     $corpusNow = $CorpusList[$pi]
     $maxNow = $maxPer[$pi]
     $cursor = $cursors[$pi]
 
-    # 光标越过片尾就回到片头，从头再来一遍。
+    # 光标越过片尾就回片头，从头再来一遍。
     if ($cursor -ge $maxNow) { $cursor = 0 }
     $n = [long][Math]::Min([long]$SegSamples, $maxNow - $cursor)
     if ($n -le 0) { $cursor = 0; $n = [long][Math]::Min([long]$SegSamples, $maxNow) }
 
     $segOut = Join-Path $OutDirPath ('ckpt_{0:d5}.state' -f $seg)
-    $args = @('train', $ModelPath, $corpusNow, "$($cursor * 8)", "$n",
-        "$Block", "$Nblk", '0', "$Nsh", "$Batch", $segOut, '0', '0', '0', "$stepBase",
-        "$Lst", "$LrBase")
-    # 给了通用主件就把它接在后面：训练程序从段 5 取学习率，命令行给的只是
-    # 读不到时的后备。不给就与以前完全一样。
-    if ($State) { $args += (Res $State) }
+    $args = @('train', $ModelPath, $corpusNow, "$($cursor * $Stride)", "$n",
+        "$Block", "$Nblk", "$Stride", "$Nsh", "$Batch", $segOut, '0', '0', '0', "$stepBase",
+        "$Lst")
+    # 学习率只有一个来源：当前模型段 5 里训练自己上一次写下的值。主件只在第一段
+    # 用，之后每段读的是上一段的产物，段末落定的 lr 就这样一段接一段传下去。
+    # 命令行不再有 lr 这一路。
+    $args += $ModelPath
 
     $out = $null
     $code = 1
@@ -251,6 +263,9 @@ for (; $seg -lt $Segments; $seg++) {
         break
     }
     $mSeg = [regex]::Match($segLine, 'done=(\d+) total=(\d+) ms=([\d.]+) loss=([\d.]+) fp=(\d+) lock=(-?\d+)')
+    # 稀疏写入与每格自定步长的实测，原样记进日志。
+    $spLines = ($out | Where-Object { $_ -match '稀疏|SENS' })
+    foreach ($ln in $spLines) { Add-Content -LiteralPath $logPath -Encoding utf8 -Value $ln.ToString() }
     $ms = [double]$mSeg.Groups[3].Value
     $trainNats = [double]$mSeg.Groups[4].Value
     $fp = $mSeg.Groups[5].Value
@@ -259,6 +274,7 @@ for (; $seg -lt $Segments; $seg++) {
     $stepBase = [long]$mSeg.Groups[2].Value
     $cursor = $cursor + $n
     $cursors[$pi] = $cursor
+    $offTotal = $offTotal + $n
 
     # 先落盘，再拿这一段的产物去测留出——测的必须是刚训出来的那份，
     # 不是段首读进来的那份（否则日志里的"留出"会滞后一段）。
@@ -271,7 +287,7 @@ for (; $seg -lt $Segments; $seg++) {
     if ($EvalN -gt 0) {
         $prevEap2 = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        $eout = & $ExePath eval $latest $EvalCorpusPath "$($EvalSample * 8)" "$EvalN" 256 64 2>&1
+        $eout = & $ExePath eval $latest $EvalCorpusPath "$($EvalSample * 8)" "$EvalN" 256 64 "$Stride" 2>&1
         $ErrorActionPreference = $prevEap2
         $eLine = ($eout | Where-Object { $_ -match '^EVAL ' } | Select-Object -Last 1)
         if ($eLine) {
@@ -286,11 +302,13 @@ for (; $seg -lt $Segments; $seg++) {
         Copy-Item -LiteralPath $latest -Destination (Join-Path $OutDirPath 'best.state') -Force
     }
 
+    # off 这一列写的是真正传给训练程序的词元偏移，不是光标本身，
+    # 免得再把「样本计数」当成「词元位置」看错。
     $line = "[{0}] 片{1} {2}  {3:N0} 样本  {4:N0} 样本/秒  训练 {5:f4}  留出 {6:f4}  step {7:N0}  lock {8}  off {9:N0}" -f `
-        $seg, $pi, [System.IO.Path]::GetFileName($corpusNow), $n, $perSec, $trainNats, $evalNats, $stepBase, $lock, $cursor
+        $seg, $pi, [System.IO.Path]::GetFileName($corpusNow), $n, $perSec, $trainNats, $evalNats, $stepBase, $lock, $offTotal
     Add-Content -LiteralPath $logPath -Encoding utf8 -Value $line
     Add-Content -LiteralPath $csvPath -Encoding utf8 -Value (
-        "$seg,$stepBase,$n,$([math]::Round($ms,1)),$([math]::Round($perSec,0)),$trainNats,$evalNats,$lock,$fp,$cursor,$pi")
+        "$seg,$stepBase,$n,$([math]::Round($ms,1)),$([math]::Round($perSec,0)),$trainNats,$evalNats,$lock,$fp,$offTotal,$pi")
     Write-Host $line
 
     & $savedState $ModelPath
