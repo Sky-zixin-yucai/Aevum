@@ -15,9 +15,9 @@
 #include <string.h>
 #include <time.h>
 
-#include "mem_types.h"
-#include "bg.h"
-#include "bp.h"
+#include "base_types.h"
+#include "lang_bg.h"
+#include "lang.h"
 #include "stream.h"
 
 #define PROBE_ONE 1048576.0   /* Q20 的 1.0 */

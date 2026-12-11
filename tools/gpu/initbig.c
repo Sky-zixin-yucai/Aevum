@@ -11,7 +11,7 @@
 #include <string.h>
 #include <stdint.h>
 
-#include "bp.h"
+#include "lang.h"
 
 static uint32_t crc32v(const unsigned char *p, uint32_t len)
 {

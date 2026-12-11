@@ -12,7 +12,7 @@
 #include <math.h>
 #include <time.h>
 
-#include "bp.h"
+#include "lang.h"
 
 #define Q20D 1048576.0
 

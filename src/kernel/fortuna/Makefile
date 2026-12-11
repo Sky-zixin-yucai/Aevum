@@ -62,10 +62,20 @@ CONTROL_JOINT_OBJ := $(BUILD)/joint.o
 CONTROL_STATUS_OBJ := $(BUILD)/status.o
 WAN_OBJ := $(BUILD)/wan.o
 MOTION_OBJ := $(BUILD)/motion.o
-MEMORIA_OBJS := $(patsubst ../common/memoria/%.c,$(BUILD)/memoria_%.o,$(wildcard ../common/memoria/*.c))
+# 主干统一后，memoria/ 一个目录就是整个环。内核侧只编"跨拍记忆 + 安全 + 目标"
+# 这几层；语言核（lang/att/tg/bg）仍在主机侧训练，不进内核镜像。
+MEMORIA_SRCS := ../common/memoria/ring.c ../common/memoria/read_body.c \
+                ../common/memoria/cap_ring.c ../common/memoria/ring_core.c \
+                ../common/memoria/write_habit.c ../common/memoria/read_health.c \
+                ../common/memoria/write_hub.c ../common/memoria/read_lex.c \
+                ../common/memoria/project_math.c ../common/memoria/score_mood.c \
+                ../common/memoria/score_predict.c ../common/memoria/diff_result.c \
+                ../common/memoria/read_tick.c ../common/memoria/pick_safe.c \
+                ../common/memoria/pick_goal.c
+MEMORIA_OBJS := $(patsubst ../common/memoria/%.c,$(BUILD)/memoria_%.o,$(MEMORIA_SRCS))
 MEMORIA_TASK_OBJ := $(BUILD)/memoria_task.o
 DIV64_OBJ := $(BUILD)/div64.o
-SKILL_OBJS := $(BUILD)/skill.o $(BUILD)/roam.o
+SKILL_OBJS :=
 LIBC_OBJ := $(BUILD)/libc.o
 LIBC_HEADERS := $(wildcard ../common/libc/include/*.h)
 BLOCK_CACHE_OBJ := $(BUILD)/block_cache.o
@@ -753,13 +763,7 @@ $(BUILD)/geom_%.o: ../common/geometry/%.c | $(BUILD)
 $(BUILD)/memoria_%.o: ../common/memoria/%.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/skill.o: ../common/skill/skill.c | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
-
-$(BUILD)/roam.o: ../common/skill/roam.c | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
-
-$(MEMORIA_TASK_OBJ): memoria_task.c memoria_task.h ../common/memoria/memoria.h sched.h drivers/uart.h types.h | $(BUILD)
+$(MEMORIA_TASK_OBJ): memoria_task.c memoria_task.h ../common/memoria/ring.h sched.h drivers/uart.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c memoria_task.c -o $(MEMORIA_TASK_OBJ)
 
 $(DIV64_OBJ): arch/riscv/div64.c | $(BUILD)

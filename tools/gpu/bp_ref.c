@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "bp.h"
+#include "lang.h"
 
 #define NW 8
 

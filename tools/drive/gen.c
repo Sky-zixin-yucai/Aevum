@@ -21,7 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "bp.h"
+#include "lang.h"
 #include "gramlib.h"
 
 #define MAXV 32768

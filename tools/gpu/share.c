@@ -13,7 +13,7 @@
  *
  * nats 传千分位（5.700 → 5700），只用来压 error pressure 通道，不参与学习率。
  */
-#include "../../src/kernel/common/memoria/memoria.c"
+#include "../../src/kernel/common/memoria/ring.c"
 
 #include <stdio.h>
 #include <stdlib.h>

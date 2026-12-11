@@ -1,7 +1,7 @@
 #ifndef AEVUM_COMMON_MEMORIA_REF_FLOAT_H
 #define AEVUM_COMMON_MEMORIA_REF_FLOAT_H
 
-#include "memoria.h"
+#include "ring.h"
 
 /*
  * Double precision twin of the fixed point core, used only by the host test.

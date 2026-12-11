@@ -11,7 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "act.h"
+#include "apply_act.h"
 
 static unsigned int s = 12345u;
 

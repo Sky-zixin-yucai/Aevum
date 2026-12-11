@@ -17,7 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "act.h"
+#include "apply_act.h"
 
 #define TEST_N 15
 

@@ -11,7 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "bp.c"
+#include "lang.c"
 
 int main(int argc, char **argv)
 {

@@ -12,7 +12,7 @@
 #include "memoria_task.h"
 
 #include "drivers/uart.h"
-#include "memoria.h"
+#include "ring.h"
 #include "process.h"
 #include "sched.h"
 #include "types.h"

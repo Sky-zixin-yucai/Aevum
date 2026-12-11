@@ -2,18 +2,18 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "mem_body.h"
-#include "mem_habit.h"
-#include "mem_health.h"
-#include "mem_lex.h"
-#include "mem_predict.h"
-#include "mem_math.h"
-#include "mem_npc.h"
-#include "mem_tick.h"
-#include "mem_voice.h"
-#include "memoria.h"
+#include "read_body.h"
+#include "write_habit.h"
+#include "read_health.h"
+#include "read_lex.h"
+#include "score_predict.h"
+#include "project_math.h"
+#include "score_mood.h"
+#include "read_tick.h"
+#include "../../../voice/voice.h"
+#include "ring.h"
 #include "ref_float.h"
-#include "skill.h"
+#include "pick_safe.h"
 
 static int failures;
 

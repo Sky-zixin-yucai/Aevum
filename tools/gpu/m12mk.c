@@ -28,7 +28,7 @@
 #include <stdint.h>
 #include <stddef.h>
 /* 段 5 的字段顺序只在 mem_learn.h 里写一遍，这里按偏移取，不抄第二份。 */
-#include "mem_learn.h"
+#include "base_learn.h"
 
 #define MCPK 0x4B50434Du
 

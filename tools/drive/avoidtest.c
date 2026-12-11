@@ -14,7 +14,7 @@
 
 #include <string.h>
 
-#include "skill.h"
+#include "pick_safe.h"
 
 #define DT 0.1
 #define VMAX 1.6

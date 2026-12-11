@@ -32,13 +32,13 @@
 #define SLEEP_MS(x) usleep((x) * 1000)
 #endif
 
-#include "mem_npc.h"
-#include "mem_math.h"
-#include "mem_family.h"
-#include "memoria.h"
-#include "roam.h"
-#include "skill.h"
-#include "act.h"
+#include "score_mood.h"
+#include "project_math.h"
+#include "base_family.h"
+#include "ring.h"
+#include "pick_goal.h"
+#include "pick_safe.h"
+#include "apply_act.h"
 
 #define DT 0.1
 #define VMAX 3.0

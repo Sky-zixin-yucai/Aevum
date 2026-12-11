@@ -13,12 +13,12 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "mem_body.h"
-#include "mem_habit.h"
-#include "mem_lex.h"
-#include "mem_math.h"
-#include "mem_predict.h"
-#include "memoria.h"
+#include "read_body.h"
+#include "write_habit.h"
+#include "read_lex.h"
+#include "project_math.h"
+#include "score_predict.h"
+#include "ring.h"
 
 #define PERIOD 600
 #define DOOR 11u

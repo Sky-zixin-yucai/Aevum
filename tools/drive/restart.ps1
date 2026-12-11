@@ -1,4 +1,4 @@
-﻿# 重启森林页面背后那套服务：停进程、拉起 server + driver、把权重接回上一次。
+# 重启森林页面背后那套服务：停进程、拉起 server + driver、把权重接回上一次。
 #
 #   .\restart.ps1            只重启，不重编
 #   .\restart.ps1 -Build     改了 driver.c 之后：重编再重启
@@ -19,19 +19,23 @@ Set-Location $root
 
 $sources = @(
     "tools/drive/driver.c"
-    "src/kernel/common/memoria/memoria.c"
-    "src/kernel/common/memoria/mem_body.c"
-    "src/kernel/common/memoria/mem_habit.c"
-    "src/kernel/common/memoria/mem_health.c"
-    "src/kernel/common/memoria/mem_lex.c"
-    "src/kernel/common/memoria/mem_math.c"
-    "src/kernel/common/memoria/mem_npc.c"
-    "src/kernel/common/memoria/mem_predict.c"
-    "src/kernel/common/memoria/mem_tick.c"
-    "src/kernel/common/memoria/mem_voice.c"
-    "src/kernel/common/skill/skill.c"
-    "src/kernel/common/skill/roam.c"
-    "src/kernel/common/skill/act.c"
+    "src/kernel/common/memoria/ring.c"
+    "src/kernel/common/memoria/read_body.c"
+    "src/kernel/common/memoria/write_habit.c"
+    "src/kernel/common/memoria/read_health.c"
+    "src/kernel/common/memoria/read_lex.c"
+    "src/kernel/common/memoria/project_math.c"
+    "src/kernel/common/memoria/score_mood.c"
+    "src/kernel/common/memoria/score_predict.c"
+    "src/kernel/common/memoria/read_tick.c"
+    "src/kernel/common/memoria/ring_core.c"
+    "src/kernel/common/memoria/cap_ring.c"
+    "src/kernel/common/memoria/diff_result.c"
+    "src/kernel/common/memoria/write_hub.c"
+    "src/kernel/common/memoria/apply_act.c"
+    "src/kernel/common/memoria/pick_safe.c"
+    "src/kernel/common/memoria/pick_goal.c"
+    "src/kernel/common/voice/voice.c"
 )
 
 if ($Build) {
