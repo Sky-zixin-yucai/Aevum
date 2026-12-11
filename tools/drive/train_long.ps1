@@ -34,10 +34,15 @@ param(
     [int]$Lst = 1,
     [int]$Stride = 64,          # 取样步进（词元）：64 = 每窗都不重叠，每次都是新位置
     [switch]$FullPass,          # 按片顺序读尽整个训练集：读完就停，不回绕、不重复采样
+    [string]$LearnFile = '',    # 学习参数从哪份件的段 5 取：默认就是被训的模型自己
+    [int]$Spk = 0,              # 激活稀疏：每行只走 |h| 最大的 Spk 个通道，0 = 稠密全通道
     [switch]$Fresh
 )
 
 $ErrorActionPreference = 'Stop'
+# 日志一律按 UTF-8 落盘：输出被重定向到文件时，不随系统代码页变成乱码。
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
 function Res([string]$p) {
@@ -249,12 +254,14 @@ for (; $seg -lt $Segments; $seg++) {
 
     $segOut = Join-Path $OutDirPath ('ckpt_{0:d5}.state' -f $seg)
     $args = @('train', $ModelPath, $corpusNow, "$($cursor * $Stride)", "$n",
-        "$Block", "$Nblk", "$Stride", "$Nsh", "$Batch", $segOut, '0', '0', '0', "$stepBase",
+        "$Block", "$Nblk", "$Stride", "$Nsh", "$Batch", $segOut, '0', '0', "$Spk", "$stepBase",
         "$Lst")
     # 学习率只有一个来源：当前模型段 5 里训练自己上一次写下的值。主件只在第一段
     # 用，之后每段读的是上一段的产物，段末落定的 lr 就这样一段接一段传下去。
     # 命令行不再有 lr 这一路。
-    $args += $ModelPath
+    # 最后一位给学习参数的来源件：默认是模型自己；训单段技能件时给通用主件，
+    # 学习率的起点与演进就跟着主件走，技能件里不另添段。
+    $args += $(if ($LearnFile) { $LearnFile } else { $ModelPath })
 
     $out = $null
     $code = 1
@@ -307,7 +314,7 @@ for (; $seg -lt $Segments; $seg++) {
     if ($EvalN -gt 0) {
         $prevEap2 = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        $eout = & $ExePath eval $latest $EvalCorpusPath "$($EvalSample * 8)" "$EvalN" 256 64 "$Stride" 2>&1
+        $eout = & $ExePath eval $latest $EvalCorpusPath "$($EvalSample * 8)" "$EvalN" 256 64 "$Stride" 0 0 0 0 0 "$Spk" 2>&1
         $ErrorActionPreference = $prevEap2
         $eLine = ($eout | Where-Object { $_ -match '^EVAL ' } | Select-Object -Last 1)
         if ($eLine) {
