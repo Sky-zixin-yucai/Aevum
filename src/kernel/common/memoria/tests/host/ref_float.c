@@ -517,6 +517,12 @@ void ref_float_step(const struct mem_input *in, double drives[MEM_DRIVES],
     (void)km;
 
     mat_vec(raw, &w->out_w[0][0], w->out_b, qf, MEM_DRIVES, DIM);
+    /*
+     * 负荷直连疲劳：定点侧在投影之后把原始负荷直接压进疲劳那一路，
+     * 不经过融合层（见 ring.c 第 8 步）。参考实现必须走同一条路，
+     * 否则疲劳差的就是这条残差，不是精度。
+     */
+    raw[MEM_DRIVE_FATIGUE] += (f(in->ch[6]) - 0.5) * (100271.0 / 65536.0);
     for (i = 0; i < MEM_DRIVES; i++) {
         drives[i] = sigmoid(raw[i]);
         prev[i] = drives[i];

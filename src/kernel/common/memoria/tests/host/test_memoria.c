@@ -1610,10 +1610,10 @@ static void test_skill(void)
     check(a.steer > q(0.9) || a.steer < -q(0.9), "a target behind turns hard");
     check(a.throttle > 0 && a.throttle < q(0.75), "and does not floor it");
 
-    /* 到点：停。 */
+    /* 到点只是事实，不是停车的命令：油门照旧由 mood 给，停不停归动作头。 */
     skill_drive(&p, 1, 0, 0, 0, q(0.05), SKILL_WORK, 0, &a);
     check(a.arrived == 1, "a target underfoot is arrival");
-    check(a.throttle == 0, "and the car stops");
+    check(a.throttle > 0, "and arrival does not brake on its own");
 
     /* 正前方 0.3 m 一根半径 0.1 的柱子：表面 0.2，被挡，停下。 */
     obs[0].x = 0;
@@ -1629,11 +1629,11 @@ static void test_skill(void)
     skill_drive(&p, 1, obs, 1, 0, MEM_FX_ONE, SKILL_WORK, 0, &a);
     check(a.blocked == 0, "a post beside the path does not block");
 
-    /* 意图：休息不动，退避后退，扫描只转不走。 */
+    /* 意图：休息不动，退避往前绕（不倒退），扫描只转不走。 */
     skill_drive(&p, 1, 0, 0, 0, MEM_FX_ONE, SKILL_REST, 0, &a);
     check(a.throttle == 0, "rest does not move");
     skill_drive(&p, 1, 0, 0, 0, MEM_FX_ONE, SKILL_AVOID, 0, &a);
-    check(a.throttle < 0, "avoid backs off");
+    check(a.throttle > 0, "avoid goes around, not back");
     skill_drive(&p, 1, 0, 0, -MEM_FX_ONE, 0, SKILL_SCAN, 0, &a);
     check(a.throttle == 0 && a.steer < 0, "scan turns in place");
 
