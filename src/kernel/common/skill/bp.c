@@ -2251,7 +2251,7 @@ static __device__ void pp_back_sp(int off, const unsigned int *tgts)
     __shared__ int sp_pos[BP_TILE];
     __shared__ int sp_neg[BP_TILE];
     int *bm = &sh[SPIOFF];              /* 位图 BP_HID/32 字 + 末尾一个计数 */
-    int *tb = &sh[SPIOFF + 112];        /* 活跃 u 并集表，最多 BP_TILE*BP_SK 项 */
+    int *tb = &sh[SPIOFF + (BP_HID / 32 + 1)];  /* 活跃 u 并集表，最多 BP_TILE*BP_SK 项 */
     int *sdin = sh;                     /* 每窗 BP_IN 份输入账 */
     unsigned u, i, k, ii, n2, j2, idx;
     int t, ju, nuc;

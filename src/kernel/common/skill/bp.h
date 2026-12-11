@@ -34,7 +34,9 @@
  * 后全片 14839 种字符各有自己的格，未登录归零。代价是嵌入表与输出偏置
  * 各涨八倍，.act 从 2.4 MB 涨到约 6.8 MB。
  */
+#ifndef BP_VOCAB
 #define BP_VOCAB 16384
+#endif
 #define BP_UNK (BP_VOCAB - 1)
 #define BP_OUT BP_VOCAB
 

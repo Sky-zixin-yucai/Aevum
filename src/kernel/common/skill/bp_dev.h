@@ -125,7 +125,9 @@ extern __device__ struct bp_dev_gr *g_led;
  * 批前向的每窗状态：一块 BP_TILE 窗，权重驻留复用。
  * 布局 g_bst[blockIdx.x * BP_TILE + t]，与 g_st 同构，逐窗回拷即可交给 pp_back。
  */
+#ifndef BP_TILE
 #define BP_TILE 8
+#endif
 extern __device__ struct bp_dev_st *g_bst;
 /*
  * 激活稀疏度：0 稠密；>0 每窗只保留 |h| 最大的 g_spk 个通道汇回嵌入。

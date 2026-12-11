@@ -1189,7 +1189,7 @@ int main(int argc, char **argv)
     int is_flow;
     int is_train;
     int is_learn;
-    int shb = (BP_TILE * BP_IN + 112 + BP_TILE * BP_SK) * (int)sizeof(int);   /* 每窗 BP_IN 份 px/din + 位图与并集表 */
+    int shb = (BP_TILE * BP_IN + (BP_HID / 32 + 1) + BP_TILE * BP_SK) * (int)sizeof(int);   /* 每窗 BP_IN 份 px/din + 位图与并集表 */
     int is_eval;
 
     if (shb > 48 * 1024) {

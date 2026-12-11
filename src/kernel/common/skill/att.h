@@ -21,7 +21,9 @@
  * 全部 Q20 定点，矩阵乘单核顺序跑。softmax 与它的反传用 double，
  * 因为要对数域做减法，定点做不了；每步只有 ctx×ctx 次，不影响整体。
  */
+#ifndef ATT_CTX
 #define ATT_CTX 64
+#endif
 /* 宽度可由外部覆盖：-DATT_DIM=128 编一份宽的，默认 64 的老档不动。 */
 #ifndef ATT_DIM
 #define ATT_DIM 64
