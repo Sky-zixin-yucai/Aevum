@@ -237,11 +237,11 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
      */
     {
         mem_fx coserr_lock = mem_div(dot, dd);
-        mem_fx steer_aim = clamp1(mem_mul(mem_div(cross, dd), SKILL_TURN_GAIN));
+        mem_fx steer_aim = clamp1(-mem_mul(mem_div(cross, dd), SKILL_TURN_GAIN));
 
         if (coserr_lock < (mem_fx)9830) { /* 偏角大于约 81° */
             if (av->spin == 0)
-                av->spin = cross > 0 ? MEM_FX_ONE : -MEM_FX_ONE;
+                av->spin = cross > 0 ? -MEM_FX_ONE : MEM_FX_ONE;
             out->steer = av->spin;
         } else if (coserr_lock > (mem_fx)32768) { /* 回到前方 60° 以内 */
             av->spin = 0;
