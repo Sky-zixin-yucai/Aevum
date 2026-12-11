@@ -63,15 +63,11 @@ CONTROL_STATUS_OBJ := $(BUILD)/status.o
 WAN_OBJ := $(BUILD)/wan.o
 MOTION_OBJ := $(BUILD)/motion.o
 # 主干统一后，memoria/ 一个目录就是整个环。内核侧只编"跨拍记忆 + 安全 + 目标"
-# 这几层；语言核（lang/att/tg/bg）仍在主机侧训练，不进内核镜像。
-MEMORIA_SRCS := ../common/memoria/ring.c ../common/memoria/read_body.c \
-                ../common/memoria/cap_ring.c ../common/memoria/ring_core.c \
-                ../common/memoria/write_habit.c ../common/memoria/read_health.c \
-                ../common/memoria/write_hub.c ../common/memoria/read_lex.c \
-                ../common/memoria/project_math.c ../common/memoria/score_mood.c \
-                ../common/memoria/score_predict.c ../common/memoria/diff_result.c \
-                ../common/memoria/read_tick.c ../common/memoria/pick_safe.c \
-                ../common/memoria/pick_goal.c
+# 内核只跑 mem_step：ring.c 自带读、投影、打分、写回整条链，project_math
+# 与 score_predict 是它唯一的两个外部依赖。七段装配（core_step）、语言核、
+# 动作核、姿态/安全/目标核都留在主机侧训练，不进内核镜像。
+MEMORIA_SRCS := ../common/memoria/ring.c ../common/memoria/project_math.c \
+                ../common/memoria/score_predict.c
 MEMORIA_OBJS := $(patsubst ../common/memoria/%.c,$(BUILD)/memoria_%.o,$(MEMORIA_SRCS))
 MEMORIA_TASK_OBJ := $(BUILD)/memoria_task.o
 DIV64_OBJ := $(BUILD)/div64.o
