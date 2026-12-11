@@ -752,7 +752,7 @@ static uint32_t seg_lang_step(const unsigned char *p, uint32_t n)
 
         memcpy(&id, p + at, 4);
         memcpy(&len, p + at + 4, 4);
-        if (id == 4u && len >= 8u) {
+        if (id == 1u && len >= 8u) {
             memcpy(&st, p + at + 8u + 4u, 4);
             return st;
         }
@@ -763,11 +763,11 @@ static uint32_t seg_lang_step(const unsigned char *p, uint32_t n)
 
 /*
  * 读模型。两种形状都收：
- *   .state（MCPK）：语言参数在段 4（合并件）或段 1（单段语言件）；
+ *   .state（MCPK）：语言参数在段 1；
  *   .act（裸档）：整份就是权重，当作段 1。
  *
- * 段 4 是语言专家：合并主件里它和段 1 的行为核各占一段、互不覆盖，段号在
- * 全族唯一。所以合并件上训语言要落在段 4，不能再去段 1 上改——那是行为核。
+ * 段号和器官绑定，全族唯一：段 1 就是语言。合并件里行为核与语言不再靠
+ * 段号区分先后路径，语言不存在"合并件走段 4、单段件走段 1"这种分叉。
  *
  * 训练不再需要“先切成裸档、训完再拼回去”：那等于同一个文件养出两种写法，
  * 而且装回去那一步谁都可能少写一段。
@@ -775,7 +775,7 @@ static uint32_t seg_lang_step(const unsigned char *p, uint32_t n)
 /*
  * 海马槽：稀疏、一遍写入、互不覆盖的快速记忆。
  *
- * 皮层（段 4 的十张权重表）慢，一条规则要几千次重复；海马快，一次就记。
+ * 皮层（段 1 的十张权重表）慢，一条规则要几千次重复；海马快，一次就记。
  * 这里把两者分开：每条上下文进一个槽，槽位由上下文哈希决定，不同上下文
  * 落在几乎不重叠的位置，新记忆因此不会冲掉旧记忆。槽里的东西不参与梯度，
  * 只做"重放"的来源——按比例混回训练批里，皮层才有机会用 0.1% 的慢速度
@@ -963,7 +963,7 @@ static int load_act(const char *path, unsigned char **blob, long *sz)
     g_seg = 1u;
     if (n >= 40) {
         uint32_t magic, bytes, secs, off = 32u, i;
-        uint32_t p1 = 0, l1 = 0, p4 = 0, l4 = 0;
+        uint32_t p1 = 0, l1 = 0;
 
         memcpy(&magic, raw, 4);
         memcpy(&bytes, raw + 8, 4);
@@ -978,21 +978,12 @@ static int load_act(const char *path, unsigned char **blob, long *sz)
                 if (id == 1u) {
                     p1 = off + 8u;
                     l1 = len;
-                } else if (id == 4u) {
-                    p4 = off + 8u;
-                    l4 = len;
                 }
                 off += 8u + len;
             }
-            /* 有段 4 就是语言专家，训它；单段语言件退回段 1。 */
-            if (p4 != 0u) {
-                g_state = raw;
-                g_state_sz = n;
-                g_seg = 4u;
-                *blob = raw + p4;
-                *sz = (long)l4;
-                return 1;
-            }
+            /* 语言一律落段 1。以前合并件把语言放段 4、单段件放段 1，同一个
+             * 器官两条段号路径，训练器得按件型分叉；现在收成一条：段 1 就是
+             * 语言，全族不再有第二处。段 4 只留在旧件里，读到也不认。 */
             if (p1 != 0u) {
                 g_state = raw;
                 g_state_sz = n;
@@ -1001,7 +992,7 @@ static int load_act(const char *path, unsigned char **blob, long *sz)
                 *sz = (long)l1;
                 return 1;
             }
-            fprintf(stderr, "%s 是 .state 但没有段 1 也没有段 4\n", path);
+            fprintf(stderr, "%s 是 .state 但没有段 1（语言一律落段 1）\n", path);
             free(raw);
             return 0;
         }
