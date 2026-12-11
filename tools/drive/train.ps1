@@ -32,6 +32,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# 原生程序（driver）输出 UTF-8 中文，这里显式按 UTF-8 解、按 UTF-8 写盘；
+# 不设的话会被系统代码页（936）先吃一遍，落成“鍊掕溅涓婇檺=0.80”那种双解码。
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location $repo
 
@@ -136,9 +140,13 @@ if ($Ability -eq 'behavior') {
     Write-Host ("训练 {0}：行为核在线学 {1} 拍，日志 {2}" -f $StatePath, $Fast, $log)
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    & $ExePath --state $StatePath --fast $Fast 2>&1 | Tee-Object -FilePath $log
+    $out = & $ExePath --state $StatePath --fast $Fast 2>&1
     $code = $LASTEXITCODE
     $ErrorActionPreference = $prev
+    # 落盘一律 UTF-8：Tee 走的是管道编码，中文标题会被再解一次。
+    [System.IO.File]::WriteAllLines($log, @($out | ForEach-Object { $_.ToString() }),
+        (New-Object System.Text.UTF8Encoding($false)))
+    $out | ForEach-Object { $_.ToString() }
     if ($code -ne 0) { throw "行为核退出 $code" }
     return
 }
