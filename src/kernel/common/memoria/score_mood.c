@@ -59,12 +59,18 @@ static const mem_i32 npc_gain[MEM_NPC_COUNT] = {
  * arousal, fatigue, focus, curiosity, caution, social, energy, boredom.
  *
  * 这张表原来是常量，现在是被奖励改的权重：初值就是原来那张百分数表
- * 乘 655，数值逐位不变。可塑性的位置从"驱动量"挪到"选心情"这一层。 */
+ * 乘 655，数值逐位不变。可塑性的位置从"驱动量"挪到"选心情"这一层。
+ *
+ * scan 的 boredom 权重保持 100（原表值）。c47ddab 把它压到 40 时，一并
+ * 收窄了 seek 的疲劳负权，想让"该歇了"更容易赢；代价是 boredom 再高也
+ * 只能推出 seek，scan 这一个状态在静态输入下永远选不出来。注视变化是
+ * 六核里唯一对"世界在动"的反应，不能没有，所以回到原值，接受休息那一
+ * 侧被削弱一点。 */
 #define NPC_W(q) ((mem_i32)(q) * 655)
 static mem_i32 npc_w[MEM_NPC_COUNT][MEM_DRIVES] = {
     { NPC_W(0),   NPC_W(140), NPC_W(-40), NPC_W(-30), NPC_W(10),  NPC_W(-40), NPC_W(-60), NPC_W(10) },  /* rest  */
     { NPC_W(-10), NPC_W(20),  NPC_W(-30), NPC_W(-20), NPC_W(0),   NPC_W(-10), NPC_W(10),  NPC_W(10) },  /* idle  */
-    { NPC_W(20),  NPC_W(-30), NPC_W(10),  NPC_W(60),  NPC_W(20),  NPC_W(10),  NPC_W(10),  NPC_W(40) },  /* scan  */
+    { NPC_W(20),  NPC_W(-30), NPC_W(10),  NPC_W(60),  NPC_W(20),  NPC_W(10),  NPC_W(10),  NPC_W(100) }, /* scan  */
     { NPC_W(30),  NPC_W(-20), NPC_W(0),   NPC_W(120), NPC_W(-40), NPC_W(30),  NPC_W(20),  NPC_W(40) },  /* seek  */
     { NPC_W(10),  NPC_W(-30), NPC_W(130), NPC_W(0),   NPC_W(0),   NPC_W(-20), NPC_W(30),  NPC_W(-60) }, /* work  */
     { NPC_W(40),  NPC_W(-20), NPC_W(-10), NPC_W(-40), NPC_W(140), NPC_W(-40), NPC_W(0),   NPC_W(-20) }  /* avoid */
