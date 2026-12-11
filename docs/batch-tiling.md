@@ -23,7 +23,7 @@ for (s = blockIdx.x; s < n; s += gridDim.x)
 - `bp.c`：`pp_batch_t<NT>` 六段批前向——嵌入+位置 / px 与差分 / cvk / w1 / w2+cfw+cs+cn / wp / e，
   每段一份权重读一次喂满 NT 个窗；公式与累加次序（k 升序）与 `pp_run` 逐字相同。
   `pp_run_batch(ctxs, nt)`：`nt == BP_TILE` 走 `<BP_TILE>`，否则逐窗走 `<1>`。
-- `tools/gpu/train.cu`：`k_run` 改成 `for (s = blockIdx.x * BP_TILE; ...; s += gridDim.x * BP_TILE)`，
+- `src/kernel/common/skill/gpu/train.cu`：`k_run` 改成 `for (s = blockIdx.x * BP_TILE; ...; s += gridDim.x * BP_TILE)`，
   一块一批 → 批前向 → 逐窗 `st_move` 回拷 → `pp_grad` → `pp_back`。
 
 两处必须注意的实现细节（否则数值会漂）：

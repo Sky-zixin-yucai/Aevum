@@ -15,8 +15,8 @@
 #include "flow.h"
 
 #define BP_DEVICE 1
-#include "../../src/kernel/common/skill/bp.c"
-#include "../../src/kernel/common/memoria/mem_learn.h"
+#include "../../memoria/lang.c"
+#include "../../memoria/base_learn.h"
 
 
 /* 把批版算好的某窗状态搬进本块的常驻那份，交给 pp_grad/pp_back 用。 */
