@@ -46,7 +46,7 @@
 void bp_init(void);
 
 /* 一步训练：ctx 是最近 BP_CTX 个字 id（越靠后越新），target 是要猜的下一个。
- * 返回交叉熵的千分比（0..6000），调用方自己累计。 */
+ * 返回交叉熵的千分比（0..33000，上限见 lang.c 的 BP_LOSS_CAP），调用方自己累计。 */
 int bp_train(const unsigned short *ctx, unsigned int target);
 /*
  * 蒸馏一步：目标是整条分布（已归一化），不是独热。

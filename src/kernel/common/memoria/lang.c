@@ -21,6 +21,13 @@
  * Q20 下同样的步长还能落到个位，代价只是乘法中间值要在 64 位里走。
  */
 #define BSHIFT 20
+/*
+ * 交叉熵上限（千分之一 nats）。它只挡两件事：整数溢出、一条离群样本把整批
+ * 均值拉爆；它不是学习信号的上限。旧值 6000（6 nats）低于 50257 词表均匀
+ * 分布的 ln(50257)=10.8 nats，随机初值从第一步就被钳在 6.0000，损失读数因此
+ * 一直不动、看不出在学。取 3 倍均匀分布约 33 nats，坏样本也留得住。
+ */
+#define BP_LOSS_CAP 33000
 #define BPCV_N 6  /* 每个局部卷积单元内部挂几个子核 */
 #define BPCV_W 1  /* 每个子核看几帧；BP_HID×BPCV_N×BPCV_W×BP_EMB 总乘加与两核三帧相同 */
 /*
@@ -743,8 +750,8 @@ static int bp_grad(unsigned int target, mem_fx *dlog)
 
     bp_softmax_all(p);
     loss = (int)(-log(p[target] > 1e-12 ? p[target] : 1e-12) * 1000.0);
-    if (loss > 6000)
-        loss = 6000;
+    if (loss > BP_LOSS_CAP)
+        loss = BP_LOSS_CAP;
     /*
      * 存的是负梯度：交叉熵对分数的导数是 p - 独热，权重要沿它的反方向走。
      * 直接存 (独热 - p)，后面就统一做加法，少一处容易搞反的减号。
@@ -1866,8 +1873,8 @@ static __device__ void pp_grad_batch(const unsigned int *tgts, int *loss,
             double lp = log(pt > 1e-12 ? pt : 1e-12);
             int l = (int)(-lp * 1000.0);
 
-            if (l > 6000)
-                l = 6000;
+            if (l > BP_LOSS_CAP)
+                l = BP_LOSS_CAP;
             if (loss != NULL)
                 loss[t] = l;
             if (lps != NULL)
@@ -2738,8 +2745,8 @@ BP_PPF int pp_grad(unsigned int target, mem_fx *dlog, double *lp_out)
         double lp = log(pt > 1e-12 ? pt : 1e-12);
         int l = (int)(-lp * 1000.0);
 
-        if (l > 6000)
-            l = 6000;
+        if (l > BP_LOSS_CAP)
+            l = BP_LOSS_CAP;
         loss = l;
         if (BP_T0 == 0u)
             *lp_out = lp;
@@ -3373,8 +3380,8 @@ int bp_train_soft(const unsigned short *ctx, const double *tgt)
             bp_flush();
     }
     bpstep++;
-    if (loss > 6000.0)
-        loss = 6000.0;
+    if (loss > (double)BP_LOSS_CAP)
+        loss = (double)BP_LOSS_CAP;
     return (int)(loss * 1000.0);
 }
 
