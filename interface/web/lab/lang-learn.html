@@ -1,0 +1,1309 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aevum · 林中跑道</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { --ink:#cfd8cf; --dim:#7d8c7d; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; background:#080b08; overflow:hidden; }
+  body { font:13px/1.4 "Segoe UI", system-ui, sans-serif; color:var(--ink); }
+  #view { position:fixed; inset:0; display:block; width:100%; height:100%; cursor:grab; }
+  #view.drag { cursor:grabbing; }
+  #ui { position:fixed; inset:0; width:100%; height:100%; pointer-events:none; }
+  .hud { position:fixed; padding:10px 13px 11px; border-radius:8px;
+    background:rgba(9,13,10,.66); border:1px solid rgba(180,220,180,.07);
+    backdrop-filter:blur(6px); }
+  #state { left:20px; top:20px; min-width:132px; }
+  #state .tag { display:block; font-size:10px; letter-spacing:.18em; color:#5f6f61; }
+  #mood { display:block; font-size:27px; font-weight:600; line-height:1.15; color:#6fd6a8; margin-top:2px; }
+  #verb { display:block; font-size:11px; letter-spacing:.09em; color:var(--dim); margin-top:1px; }
+  #state dl { margin:9px 0 0; display:grid; grid-template-columns:auto auto; gap:2px 16px; font-size:11px; color:var(--dim); }
+  #state dt { margin:0; }
+  #state dd { margin:0; text-align:right; color:var(--ink); font-variant-numeric:tabular-nums; }
+  #core { right:20px; top:20px; display:flex; align-items:center; gap:9px; font-size:11px; letter-spacing:.1em; color:var(--dim); }
+  #dot { width:7px; height:7px; border-radius:50%; background:#33403a; transition:background .25s; }
+  #dot.on { background:#6fd6a8; box-shadow:0 0 10px rgba(111,214,168,.8); }
+  #hint { position:fixed; left:50%; bottom:192px; transform:translateX(-50%);
+    color:#4f5f52; font-size:11px; letter-spacing:.04em; }
+  #boot { position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
+    color:#55665a; font-size:12px; letter-spacing:.16em; background:#080b08; transition:opacity .6s; }
+  #boot.gone { opacity:0; pointer-events:none; }
+
+/* ---- 嘴（嘴环已删，这块面板留着位置但不再显示） ---- */
+#mouth{display:none;position:fixed;left:20px;right:20px;bottom:14px;height:172px;padding:11px 14px 10px;
+ gap:16px;z-index:6;border:1px solid rgba(120,150,130,.24);border-radius:9px;
+ background:rgba(7,11,8,.82);backdrop-filter:blur(7px)}
+#mouth .left{flex:1;min-width:0;display:flex;flex-direction:column}
+#mouth .lt{display:flex;justify-content:space-between;font-size:10px;letter-spacing:.14em;color:#5fc8c0}
+#mouth .lt b{font-weight:400;letter-spacing:.06em;color:#8ea79a}
+#ref{margin-top:5px;font:11px/1.5 ui-monospace,Consolas,monospace;color:#6b7d70;
+ white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#ref::before{content:"参照 · 语料  ";color:#42543f}
+#sayline{margin-top:6px;flex:1;display:flex;align-items:center;gap:5px;overflow:hidden;
+ -webkit-mask-image:linear-gradient(90deg,transparent 0,#000 10%,#000 100%)}
+#sayline .tk{flex:none;padding:3px 7px 4px;border:1px solid rgba(120,150,130,.2);border-radius:4px;
+ font:20px/1.15 ui-monospace,Consolas,monospace;color:#cfd8cf}
+#sayline .tk.new{color:#59d3c8;border-color:rgba(89,211,200,.46);box-shadow:0 0 12px rgba(89,211,200,.16)}
+#sayline .ph{font:12px/1.4 ui-monospace,Consolas,monospace;color:#3d4d41}
+#sayline .br{flex:none;margin:0 2px;font:12px ui-monospace,monospace;color:#4a5a4d}
+#ladder{display:flex;gap:6px;margin-top:8px}
+#ladder span{flex:1;padding:4px 0;text-align:center;border:1px solid rgba(120,150,130,.16);border-radius:4px;
+ font:10px/1.2 ui-monospace,Consolas,monospace;letter-spacing:.06em;color:#54655a}
+#ladder span.on{color:#08120c;background:#6fd6a8;border-color:#6fd6a8}
+#ladder span.on.hi{background:#59d3c8;border-color:#59d3c8}
+#mouth .right{flex:none;width:156px;border-left:1px solid rgba(120,150,130,.14);padding-left:12px;
+ display:grid;grid-template-columns:auto auto;gap:3px 8px;align-content:center;
+ font:11px/1.5 ui-monospace,Consolas,monospace}
+#mouth .right i{font-style:normal;color:#6f8374}
+#mouth .right b{font-weight:400;text-align:right;color:#dbe6f5;font-variant-numeric:tabular-nums}
+#M_say{position:fixed;transform:translate(-50%,-100%);pointer-events:none;text-align:center;display:none;
+ font:600 22px/1.2 "Segoe UI","Microsoft YaHei",sans-serif;color:#59d3c8;
+ text-shadow:0 0 14px rgba(89,211,200,.5);z-index:7}
+#M_say.bad{color:#ff9b9b;text-shadow:0 0 14px rgba(255,155,155,.45)}
+
+/* 车头那个思考框：它自己想说就说，只出现在这里，不进对话窗口。 */
+#T_say{position:fixed;transform:translate(-50%,-100%);pointer-events:none;display:none;
+ max-width:230px;padding:7px 11px;border-radius:11px;z-index:7;
+ background:rgba(10,16,20,.82);border:1px solid rgba(120,150,130,.28);
+ color:#b9c8d4;font:13px/1.45 "Segoe UI","Microsoft YaHei",sans-serif;letter-spacing:.02em;
+ box-shadow:0 4px 18px rgba(0,0,0,.45);backdrop-filter:blur(5px)}
+#T_say::after{content:"";position:absolute;left:50%;bottom:-5px;width:9px;height:9px;
+ margin-left:-4px;transform:rotate(45deg);background:rgba(10,16,20,.82);
+ border-right:1px solid rgba(120,150,130,.28);border-bottom:1px solid rgba(120,150,130,.28)}
+#T_say em{font-style:normal;color:#5f6f61;font-size:10px;letter-spacing:.12em;display:block;margin-bottom:2px}
+
+/* ---- 检验对话：右边一扇窗，问一句它自己接 --------------------------------------------------
+   生成一个语料都不查，只看它自己的权重（处境桶 + 二元表）；判分是说完才查表。 */
+#askBtn{position:fixed;right:20px;top:52px;z-index:9;padding:6px 11px;border-radius:6px;
+ border:1px solid rgba(120,150,130,.26);background:rgba(9,13,10,.7);color:#8ea79a;
+ font:11px/1.2 ui-monospace,Consolas,monospace;letter-spacing:.1em;cursor:pointer}
+#askBtn:hover{color:#59d3c8;border-color:rgba(89,211,200,.4)}
+#ask{position:fixed;right:0;top:0;bottom:0;width:372px;z-index:10;display:flex;flex-direction:column;
+ background:rgba(6,9,7,.93);border-left:1px solid rgba(120,150,130,.22);backdrop-filter:blur(9px);
+ transform:translateX(101%);transition:transform .22s ease}
+#ask.on{transform:translateX(0)}
+#ask .hd{flex:none;display:flex;align-items:baseline;justify-content:space-between;
+ padding:12px 14px 10px;border-bottom:1px solid rgba(120,150,130,.16)}
+#ask .hd b{font-weight:600;font-size:12px;letter-spacing:.12em;color:#59d3c8}
+#ask .hd u{text-decoration:none;font-size:10px;color:#5f6f61;letter-spacing:.06em}
+#ask .hd .x{cursor:pointer;color:#7d8c7d;font-size:16px;line-height:1;padding:0 4px}
+#ask .log{flex:1;overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:10px}
+#ask .msg{max-width:100%;font:12px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+#ask .msg.me{align-self:flex-end;background:rgba(89,211,200,.1);border:1px solid rgba(89,211,200,.22);
+ border-radius:8px 8px 2px 8px;padding:7px 10px;color:#cfd8cf}
+#ask .msg.me .who,#ask .msg.it .who{display:block;font:10px/1.4 ui-monospace,monospace;letter-spacing:.1em;color:#5f6f61;margin-bottom:3px}
+#ask .msg.it{align-self:flex-start;background:rgba(9,13,10,.8);border:1px solid rgba(120,150,130,.2);
+ border-radius:8px 8px 8px 2px;padding:7px 10px}
+#ask .msg.it .tk{display:inline-block;margin:2px 3px 0 0;padding:2px 6px 3px;border-radius:3px;
+ border:1px solid rgba(120,150,130,.2);color:#cfd8cf;font:15px/1.2 ui-monospace,Consolas,monospace}
+#ask .msg.it .tk.no{color:#8a6f6f;border-color:rgba(200,120,120,.28)}
+#ask .msg.it .tk small{display:block;font-size:9px;color:#5f6f61;letter-spacing:.02em}
+#ask .msg.sys{align-self:center;color:#6f8374;font-size:11px;text-align:center;line-height:1.6}
+#ask .ft{flex:none;border-top:1px solid rgba(120,150,130,.16);padding:10px 12px 12px}
+#ask .ft textarea{width:100%;height:56px;resize:none;padding:8px 9px;border-radius:6px;
+ border:1px solid rgba(120,150,130,.24);background:rgba(12,17,13,.9);color:#cfd8cf;
+ font:12px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;outline:none}
+#ask .ft .row{display:flex;align-items:center;gap:8px;margin-top:8px}
+#ask .ft button{flex:none;padding:7px 15px;border-radius:6px;border:1px solid rgba(89,211,200,.4);
+ background:rgba(89,211,200,.14);color:#a9efe6;font:12px/1.2 ui-monospace,monospace;cursor:pointer}
+#ask .ft button:disabled{opacity:.45;cursor:default}
+#ask .ft select{flex:none;padding:6px;border-radius:6px;border:1px solid rgba(120,150,130,.24);
+ background:rgba(12,17,13,.9);color:#a9b8ac;font:11px ui-monospace,monospace}
+#ask .ft .note{flex:1;text-align:right;font:10px/1.3 ui-monospace,monospace;color:#4f5f52}
+/* 计分卡片：语言核输出层这一拍分数最高的几个字号，谁高谁就有机会被选。 */
+#SCORE{position:fixed;left:18px;bottom:96px;z-index:8;width:216px;padding:10px 12px 11px;
+ border-radius:8px;border:1px solid rgba(120,150,130,.22);background:rgba(9,13,10,.82);
+ backdrop-filter:blur(6px);font:11px/1.4 ui-monospace,monospace;color:#b9c6bb}
+#SCORE b{display:block;font:600 10px/1.6 ui-monospace,monospace;letter-spacing:.16em;color:#59d3c8}
+#SCORE em{display:block;font-style:normal;font-size:9px;color:#5f6f61;margin-bottom:6px}
+#SCORE li{display:flex;align-items:center;gap:6px;list-style:none;margin:0 0 4px}
+#SCORE li .w{flex:none;min-width:52px;max-width:96px;overflow:hidden;text-overflow:ellipsis;
+ white-space:nowrap;color:#d7e2d6}
+#SCORE li .bar{flex:1;height:3px;border-radius:2px;background:rgba(89,211,200,.14)}
+#SCORE li .bar i{display:block;height:3px;border-radius:2px;background:rgba(89,211,200,.72)}
+#SCORE li .v{flex:none;width:34px;text-align:right;font-size:9px;color:#7d8c7d}
+#SCORE li .v em{display:inline;font-style:normal;font-size:8px;margin-left:1px;color:#59d3c8}
+#SCORE ul{margin:0;padding:0}
+#SCORE li.sc.up .w{color:#8ff0c4}
+#SCORE li.sc.dn .w{color:#e39a94}
+#SCORE li.sc.up .bar i{background:rgba(120,240,180,.8)}
+#SCORE li.sc.dn .bar i{background:rgba(230,140,130,.75)}
+#SCORE .tally{display:block;margin-top:5px;font-size:9px;letter-spacing:.06em;color:#6f8374}
+#SCORE .said{display:block;margin-top:5px;font-size:10px;line-height:1.6;color:#7d8c7d}
+#SCORE .said i{font-style:normal;margin-right:5px;padding:1px 4px;border-radius:3px;
+ border:1px solid rgba(120,150,130,.24)}
+#SCORE .said i.up{color:#8ff0c4;border-color:rgba(120,240,180,.4)}
+#SCORE .said i.dn{color:#e39a94;border-color:rgba(230,140,130,.4)}
+body.askon #mouth{right:392px}
+body.askon #hint{transform:translateX(calc(-50% - 186px))}</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<canvas id="ui"></canvas>
+
+<aside id="mouth">
+  <div class="left">
+    <div class="lt"><span>MOUTH / 嘴</span><b id="M_st">待接线</b></div>
+    <div id="M_ref">—　等语料窗口</div>
+    <div id="sayline"><span class="ph">—　等嘴：它还没有说出第一个子词 —</span></div>
+    <div id="ladder">
+      <span id="l1">合法 +1</span><span id="l2">二元 +4</span><span id="l3">三元 +16</span><span id="l4">长句 +64</span>
+    </div>
+  </div>
+  <div class="right">
+    <i>连击</i><b id="M_combo">—</b>
+    <i>本场</i><b id="M_sc">—</b>
+    <i>账占用</i><b id="M_fill">—</b>
+    <i>断在</i><b id="M_brk">—</b>
+  </div>
+</aside>
+<div id="M_say">·</div>
+<div id="T_say"><em>它自己在想</em><span>·</span></div>
+<div id="SCORE">
+  <b>计分</b>
+  <em>读出分 · 选字的依据（不是奖励分）</em>
+  <ul id="scList"><li><span class="w">等权重</span><span class="bar"><i style="width:0"></i></span><span class="v">—</span></li></ul>
+  <span id="scTally" class="tally">判过 0 句</span>
+  <span id="scGram" class="tally">人为 0/0 次　文法 0/0 字</span>
+  <span id="scFin" class="tally">说完整 0 / 0</span>
+  <span id="scSaid" class="said">—</span>
+</div>
+
+<button id="askBtn">检验对话</button>
+<aside id="ask">
+  <div class="hd">
+    <div><b>检验 / 对话</b><br><u>它听见你话里的词，多想一会儿，再用自己的读出回答</u></div>
+    <span class="x" id="askX">×</span>
+  </div>
+  <div class="log" id="askLog">
+    <div class="msg sys">问它一句，核会先把这句话里认得的词压进输入，再自己想一会儿，把那句回答发回来。<br>它自己平时想说的话只出现在车头上的思考框里，不会自动写到这里。</div>
+  </div>
+  <div class="ft">
+    <textarea id="askIn" placeholder="例如：你现在在想什么？路上有什么？"></textarea>
+    <div class="row">
+      <button id="askGo">发送</button>
+      <span class="note" id="askNote">核内读出 · 1024 字表</span>
+    </div>
+  </div>
+</aside>
+<div class="hud" id="state">
+  <span class="tag">STATE</span>
+  <b id="mood">未连接</b>
+  <span id="verb">waiting for the core</span>
+  <dl>
+    <dt>speed</dt><dd id="spd">0.00</dd>
+    <dt>odometer</dt><dd id="odo">0.0</dd>
+    <dt>hits</dt><dd id="hits">0</dd>
+    <dt>reward</dt><dd id="rw">0</dd>
+  </dl>
+</div>
+<div class="hud" id="core"><i id="dot"></i><span id="linkText">connecting</span></div><div id="hint">按住地面牵车　点车 +1　右键转视角　滚轮 远近</div>
+<div id="boot">LOADING FOREST</div>
+
+<script src="../js/scene/gltf-mesh.js"></script>
+<script>
+/* 一块平地、一圈松树、一台车在环道上跑。
+   场景全部现画：树和影子跟着 /stream 里的障碍圆走，车用仓库那台 toy_offroad。
+   这里没有第二套策略，位姿从行为核那边过来，页面只负责摆和照。 */
+(function () {
+  "use strict";
+
+  var canvas = document.getElementById('view');
+  var gl = canvas.getContext('webgl2', { antialias: true, alpha: false });
+  if (!gl) { document.getElementById('boot').textContent = 'NO WEBGL2'; return; }
+  var uic = document.getElementById('ui');
+  var uig = uic.getContext('2d');
+
+  /* ---------------- 小矩阵库 ---------------- */
+  function m4id() { return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]); }
+  function m4mul(a, b) {
+    var o = new Float32Array(16);
+    for (var c = 0; c < 4; c++) for (var r = 0; r < 4; r++) {
+      var s = 0;
+      for (var k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+      o[c * 4 + r] = s;
+    }
+    return o;
+  }
+  function m4persp(fovy, aspect, near, far) {
+    var f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+    return new Float32Array([f / aspect,0,0,0, 0,f,0,0, 0,0,(far + near) * nf,-1, 0,0,2 * far * near * nf,0]);
+  }
+  function m4look(eye, target, up) {
+    var zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+    var zl = Math.hypot(zx, zy, zz) || 1; zx /= zl; zy /= zl; zz /= zl;
+    var xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
+    var xl = Math.hypot(xx, xy, xz) || 1; xx /= xl; xy /= xl; xz /= xl;
+    var yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+    return new Float32Array([
+      xx, yx, zx, 0,
+      xy, yy, zy, 0,
+      xz, yz, zz, 0,
+      -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+      -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+      -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
+      1
+    ]);
+  }
+  function m4model(x, y, z, yaw, sx, sy, sz) {
+    var c = Math.cos(yaw), s = Math.sin(yaw);
+    return new Float32Array([
+      c * sx, 0, -s * sx, 0,
+      0, sy, 0, 0,
+      s * sz, 0, c * sz, 0,
+      x, y, z, 1
+    ]);
+  }
+
+  /* ---------------- 着色 ---------------- */
+  var VS = [
+    '#version 300 es',
+    'layout(location=0) in vec3 aPos;',
+    'layout(location=1) in vec3 aNormal;',
+    'layout(location=2) in vec3 aColor;',
+    'uniform mat4 uVP; uniform mat4 uModel;',
+    'out vec3 vN; out vec3 vC; out vec3 vW;',
+    'void main(){',
+    '  vec4 w = uModel * vec4(aPos,1.0);',
+    '  vW = w.xyz;',
+    '  vN = mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz) * aNormal;',
+    '  vC = aColor;',
+    '  gl_Position = uVP * w;',
+    '}'
+  ].join('\n');
+
+  var FS_SOLID = [
+    '#version 300 es',
+    'precision highp float;',
+    'in vec3 vN; in vec3 vC; in vec3 vW;',
+    'uniform vec3 uLight; uniform vec3 uAmbient; uniform vec3 uEye;',
+    'out vec4 outColor;',
+    'void main(){',
+    '  vec3 n = normalize(vN);',
+    '  float ndl = max(dot(n, uLight), 0.0);',
+    '  vec3 lit = vC * (uAmbient + vec3(0.95,0.92,0.80) * ndl * 0.62);',
+    '  float d = length(vW - uEye);',
+    '  lit *= 1.0 - smoothstep(28.0, 70.0, d) * 0.55;',
+    '  outColor = vec4(lit, 1.0);',
+    '}'
+  ].join('\n');
+
+  /* 地面：两米一格的网，近处才看得见，远处直接化进暗色里。 */
+  var FS_GROUND = [
+    '#version 300 es',
+    'precision highp float;',
+    'in vec3 vN; in vec3 vC; in vec3 vW;',
+    'uniform vec3 uEye;',
+    'out vec4 outColor;',
+    'void main(){',
+    '  vec2 gp = vW.xz * 0.5;',
+    '  vec2 gw = abs(fract(gp - 0.5) - 0.5) / max(fwidth(gp), vec2(0.0001));',
+    '  float grid = 1.0 - min(min(gw.x, gw.y), 1.0);',
+    '  float d = length(vW - uEye);',
+    '  float near = 1.0 - smoothstep(10.0, 60.0, d);',
+    '  vec3 base = vC;',
+    '  base = mix(base, base * 1.70 + vec3(0.022,0.028,0.022), grid * 0.30 * near);',
+    '  base = mix(base, base * 0.74, smoothstep(28.0, 110.0, d));',
+    '  outColor = vec4(base, 1.0);',
+    '}'
+  ].join('\n');
+
+  /* 线和环只画颜色，不参与光照。 */
+  var VS_LINE = [
+    '#version 300 es',
+    'layout(location=0) in vec3 aPos;',
+    'uniform mat4 uVP; uniform mat4 uModel;',
+    'void main(){ gl_Position = uVP * uModel * vec4(aPos,1.0); }'
+  ].join('\n');
+  var FS_LINE = [
+    '#version 300 es',
+    'precision highp float;',
+    'uniform vec4 uColor;',
+    'out vec4 outColor;',
+    'void main(){ outColor = uColor; }'
+  ].join('\n');
+
+  function compile(type, src) {
+    var s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(s) || 'shader');
+    }
+    return s;
+  }
+  function link(vs, fs) {
+    var p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(p) || 'program');
+    }
+    return p;
+  }
+
+  var progSolid = link(VS, FS_SOLID);
+  var progGround = link(VS, FS_GROUND);
+  var progLine = link(VS_LINE, FS_LINE);
+  var uni = {
+    line: {
+      vp: gl.getUniformLocation(progLine, 'uVP'),
+      model: gl.getUniformLocation(progLine, 'uModel'),
+      color: gl.getUniformLocation(progLine, 'uColor')
+    },
+    solid: {
+      vp: gl.getUniformLocation(progSolid, 'uVP'),
+      model: gl.getUniformLocation(progSolid, 'uModel'),
+      light: gl.getUniformLocation(progSolid, 'uLight'),
+      amb: gl.getUniformLocation(progSolid, 'uAmbient'),
+      eye: gl.getUniformLocation(progSolid, 'uEye')
+    },
+    ground: {
+      vp: gl.getUniformLocation(progGround, 'uVP'),
+      model: gl.getUniformLocation(progGround, 'uModel'),
+      eye: gl.getUniformLocation(progGround, 'uEye')
+    }
+  };
+
+  /* ---------------- 几何 ---------------- */
+  function mesh(pos, nor, col, idx) {
+    var o = { vao: gl.createVertexArray(), count: idx.length, mode: gl.TRIANGLES };
+    gl.bindVertexArray(o.vao);
+    function buf(data, loc, size) {
+      var b = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, b);
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+    }
+    buf(new Float32Array(pos), 0, 3);
+    buf(new Float32Array(nor), 1, 3);
+    buf(new Float32Array(col), 2, 3);
+    var ib = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(idx), gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    return o;
+  }
+
+  function cone(out, baseY, radius, height, color, seg) {
+    var start = out.pos.length / 3;
+    var tip = start;
+    out.pos.push(0, baseY + height, 0);
+    out.nor.push(0, 1, 0);
+    out.col.push(color[0] * 1.35, color[1] * 1.30, color[2] * 1.35);
+    for (var i = 0; i <= seg; i++) {
+      var a = i / seg * Math.PI * 2;
+      var cx = Math.cos(a), cz = Math.sin(a);
+      out.pos.push(cx * radius, baseY, cz * radius);
+      var nl = Math.hypot(radius, height) || 1;
+      out.nor.push(cx * height / nl, radius / nl, cz * height / nl);
+      out.col.push(color[0], color[1], color[2]);
+    }
+    for (var j = 0; j < seg; j++) {
+      out.idx.push(tip, start + 2 + j, start + 1 + j);
+    }
+  }
+
+  function trunk(out, radius, height, color, seg) {
+    var start = out.pos.length / 3;
+    for (var i = 0; i <= seg; i++) {
+      var a = i / seg * Math.PI * 2;
+      var cx = Math.cos(a), cz = Math.sin(a);
+      out.pos.push(cx * radius, 0, cz * radius);
+      out.nor.push(cx, 0, cz);
+      out.col.push(color[0], color[1], color[2]);
+      out.pos.push(cx * radius * 0.85, height, cz * radius * 0.85);
+      out.nor.push(cx, 0, cz);
+      out.col.push(color[0] * 1.1, color[1] * 1.1, color[2] * 1.1);
+    }
+    for (var j = 0; j < seg; j++) {
+      var a0 = start + j * 2, b0 = a0 + 1, a1 = a0 + 2, b1 = a0 + 3;
+      out.idx.push(a0, a1, b0, b0, a1, b1);
+    }
+  }
+
+  function disc(out, rx, rz, color, seg) {
+    var start = out.pos.length / 3;
+    out.pos.push(0, 0, 0);
+    out.nor.push(0, 1, 0);
+    out.col.push(color[0], color[1], color[2]);
+    for (var i = 0; i <= seg; i++) {
+      var a = i / seg * Math.PI * 2;
+      out.pos.push(Math.cos(a) * rx, 0, Math.sin(a) * rz);
+      out.nor.push(0, 1, 0);
+      out.col.push(color[0], color[1], color[2]);
+    }
+    for (var j = 0; j < seg; j++) out.idx.push(start, start + 1 + j, start + 2 + j);
+  }
+
+  function empty() { return { pos: [], nor: [], col: [], idx: [] }; }
+
+  /* 一棵简笔松树：一根干，两层宽锥。顶层收窄，别做成尖塔。 */
+  function pine(r, seed) {
+    var o = empty();
+    var h = 3.0 + r * 1.3;
+    var dark = seed % 2 ? [0.104, 0.140, 0.110] : [0.118, 0.158, 0.122];
+    var bark = [0.240, 0.158, 0.108];
+    trunk(o, r * 0.14, h * 0.36, bark, 6);
+    cone(o, h * 0.30, r * 0.96, h * 0.64, dark, 9);
+    cone(o, h * 0.63, r * 0.70, h * 0.42, dark, 9);
+    return o;
+  }
+
+  var GRID_HALF = 120;
+  var groundMesh = (function () {
+    var o = empty();
+    var c = [0.140, 0.152, 0.112];
+    var s = GRID_HALF;
+    o.pos.push(-s, 0, -s, s, 0, -s, s, 0, s, -s, 0, s);
+    for (var i = 0; i < 4; i++) { o.nor.push(0, 1, 0); o.col.push(c[0], c[1], c[2]); }
+    o.idx.push(0, 1, 2, 0, 2, 3);
+    return mesh(o.pos, o.nor, o.col, o.idx);
+  })();
+
+  /* ---------------- 场景对象 ---------------- */
+  var trees = [];      /* { mesh, x, z, shadow } */
+  var carParts = null;
+  var carVAO = [];
+  var trail = [];      /* [{x,z}] */
+  var trailVbo = null, trailVao = null;
+  var goalRing = null;
+  var goalDot = null;
+
+  /* 树影是一个拉长的椭圆，统一朝一个方向倒下去。
+     长度按树冠算，别用树高，不然近处的树影会拖到画面外。 */
+  var SHADOW_DIR = [-0.898, 0.441];
+  var SHADOW_YAW = 3.60;
+
+  function buildTrees(list) {
+    trees.length = 0;
+    for (var i = 0; i < list.length; i++) {
+      var o = list[i];
+      var geo = pine(o[2], i);
+      var treeMesh = mesh(geo.pos, geo.nor, geo.col, geo.idx);
+
+      var R = o[2] * 0.96;
+      var so = empty();
+      disc(so, R * 1.90, R * 0.82, [0.046, 0.058, 0.046], 20);
+      var shadowMesh = mesh(so.pos, so.nor, so.col, so.idx);
+
+      trees.push({
+        mesh: treeMesh, shadow: shadowMesh,
+        x: o[0], z: o[1], r: o[2],
+        sx: o[0] + SHADOW_DIR[0] * R * 1.58,
+        sz: o[1] + SHADOW_DIR[1] * R * 1.58
+      });
+    }
+  }
+
+  /* 目标：一圈细环 + 圆心一个实心点。环半径就是内核的到点阈值（0.35 m），
+     车一进圈就算够到，不会出现"人在圈里却不算数"。 */
+  function buildRing() {
+    var seg = 40, radius = 0.65;
+    var data = new Float32Array(seg * 3);
+    for (var i = 0; i < seg; i++) {
+      var a = i / seg * Math.PI * 2;
+      data[i * 3] = Math.cos(a) * radius;
+      data[i * 3 + 1] = 0;
+      data[i * 3 + 2] = Math.sin(a) * radius;
+    }
+    var vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    var b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    return { vao: vao, count: seg };
+  }
+
+  function buildGoalDot() {
+    var seg = 16, radius = 0.07;
+    var data = new Float32Array((seg + 2) * 3);
+    for (var i = 0; i <= seg; i++) {
+      var a = i / seg * Math.PI * 2;
+      var k = (i + 1) * 3;
+      data[k] = Math.cos(a) * radius;
+      data[k + 1] = 0;
+      data[k + 2] = Math.sin(a) * radius;
+    }
+    var vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    var b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    return { vao: vao, count: seg + 2 };
+  }
+
+  function ensureTrail() {
+    if (trailVao) return;
+    trailVao = gl.createVertexArray();
+    gl.bindVertexArray(trailVao);
+    trailVbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, trailVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(1200 * 3), gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+  }
+
+  /* ---------------- 相机 ---------------- */
+  var view = { yaw: -1.9, pitch: 0.95, dist: 22 };
+  var focus = [0, 0];
+  var focusReady = false;
+  var CAM = { eye: null, target: null };
+
+  /* 屏幕点打到地面上：用相机基向量直接求交，不碰矩阵布局。 */
+  function screenToGround(cx, cy) {
+    if (!CAM.eye || !CAM.target) return null;
+    var rect = canvas.getBoundingClientRect();
+    var nx = ((cx - rect.left) / rect.width) * 2 - 1;
+    var ny = 1 - ((cy - rect.top) / rect.height) * 2;
+    var f = [CAM.target[0] - CAM.eye[0], CAM.target[1] - CAM.eye[1], CAM.target[2] - CAM.eye[2]];
+    var fl = Math.hypot(f[0], f[1], f[2]);
+    if (fl < 1e-6) return null;
+    f[0] /= fl; f[1] /= fl; f[2] /= fl;
+    var r = [-f[2], 0, f[0]];
+    var rl = Math.hypot(r[0], r[2]);
+    if (rl < 1e-6) return null;
+    r[0] /= rl; r[2] /= rl;
+    var u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+    var tanH = Math.tan(22 * Math.PI / 180);
+    var aspect = rect.width / Math.max(1, rect.height);
+    var d = [
+      f[0] + r[0] * (nx * tanH * aspect) + u[0] * (ny * tanH),
+      f[1] + r[1] * (nx * tanH * aspect) + u[1] * (ny * tanH),
+      f[2] + r[2] * (nx * tanH * aspect) + u[2] * (ny * tanH)
+    ];
+    if (d[1] > -1e-4) return null;
+    var t = -CAM.eye[1] / d[1];
+    if (t < 0) return null;
+    return [CAM.eye[0] + d[0] * t, CAM.eye[2] + d[2] * t];
+  }
+
+  function sendCmd(op) {
+    try {
+      fetch('/cmd', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(op)
+      });
+    } catch (e) { /* 服务没在也不要紧，下一次再发 */ }
+  }
+
+  /* 相机基向量：屏幕<->地面两个方向都用它 */
+  function camBasis() {
+    if (!CAM.eye || !CAM.target) return null;
+    var f = [CAM.target[0] - CAM.eye[0], CAM.target[1] - CAM.eye[1], CAM.target[2] - CAM.eye[2]];
+    var fl = Math.hypot(f[0], f[1], f[2]);
+    if (fl < 1e-6) return null;
+    f[0] /= fl; f[1] /= fl; f[2] /= fl;
+    var r = [-f[2], 0, f[0]];
+    var rl = Math.hypot(r[0], r[2]);
+    if (rl < 1e-6) return null;
+    r[0] /= rl; r[2] /= rl;
+    var u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+    return { f: f, r: r, u: u };
+  }
+
+  /* 世界点投到屏幕像素：用来找车的屏幕位置，画绳子、判有没有点中它 */
+  function projectToScreen(x, y, z) {
+    var b = camBasis();
+    if (!b) return null;
+    var d = [x - CAM.eye[0], y - CAM.eye[1], z - CAM.eye[2]];
+    var cz = d[0] * b.f[0] + d[1] * b.f[1] + d[2] * b.f[2];
+    if (cz <= 0.05) return null;
+    var rect = canvas.getBoundingClientRect();
+    var tanH = Math.tan(22 * Math.PI / 180);
+    var aspect = rect.width / Math.max(1, rect.height);
+    var cx = d[0] * b.r[0] + d[1] * b.r[1] + d[2] * b.r[2];
+    var cy = d[0] * b.u[0] + d[1] * b.u[1] + d[2] * b.u[2];
+    var nx = cx / (cz * tanH * aspect);
+    var ny = cy / (cz * tanH);
+    return [rect.left + (nx * 0.5 + 0.5) * rect.width,
+            rect.top + (1 - (ny * 0.5 + 0.5)) * rect.height];
+  }
+
+  /* ---------------- 鼠标：绳子牵着走 ---------------- */
+  var mode = null;      /* 'rope' 牵 | 'pat' 点车 | 'orbit' 转视角 */
+  var px = 0, py = 0, moved = 0;
+  var rope = { on: false, mx: 0, my: 0 };
+  var floaters = [];
+  var lastGoal = 0;
+
+  function carScreen() {
+    if (!pose) return null;
+    return projectToScreen(pose.x, 0.30, pose.z);
+  }
+
+  function pat() {
+    sendCmd({ op: 'reward' });
+    var s = carScreen();
+    if (s) floaters.push({ t: performance.now(), x: s[0], y: s[1] - 26 });
+    if (floaters.length > 8) floaters.shift();
+  }
+
+  function pull(x, y) {
+    var g = screenToGround(x, y);
+    if (!g) return;
+    var now = performance.now();
+    if (now - lastGoal < 70) return;   /* 别把口子刷爆，车也跟不上 */
+    lastGoal = now;
+    /* 目标卡在车前方不远处：绳子松了它不必一路冲过去 */
+    var x2 = g[0], z2 = g[1];
+    if (pose) {
+      var dx = x2 - pose.x, dz = z2 - pose.z;
+      var d = Math.hypot(dx, dz);
+      var LIM = 3.2;
+      if (d > LIM) { x2 = pose.x + dx / d * LIM; z2 = pose.z + dz / d * LIM; }
+    }
+    sendCmd({ op: 'goal', x: +x2.toFixed(3), z: +z2.toFixed(3) });
+  }
+
+  canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+
+  canvas.addEventListener('pointerdown', function (e) {
+    px = e.clientX; py = e.clientY; moved = 0;
+    if (e.button === 2) {
+      mode = 'orbit';
+    } else if (e.button === 0) {
+      var s = carScreen();
+      if (s && Math.hypot(e.clientX - s[0], e.clientY - s[1]) < 64) {
+        /* 点在车上，不是在拉它：拍一下，给一分。 */
+        mode = 'pat';
+        pat();
+      } else if (screenToGround(e.clientX, e.clientY)) {
+        mode = 'rope';
+        rope.on = true; rope.mx = e.clientX; rope.my = e.clientY;
+        pull(e.clientX, e.clientY);
+      } else {
+        mode = 'orbit';
+      }
+    }
+    canvas.classList.add('drag');
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+  });
+
+  window.addEventListener('pointermove', function (e) {
+    if (!mode) return;
+    var dx = e.clientX - px, dy = e.clientY - py;
+    moved += Math.abs(dx) + Math.abs(dy);
+    if (mode === 'orbit') {
+      view.yaw -= dx * 0.005;
+      view.pitch = Math.max(0.30, Math.min(1.40, view.pitch - dy * 0.004));
+    } else if (mode === 'rope') {
+      rope.mx = e.clientX; rope.my = e.clientY;
+      pull(e.clientX, e.clientY);
+    }
+    px = e.clientX; py = e.clientY;
+  });
+
+  window.addEventListener('pointerup', function (e) {
+    /* 松手：绳交回去，它自己接着走。 */
+    if (mode === 'rope') { rope.on = false; sendCmd({ op: 'free' }); }
+    /* 右键没拖动，也算拍一下。 */
+    if (mode === 'orbit' && e.button === 2 && moved < 6) pat();
+    mode = null;
+    canvas.classList.remove('drag');
+    try { canvas.releasePointerCapture(e.pointerId); } catch (err) {}
+  });
+
+  /* 绳子与 +1：一层 2D 画在最上面，不碰 WebGL */
+  function drawUI() {
+    var w = uic.clientWidth, h = uic.clientHeight;
+    var dpr = uic.width / Math.max(1, w);
+    uig.setTransform(dpr, 0, 0, dpr, 0, 0);
+    uig.clearRect(0, 0, w, h);
+    if (rope.on) {
+      var s = carScreen();
+      if (s) {
+        var mx = rope.mx, my = rope.my;
+        var len = Math.hypot(mx - s[0], my - s[1]);
+        /* 挂钩点在车壳外：沿背离方向退一点，绳不压到车身 */
+        var hx = s[0], hy = s[1];
+        if (len > 1) { hx = s[0] + (s[0] - mx) / len * 22; hy = s[1] + (s[1] - my) / len * 22; }
+        var sag = Math.min(90, len * 0.26);
+        var cx1 = (hx + mx) / 2, cy1 = (hy + my) / 2 + sag;
+        /* 绳：先描一道暗底，再压一道亮麻色，暗林里才看得见 */
+        uig.lineCap = 'round';
+        uig.strokeStyle = 'rgba(24,20,12,.55)';
+        uig.lineWidth = 4.2;
+        uig.beginPath();
+        uig.moveTo(hx, hy);
+        uig.quadraticCurveTo(cx1, cy1, mx, my);
+        uig.stroke();
+        uig.strokeStyle = 'rgba(232,208,146,.92)';
+        uig.lineWidth = 2.2;
+        uig.stroke();
+        /* 车端挂钩 */
+        uig.fillStyle = 'rgba(232,208,146,.95)';
+        uig.beginPath();
+        uig.arc(hx, hy, 2.6, 0, Math.PI * 2);
+        uig.fill();
+        /* 手端绳环 */
+        uig.strokeStyle = 'rgba(232,208,146,.85)';
+        uig.lineWidth = 1.6;
+        uig.beginPath();
+        uig.arc(mx, my, 7, 0, Math.PI * 2);
+        uig.stroke();
+        uig.fillStyle = 'rgba(232,208,146,.9)';
+        uig.beginPath();
+        uig.arc(mx, my, 2.4, 0, Math.PI * 2);
+        uig.fill();
+      }
+    }
+    var now = performance.now();
+    floaters = floaters.filter(function (f) { return now - f.t < 900; });
+    for (var i = 0; i < floaters.length; i++) {
+      var f = floaters[i];
+      var k = (now - f.t) / 900;
+      uig.globalAlpha = 1 - k;
+      uig.fillStyle = '#8fe3b4';
+      uig.font = '600 16px "Segoe UI", system-ui, sans-serif';
+      uig.textAlign = 'center';
+      uig.fillText('+1', f.x, f.y - k * 34);
+      uig.globalAlpha = 1;
+    }
+  }
+  window.addEventListener('wheel', function (e) {
+    view.dist = Math.max(7, Math.min(60, view.dist + e.deltaY * 0.014));
+  }, { passive: true });
+
+  function resize() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    var w = Math.max(1, Math.round(window.innerWidth * dpr));
+    var h = Math.max(1, Math.round(window.innerHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w; canvas.height = h;
+    }
+    if (uic.width !== w || uic.height !== h) {
+      uic.width = w; uic.height = h;
+    }
+  }
+  resize();
+  window.addEventListener('resize', resize);
+
+  /* ---------------- 连接 ---------------- */
+  var coreLive = false;
+  var pose = null;
+  var odometer = 0, lastX = 0, lastZ = 0, hasLast = false;
+  var moodEl = document.getElementById('mood');
+  var verbEl = document.getElementById('verb');
+  var spdEl = document.getElementById('spd');
+  var odoEl = document.getElementById('odo');
+  var hitsEl = document.getElementById('hits');
+  var rwEl = document.getElementById('rw');
+  var dotEl = document.getElementById('dot');
+  var linkEl = document.getElementById('linkText');
+  var bootEl = document.getElementById('boot');
+
+  var MOOD_CN = ['休息', '空闲', '环视', '趋近', '专注', '退避'];
+  var MOOD_EN = ['rest', 'idle', 'scan', 'seek', 'work', 'avoid'];
+  var MOOD_COLOR = ['#8d9a8d', '#7d8c7d', '#5fc8c0', '#6fd6a8', '#5b9ee8', '#e8834f'];
+
+  var goal = [0, 0];
+  var goalReady = false;
+
+  function coreDown(text) {
+    coreLive = false;
+    pose = null;
+    hasLast = false;
+    trail.length = 0;
+    dotEl.classList.remove('on');
+    linkEl.textContent = text;
+    moodEl.textContent = '无核';
+    verbEl.textContent = 'no core';
+    moodEl.style.color = '#7a8a7d';
+    spdEl.textContent = '—';
+    odoEl.textContent = '—';
+    hitsEl.textContent = '—';
+    rwEl.textContent = '—';
+    odometer = 0;
+  }
+
+  function connect() {
+    var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    var ws;
+    try { ws = new WebSocket(proto + '//' + location.host + '/stream'); }
+    catch (e) { setTimeout(connect, 900); return; }
+
+    ws.onopen = function () {
+      dotEl.classList.add('on');
+      linkEl.textContent = 'wait · core';
+    };
+    ws.onclose = function () {
+      coreDown('lost · retry');
+      setTimeout(connect, 900);
+    };
+    ws.onmessage = function (ev) {
+      var msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (window.MOUTH_FEED) window.MOUTH_FEED(msg);
+      if (window.AEVUM_THINK) window.AEVUM_THINK(msg);
+      if (window.AEVUM_SCORE) window.AEVUM_SCORE(msg);
+      if (window.MOUTH_ASK) window.MOUTH_ASK(msg);
+      if (msg.type === 'core') {
+        window.CORE_LIVE = (msg.state === 'running');
+        if (msg.state === 'running') {
+          coreLive = true;
+          dotEl.classList.add('on');
+          linkEl.textContent = 'live';
+          bootEl.classList.add('gone');
+        } else {
+          coreDown(msg.state === 'exited' ? 'core gone' : 'no core');
+        }
+        return;
+      }
+      if (msg.type === 'world') {
+        buildTrees(msg.obs || []);
+        return;
+      }
+      if (msg.type !== 'pose') return;
+      if (!coreLive) return;
+
+      var m = MOOD_EN.indexOf(msg.mood);
+      if (m >= 0) {
+        moodEl.textContent = MOOD_CN[m];
+        verbEl.textContent = msg.mood;
+        moodEl.style.color = MOOD_COLOR[m];
+      }
+      spdEl.textContent = Number(msg.v || 0).toFixed(2);
+      hitsEl.textContent = msg.hits == null ? 0 : msg.hits;
+      rwEl.textContent = msg.rw == null ? 0 : msg.rw;
+
+      var mv = NaN;
+      if (hasLast) {
+        var dx = msg.x - lastX, dz = msg.z - lastZ;
+        var d = Math.sqrt(dx * dx + dz * dz);
+        if (d > 0.01) mv = Math.atan2(dz, dx);
+        odometer += d;
+        odoEl.textContent = odometer.toFixed(1);
+        if (d > 0.08 && d < 1.5) {
+          trail.push([msg.x, msg.z]);
+          if (trail.length > 1200) trail.shift();
+        }
+      }
+      lastX = msg.x; lastZ = msg.z; hasLast = true;
+
+      if (msg.tx != null && msg.tz != null) { goal[0] = msg.tx; goal[1] = msg.tz; goalReady = true; }
+
+      /* 车头在模型 +x 侧；m4model 把局部 x 轴送到 (cos yaw, -sin yaw)，
+         要让车头对上核的 head，取 yaw = -h。 */
+      pose = { x: msg.x, z: msg.z, h: msg.h, yaw: -msg.h, v: msg.v };
+      window.POS = { x: msg.x, z: msg.z, v: msg.v, mood: msg.mood };
+      if (!focusReady) { focus[0] = pose.x; focus[1] = pose.z; focusReady = true; }
+    };
+  }
+
+  /* ---------------- 车 ---------------- */
+  function setCar(parts) {
+    carParts = parts;
+    carVAO = parts.map(function (p) {
+      var col = new Float32Array(p.positions.length);
+      for (var i = 0; i < p.positions.length / 3; i++) {
+        col[i * 3] = p.color[0];
+        col[i * 3 + 1] = p.color[1];
+        col[i * 3 + 2] = p.color[2];
+      }
+      var nor = p.normals || new Float32Array(p.positions.length);
+      return mesh(p.positions, nor, col, p.indices);
+    });
+  }
+
+  if (window.AEVUM_GLTF) {
+    window.AEVUM_GLTF.load('../models/vehicle/toy_offroad.gltf')
+      .then(setCar)
+      .catch(function (e) { console.warn('[forest] 车模没读进来', e); });
+  }
+
+  /* ---------------- 主循环 ---------------- */
+  var CAR_SCALE = 4.6;
+
+  /* 本地模拟核：没有 /stream 时，页面自己沿环道给出位姿，替真的行为核站岗 */
+
+  function frame() {
+    requestAnimationFrame(frame);
+    resize();
+
+    if (pose) {
+      window.CAR_SCREEN = carScreen;
+
+      focus[0] += (pose.x - focus[0]) * 0.10;
+      focus[1] += (pose.z - focus[1]) * 0.10;
+    }
+
+    var w = canvas.width, h = canvas.height;
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(0.060, 0.074, 0.058, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.disable(gl.CULL_FACE);
+
+    var horiz = Math.cos(view.pitch) * view.dist;
+    var lift = Math.sin(view.pitch) * view.dist;
+    var eye = [
+      focus[0] + Math.sin(view.yaw) * horiz,
+      lift,
+      focus[1] + Math.cos(view.yaw) * horiz
+    ];
+    var target = [focus[0], 0.6, focus[1]];
+    CAM.eye = eye;
+    CAM.target = target;
+    var vp = m4mul(m4persp(44 * Math.PI / 180, w / h, 0.1, 400), m4look(eye, target, [0, 1, 0]));
+    var light = (function () {
+      var l = [0.42, 0.80, 0.30], n = Math.hypot(l[0], l[1], l[2]);
+      return [l[0] / n, l[1] / n, l[2] / n];
+    })();
+
+    /* 地面 */
+    gl.useProgram(progGround);
+    gl.uniformMatrix4fv(uni.ground.vp, false, vp);
+    gl.uniformMatrix4fv(uni.ground.model, false, m4id());
+    gl.uniform3fv(uni.ground.eye, new Float32Array(eye));
+    gl.bindVertexArray(groundMesh.vao);
+    gl.drawElements(gl.TRIANGLES, groundMesh.count, gl.UNSIGNED_INT, 0);
+
+    /* 影子：纯色四边形，统一朝右下倒，压在地面上 */
+    gl.useProgram(progLine);
+    gl.uniformMatrix4fv(uni.line.vp, false, vp);
+    gl.uniform4f(uni.line.color, 0.052, 0.064, 0.052, 1.0);
+    for (var i = 0; i < trees.length; i++) {
+      var t = trees[i];
+      gl.uniformMatrix4fv(uni.line.model, false,
+        m4model(t.sx, 0.012, t.sz, SHADOW_YAW, 1, 1, 1));
+      gl.bindVertexArray(t.shadow.vao);
+      gl.drawElements(gl.TRIANGLES, t.shadow.count, gl.UNSIGNED_INT, 0);
+    }
+
+    /* 树 */
+    gl.useProgram(progSolid);
+    gl.uniformMatrix4fv(uni.solid.vp, false, vp);
+    gl.uniform3fv(uni.solid.light, new Float32Array(light));
+    gl.uniform3f(uni.solid.amb, 0.58, 0.60, 0.52);
+    gl.uniform3fv(uni.solid.eye, new Float32Array(eye));
+    for (var j = 0; j < trees.length; j++) {
+      var tr = trees[j];
+      gl.uniformMatrix4fv(uni.solid.model, false, m4model(tr.x, 0, tr.z, 0, 1, 1, 1));
+      gl.bindVertexArray(tr.mesh.vao);
+      gl.drawElements(gl.TRIANGLES, tr.mesh.count, gl.UNSIGNED_INT, 0);
+    }
+
+    /* 目标：环 + 圈心那个点 */
+    if (!goalRing) goalRing = buildRing();
+    if (!goalDot) goalDot = buildGoalDot();
+    if (goalReady) {
+      var gm = m4model(goal[0], 0.05, goal[1], 0, 1, 1, 1);
+      gl.useProgram(progLine);
+      gl.uniformMatrix4fv(uni.line.vp, false, vp);
+      gl.uniform4f(uni.line.color, 0.45, 0.92, 0.70, 1.0);
+      gl.uniformMatrix4fv(uni.line.model, false, gm);
+      gl.bindVertexArray(goalRing.vao);
+      gl.drawArrays(gl.LINE_LOOP, 0, goalRing.count);
+      gl.uniform4f(uni.line.color, 0.72, 1.0, 0.86, 1.0);
+      gl.bindVertexArray(goalDot.vao);
+      gl.drawArrays(gl.TRIANGLE_FAN, 0, goalDot.count);
+    }
+
+    /* 轨迹：车走过的路，一条细线，越旧越淡由深度自己处理 */
+    if (trail.length > 1) {
+      ensureTrail();
+      var arr = new Float32Array(trail.length * 3);
+      for (var k = 0; k < trail.length; k++) {
+        arr[k * 3] = trail[k][0];
+        arr[k * 3 + 1] = 0.045;
+        arr[k * 3 + 2] = trail[k][1];
+      }
+      gl.useProgram(progLine);
+      gl.uniformMatrix4fv(uni.line.vp, false, vp);
+      gl.uniform4f(uni.line.color, 0.56, 0.90, 0.75, 1.0);
+      gl.uniformMatrix4fv(uni.line.model, false, m4id());
+      gl.bindVertexArray(trailVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, trailVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, arr);
+      gl.drawArrays(gl.LINE_STRIP, 0, trail.length);
+    }
+
+    /* 车 */
+    gl.useProgram(progSolid);
+    if (pose && carVAO.length) {
+      var model = m4model(pose.x, 0, pose.z, pose.yaw, CAR_SCALE, CAR_SCALE, CAR_SCALE);
+      gl.uniformMatrix4fv(uni.solid.model, false, model);
+      for (var q = 0; q < carVAO.length; q++) {
+        gl.bindVertexArray(carVAO[q].vao);
+        gl.drawElements(gl.TRIANGLES, carVAO[q].count, gl.UNSIGNED_INT, 0);
+      }
+    }
+
+    gl.bindVertexArray(null);
+    drawUI();
+  }
+
+  connect();
+  requestAnimationFrame(frame);
+  /* 连不上也得把画面放出来，不然一直停在 LOADING。 */
+  setTimeout(function () { bootEl.classList.add('gone'); }, 2200);
+})();
+</script>
+<script>
+/* 嘴这一层：只显示从 /stream 真进来的 mouth 字段；没有就摆空位，绝不自己造字。
+   内核要给就这么给（同一条 pose 流里带）：
+   {"mouth":{"ref":"语料这拍的参照段","cur":{"i":1234,"s":"子"},
+             "w":[{"i":..,"s":".."}...],"hit":0..4,"combo":7,"sc":312,"fill":0.37,"brk":0}}
+   hit：0 断句 / 1 合法 / 2 二元 / 3 三元 / 4 长句
+   气泡跟着 forest 暴露的 carScreen 走。 */
+(function () {
+  "use strict";
+  var elSt = document.getElementById('M_st');
+  var elRef = document.getElementById('M_ref');
+  var line = document.getElementById('sayline');
+  var lds = [null, document.getElementById('l1'), document.getElementById('l2'),
+             document.getElementById('l3'), document.getElementById('l4')];
+  var elCombo = document.getElementById('M_combo');
+  var elSc = document.getElementById('M_sc');
+  var elFill = document.getElementById('M_fill');
+  var elBrk = document.getElementById('M_brk');
+  var b = document.getElementById('M_say');
+  var seen = 0, t0 = performance.now(), curText = '', sayUntil = 0;
+
+  function paintLadder(hit) {
+    for (var k = 1; k <= 4; k++) {
+      lds[k].classList.toggle('on', hit === k);
+      lds[k].classList.toggle('hi', hit === 4);
+    }
+  }
+
+  window.MOUTH_FEED = function (msg) {
+    var m = msg && msg.mouth;
+    if (!m) return;
+    try {
+    seen += 1;
+    elSt.textContent = 'live';
+    if (m.ref) elRef.textContent = String(m.ref).slice(-180);
+    if (m.w && m.w.length) {
+      while (line.firstChild) line.removeChild(line.firstChild);
+      var arr = m.w.slice(-26);
+      for (var i = 0; i < arr.length; i++) {
+        var t = document.createElement('span');
+        t.className = 'tk' + (i === arr.length - 1 ? ' new' : '');
+        t.textContent = (arr[i].s != null ? arr[i].s : ('#' + arr[i].i));
+        t.title = '#' + arr[i].i;
+        line.appendChild(t);
+      }
+    }
+    if (m.hit != null) paintLadder(Number(m.hit));
+    if (m.combo != null) elCombo.textContent = m.combo;
+    if (m.sc != null) elSc.textContent = m.sc;
+    if (m.fill != null) elFill.textContent = (Number(m.fill) * 100).toFixed(0) + '%';
+    if (m.brk != null) elBrk.textContent = m.brk > 0 ? ('第 ' + m.brk + ' 个') : '—';
+    if (m.cur && m.cur.s) { curText = m.cur.s; sayUntil = performance.now() + 1400; }
+    } catch (e) { elSt.textContent = 'feed error'; }
+  };
+
+  function follow() {
+    if (curText && performance.now() < sayUntil && window.CAR_SCREEN) {
+      var sc = window.CAR_SCREEN();
+      if (sc && sc.length === 2) {
+        b.textContent = curText;
+        b.style.display = 'block';
+        b.style.left = Math.round(sc[0]) + 'px';
+        b.style.top = Math.round(sc[1] - 30) + 'px';
+      } else { b.style.display = 'none'; }
+    } else { b.style.display = 'none'; }
+    if (!seen && performance.now() - t0 > 4000) {
+      elSt.textContent = '待接线 · 流里没有 mouth 字段';
+    }
+    requestAnimationFrame(follow);
+  }
+  requestAnimationFrame(follow);
+})();
+</script>
+<script>
+/*
+ * 思考框 + 检验对话，共用同一条 WS 流，不另开连接。
+ *
+ *   思考框（车头上）：核每 10 拍发一条 thinktext，是它自己按分数挑字说的。
+ *                    这里只贴在车头上，不进对话窗口——想说就说，不用人问。
+ *   对话窗口：人问一句 → /cmd {op:'ask'} → 核听见这句话里认得的词、多想一会儿、
+ *            用它自己的读出把那句回答发回来（say, kind:'dialog'）。
+ *            没人问就没有内容；页面不自己造字、也不查语料。
+ */
+(function () {
+  var btn = document.getElementById('askBtn');
+  var box = document.getElementById('ask');
+  var log = document.getElementById('askLog');
+  var inp = document.getElementById('askIn');
+  var go = document.getElementById('askGo');
+  var note = document.getElementById('askNote');
+  var x = document.getElementById('askX');
+  var tSay = document.getElementById('T_say');
+  var tText = tSay ? tSay.querySelector('span') : null;
+  var scList = document.getElementById('scList');
+  var scTally = document.getElementById('scTally');
+  var scSaid = document.getElementById('scSaid');
+  var scGram = document.getElementById('scGram');
+  var scFin = document.getElementById('scFin');
+
+  var waiting = 0;
+  var thinkUntil = 0;          /* 思考框显示到这个时刻为止 */
+  var pending = [];            /* 还没回来的问题：一问一答对得上 */
+
+  function bubble(kind, html) {
+    var d = document.createElement('div');
+    d.className = 'msg ' + kind;
+    d.innerHTML = html;
+    log.appendChild(d);
+    log.scrollTop = log.scrollHeight;
+    while (log.childNodes.length > 60) log.removeChild(log.firstChild);
+    return d;
+  }
+
+  btn.onclick = function () {
+    box.classList.toggle('on');
+    document.body.classList.toggle('askon', box.classList.contains('on'));
+  };
+  x.onclick = function () {
+    box.classList.remove('on');
+    document.body.classList.remove('askon');
+  };
+
+  function esc(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  inp.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(); }
+  });
+  go.onclick = submit;
+
+  function submit() {
+    var text = inp.value.trim();
+    if (!text) return;
+    bubble('me', '<span class="who">我</span>' + esc(text));
+    inp.value = '';
+    waiting++;
+    pending.push(text);
+    go.disabled = true;
+    bubble('sys', '交给核了：它听见这句话里认得的词，就往那几个方向多想一会儿，再自己开口。');
+    fetch('/cmd', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ op: 'ask', text: text })
+    }).catch(function () {
+      waiting = Math.max(0, waiting - 1);
+      go.disabled = false;
+      bubble('sys', '发不出去：服务端没接住。/cmd 没回话。');
+    });
+  }
+
+  /* 计分卡片：读出分是选字依据；下面那本账是奖励，人为和文法是它的两个来源。 */
+  window.AEVUM_SCORE = function (msg) {
+    if (!msg || msg.type !== 'score' || !scList) return;
+    var rows = '', i, t, v, pct, mk, o, sign, said = '', s, si, mx = 0, gk = 0, src = '';
+
+    for (i = 0; i < (msg.top || []).length; i++) {
+      v = Math.abs(Number(msg.top[i].v) || 0);
+      if (v > mx) mx = v;
+    }
+    for (i = 0; i < (msg.top || []).length; i++) {
+      t = msg.top[i];
+      v = Number(t.v) || 0;
+      mk = Number(t.m) || 0;
+      o = Number(t.o) || 0;
+      pct = mx > 0 ? Math.min(1, Math.abs(v) / mx) : 0;
+      sign = mk > 0 ? ' up' : (mk < 0 ? ' dn' : '');
+      src = o === 2 ? '法' : (o === 1 ? '人' : '');
+      rows += '<li class="sc' + sign + '"><span class="w">' + esc(t.w || '?') + '</span>' +
+        '<span class="bar"><i style="width:' + Math.round(pct * 100) + '%"></i></span>' +
+        '<span class="v">' + v.toFixed(1) + (mk > 0 ? ' ↑' : mk < 0 ? ' ↓' : '') +
+        (src ? '<em>' + src + '</em>' : '') + '</span></li>';
+    }
+    scList.innerHTML = rows;
+    /* 一本账：总计在前，两个来源在后。文法不是和奖励并列的第四条，
+       它是奖励的一个来源——两边改的是同一张读出表。 */
+    if (scTally) {
+      /* 判过多少句：这是句子数，不是奖惩次数。 */
+      scTally.textContent = '判过 ' + (Number(msg.ft) || 0) + ' 句';
+    }
+    if (scGram) {
+      /* 单位分开写：人按"次"（点一下算一次），文法按"字"（每判一个字算一次）。 */
+      scGram.textContent = '人为 ' + (Number(msg.rp) || 0) + '/' +
+        (Number(msg.rn) || 0) + ' 次　文法 ' +
+        (msg.gr ? (Number(msg.gr.p) || 0) : 0) + '/' +
+        (msg.gr ? (Number(msg.gr.n) || 0) : 0) + ' 字';
+      scGram.style.display = '';
+    }
+    /* 学没学到看这个：能收尾的句子占判过的句子。 */
+    if (scFin) {
+      var ft = Number(msg.ft) || 0, fs = Number(msg.fs) || 0;
+
+      scFin.textContent = '说完整 ' + fs + ' / ' + ft +
+        (ft ? '（' + Math.round(fs * 100 / ft) + '%）' : '');
+    }
+    if (scSaid) {
+      for (i = 0; i < (msg.said || []).length; i++) {
+        s = msg.said[i];
+        si = Number(s.m) || 0;
+        /* g：1 落在文法允许的词类，2 第一处破格，0 破格后不判。 */
+        gk = Number(s.g) || 0;
+        said += '<i class="' + (si > 0 ? 'up' : si < 0 ? 'dn' : '') + ' g' + gk + '">' +
+          esc(s.w || '?') + (si > 0 ? '↑' : si < 0 ? '↓' : '') +
+          (gk === 1 ? '✓' : gk === 2 ? '✗' : '') + '</i>';
+      }
+      scSaid.innerHTML = said;
+    }
+  };
+
+  /* 车头上的思考框：核自己想说就说，这里只贴上去，不进对话窗口。 */
+  window.AEVUM_THINK = function (msg) {
+    if (!msg || !tSay) return;
+    if (msg.type === 'thinktext') {
+      if (!msg.text) return;
+      tText.textContent = msg.text;
+      thinkUntil = performance.now() + 2600;
+      tSay.style.display = 'block';
+    }
+  };
+
+  window.MOUTH_ASK = function (msg) {
+    if (!msg) return;
+    /* 对话只认核发回来的回答：没人问就没有内容。 */
+    if (msg.type !== 'say' || msg.kind !== 'dialog') return;
+    waiting = Math.max(0, waiting - 1);
+    go.disabled = waiting <= 0 ? false : true;
+    pending.shift();
+    var t = msg.text ? String(msg.text) : '（它这一次没接上来）';
+    bubble('it', '<span class="who">它 · 自己的读出</span>' + esc(t));
+  };
+
+  /* 车走哪、思考框跟到哪；没人说话就自己收起来。 */
+  function followBubble() {
+    if (tSay && performance.now() < thinkUntil && window.CAR_SCREEN) {
+      var sc = window.CAR_SCREEN();
+      if (sc && sc.length === 2) {
+        tSay.style.left = Math.round(sc[0]) + 'px';
+        tSay.style.top = Math.round(sc[1] - 34) + 'px';
+      } else { tSay.style.display = 'none'; }
+    } else if (tSay) { tSay.style.display = 'none'; }
+    requestAnimationFrame(followBubble);
+  }
+  requestAnimationFrame(followBubble);
+
+  go.disabled = false;
+  note.textContent = '核内读出 · 1024 字表';
+})();
+</script>
+</body>
+</html>
+
+
+
