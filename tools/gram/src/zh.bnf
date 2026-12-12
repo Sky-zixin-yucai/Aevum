@@ -1,0 +1,44 @@
+# 中文句内结构（骨架版）
+#
+# 约定：
+#   以 % 开头的是终结符（词类），其余都是非终结符；
+#   # 起注释；一条产生式一行，右部用空格分开；
+#   右部留空表示 epsilon；同一左部写多行就是多条选择。
+#
+# 中文全在 gram/zh.lex 里，本文件不认识任何一个汉字。
+# 加一条句式只改这里，重编都不必。
+
+S       -> CL
+S       -> CL %EOS
+
+# 单句：主语 + 谓语
+CL      -> NOM PRED
+# 并列小句
+CL      -> CL %COMMA CL
+
+# 关联词配对：因为 A 所以 B / 虽然 A 但是 B / 如果 A 就 B
+CL      -> %CONJ CL %CONJ CL
+
+NOM     -> %PRON
+NOM     -> %N
+NOM     -> %DET %N
+NOM     -> %NUM %M %N
+NOM     -> %NUM %M
+NOM     -> NOM %PART
+NOM     -> %N %N
+# 名词连排：我 + 今天 / 我的 + 车 / 今天 + 天气
+NOM     -> NOM NOM
+
+PRED    -> %V
+PRED    -> %V NOM
+PRED    -> %V PRED
+PRED    -> %ADJ
+PRED    -> %NEG PRED
+PRED    -> %ADV PRED
+PRED    -> %MOD PRED
+PRED    -> PRED %PART
+# 动词 + 了/过/着：吃了 / 吃了两个苹果 / 看过了这本书
+PRED    -> %V %PART
+PRED    -> %V %PART NOM
+# 介词短语：在家吃饭 / 给他钱
+PRED    -> %PREP NOM PRED

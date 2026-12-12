@@ -1,0 +1,31 @@
+# 人工特批：这些字只当一个类，优先于语料统计的结果。
+# 格式：字<TAB>类[,类]
+# 这里只放单字——多字的词放进 gram/zh.lex，因为字级表按字落。
+# 放的全是统计分不出来的东西：否定词、情态词、程度副词、标点。
+
+不	%NEG
+没	%NEG
+别	%NEG
+未	%NEG
+
+能	%MOD
+会	%MOD
+要	%MOD
+
+很	%ADV
+太	%ADV
+更	%ADV
+最	%ADV
+也	%ADV
+都	%ADV
+就	%ADV
+才	%ADV
+
+。	%EOS
+！	%EOS
+？	%EOS
+；	%EOS
+
+，	%COMMA
+、	%COMMA
+：	%COMMA

@@ -4,11 +4,12 @@
 #   .\build.ps1 -What initbig       编"造新模型"的小工具，产出 build\initbig.exe
 #   .\build.ps1 -What fresh        编 initbig 并跑一次，产出一份全新 .state（随机初值，不继承旧件）
 #   .\build.ps1 -What train         编 GPU 训练器（train.cu），产出 build\train12m.exe
-#   .\build.ps1 -What all           三样都编
+#   .\build.ps1 -What gram          生成 grammar\（手写三件 + 统计出来的 zh.auto），只出数据，不编代码
+#   .\build.ps1 -What all           都来一遍
 #
 # 形状与词表只写在这一段：改宽度、改词表就改这里，别再靠记命令行。
 param(
-    [ValidateSet('driver', 'initbig', 'fresh', 'train', 'merge', 'all')][string]$What = 'driver',
+    [ValidateSet('driver', 'initbig', 'fresh', 'train', 'merge', 'gram', 'all')][string]$What = 'driver',
     [int]$Vocab = 50257,      # 子词表尺寸
     [int]$Hid = 3328,         # 12M 那份的隐藏宽度
     [int]$Dim = 128,          # 注意力/嵌入宽度
@@ -116,11 +117,25 @@ function Build-Merge {
     "编好 build\m12mk.exe（把语言件装成主件的段 4：m12mk <主件> <语言件> <合并件> <steps>）"
 }
 
+# grammar\ 不进版本库，但 driver 跑 --gram 要读它。手写源在 tools\gram\src\，
+# zh.auto 现场统计出来——别人克隆仓库后跑这一条就能得到自己那份。
+function Build-Gram {
+    New-Item -ItemType Directory -Force -Path grammar | Out-Null
+    Copy-Item tools\gram\src\zh.bnf, tools\gram\src\zh.lex, tools\gram\src\zh.force grammar\ -Force
+    $py = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $py) { throw "找不到 python；zh.auto 要由 tools\gram\gen_auto.py 统计出来" }
+    & python tools\gram\gen_auto.py --bnf tools\gram\src\zh.bnf `
+        --lex tools\gram\src\zh.lex --force tools\gram\src\zh.force --out grammar\zh.auto
+    if ($LASTEXITCODE -ne 0) { throw "生成 zh.auto 失败，退出码 $LASTEXITCODE" }
+    Get-ChildItem grammar | ForEach-Object { "  grammar\{0}  {1} 字节" -f $_.Name, $_.Length }
+}
+
 switch ($What) {
     'driver'  { Build-Driver }
     'initbig' { Build-InitBig }
     'fresh'   { Build-Fresh }
     'train'   { Build-Train }
     'merge'   { Build-Merge }
-    'all'     { Build-Driver; Build-InitBig; Build-Train; Build-Merge }
+    'gram'    { Build-Gram }
+    'all'     { Build-Driver; Build-InitBig; Build-Train; Build-Merge; Build-Gram }
 }
