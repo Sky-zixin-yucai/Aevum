@@ -40,6 +40,8 @@ const MIME = {
 
 const clients = new Set();
 let worldMsg = null;   // 场地只报一次，晚连的人也要拿到
+let thinkSeen = 0;     // 思考环帧计数，只为留痕
+let vocabMsg = null;   // 词表也只报一次，同理
 let driver = null;
 
 /* 位姿一律现取现发：没有缓存回放，核不在就没有车。 */
@@ -65,6 +67,13 @@ function frame(text) {
 
 function broadcast(line) {
   if (!worldMsg && line.indexOf('"world"') >= 0) worldMsg = line;
+  /* 词表只发一次，后连上来的页面也要拿得到，不然没法按它认字写一句。 */
+  if (line.indexOf('"vocab"') >= 0) vocabMsg = line;
+  /* 检验对话的回话留一行在 stderr 里，出问题时能看出是核没说话还是没送到。 */
+  if (line.indexOf('"mouth_probe"') >= 0) console.error('[probe] ' + line.slice(0, 240));
+  /* 思考环：每 20 帧留一行痕，证明后台一直在想，又不刷屏。 */
+  if (line.indexOf('"think"') >= 0 && (thinkSeen++ % 20) === 0)
+    console.error('[think] ' + line.slice(0, 260));
   const buf = frame(line);
   for (const ws of clients) {
     try { ws.write(buf); } catch (e) { clients.delete(ws); }
@@ -90,6 +99,13 @@ const server = http.createServer((req, res) => {
         else if (j.op === 'goal' && isFinite(j.x) && isFinite(j.z)) line = 'goal ' + j.x + ' ' + j.z + '\n';
         else if (j.op === 'free') line = 'free\n';
         else if (j.op === 'reward') line = 'reward\n';
+        else if (j.op === 'talk' && isFinite(j.id)) {
+          const n = Math.max(1, Math.min(24, Math.floor(j.n || 8)));
+          line = 'talk ' + Math.floor(j.id) + ' ' + n + '\n';
+        } else if (j.op === 'ask' && typeof j.text === 'string') {
+          /* 一句人话原样交给核：听得懂多少是它自己的事。 */
+          line = 'ask ' + j.text.slice(0, 300).replace(/[\r\n]+/g, ' ') + '\n';
+        }
       } catch (e) { line = ''; }
       if (line) cmdSock.send(line, CMD_PORT, '127.0.0.1');
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -106,7 +122,12 @@ const server = http.createServer((req, res) => {
   if (url.endsWith('/')) file = path.join(file, 'index.html');
   fs.readFile(file, (err, data) => {
     if (err) { res.writeHead(404).end('not found'); return; }
-    res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
+    /* 不让页面吃自己那份缓存：改完 HTML 一刷新就该看到新的，
+       不要靠加 ?r= 时间戳去撞缓存。 */
+    res.writeHead(200, {
+      'content-type': MIME[path.extname(file)] || 'application/octet-stream',
+      'cache-control': 'no-store, must-revalidate'
+    });
     res.end(data);
   });
 });
@@ -126,6 +147,7 @@ server.on('upgrade', (req, socket) => {
   socket.setNoDelay(true);
   clients.add(socket);
   if (worldMsg) socket.write(frame(worldMsg));
+  if (vocabMsg) socket.write(frame(vocabMsg));
   /* 当前核的状态先报一次，页面据此决定画不画车。 */
   socket.write(frame(JSON.stringify({ type: 'core', state: driver ? 'running' : 'idle' })));
 
@@ -160,6 +182,14 @@ function startDriver() {
   /* 动作头接管比例原样透传：服务不做决定，只把开关交给 driver。 */
   const ai = process.argv.indexOf('--act');
   if (ai > 0 && process.argv[ai + 1]) args.push('--act', process.argv[ai + 1]);
+  /* 无限思考环也原样透传：开着就在后台一直想，这几拍想几步由 driver 的默认值定。 */
+  if (process.argv.indexOf('--think') > 0) args.push('--think');
+  /* 语言核每拍前向也原样透传：开了核里就真的跑注意力与卷积池，页面才计分。 */
+  if (process.argv.indexOf('--lang') > 0) args.push('--lang');
+  /* 文法奖惩：说的话逐字判一遍，合 +250 / 首处破格 −600 / 收尾 +900。 */
+  if (process.argv.indexOf('--gram') > 0) args.push('--gram');
+  /* 读出表清零也透传：只有 driver 知道这张表长什么样，服务不碰它。 */
+  if (process.argv.indexOf('--fresh') > 0) args.push('--fresh');
   driver = spawn(DRIVER, args, { stdio: ['pipe', 'pipe', 'pipe'] });
   readline.createInterface({ input: driver.stdout }).on('line', broadcast);
   driver.stderr.on('data', (d) => process.stderr.write('[driver] ' + d));

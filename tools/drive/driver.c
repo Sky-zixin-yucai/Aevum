@@ -38,6 +38,8 @@
 #include "ring.h"
 #include "pick_goal.h"
 #include "pick_safe.h"
+#include "think.h"
+#include "gramlib.h"
 #include "apply_act.h"
 
 #define DT 0.1
@@ -268,6 +270,12 @@ static int pick_goal(struct rig *g, double *gx, double *gz)
 }
 
 static char g_state[512];
+
+/* 嘴环已删：这台不再有固定的 128 词发声器。说话要由模型自己给分数。 */
+/* 无限思考环：开不开、每拍想几步。默认关，--think 打开。 */
+static int g_think = 0;
+static int g_lang;             /* 语言前向每拍在核里跑（--lang） */
+static mem_u32 g_think_budget = 24;
 /* 诊断用：把心情钉死在某个值上跑一段，看这一层到底管不管事。-1 为不干预。 */
 static int g_force_mood = -1;
 /* 动作头接管比例：0 全听 skill，1 全听动作头。 */
@@ -524,6 +532,8 @@ static void state_save(const struct rig *g)
         fclose(f);
     }
 }
+
+static void lang_restore_trained(void);
 
 static void state_load(struct rig *g)
 {
@@ -863,6 +873,8 @@ static void rig_init(struct rig *g)
     g->pose.x = 0;
     g->pose.z = 0;
     state_load(g);
+    if (g_lang)
+        lang_restore_trained();     /* 段 4 的训练成果要等主件读进来才装得上 */
     {
         /* 跑分用：专家数与宽度都可以强制拉开，不经过"能力不足"的判断。 */
         const char *ex = getenv("ACT_EXP");
@@ -1259,6 +1271,9 @@ static void rig_step(struct rig *g, struct mem_report *rep)
             g->speed *= keep;
             hit = 1;
             g->hits++;
+            /* 撞一下也算负分：刚才它自己说的那串字，往反方向改。 */
+            if (g_think)
+                mem_think_reward(-1);
         }
     }
 
@@ -1635,6 +1650,330 @@ static int run_bench(unsigned int seeds, unsigned int n)
     return 0;
 }
 
+/* 思考环说字用的那张表：词表前 1024 个可用词面。只当表交给 readout 挑字，
+   不做任何排序、不算任何 n-gram——谁都不在这里替它决定说什么。 */
+#define TH_WORD_MAX 1024
+static char th_word_buf[TH_WORD_MAX][24];
+static const char *th_word_tab[TH_WORD_MAX];
+static mem_u32 th_word_n;
+static unsigned short th_word_id[TH_WORD_MAX];
+static short g_id2w[BP_VOCAB];
+/* 整张词表的词面（50257 行），只给计分卡片查字号用；进思考环的还是那 1024 个。 */
+static char (*g_vtext)[24];
+/* 语言前向的窗：最近说过/听过的 64 个字号。词表里没有的字就空着。 */
+static unsigned short g_lctx[64];
+
+/* 语言核前向的口，定义在 lang.c。核进程里只立前向要用的表。 */
+void bp_forward_init(void);
+int bp_forward_tick(const unsigned short *ctx);
+mem_u32 bp_forward_sig(mem_fx *out, mem_u32 n);
+mem_u32 bp_forward_top(mem_u32 *ids, mem_i64 *sc, mem_u32 k);
+
+/* 段 4 的读写：格式就是 lang.c 里 bp_get 那一份。 */
+int bp_set(const void *in, mem_u32 n);
+mem_u32 bp_size(void);
+mem_u32 bp_steps(void);
+
+/*
+ * 段 4 里存的是语言侧训练出来的整份权重。核进程只立了前向要用的表，
+ * 从来没把它们填成训练结果——这里把段 4 装进去，否则前向跑的是随机初值。
+ */
+static void lang_restore_trained(void)
+{
+    mem_u32 off = 0, len = 0;
+
+    if (!g_blob || !g_blob_cap) {
+        fprintf(stderr, "语言核：主件没读进来，用现初始化的权重\n");
+        return;
+    }
+    if (!seg_find(g_blob, (mem_u32)g_blob_cap, 4u, &off, &len) || len < 8u) {
+        fprintf(stderr, "语言核：主件里没有段 4，用现初始化的权重\n");
+        return;
+    }
+    fprintf(stderr, "语言核：段 4 有 %u B，这份二进制要 %u B\n",
+            (unsigned)len, (unsigned)bp_size());
+    if (len != bp_size()) {
+        fprintf(stderr, "语言核：段 4 与这份二进制不是同一套形状，不装（前向仍用初值）\n");
+        return;
+    }
+    if (!bp_set(g_blob + off, len)) {
+        fprintf(stderr, "语言核：段 4 装不进（%u B，期望 %u），用现初始化的权重\n",
+                (unsigned)len, (unsigned)bp_size());
+        return;
+    }
+    fprintf(stderr, "语言核：段 4 已装进 %u B，步 %u\n", (unsigned)len,
+            (unsigned)bp_steps());
+}
+
+/*
+ * 文法奖惩：开 --gram 时才立。文法数据（BNF + 词典）全在 grammar 目录下，
+ * 引擎不认识任何汉字；核这边只拿到"这个字合不合"的判定，不碰文件。
+ */
+static int g_gram;
+/* 刚说那串的逐字判定：1 合 / 2 破 / 0 破格后不判。一句能说到 32 个字。 */
+static unsigned char g_say_kind[32];
+static mem_u32 g_say_kn;
+/* 判过的句子数 / 其中能收尾的句子数。卡上要一个"说完整的比例"——
+   奖惩次数只会单调往上爬，看不出学没学到，这个比例才有上限。 */
+static mem_u32 g_sent_n, g_fin_n;
+/* --fresh：起来时把读出表清成零，甩掉此前被顶满的旧账。 */
+static int g_fresh;
+
+static int th_utf8_step(unsigned char c)
+{
+    if (c < 0x80)
+        return 1;
+    if ((c & 0xE0) == 0xC0)
+        return 2;
+    if ((c & 0xF0) == 0xE0)
+        return 3;
+    if ((c & 0xF8) == 0xF0)
+        return 4;
+    return 1;
+}
+
+/* 单个字在词典里允许的词类；不在词典里的字按 0 类算（会被判破格）。 */
+static int gram_char_class(const char *one, int *cls, int cap)
+{
+    GlTok t[4];
+    int n = gl_tokenize(one, t, 4);
+    int i, j, c = 0;
+
+    for (i = 0; i < n; i++)
+        for (j = 0; j < t[i].ncls && c < cap; j++)
+            cls[c++] = t[i].cls[j];
+    return c;
+}
+
+/*
+ * 逐字判一句。第一个破格之后不再判：那时允许集已经空了，再判会把同一处错
+ * 反复罚好几次，表会被过度压。finish 回传"整句能不能收尾"。
+ */
+static void gram_judge(const char *s, unsigned char *kind, mem_u32 cap,
+                       mem_u32 *got, int *finish)
+{
+    static GlTok tok[GL_MAXTOK];
+    static int allow[GLC_NCLASS];
+    static char pre[256];
+    size_t off = 0;
+    mem_u32 k = 0;
+    int broken = 0, done = 0, ntok, nallow, i, a;
+
+    *got = 0;
+    *finish = 0;
+    if (!g_gram || !s || !s[0])
+        return;
+    pre[0] = 0;
+    while (s[off] && k < cap) {
+        char one[8];
+        int step = th_utf8_step((unsigned char)s[off]);
+        int cls[8], nc, hit = 0;
+
+        if (step > 7)
+            step = 1;
+        memcpy(one, s + off, (size_t)step);
+        one[step] = 0;
+
+        ntok = gl_tokenize(pre, tok, GL_MAXTOK);
+        nallow = gl_parse(tok, ntok, allow, GLC_NCLASS, &done);
+        nc = gram_char_class(one, cls, 8);
+        for (i = 0; i < nc; i++)
+            for (a = 0; a < nallow; a++)
+                if (allow[a] == cls[i])
+                    hit = 1;
+        kind[k] = broken ? 0u : (hit ? 1u : 2u);
+        if (!broken && !hit)
+            broken = 1;
+        if (off + (size_t)step < sizeof pre) {
+            memcpy(pre, s, off + (size_t)step);
+            pre[off + (size_t)step] = 0;
+        }
+        off += (size_t)step;
+        k++;
+    }
+    *got = k;
+    ntok = gl_tokenize(s, tok, GL_MAXTOK);
+    gl_parse(tok, ntok, allow, GLC_NCLASS, &done);
+    *finish = done;
+}
+
+/* GPT-2 那套"字节 → 字符"映射的逆表。词表里每行存的是映射后的字符，
+   直接显示就是乱码；先逐字符还原成字节，再当 UTF-8 用。 */
+static void think_byte_table(int *inv)
+{
+    int b, n = 0, i;
+
+    for (i = 0; i < 512; i++)
+        inv[i] = -1;
+    for (b = 0; b < 256; b++) {
+        int cp;
+
+        /* 直映射：可见 ASCII 与 161..172 / 174..255 原样；其余顺次排到 256 之后。 */
+        if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255))
+            cp = b;
+        else
+            cp = 256 + n++;
+        if (cp < 512)
+            inv[cp] = b;
+    }
+}
+
+/* 一个词面必须是完整的 UTF-8：BPE 里有很多只占半个字的碎片，
+   说出来就是乱码，这种碎片不进口。 */
+static int th_utf8_ok(const unsigned char *s, size_t n)
+{
+    size_t i = 0;
+
+    while (i < n) {
+        unsigned char c = s[i];
+        int len, k;
+
+        if (c < 0x80) { i++; continue; }
+        else if ((c & 0xE0) == 0xC0) len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0) len = 4;
+        else return 0;
+        if (i + (size_t)len > n) return 0;
+        for (k = 1; k < len; k++)
+            if ((s[i + (size_t)k] & 0xC0) != 0x80)
+                return 0;
+        i += (size_t)len;
+    }
+    return 1;
+}
+
+static void think_load_words(void)
+{
+    static int inv[512];
+    unsigned int i;
+    FILE *f;
+    char line[200];
+
+    if (th_word_n)
+        return;
+    f = fopen("dist\\corpus\\bpe50257\\vocab.txt", "rb");
+    if (!f) {
+        fprintf(stderr, "思考环：打不开词表，先不说字\n");
+        return;
+    }
+    think_byte_table(inv);
+    for (i = 0; i < (unsigned int)BP_VOCAB; i++)
+        g_id2w[i] = -1;
+    if (!g_vtext)
+        g_vtext = (char (*)[24])calloc((size_t)BP_VOCAB, 24);
+    while (fgets(line, sizeof line, f)) {
+        char *p = line;
+        unsigned char raw[24];
+        size_t rn = 0;
+        int ok = 1;
+        long wid = -1;
+
+        while (*p && *p != '\r' && *p != '\n')
+            p++;
+        *p = 0;
+        /* 每行是"编号<TAB>词面"：编号记下来当字号，从 TAB 后面开始。 */
+        {
+            char *tab = strchr(line, '\t');
+
+            if (tab) {
+                wid = strtol(line, NULL, 10);
+                p = tab + 1;
+            } else
+                p = line;
+        }
+        if (!*p)
+            continue;
+        /* 特殊件（<|endoftext|> 之类）不进口。 */
+        if (p[0] == '<')
+            continue;
+        while (*p) {
+            unsigned char c = (unsigned char)*p;
+            unsigned int cp;
+            int adv, k;
+
+            if (c < 0x80) { cp = c; adv = 1; }
+            else if ((c & 0xE0) == 0xC0) { cp = c & 0x1Fu; adv = 2; }
+            else if ((c & 0xF0) == 0xE0) { cp = c & 0x0Fu; adv = 3; }
+            else if ((c & 0xF8) == 0xF0) { cp = c & 0x07u; adv = 4; }
+            else { ok = 0; break; }
+            for (k = 1; k < adv; k++) {
+                if ((p[k] & 0xC0) != 0x80) { ok = 0; break; }
+                cp = (cp << 6) | (unsigned int)(p[k] & 0x3F);
+            }
+            if (!ok)
+                break;
+            if (cp >= 512u || inv[cp] < 0) { ok = 0; break; }
+            if (rn + 1 >= sizeof raw) { ok = 0; break; }
+            raw[rn++] = (unsigned char)inv[cp];
+            p += adv;
+        }
+        if (!ok || !rn)
+            continue;
+        /* 只留能显示的：控制字符、引号、反斜杠都不要，空白开头也不要。 */
+        for (size_t q = 0; q < rn; q++) {
+            unsigned char c = raw[q];
+
+            if (c < 0x20 || c == '"' || c == '\\')
+                ok = 0;
+        }
+        if (!ok || raw[0] == ' ' || rn > 23)
+            continue;
+        if (!th_utf8_ok(raw, rn))
+            continue;                       /* 半个字的碎片不进口 */
+        if (wid >= 0 && wid < BP_VOCAB && g_vtext) {
+            memcpy(g_vtext[wid], raw, rn);
+            g_vtext[wid][rn] = 0;
+        }
+        if (th_word_n >= TH_WORD_MAX)
+            continue;                       /* 思考环只收前 1024 个；整表仍照填 */
+        memcpy(th_word_buf[th_word_n], raw, rn);
+        th_word_buf[th_word_n][rn] = 0;
+        th_word_tab[th_word_n] = th_word_buf[th_word_n];
+        th_word_id[th_word_n] = (unsigned short)(wid >= 0 ? wid : 0);
+        if (wid >= 0 && wid < BP_VOCAB)
+            g_id2w[wid] = (short)th_word_n;
+        th_word_n++;
+    }
+    fclose(f);
+    mem_think_vocab(th_word_tab, th_word_n);
+    fprintf(stderr, "思考环：表 %u 个字\n", th_word_n);
+}
+
+/* 一句话切成字，逐字查表；查到的推进语言前向的窗，查不到的跳过。 */
+static void lang_push_text(const char *s)
+{
+    unsigned int i;
+
+    if (!s || !th_word_n)
+        return;
+    for (i = 0; i < th_word_n; i++) {
+        const char *w = th_word_tab[i];
+        size_t l = strlen(w);
+
+        if (l && strncmp(s, w, l) == 0) {
+            memmove(g_lctx, g_lctx + 1, sizeof g_lctx - sizeof g_lctx[0]);
+            g_lctx[63] = th_word_id[i];
+            s += l;
+            i = (unsigned int)-1;             /* 这个字吃掉了，从头再查 */
+            if (!*s)
+                break;
+        }
+    }
+}
+
+/* 说的话里有引号/反斜杠要转义：JSON 只认这一种写法。 */
+static void json_text(const char *s)
+{
+    putchar('"');
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+
+        if (c == '"' || c == '\\') { putchar('\\'); putchar(c); }
+        else if (c >= 0x20) putchar(c);
+    }
+    putchar('"');
+}
+
 /* 人手牵一下：页面把拖动和奖励写成一行塞进 stdin，这里当场改状态。
    不是替核做决定，是给它一个外部事件——跟伸手把真车挪一下一样。
    不用 stdio：fgets 会把多行预读进自己的缓冲，之后 PeekNamedPipe 就永远
@@ -1644,6 +1983,30 @@ static void handle_cmd(struct rig *g, const char *line)
     double x;
     double z;
 
+    /* 嘴环删了，talk 这条也一并去掉：不再有拿固定词表往下排的发声器。 */
+    if (strncmp(line, "talk ", 5) == 0) {
+        printf("{\"type\":\"mouth_probe\",\"err\":\"嘴环已删\"}\n");
+        fflush(stdout);
+        return;
+    }
+    /* 有人问它一句：先把这句话里认得的词压进输入（听见的那一层），
+       再让它多想一会儿，最后用它自己的读出把那句回答说出来。 */
+    if (strncmp(line, "ask ", 4) == 0) {
+        char said[256];
+
+        mem_think_heard(line + 4);
+        if (g_lang)
+            lang_push_text(line + 4);     /* 问的这一句也进语言窗，前向照着它走 */
+        mem_think_run(240);
+        said[0] = 0;
+        /* 答话长度也交给想法定：上限 24 个字，够一句完整的回答。 */
+        mem_think_say(said, sizeof said, 24);
+        printf("{\"type\":\"say\",\"kind\":\"dialog\",\"text\":");
+        json_text(said);
+        printf("}\n");
+        fflush(stdout);
+        return;
+    }
     if (sscanf(line, "grab %lf %lf", &x, &z) == 2) {
         g->x = clampd(x, -WORLD, WORLD);
         g->z = clampd(z, -WORLD, WORLD);
@@ -1671,6 +2034,9 @@ static void handle_cmd(struct rig *g, const char *line)
         g->rewards++;
         /* 人拍的那一下最算数：直接给它三十拍的余味。 */
         g->rw_pulse = RW_PULSE;
+        /* 这一下也记在字上：它刚说的那串，往自己的想法方向推。 */
+        if (g_think)
+            mem_think_reward(1);
         return;
     }
 }
@@ -1756,6 +2122,146 @@ static int run_serve(void)
     for (;;) {
         drain_cmd_sock(&g);
         rig_step(&g, &rep);
+        /* 无限思考环：每一拍先喂世界，再让它往下想固定步数，永不停。
+           想出来的 16 维存在环里，页面以后要它说话时直接从这儿取。 */
+        if (g_think) {
+            mem_fx w[MEM_THINK_WORLD];
+
+            /* 语言核这一拍的前向：整窗前向一次，把隐层签名接进思考的耳朵。
+               它自己说的字、听见的字都进了这个 64 位窗。 */
+            if (g_lang) {
+                mem_fx sig[8];
+
+                if (bp_forward_tick(g_lctx) && bp_forward_sig(sig, 8u) == 8u)
+                    mem_think_lang(sig, 8u);
+            }
+            w[0] = (mem_fx)((mem_u32)g.mood & 7u) * (MEM_FX_ONE / 8);
+            w[1] = (mem_fx)(g.speed * 65536.0);
+            w[2] = g.out.throttle;
+            w[3] = g.out.steer;
+            w[4] = g.out.blocked ? MEM_FX_ONE : 0;
+            w[5] = (mem_fx)(g.x * 20000.0);
+            w[6] = (mem_fx)(g.z * 20000.0);
+            w[7] = (mem_fx)(g.rewards & 0xFFFFu);
+            mem_think_feed(w, MEM_THINK_WORLD);
+            mem_think_run(g_think_budget);
+            if (g.steps % 10u == 0u) {
+                const mem_fx *th = mem_think_last();
+                mem_u32 j;
+
+                printf("{\"type\":\"think\",\"s\":%u,\"th\":[", mem_think_steps());
+                for (j = 0; j < MEM_THINK_DIM; j++)
+                    printf("%s%.4f", j ? "," : "", (double)th[j] / 65536.0);
+                printf("]}\n");
+            }
+            /* 它想说的话：每 10 拍说一句，句长不写死——说多少由想法自己定，
+               这里只给一个上限 24 个字，够一句话。只进车头的思考框。 */
+            if (g.steps % 10u == 0u) {
+                char said[256];
+
+                said[0] = 0;
+                mem_think_say(said, sizeof said, 24);
+                g_say_kn = 0;
+                if (g_gram && said[0]) {
+                    int fin = 0;
+
+                    gram_judge(said, g_say_kind, (mem_u32)sizeof g_say_kind, &g_say_kn, &fin);
+                    mem_think_gram_reward(g_say_kind, g_say_kn, fin);
+                    g_sent_n++;
+                    if (fin)
+                        g_fin_n++;
+                }
+                printf("{\"type\":\"thinktext\",\"s\":%u,\"text\":", mem_think_steps());
+                json_text(said);
+                printf("}\n");
+                if (g_lang && said[0])
+                    lang_push_text(said);        /* 说出来的字进语言窗，下一拍前向读得到 */
+            }
+            /* 计分卡片的数据：选字那张表（读出点积）这一拍的前五名，
+               每条带上"最近一次奖励的方向"，正负累计一起给。 */
+            if (g.steps % 10u == 0u) {
+                mem_u32 idx[5];
+                mem_i64 sc[5];
+                mem_i32 mk[5];
+                mem_u32 k = mem_think_top(idx, sc, mk, 5u);
+                mem_u32 j, pos = 0, neg = 0, rp = 0, rn = 0;
+
+                /* 一本总账：人为和文法改的是同一张读出表，合计给总数，
+                   明细单列"人为"那一半；文法那半在下面的 gr 里。 */
+                mem_think_reward_all(&pos, &neg);
+                mem_think_reward_tally(&rp, &rn);
+                printf("{\"type\":\"score\",\"s\":%u,\"pos\":%u,\"neg\":%u,"
+                       "\"rp\":%u,\"rn\":%u,\"top\":[",
+                       mem_think_steps(), pos, neg, rp, rn);
+                for (j = 0; j < k; j++) {
+                    int mv = (int)mk[j];
+                    int ms = mv > 0 ? 1 : (mv < 0 ? -1 : 0);
+                    int mo = (mv >= 2 || mv <= -2) ? 2 : (mv ? 1 : 0);
+
+                    printf("%s{\"i\":%u,\"v\":%.3f,\"m\":%d,\"o\":%d,\"w\":",
+                           j ? "," : "", idx[j],
+                           (double)sc[j] * 1000.0 / 65536.0, ms, mo);
+                    if (idx[j] < th_word_n && th_word_tab[idx[j]])
+                        json_text(th_word_tab[idx[j]]);
+                    else
+                        printf("\"?\"");
+                    printf("}");
+                }
+                printf("]");
+                /* 刚说的那几个字：奖励动的就是这几行，正负方向一起给。 */
+                {
+                    mem_u32 si[8];
+                    mem_i32 sm[8];
+                    mem_u32 sn = mem_think_said(si, sm, 8u);
+
+                    printf(",\"said\":[");
+                    for (j = 0; j < sn; j++) {
+                        int gk = (j < g_say_kn) ? (int)g_say_kind[j] : 0;
+                        int sv = (int)sm[j];
+                        int ss = sv > 0 ? 1 : (sv < 0 ? -1 : 0);
+                        int so = (sv >= 2 || sv <= -2) ? 2 : (sv ? 1 : 0);
+
+                        printf("%s{\"m\":%d,\"o\":%d,\"g\":%d,\"w\":", j ? "," : "",
+                               ss, so, gk);
+                        if (si[j] < th_word_n && th_word_tab[si[j]])
+                            json_text(th_word_tab[si[j]]);
+                        else
+                            printf("\"?\"");
+                        printf("}");
+                    }
+                    printf("]");
+                }
+                /* 文法那一路的累计：和人为奖励分开，卡片上单独一排。 */
+                if (g_gram) {
+                    mem_u32 gp = 0, gn = 0;
+
+                    mem_think_gram_tally(&gp, &gn);
+                    printf(",\"gr\":{\"p\":%u,\"n\":%u}", gp, gn);
+                }
+                /* 说完整的比例：奖惩次数只涨不落，看不出学没学到，这个比例有上限。 */
+                if (g_gram)
+                    printf(",\"fs\":%u,\"ft\":%u", g_fin_n, g_sent_n);
+                /* 语言核输出层的前五也一起带上：卡片下面那一排用它。 */
+                if (g_lang) {
+                    mem_u32 ids[5];
+                    mem_i64 ls[5];
+                    mem_u32 lk = bp_forward_top(ids, ls, 5u);
+
+                    printf(",\"lang\":[");
+                    for (j = 0; j < lk; j++) {
+                        printf("%s{\"i\":%u,\"v\":%.2f,\"w\":", j ? "," : "",
+                               ids[j], (double)ls[j] / 65536.0);
+                        if (g_vtext && g_vtext[ids[j]][0])
+                            json_text(g_vtext[ids[j]]);
+                        else
+                            printf("\"?\"");
+                        printf("}");
+                    }
+                    printf("]");
+                }
+                printf("}\n");
+            }
+        }
         printf("{\"type\":\"pose\",\"t\":%.1f,\"x\":%.3f,\"z\":%.3f,\"h\":%.4f,"
                "\"v\":%.3f,\"mood\":\"%s\",\"thr\":%.3f,\"steer\":%.3f,"
                "\"blocked\":%u,\"arrived\":%u,\"tx\":%.2f,\"tz\":%.2f,"
@@ -1818,6 +2324,22 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--no-bracket") == 0) {
             /* 摘夹子：倒车回到 VREV，跟没戴过一样。想对照就这一行。 */
             vrev_used = VREV;
+        } else if (strcmp(argv[i], "--think") == 0) {
+            /* 打开无限思考环；可选跟一个步数，默认每拍 24 步。 */
+            g_think = 1;
+            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9')
+                g_think_budget = (mem_u32)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--lang") == 0) {
+            /* 语言核每拍在核里跑一次完整前向：注意力整窗 + 卷积池 + 细切片 + 组合层。 */
+            g_lang = 1;
+        } else if (strcmp(argv[i], "--gram") == 0) {
+            /* 文法奖惩：说的话逐字判"落在允许类 / 第一处破格"，奖惩打回读出表。
+               数据文件固定在 grammar 下，不额外给参数。 */
+            g_gram = 1;
+        } else if (strcmp(argv[i], "--fresh") == 0) {
+            /* 读出表从快照里带过来的若是被顶满的旧账，核起来时先清成零，
+               用现在夹过的增益重学。只清这一张表，别的行当照旧。 */
+            g_fresh = 1;
         } else if (strcmp(argv[i], "--mood") == 0 && i + 1 < argc) {
             /* 诊断：钉死心情，量这一层对行为的影响。 */
             g_force_mood = atoi(argv[++i]);
@@ -1841,7 +2363,29 @@ int main(int argc, char **argv)
         return run_bench(bench, bench_steps);
     if (fast)
         return run_fast(fast);
-    if (serve)
+    if (serve) {
+        if (g_think)
+            think_load_words();
+        if (g_fresh) {
+            mem_think_fresh();
+            fprintf(stderr, "读出表：--fresh 清成零，用夹过的增益重学\n");
+        }
+        if (g_lang) {
+            bp_forward_init();
+            fprintf(stderr, "语言核：前向开在核里（注意力 + 卷积池 + 细切片 + 组合层）\n");
+        }
+        if (g_gram) {
+            if (gl_load("grammar\\zh.bnf", "grammar\\zh.auto;grammar\\zh.lex")) {
+                fprintf(stderr, "文法：载入 %d 条词，奖惩按 合 +60（同字只领一次）/−600，收尾 +1800，"
+                                "单次最多动 90（人 1500）\n",
+                        gl_word_count());
+            } else {
+                fprintf(stderr, "文法：载入失败，奖惩关\n");
+                g_gram = 0;
+            }
+        }
         return run_serve();
+    }
     return run_csv();
 }
+
