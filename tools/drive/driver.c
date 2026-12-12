@@ -376,6 +376,44 @@ static void state_save(const struct rig *g)
         return;
 
     /*
+     * 段1 里装两种权重：前一块行为网（核自己的），后一块语言网（GPU 训练器
+     * 的）。盘上那种语言网可能刚被训练器推进过，核手里只有开机读进来的旧
+     * 副本——整份重写会把 GPU 的进度按旧副本盖回去。所以落盘只覆盖行为块，
+     * 语言块从盘上原样搬回来，CRC 下面统一重算。
+     */
+    {
+        FILE *df = fopen(g_state, "rb");
+
+        if (df) {
+            unsigned char dh[56];
+            mem_u32 ko = 0, kl = 0;
+
+            if (fread(dh, 1u, sizeof dh, df) == sizeof dh &&
+                le32(dh) == 0x4B50434Du && le32(dh + 32) == 1u &&
+                le32(dh + 40) == 0x314B4257u &&
+                seg_find(g_blob, n, 1u, &ko, &kl)) {
+                mem_u32 dwb = le32(dh + 48);
+                mem_u32 dlb = le32(dh + 52);
+                mem_u32 wb = le32(g_blob + ko + 8);
+                mem_u32 lb = le32(g_blob + ko + 12);
+
+                if (dwb == wb && dlb == lb && lb > 0u && 16u + wb + lb <= kl &&
+                    fseek(df, (long)(56u + dwb), SEEK_SET) == 0 &&
+                    fread(g_blob + ko + 16u + wb, 1u, (size_t)lb, df) == (size_t)lb) {
+                    mem_u32 dsteps = le32(dh + 16);
+
+                    if (dsteps > le32(g_blob + 16))
+                        memcpy(g_blob + 16, &dsteps, 4);
+                } else {
+                    fprintf(stderr, "save: 段 1 的语言网对不上（盘上 %u+%u，核 %u+%u），"
+                                    "这一次整份写\n", dwb, dlb, wb, lb);
+                }
+            }
+            fclose(df);
+        }
+    }
+
+    /*
      * 一个模型、两种能力：语言网的权重也在段 1 里，快照本身已经是完整的，
      * 不再去旧文件里捡段 4 拼回去。段 4 只留词汇表（见 mem_vocab 那一路），
      * 不参与这里的拼接。
@@ -406,16 +444,32 @@ static void state_save(const struct rig *g)
         memcpy(out + 20, &crc, 4);
     }
 
-    f = fopen(g_state, "wb");
-    if (!f) {
+    /*
+     * 写临时件再改名：训练器可能正在读这一份，直接 fopen("wb") 会把文件先
+     * 截成 0 字节再慢慢写回去，读到中间就是一个残件。改名是原子动作，读侧
+     * 只会看到"旧的完整件"或"新的完整件"。
+     */
+    {
+        char tmp[600];
+
+        snprintf(tmp, sizeof tmp, "%s.tmp", g_state);
+        f = fopen(tmp, "wb");
+        if (!f) {
+            if (out != g_blob)
+                free(out);
+            return;
+        }
+        fwrite(out, 1u, out_sz, f);
+        fclose(f);
         if (out != g_blob)
             free(out);
-        return;
+#ifdef _WIN32
+        if (!MoveFileExA(tmp, g_state, MOVEFILE_REPLACE_EXISTING))
+            fprintf(stderr, "save: 改名 %s 失败，旧件未换\n", g_state);
+#else
+        rename(tmp, g_state);
+#endif
     }
-    fwrite(out, 1u, out_sz, f);
-    fclose(f);
-    if (out != g_blob)
-        free(out);
 
     mem_side(side, sizeof side, g_state, MEM_SIDE_RIG);
     f = fopen(side, "w");
