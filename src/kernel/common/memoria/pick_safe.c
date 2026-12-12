@@ -224,9 +224,13 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
 
     dd = dist < (mem_fx)19661 ? (mem_fx)19661 : dist; /* 分母下限 0.30 m */
 
-    /* sin 与 cos 是相对前向的偏角。坐标约定：x 右、z 前。目标在左时
-     * cross 为正，所以打方向取负号；目标在正后方时分不出左右，统一先
-     * 往右打，等它转到侧面再按符号走。 */
+    /*
+     * 坐标约定是 x 前、z 右：fx=cos h、fz=sin h，dh>0 就是车头往 +z 转，
+     * 舵为正也是往 +z 转。cross = fx*dz - fz*dx 在车头朝 +x、目标在 +z 时
+     * 是 +1，即 cross>0 表示目标偏在 +z 一侧（车的右边）。所以打方向与
+     * cross 同号，不再取负——原来那个负号是从"x 右 z 前"的另一套约定抄来的，
+     * 结果是目标在右边却往左打，车绕着圈走、一直不到点。
+     */
     dot = mem_add(mem_mul(pose->fx, dx), mem_mul(pose->fz, dz));
     cross = mem_sub(mem_mul(pose->fx, dz), mem_mul(pose->fz, dx));
     /*
@@ -237,11 +241,11 @@ void skill_drive(const struct skill_pose *pose, mem_u32 posed,
      */
     {
         mem_fx coserr_lock = mem_div(dot, dd);
-        mem_fx steer_aim = clamp1(-mem_mul(mem_div(cross, dd), SKILL_TURN_GAIN));
+        mem_fx steer_aim = clamp1(mem_mul(mem_div(cross, dd), SKILL_TURN_GAIN));
 
         if (coserr_lock < (mem_fx)9830) { /* 偏角大于约 81° */
             if (av->spin == 0)
-                av->spin = cross > 0 ? -MEM_FX_ONE : MEM_FX_ONE;
+                av->spin = cross > 0 ? MEM_FX_ONE : -MEM_FX_ONE;
             out->steer = av->spin;
         } else if (coserr_lock > (mem_fx)32768) { /* 回到前方 60° 以内 */
             av->spin = 0;

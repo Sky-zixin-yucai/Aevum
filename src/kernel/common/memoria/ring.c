@@ -3,6 +3,7 @@
 #include "project_math.h"
 #include "score_predict.h"
 #include "base_learn.h"
+#include "think.h"
 
 /*
  * 学习参数的单例。整份定义在 mem_learn.h，默认值在 mem_learn_default。
@@ -1300,11 +1301,12 @@ int mem_learn_read(struct mem_learn *p, const void *src, mem_u32 len)
 mem_u32 mem_checkpoint_bytes(void)
 {
     return (mem_u32)(sizeof(struct mem_ckpt_head) +
-                     4u * sizeof(struct mem_ckpt_section) +
+                     5u * sizeof(struct mem_ckpt_section) +
                      sizeof(struct mem_weights) +
                      sizeof(struct mem_persist) +
                      sizeof(struct mem_plasticity) +
-                     mem_learn_bytes());
+                     mem_learn_bytes() +
+                     mem_think_size());
 }
 
 /*
@@ -1365,12 +1367,20 @@ mem_u32 mem_checkpoint(void *dst, mem_u32 cap)
     off += (mem_u32)sizeof(sec);
     off += mem_learn_write(p + off, &mem_lr);
 
+    /* 无限思考环：想了一整夜的子核、LAG 和读出表，跟权重一起走。 */
+    sec.id = MEM_CKPT_SECTION_THINK;
+    sec.bytes = mem_think_size();
+    blob_put(p + off, &sec, (mem_u32)sizeof(sec));
+    off += (mem_u32)sizeof(sec);
+    mem_think_get((mem_fx *)(p + off), sec.bytes);
+    off += sec.bytes;
+
     head.magic = MEM_CKPT_MAGIC;
     head.version = MEM_CKPT_VERSION;
     head.bytes = off - (mem_u32)sizeof(head);
     head.dim = (mem_u32)MEM_DIM;
     head.steps = mem_st.steps;
-    head.sections = 4u;
+    head.sections = 5u;
     head.flags = 0u;   /* nothing left behind: weights, working memory, adapt */
     head.crc = mem_crc32(p + sizeof(head), head.bytes);
     blob_put(p, &head, (mem_u32)sizeof(head));
@@ -1439,6 +1449,7 @@ int mem_restore(const void *src, mem_u32 len)
     mem_u32 got_status = 0;
     mem_u32 got_plastic = 0;
     mem_u32 got_learn = 0;
+    mem_u32 got_think = 0;
 
     if (src == 0 || len < (mem_u32)sizeof(head))
         return -1;
@@ -1498,6 +1509,11 @@ int mem_restore(const void *src, mem_u32 len)
              */
             if (mem_learn_read(&mem_lr, p + off, sec.bytes) == 0)
                 got_learn = 1u;
+        } else if (sec.id == MEM_CKPT_SECTION_THINK &&
+                   sec.bytes == mem_think_size()) {
+            /* 思考环：老件没有这一段，那就让它按自己的小初值重新起势。 */
+            if (mem_think_set((const mem_fx *)(p + off), sec.bytes))
+                got_think = 1u;
         }
         /* Unknown sections are skipped: a newer build may write more. */
         off += sec.bytes;
@@ -1505,6 +1521,7 @@ int mem_restore(const void *src, mem_u32 len)
     }
     if (!got_weights)
         return -1;
+    (void)got_think;   /* 只是记下这段在不在；缺了不算错 */
 
     /* 老件没有学习参数段：退回默认，也就是老版的那些数。 */
     if (!got_learn)
@@ -1551,18 +1568,19 @@ void mem_step(const struct mem_input *in, struct mem_report *out)
         mem_st.osc_y = ny;
     }
 
-    /* 3. Embedding: kernel truth plus oscillator -> dim. */
+    /* 3. 语义入口（1 号）：全项目只有这一份，实现在 project_math.c。
+     * 词那一路还没接，wv/tab/ids/perm/pos 全传空，结果与从前的 18→16 投影逐位相同。 */
     {
         mem_fx cat[MEM_IN_WIDTH];
-        mem_fx t[MEM_DIM];
 
         for (i = 0; i < MEM_IN_EXT; i++)
             cat[i] = x.ch[i];
         cat[MEM_IN_EXT] = mem_st.osc_x;
         cat[MEM_IN_EXT + 1] = mem_st.osc_y;
-        mat_vec(t, &mem_w->in_w[0][0], mem_w->in_b, cat, MEM_DIM, MEM_IN_WIDTH);
-        for (i = 0; i < MEM_DIM; i++)
-            mem_st.h[i] = mem_tanh(t[i]);
+        mem_emb_run(mem_st.h, MEM_DIM,
+                    &mem_w->in_w[0][0], mem_w->in_b, cat, MEM_IN_WIDTH,
+                    0, 0, 0u, 0, 0u, 0, 0u, 0, 0,
+                    MEM_FX_BITS);
     }
 
     /* 4. Synaptic adaptation (habituation).  The adapter follows the channel

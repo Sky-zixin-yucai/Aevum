@@ -163,6 +163,14 @@ static mem_fx *bpcs;     /* BP_HID，差分支路幅度，从零起 */
 static mem_fx bpcvn[BP_HID * BPCV_N];  /* 各子核饱和前 */
 static mem_fx bpcvc[BP_HID * BPCV_N];  /* 各子核饱和后 */
 static mem_fx bpcsn[BP_HID];  /* 差分合成后的总量，反向要用 */
+/*
+ * 2 号 网络层：卷积 → 三值网络之间那一段 LAG。权重只有这一份，
+ * 三份切片（Q/K/V 各两个滞后）与两个段间混合都在这里。
+ */
+#define BP_LAGD 16
+#define BP_LAGN (BP_HID * 2)
+static mem_fx *bplagw;
+static unsigned int bplag_sq[BP_LAGN], bplag_sk[BP_LAGN], bplag_sv[BP_LAGN];
 static mem_fx *bpb1;   /* BP_HID */
 /*
  * 输出层和嵌入共用一张表：先把隐层压回 BP_EMB 维（bpwp），
@@ -382,6 +390,95 @@ static int bp_rand(void)
 
 #ifndef BP_DEVICE
 
+/*
+ * 卷积池单独一份口：只给思考环用。
+ *
+ * 池子就是语言核自己那一张 bpcvk（BP_HID × BPCV_N 个外层子核，
+ * 每个子核 BPCV_W × BP_EMB 个格），初值也用同一配方 bp_rand()*2。
+ * 语言核真进来以后 bp_init 拿到的就是这张，不另建第二张——这就是"统一到卷积池"。
+ * 核进程里不分配语言核那一整套大表，所以这里只占 384 KB。
+ */
+void bp_conv_only_init(void)
+{
+    unsigned int i;
+
+    if (bpcvk)
+        return;
+    bpcvk = (mem_fx *)calloc((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB, sizeof(mem_fx));
+    if (!bpcvk)
+        return;
+    for (i = 0; i < (unsigned int)BP_HID * BPCV_N * BPCV_W * BP_EMB; i++)
+        bpcvk[i] = bp_rand() * 2;
+}
+
+/* 一帧有多宽（就是 BP_EMB），调用者按它铺帧，别自己猜。 */
+mem_u32 bp_conv_emb(void)
+{
+    return (mem_u32)BP_EMB;
+}
+
+/* 第 cell 个外层子核读这一帧的响应。cell = u*BPCV_N + n2，范围 BP_HID×BPCV_N。 */
+int bp_conv_value(mem_u32 cell, const mem_fx *frame)
+{
+    mem_i64 s = 0;
+    unsigned int j2, i;
+    mem_u32 u = cell / BPCV_N;
+    mem_u32 n2 = cell % BPCV_N;
+
+    if (!bpcvk || u >= (mem_u32)BP_HID)
+        return 0;
+    for (j2 = 0; j2 < (unsigned int)BPCV_W; j2++)
+        for (i = 0; i < (unsigned int)BP_EMB; i++)
+            s += (mem_i64)bpcvk[(((size_t)u * BPCV_N + n2) * BPCV_W + (size_t)j2) *
+                                BP_EMB + i] * frame[i];
+    return bp_acv(s >> BSHIFT);
+}
+
+/* 这个子核刚刚被用到：按这一帧把它往那个方向推一点（思考环的 Hebb）。 */
+void bp_conv_learn(mem_u32 cell, const mem_fx *frame, mem_i64 gain)
+{
+    unsigned int j2, i;
+    mem_u32 u = cell / BPCV_N;
+    mem_u32 n2 = cell % BPCV_N;
+
+    if (!bpcvk || u >= (mem_u32)BP_HID)
+        return;
+    for (j2 = 0; j2 < (unsigned int)BPCV_W; j2++)
+        for (i = 0; i < (unsigned int)BP_EMB; i++) {
+            size_t at = (((size_t)u * BPCV_N + n2) * BPCV_W + (size_t)j2) * BP_EMB + i;
+            mem_i64 acc = (mem_i64)bpcvk[at] + ((mem_i64)frame[i] * gain >> 12);
+
+            if (acc > 39321) acc = 39321;
+            if (acc < -39321) acc = -39321;
+            bpcvk[at] = (mem_fx)acc;
+        }
+}
+
+/* 卷积池整体进快照：思考环的 48 路就是它，重启不该重来。 */mem_u32 bp_conv_size(void)
+{
+    return (mem_u32)((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB * sizeof(mem_fx));
+}
+
+mem_u32 bp_conv_get(mem_fx *buf, mem_u32 cap)
+{
+    if (!bpcvk)
+        bp_conv_only_init();
+    if (!buf || cap < bp_conv_size())
+        return 0;
+    memcpy(buf, bpcvk, bp_conv_size());
+    return bp_conv_size();
+}
+
+mem_u32 bp_conv_set(const mem_fx *buf, mem_u32 n)
+{
+    if (n < bp_conv_size())
+        return 0;
+    if (!bpcvk)
+        bp_conv_only_init();
+    memcpy(bpcvk, buf, bp_conv_size());
+    return bp_conv_size();
+}
+
 void bp_init(void)
 {
     unsigned int i;
@@ -392,7 +489,11 @@ void bp_init(void)
     bpw1 = (mem_fx *)calloc((size_t)BP_HID * BP_IN, sizeof(mem_fx));
     bpw2 = (mem_fx *)calloc((size_t)BP_HID * BP_L2W, sizeof(mem_fx));
     bpcfw = (mem_fx *)calloc((size_t)BP_HID * BP_IN, sizeof(mem_fx));
-    bpcvk = (mem_fx *)calloc((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB, sizeof(mem_fx));
+    /* 思考环先把池子立起来的话，这里就用同一张，不另建第二张。 */
+    if (!bpcvk)
+        bpcvk = (mem_fx *)calloc((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB, sizeof(mem_fx));
+    bplagw = (mem_fx *)calloc((size_t)(3 * BP_LAGD * BP_LAGN + 2 * BP_LAGD * BP_LAGD),
+                             sizeof(mem_fx));
     bpcn = (mem_fx *)calloc((size_t)BP_HID * BPCV_N, sizeof(mem_fx));
     bpcs = (mem_fx *)calloc(BP_HID, sizeof(mem_fx));
     bpb1 = (mem_fx *)calloc(BP_HID, sizeof(mem_fx));
@@ -432,6 +533,7 @@ void bp_init(void)
         !bpam6 || !bpav6 || !bcgw2 ||
         !bpcfw ||
         !bpcvk || !bpcn || !bpcs ||
+        !bplagw ||
         !bpame || !bpam1 || !bpam2 ||
         !bpave || !bpav1 || !bpav2 ||
         !bpge || !bpg1 || !bpgp || !bpga1 || !bpga2 || !bpgpos)
@@ -472,6 +574,22 @@ void bp_init(void)
     /* 局部核：每个单元一组三 × 三十二，初值小，先当细纹 */
     for (i = 0; i < (unsigned int)BP_HID * BPCV_N * BPCV_W * BP_EMB; i++)
         bpcvk[i] = bp_rand() * 2;
+    /*
+     * LAG 的三份投影与两段混合。量级照实验：投影 0.0625、混合 0.05，
+     * 都是小初值，进去先当扰动。切片按滞后划：Q 拿 0/1，K 拿 2/3，V 拿 4/5。
+     */
+    for (i = 0; i < (unsigned int)(3 * BP_LAGD * BP_LAGN); i++)
+        bplagw[i] = bp_rand() * 4096 / 32768;
+    for (i = 0; i < (unsigned int)(2 * BP_LAGD * BP_LAGD); i++)
+        bplagw[3 * BP_LAGD * BP_LAGN + i] = bp_rand() * 3277 / 32768;
+    for (i = 0; i < (unsigned int)BP_HID; i++) {
+        bplag_sq[i * 2] = i * BPCV_N + 0;
+        bplag_sq[i * 2 + 1] = i * BPCV_N + 1;
+        bplag_sk[i * 2] = i * BPCV_N + 2;
+        bplag_sk[i * 2 + 1] = i * BPCV_N + 3;
+        bplag_sv[i * 2] = i * BPCV_N + 4;
+        bplag_sv[i * 2 + 1] = i * BPCV_N + 5;
+    }
     /* 绑定的投影把 256 维压到 32 维，项数少，初值放小，免得一上来就顶到上限。 */
     for (i = 0; i < (unsigned int)BP_HID * BP_EMB; i++)
         bpwp[i] = bp_rand();
@@ -490,6 +608,137 @@ void bp_init(void)
     bpstep = 0;
 }
 
+/*
+ * 只前向的一份初始化。核进程里没有 Adam 那一堆动量账（bpe 的 4 张 double
+ * 就是一百多兆），所以不调 bp_init，只把前向用得到的表立起来，初值配方照抄。
+ * 思考环要的那张卷积池仍然共用，不另建。
+ */
+static void bp_put(const unsigned short *ctx);
+static void bp_run(int base);
+
+void bp_forward_init(void)
+{
+    unsigned int i;
+
+    if (bpe)
+        return;
+    bpe = (mem_fx *)calloc((size_t)BP_OUT * BP_EMB, sizeof(mem_fx));
+    bpw1 = (mem_fx *)calloc((size_t)BP_HID * BP_IN, sizeof(mem_fx));
+    bpw2 = (mem_fx *)calloc((size_t)BP_HID * BP_L2W, sizeof(mem_fx));
+    bpcfw = (mem_fx *)calloc((size_t)BP_HID * BP_IN, sizeof(mem_fx));
+    if (!bpcvk)
+        bpcvk = (mem_fx *)calloc((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB, sizeof(mem_fx));
+    bplagw = (mem_fx *)calloc((size_t)(3 * BP_LAGD * BP_LAGN + 2 * BP_LAGD * BP_LAGD),
+                             sizeof(mem_fx));
+    bpcn = (mem_fx *)calloc((size_t)BP_HID * BPCV_N, sizeof(mem_fx));
+    bpcs = (mem_fx *)calloc(BP_HID, sizeof(mem_fx));
+    bpb1 = (mem_fx *)calloc(BP_HID, sizeof(mem_fx));
+    bpwp = (mem_fx *)calloc((size_t)BP_HID * BP_EMB, sizeof(mem_fx));
+    bpb2 = (mem_fx *)calloc(BP_OUT, sizeof(mem_fx));
+    if (!bpe || !bpw1 || !bpw2 || !bpcfw || !bpcvk || !bplagw || !bpcn || !bpcs ||
+        !bpb1 || !bpwp || !bpb2)
+        return;
+    for (i = 0; i < (unsigned int)BP_OUT * BP_EMB; i++)
+        bpe[i] = bp_rand() * 16;
+    for (i = 0; i < (unsigned int)BP_HID * BP_IN; i++)
+        bpw1[i] = bp_rand() * 8;
+    for (i = 0; i < (unsigned int)BP_HID * BP_L2W; i++)
+        bpw2[i] = bp_rand() * 2;
+    for (i = 0; i < (unsigned int)BP_HID * BP_IN; i++)
+        bpcfw[i] = bp_rand() * 2;
+    for (i = 0; i < (unsigned int)BP_HID * BPCV_N * BPCV_W * BP_EMB; i++)
+        if (bpcvk[i] == 0)
+            bpcvk[i] = bp_rand() * 2;
+    for (i = 0; i < (unsigned int)(3 * BP_LAGD * BP_LAGN); i++)
+        bplagw[i] = bp_rand() * 4096 / 32768;
+    for (i = 0; i < (unsigned int)(2 * BP_LAGD * BP_LAGD); i++)
+        bplagw[3 * BP_LAGD * BP_LAGN + i] = bp_rand() * 3277 / 32768;
+    for (i = 0; i < (unsigned int)BP_HID; i++) {
+        bplag_sq[i * 2] = i * BPCV_N + 0;
+        bplag_sq[i * 2 + 1] = i * BPCV_N + 1;
+        bplag_sk[i * 2] = i * BPCV_N + 2;
+        bplag_sk[i * 2 + 1] = i * BPCV_N + 3;
+        bplag_sv[i * 2] = i * BPCV_N + 4;
+        bplag_sv[i * 2 + 1] = i * BPCV_N + 5;
+    }
+    for (i = 0; i < (unsigned int)BP_HID * BP_EMB; i++)
+        bpwp[i] = bp_rand();
+    for (i = 0; i < (unsigned int)BP_CTX * BP_EMB; i++)
+        bppos[i] = bp_rand() * 4;
+    att_init();
+    bpstep = 0;
+}
+
+/* 一拍语言前向：给 64 个位置的字号，注意力整窗扫一遍，再走卷积池、细切片、组合层。 */
+int bp_forward_tick(const unsigned short *ctx)
+{
+    if (!bpe || !ctx)
+        return 0;
+    bp_put(ctx);
+    att_forward(bpxw);
+    bp_run(BP_CTX - 1);
+    bpstep++;
+    return 1;
+}
+
+/* 前向出来的隐层签名：BP_HID 段均值压成 n 个数，Q20 降到 Q16。 */
+mem_u32 bp_forward_sig(mem_fx *out, mem_u32 n)
+{
+    unsigned int g, i;
+    mem_u32 per;
+
+    if (!bpe || !out || n == 0u)
+        return 0;
+    per = (mem_u32)BP_HID / n;
+    if (per == 0u)
+        return 0;
+    for (g = 0; g < n; g++) {
+        mem_i64 s = 0;
+
+        for (i = 0; i < per; i++)
+            s += bph[g * per + i];
+        out[g] = (mem_fx)mem_sat((s / (mem_i64)per) >> 4);
+    }
+    return n;
+}
+
+/* 输出层打分的前 k 名：这就是页面上那张计分卡片的数。 */
+mem_u32 bp_forward_top(mem_u32 *ids, mem_i64 *sc, mem_u32 k)
+{
+    mem_u32 i, m, j;
+
+    if (!bpe || !ids || !sc || k == 0u)
+        return 0;
+    m = 0u;
+    for (i = 0; i < (mem_u32)BP_OUT; i++) {
+        mem_i64 v = bpl[i];
+
+        if (v < 0)
+            continue;
+        if (m < k) {
+            j = m;
+            while (j > 0u && sc[j - 1u] < v) {
+                sc[j] = sc[j - 1u];
+                ids[j] = ids[j - 1u];
+                j--;
+            }
+            sc[j] = v;
+            ids[j] = i;
+            m++;
+        } else if (v > sc[k - 1u]) {
+            j = k - 1u;
+            while (j > 0u && sc[j - 1u] < v) {
+                sc[j] = sc[j - 1u];
+                ids[j] = ids[j - 1u];
+                j--;
+            }
+            sc[j] = v;
+            ids[j] = i;
+        }
+    }
+    return m;
+}
+
 void bp_set_lr(mem_fx lr)
 {
     bplr = lr;
@@ -500,30 +749,23 @@ mem_u32 bp_steps(void)
     return bpstep;
 }
 
-/* 把窗口摊成输入：第 t 个字节查它自己那 32 维，按时间顺序排。 */
-/* 把窗口摊成输入：每个字节查自己那 32 维，叠上位置，按时间顺序排。 */
+/* 把窗口摊成输入：每个字节查自己那 32 维，叠上位置，按时间顺序排。
+ * 查表与叠位置的实现只有一份，在 project_math.c 的 mem_emb_place；
+ * 这里只负责把 id 抄进 bpctx。 */
 static void bp_put(const unsigned short *ctx)
 {
     unsigned int t;
-    unsigned int k;
 
-    for (t = 0; t < BP_CTX; t++) {
-        const mem_fx *row = &bpe[(size_t)ctx[t] * BP_EMB];
-        mem_fx *dst = &bpxw[(size_t)t * BP_EMB];
-
+    mem_emb_place(bpxw, BP_EMB, bpe, BP_EMB, ctx, BP_CTX, 0, bppos);
+    for (t = 0; t < BP_CTX; t++)
         bpctx[t] = ctx[t];
-        for (k = 0; k < BP_EMB; k++)
-            dst[k] = (mem_fx)bp_acv((mem_i64)row[k] +
-                                       bppos[(size_t)t * BP_EMB + k]);
-    }
 }
 
 /*
  * base 是"把窗口里第几位当作末位"。取它前面 ATT_TAIL 个位置的落点拼成输入。
  * 全窗前向只做一次，不同 base 只是换一段切片——同一窗里每个位置本来就
  * 该出一道题，之前只考末位，等于一窗只用一个字的信息。
- */
-static void bp_run(int base)
+ */static void bp_run(int base)
 {
     unsigned int u;
     unsigned int i;
@@ -655,6 +897,34 @@ static void bp_run(int base)
         for (i = 0; i < BP_OUT; i++)
             bpl[i] = (mem_fx)bp_acv((mem_i64)bpl[i] + (mem_i64)bpbias[i]);
     }
+}
+
+/*
+ * 卷积这一侧的唯一出口：把刚算出来的子核响应按 LAG 接法压成 Q/K/V。
+ * 调用者：先 bp_run（卷积），再 bp_lag_qkv（这一段），最后交给三值网络。
+ */
+void bp_lag_qkv(mem_fx *q, mem_fx *k, mem_fx *v)
+{
+    static mem_fx sub[BP_HID * BPCV_N];
+    unsigned int i;
+
+    if (!bplagw)
+        return;
+    /*
+     * 子核响应是 Q20，LAG 按 Q16 算，所以逐项右移四位；再饱和到 ±1，
+     * 和实验里"按维标准化"之后的量级同一档。符号与相对大小都留着。
+     */
+    for (i = 0; i < (unsigned int)BP_HID * BPCV_N; i++)
+        sub[i] = mem_sat64((mem_i64)bpcvc[i] >> 4);
+
+    mem_net_lag(q, k, v, sub,
+                bplag_sq, bplag_sk, bplag_sv, (mem_u32)BP_LAGN,
+                bplagw,
+                bplagw + (size_t)BP_LAGD * BP_LAGN,
+                bplagw + (size_t)2 * BP_LAGD * BP_LAGN,
+                bplagw + (size_t)3 * BP_LAGD * BP_LAGN,
+                bplagw + (size_t)3 * BP_LAGD * BP_LAGN + (size_t)BP_LAGD * BP_LAGD,
+                (mem_u32)BP_LAGD);
 }
 
 static double bp_absfx(const mem_fx *v, size_t n)

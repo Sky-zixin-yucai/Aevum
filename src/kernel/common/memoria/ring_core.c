@@ -1,7 +1,6 @@
 #include "ring_core.h"
 
 #include "base_learn.h"
-#include "lang.h"
 #include "apply_act.h"
 #include "score_mood.h"
 #include "read_tick.h"
@@ -26,8 +25,6 @@ static mem_u32 g_touch;       /* 上一拍是否在接触 */
 static mem_u32 g_run;         /* 这一轮连着贴住几拍 */
 static mem_u32 g_hit_ep;      /* 碰撞段数 */
 static mem_u32 g_rewards;     /* 够到与休息的次数合计 */
-static int g_temp;
-static unsigned int g_topk;
 static char g_trace[64];
 
 /*
@@ -86,12 +83,9 @@ void core_init(void)
     g_run = 0;
     g_hit_ep = 0;
     g_rewards = 0;
-    g_temp = (int)(mem_lr.lang_temp != 0u ? mem_lr.lang_temp : 65536u); /* 1.0 */
-    g_topk = mem_lr.lang_topk;
     zero(g_trace, sizeof g_trace);
 
     mem_init();
-    bp_init();
     act_init();
     act_clear_target();
     skill_avoid_init(&g_avoid);
@@ -119,15 +113,14 @@ void core_reset(void)
     zero(g_trace, sizeof g_trace);
 }
 
+/*
+ * 语言环节已经不在核里：采样温度与截断属于"怎么说"，不属于"怎么想"。
+ * 签名留着只为不惊动可能还在调它的人；这里什么也不做。
+ */
 void core_set_pick(int temp_q, unsigned int topk)
 {
-    g_temp = temp_q;
-    g_topk = topk;
-    /* 采样也是模型配置的一部分，改了就跟着权重一起走。 */
-    if (temp_q > 0) {
-        mem_lr.lang_temp = (mem_u32)temp_q;
-        mem_lr.lang_topk = topk;
-    }
+    (void)temp_q;
+    (void)topk;
 }
 
 /* 牵着走：目标由外设定，游荡层不自己换。位置被换过就重挑一段。 */
@@ -211,8 +204,7 @@ void core_step(const struct core_in *in, struct core_out *out)
      * 调用就是完整一个架构：所有输入必须齐。缺任何一段都不跑半套，
      * 直接记一笔 invalid 返回——这不是开关，是不接受残缺调用。
      */
-    if (in->senses == 0 || in->ctx == 0 ||
-        in->nctx < (unsigned int)BP_CTX || in->feat == 0 ||
+    if (in->senses == 0 || in->feat == 0 ||
         in->nfeat < (mem_u32)ACT_IN || in->pose == 0 || in->posed == 0) {
         char *p = g_trace;
         p[0] = 'i'; p[1] = 'n'; p[2] = 'v'; p[3] = 'a';
@@ -220,23 +212,12 @@ void core_step(const struct core_in *in, struct core_out *out)
         return;
     }
 
-    /* 一、感知：字 → 语言。写回也走同一个口：LANG scope。 */
-    {
-        const mem_fx *score;
-        unsigned int tgt = in->target;
-        if (tgt != (unsigned int)-1 && tgt < (unsigned int)BP_VOCAB) {
-            struct mem_learn_req req;
-            req.value = 0;
-            req.scope = MEM_LEARN_LANG;
-            req.ctx = in->ctx;
-            req.tgt = tgt;
-            mem_learn_apply(&req);
-        }
-        score = bp_forward(in->ctx);
-        out->score = score;
-        out->nscore = (unsigned int)BP_OUT;
-        out->next_word = bp_pick(score, g_temp, g_topk);
-    }
+    /*
+     * 一、语言：已摘出核。这里原本是一拍一次 bp_train + bp_forward + bp_pick，
+     * 即"字 → 下一字"那一张独立权重表。它不属于行为核：行为核的账只有一根
+     * 线（哪一拍、哪个动作、后来好不好），没有第二套损失函数。
+     * 以后要说话，是从状态选一条短语（文本器官），不是再长一张表。
+     */
 
     /*
      * 二、备料：世界给的通道照抄；偏置口由主干自己合成——刚被奖励的余味按
@@ -352,9 +333,7 @@ void core_step(const struct core_in *in, struct core_out *out)
          * 账由 ring_ledger 一次记完。谁要问"这一拍发生了什么"，都从这里取。
          */
         ring_result(&now, &prev, &res);
-        ring_ledger(&res, in->act_mix > 0 ? 1u : 0u,
-                    (in->target != (unsigned int)-1 &&
-                     in->target < (unsigned int)BP_VOCAB) ? 1u : 0u, &led);
+        ring_ledger(&res, in->act_mix > 0 ? 1u : 0u, 0u, &led);
 
         g_rewards += led.rewards;
         if (led.pulse != 0u)
@@ -374,7 +353,7 @@ void core_step(const struct core_in *in, struct core_out *out)
 
     {
         char *p = g_trace;
-        p = put_flag(p, "lang", 1);
+        p = put_flag(p, "lang", 0);
         p = put_flag(p, "mem", 1);
         p = put_flag(p, "npc", 1);
         p = put_flag(p, "act", in->act_mix > 0 ? 1 : 0);
@@ -397,7 +376,6 @@ struct core_head {
     mem_u32 bytes;
     mem_u32 steps;
     mem_u32 mem_bytes;
-    mem_u32 lang_bytes;
     mem_u32 act_bytes;
     mem_u32 inst_bytes;
     mem_u32 crc;
@@ -419,7 +397,7 @@ const char *core_load_why(void) { return g_load_why; }
 mem_u32 core_size(void)
 {
     return (mem_u32)sizeof(struct core_head) + mem_checkpoint_bytes() +
-           bp_size() + act_blob_size() + inst_bytes_of();
+           act_blob_size() + inst_bytes_of();
 }
 
 mem_u32 core_save(void *dst, mem_u32 cap)
@@ -428,7 +406,6 @@ mem_u32 core_save(void *dst, mem_u32 cap)
     unsigned char *base = (unsigned char *)dst;
     unsigned char *p;
     mem_u32 mem_n;
-    mem_u32 lang_n;
     mem_u32 act_n;
     mem_u32 inst_n;
     mem_u32 total;
@@ -437,10 +414,9 @@ mem_u32 core_save(void *dst, mem_u32 cap)
         return 0;
 
     mem_n = mem_checkpoint_bytes();
-    lang_n = bp_size();
     act_n = act_blob_size();
     inst_n = inst_bytes_of();
-    total = (mem_u32)sizeof(struct core_head) + mem_n + lang_n + act_n + inst_n;
+    total = (mem_u32)sizeof(struct core_head) + mem_n + act_n + inst_n;
     if (cap < total)
         return 0;
 
@@ -451,7 +427,6 @@ mem_u32 core_save(void *dst, mem_u32 cap)
     h->bytes = total;
     h->steps = g_steps;
     h->mem_bytes = mem_n;
-    h->lang_bytes = lang_n;
     h->act_bytes = act_n;
     h->inst_bytes = inst_n;
 
@@ -460,10 +435,6 @@ mem_u32 core_save(void *dst, mem_u32 cap)
     if (mem_checkpoint(p, mem_n) != mem_n)
         return 0;
     p += mem_n;
-
-    if (bp_get(p, lang_n) != lang_n)
-        return 0;
-    p += lang_n;
 
     if (act_blob_get(p, act_n) != act_n)
         return 0;
@@ -500,7 +471,7 @@ int core_load(const void *src, mem_u32 len)
         return -1;
     }
 
-    total = (mem_u32)sizeof(struct core_head) + h->mem_bytes + h->lang_bytes +
+    total = (mem_u32)sizeof(struct core_head) + h->mem_bytes +
             h->act_bytes + h->inst_bytes;
     if (h->bytes != total || total != len) {
         g_load_why = "length";
@@ -510,7 +481,7 @@ int core_load(const void *src, mem_u32 len)
         g_load_why = "inst-size";
         return -1;
     }
-    if (h->mem_bytes != mem_checkpoint_bytes() || h->lang_bytes != bp_size() ||
+    if (h->mem_bytes != mem_checkpoint_bytes() ||
         h->act_bytes != act_blob_size()) {
         g_load_why = "segment-size";
         return -1;
@@ -533,16 +504,9 @@ int core_load(const void *src, mem_u32 len)
     p += h->mem_bytes;
 
     /*
-     * 注意成功约定：memoria 与 bp/act 相反。
-     * mem_restore 返回 0 成功；bp_set / act_blob_set 返回 1 成功。
-     * 这是三个核各自长出来的约定，收口在 core 这一层，不再往下传染。
+     * 成功约定：memoria 与 act 相反。mem_restore 返回 0 成功，
+     * act_blob_set 返回 1 成功。语言段已摘出，这里只剩这两段。
      */
-    if (bp_set(p, h->lang_bytes) != 1) {
-        g_load_why = "lang-set";
-        return -1;
-    }
-    p += h->lang_bytes;
-
     if (act_blob_set(p, h->act_bytes) != 1) {
         g_load_why = "act-set";
         return -1;

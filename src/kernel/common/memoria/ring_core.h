@@ -152,7 +152,7 @@ const char *core_trace(void);
  *        core_load 成功 0，大小／魔数／crc 不符返回 -1。
  */
 #define CORE_STATE_MAGIC 0x5052434Du /* "MCRP" */
-#define CORE_STATE_VERSION 1u
+#define CORE_STATE_VERSION 2u
 
 mem_u32 core_size(void);
 mem_u32 core_save(void *dst, mem_u32 cap);

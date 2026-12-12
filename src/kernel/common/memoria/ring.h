@@ -133,6 +133,7 @@ void mem_forget_once(void);
 #define MEM_CKPT_SECTION_PLASTIC 3u
 #define MEM_CKPT_SECTION_LANG    4u   /* 语言头，由 m12mk 拼接，54 MB */
 #define MEM_CKPT_SECTION_LEARN   5u   /* 学习参数：核与技能头共用一份 */
+#define MEM_CKPT_SECTION_THINK   6u   /* 无限思考环：子核、LAG 与读出（约 100 KB） */
 
 struct mem_ckpt_head {
     mem_u32 magic;

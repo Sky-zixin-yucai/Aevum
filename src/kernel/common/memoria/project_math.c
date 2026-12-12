@@ -238,3 +238,155 @@ void mem_linear(mem_fx *out, const mem_fx *w, const mem_fx *b,
         out[o] = (mem_fx)mem_sat(acc);
     }
 }
+
+/*
+ * 一个位置落一格：查表（可选逐位置固定置换），叠上位置向量，写进自己的槽。
+ * 全项目只有这一处做"id → 向量"：语言核的窗口摊开、语义入口的词那一支，
+ * 都从这里过。
+ */
+static void emb_slot(mem_fx *dst, const mem_fx *tab, mem_u32 tabw,
+                     unsigned short id, const unsigned int *perm,
+                     const mem_fx *pos, mem_u32 width)
+{
+    const mem_fx *row = tab + (size_t)id * tabw;
+    mem_u32 k;
+
+    for (k = 0; k < width; k++) {
+        mem_fx e = row[perm != 0 ? perm[k] : k];
+
+        if (pos != 0)
+            e = (mem_fx)((mem_i64)e + (mem_i64)pos[k]);
+        dst[k] = e;
+    }
+}
+
+/*
+ * 每位置落格：dst[t*width ..] 各自一格，不求和。语言核的窗口摊开走这条。
+ */
+void mem_emb_place(mem_fx *dst, mem_u32 width, const mem_fx *tab, mem_u32 tabw,
+                   const unsigned short *ids, mem_u32 nids,
+                   const unsigned int *perm, const mem_fx *pos)
+{
+    mem_u32 t;
+
+    for (t = 0; t < nids; t++)
+        emb_slot(dst + (size_t)t * width, tab, tabw, ids[t],
+                 perm != 0 ? perm + (size_t)t * width : 0,
+                 pos != 0 ? pos + (size_t)t * width : 0, width);
+}
+
+/*
+ * 1 号 语义入口 —— 全项目唯一的一份嵌入实现。
+ *
+ * 两种源进来，一个口子出去，两路各自投影再相加（不并塞：并塞会把词淹掉，
+ * 见 lab\emb 的实验），最后 tanh 一次：
+ *
+ *   h[o] = tanh( bc[o] + Σ_c wc[o][c] * cont[c]
+ *              + Σ_v wv[o][v] * vec[v] )
+ *   vec[v] = Σ_l ( tab[ids[l]*tabw + perm[l*nv+v]] + pos[l*nv+v] )
+ *
+ * perm 是每个位置的固定通道置换，不加参数也不加乘加，只换查表下标：
+ * 交换窗口两端的词，和式就不再相等，顺序才真的进去（同上实验）。
+ *
+ * 词那一路不接时，wv/tab/ids/perm/pos 全部传空，这段就只剩世界那一路，
+ * 与改之前逐位相同。
+ */
+#define MEM_EMB_MAX 64
+
+void mem_emb_run(mem_fx *h, mem_u32 dim,
+                 const mem_fx *wc, const mem_fx *bc, const mem_fx *cont, mem_u32 nc,
+                 const mem_fx *wv, const mem_fx *bv, mem_u32 nv,
+                 const mem_fx *tab, mem_u32 tabw, const unsigned short *ids,
+                 mem_u32 nids, const unsigned int *perm, const mem_fx *pos,
+                 mem_u32 shift)
+{
+    mem_fx t[MEM_EMB_MAX];
+    mem_fx u[MEM_EMB_MAX];
+    mem_fx vec[MEM_EMB_MAX];
+    mem_u32 o;
+    mem_u32 l;
+    mem_u32 v;
+
+    if (dim > MEM_EMB_MAX || nv > MEM_EMB_MAX)
+        return;
+
+    if (wc != 0 && cont != 0 && nc > 0) {
+        mem_linear(t, wc, bc, cont, dim, nc, shift);
+    } else {
+        for (o = 0; o < dim; o++)
+            t[o] = (bc != 0) ? bc[o] : 0;
+    }
+
+    if (wv != 0 && tab != 0 && ids != 0 && nids > 0 && nv > 0) {
+        mem_fx row[MEM_EMB_MAX];
+
+        for (v = 0; v < nv; v++)
+            vec[v] = 0;
+        for (l = 0; l < nids; l++) {
+            emb_slot(row, tab, tabw, ids[l],
+                     perm != 0 ? perm + (size_t)l * nv : 0,
+                     pos != 0 ? pos + (size_t)l * nv : 0, nv);
+            for (v = 0; v < nv; v++)
+                vec[v] = mem_add(vec[v], row[v]);
+        }
+        mem_linear(u, wv, bv, vec, dim, nv, shift);
+        for (o = 0; o < dim; o++)
+            t[o] = mem_add(t[o], u[o]);
+    }
+
+    for (o = 0; o < dim; o++)
+        h[o] = mem_tanh(t[o]);
+}
+
+/*
+ * 2 号 网络层：LAG 接法，卷积与三值网络之间的唯一一段。
+ *
+ * 卷积给出的是"未压平"的子核响应（每个子核一个数，各自带自己的滞后）。
+ * 这里按滞后把它们分成三份：Q 读滞后 0/1，K 读 2/3，V 读 4/5；三份不再并列，
+ * 而是按 V→K→Q 依次接——K 那一路的输入里叠着 V 的结果，Q 那一路叠着 K 的。
+ * 顺序、切片、饱和后的量都保持原样，不在这里做任何池化。
+ *
+ * 实测：同样的子核，这样接比三份并列高 1.6 个点，且对权重漂移最稳。
+ */
+void mem_net_lag(mem_fx *q, mem_fx *k, mem_fx *v,
+                 const mem_fx *sub,
+                 const unsigned int *sq, const unsigned int *sk,
+                 const unsigned int *sv, mem_u32 ns,
+                 const mem_fx *wq, const mem_fx *wk, const mem_fx *wv,
+                 const mem_fx *mk, const mem_fx *mq, mem_u32 dim)
+{
+    mem_fx prev[16];   /* 与 MEM_DIM 同宽；这一层不放宽，调用方传 dim ≤ 16 */
+    unsigned int j, u;
+    mem_i64 acc;
+
+    if (dim > 16)
+        return;        /* 宽度不够就不算，宁可空手也不越界 */
+
+    /* 第一段：V（只看自己那份滞后，没有上一段） */
+    for (j = 0; j < dim; j++) {
+        acc = 0;
+        for (u = 0; u < ns; u++)
+            acc += mem_mul64(wv[j * ns + u], sub[sv[u]]);
+        v[j] = mem_tanh((mem_fx)mem_sat(acc));
+        prev[j] = v[j];
+    }
+    /* 第二段：K（自己的滞后 + 上一段的 V） */
+    for (j = 0; j < dim; j++) {
+        acc = 0;
+        for (u = 0; u < ns; u++)
+            acc += mem_mul64(wk[j * ns + u], sub[sk[u]]);
+        for (u = 0; u < dim; u++)
+            acc += mem_mul64(mk[j * dim + u], prev[u]);
+        k[j] = mem_tanh((mem_fx)mem_sat(acc));
+        prev[j] = k[j];
+    }
+    /* 第三段：Q（自己的滞后 + 上一段的 K） */
+    for (j = 0; j < dim; j++) {
+        acc = 0;
+        for (u = 0; u < ns; u++)
+            acc += mem_mul64(wq[j * ns + u], sub[sq[u]]);
+        for (u = 0; u < dim; u++)
+            acc += mem_mul64(mq[j * dim + u], prev[u]);
+        q[j] = mem_tanh((mem_fx)mem_sat(acc));
+    }
+}

@@ -63,6 +63,12 @@ int bp_train_span(const unsigned short *ctx, const unsigned short *targets,
 /* 只前向，不改权重。返回 BP_OUT 路分数，Q20。 */
 const mem_fx *bp_forward(const unsigned short *ctx);
 
+/*
+ * 2 号 网络层：把最近一次前向算出的子核响应按 LAG 接法压成 Q/K/V（各 16 维）。
+ * 必须在 bp_forward / bp_train 之后调用，否则读到的是上一次的子核状态。
+ */
+void bp_lag_qkv(mem_fx *q, mem_fx *k, mem_fx *v);
+
 /* 从分数里挑一个 id。temp_q 是温度（65536 为 1.0），topk 为 0 表示不截断。 */
 unsigned int bp_pick(const mem_fx *score, int temp_q, unsigned int topk);
 

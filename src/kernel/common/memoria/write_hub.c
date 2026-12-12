@@ -1,7 +1,6 @@
 #include "write_hub.h"
 
 #include "apply_act.h"
-#include "lang.h"
 #include "score_mood.h"
 
 /*
@@ -27,9 +26,11 @@ void mem_learn_apply(const struct mem_learn_req *req)
         mem_npc_credit(req->value);
     if ((scope & MEM_LEARN_MEM) != 0)
         g_mem_flag = 1u;
-    if ((scope & MEM_LEARN_LANG) != 0 && req->ctx != 0 &&
-        req->tgt != (unsigned int)-1 && req->tgt < (unsigned int)BP_VOCAB)
-        bp_train(req->ctx, req->tgt);
+    /*
+     * 语言口径已摘出：这里原来调 bp_train(ctx, tgt)，一张"字 → 下一字"的表。
+     * 现在语言不是一张表，是"这一拍选哪条短语"，账走动作与心情同一根线。
+     * MEM_LEARN_LANG 这个位留着不用，免得别处的掩码跟着改。
+     */
 }
 
 mem_u32 mem_learn_mem_flag(void) { return g_mem_flag; }

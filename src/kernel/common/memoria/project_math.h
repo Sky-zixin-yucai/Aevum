@@ -62,6 +62,36 @@ void mem_linear(mem_fx *out, const mem_fx *w, const mem_fx *b,
                 const mem_fx *x, mem_u32 n_out, mem_u32 n_in, mem_u32 shift);
 
 /*
+ * 1 号 语义入口：全项目唯一的嵌入实现，行为与语言都从这一份进。
+ * 两路各自投影再相加（不并塞），最后 tanh 一次；词那一路不接时传全空，
+ * 结果与从前的 18→16 投影逐位相同。参数含义见 project_math.c 的注释。
+ */
+void mem_emb_run(mem_fx *h, mem_u32 dim,
+                 const mem_fx *wc, const mem_fx *bc, const mem_fx *cont, mem_u32 nc,
+                 const mem_fx *wv, const mem_fx *bv, mem_u32 nv,
+                 const mem_fx *tab, mem_u32 tabw, const unsigned short *ids,
+                 mem_u32 nids, const unsigned int *perm, const mem_fx *pos,
+                 mem_u32 shift);
+
+/*
+ * 同一个"id → 向量"的实现，按位置各写一格（不求和）。语言核的窗口摊开走这条。
+ */
+void mem_emb_place(mem_fx *dst, mem_u32 width, const mem_fx *tab, mem_u32 tabw,
+                   const unsigned short *ids, mem_u32 nids,
+                   const unsigned int *perm, const mem_fx *pos);
+
+/*
+ * 2 号 网络层：卷积 → 三值网络之间唯一的 LAG 接法。
+ * 子核响应按滞后分三份（Q/K/V 各两个滞后），三段按 V→K→Q 依次接。
+ */
+void mem_net_lag(mem_fx *q, mem_fx *k, mem_fx *v,
+                 const mem_fx *sub,
+                 const unsigned int *sq, const unsigned int *sk,
+                 const unsigned int *sv, mem_u32 ns,
+                 const mem_fx *wq, const mem_fx *wk, const mem_fx *wv,
+                 const mem_fx *mk, const mem_fx *mq, mem_u32 dim);
+
+/*
  * i64 进 32 位定点的两种收口。原来 act 与 att 各写一份同名不同义的东西：
  *   sat   ：饱和到 ±1.0，动作核的输出用它；
  *   trunc ：只截位、不饱和，注意力里的矩阵中间量用它（帽子早就拆了）。

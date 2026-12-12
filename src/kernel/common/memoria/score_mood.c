@@ -33,6 +33,13 @@
  */
 #define MEM_NPC_AVOID_RUN 100u   /* 10 s */
 #define MEM_NPC_AVOID_COOL 80u   /* 8 s */
+/*
+ * 环视也必须有尽头。环视的目标点放在右前方三米、只转不走， boredom 一涨
+ * 它就越站越稳，incumbent 的 0.06 再压一把 —— 停下来看 → 更无聊 → 更该
+ * 环视，正反馈把车钉在原地。原来只有避障有时限，环视没有，于是"停"成了
+ * 唯一稳定解。这里给环视和避障一样的时限，到点就交给向前。
+ */
+#define MEM_NPC_SCAN_RUN 30u     /* 3 s：看一眼就够，剩下的时间得走路 */
 #define MEM_NPC_PENALTY 26214    /* 0.40: 够把 avoid 从第一拉到后面 */
 
 /*
@@ -87,6 +94,7 @@ static const char npc_verbs[][9] = {
 static struct mem_npc npc;
 /* 不落盘的临时计数：躲了多久、冷却还剩多久。换二进制就重来，无妨。 */
 static mem_u32 avoid_run;
+static mem_u32 scan_run;
 static mem_u32 avoid_cool;
 
 /*
@@ -153,6 +161,7 @@ void mem_npc_init(void)
     npc.urgency = 0;
     npc.gain = npc_gain[MEM_NPC_IDLE];
     avoid_run = 0;
+    scan_run = 0;
     avoid_cool = 0;
     credit_ready = 0;
     credit_gap = 0;
@@ -256,6 +265,20 @@ done:
     } else {
         avoid_run = 0;
     }
+    /*
+     * 环视的时限：到点就走，不管分数还高不高。它只转不走，站着就会更无聊，
+     * 更无聊就更容易再被选上——这条正反馈不剪断，车永远不动。
+     */
+    if (npc.mood == MEM_NPC_SCAN) {
+        if (scan_run < 0xFFFFFFFFu)
+            scan_run++;
+        if (scan_run >= MEM_NPC_SCAN_RUN) {
+            scan_run = 0;
+            enter(MEM_NPC_SEEK, 0);
+        }
+    } else {
+        scan_run = 0;
+    }
     if (avoid_cool > 0u)
         avoid_cool--;
     if (npc.dwell < 0xFFFFFFFFu)
@@ -353,3 +376,5 @@ const char *mem_npc_verb(unsigned int mood)
         return "?";
     return npc_verbs[mood];
 }
+
+
