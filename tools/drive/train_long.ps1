@@ -38,6 +38,7 @@ param(
     # 第 14 位（train12m 的 argv[14]）就是这一格：激活稀疏，每行只走 |h| 最大的
     # Spk 个通道。默认开 14，训练改用稀疏前向的行，不再全通道稠密。0 才是关。
     [int]$Spk = 14,
+    [double]$Eta = 0,           # 定值步长（实验用）：0 表示照旧由段 5 里那份记录自己调
     [switch]$WriteBack,          # 每段把语言块换回 -State（浏览器读的那一份），否则只留 ckpt
     [switch]$Fresh
 )
@@ -171,6 +172,7 @@ $cursor = $StartSample
 $stepBase = 0
 $seg = 0
 $bestNats = [double]::PositiveInfinity
+$bestStep = $null
 $bestFile = ''
 $t0 = Get-Date
 $deadline = $t0.AddMinutes($Minutes)
@@ -265,6 +267,8 @@ for (; $seg -lt $Segments; $seg++) {
     # 最后一位给学习参数的来源件：默认是模型自己；训单段技能件时给通用主件，
     # 学习率的起点与演进就跟着主件走，技能件里不另添段。
     $args += $(if ($LearnFile) { $LearnFile } else { $ModelPath })
+    # -Eta 是实验用的定值步长：给了就整段不自己调 eta（argv[18]）。不给则照旧。
+    if ($Eta -gt 0) { $args += "$Eta" }
 
     $out = $null
     $code = 1
@@ -325,16 +329,28 @@ for (; $seg -lt $Segments; $seg++) {
         }
     }
 
-    if ($evalNats -lt $bestNats) {
+    # 这一段到底是学了还是伤了：留出比历史最好还小才算学了。
+    # 没有留出读数时（-EvalN 0）没有判据，照旧回写。
+    $improved = ($EvalN -le 0) -or ($evalNats -lt $bestNats)
+    if ($improved) {
         $bestNats = $evalNats
+        $bestStep = $stepBase
         $bestFile = Join-Path $OutDirPath ('best_{0:f4}.state' -f $evalNats)
         Copy-Item -LiteralPath $latest -Destination $bestFile -Force
         Copy-Item -LiteralPath $latest -Destination (Join-Path $OutDirPath 'best.state') -Force
+    } elseif ($EvalN -gt 0 -and (Test-Path -LiteralPath (Join-Path $OutDirPath 'best.state'))) {
+        # 这一段把权重训伤了：别让它成为下一段的起点，退回最好那份接着走。
+        # 光标不回退——坏的是这一步的更新，不是这批语料。
+        Copy-Item -LiteralPath (Join-Path $OutDirPath 'best.state') -Destination $latest -Force
+        $ModelPath = $latest
+        if ($null -ne $bestStep) { $stepBase = $bestStep }
+        Write-Host ("[{0}] 留出 {1:f4} 不如最好 {2:f4}，退回最好那份" -f $seg, $evalNats, $bestNats) -ForegroundColor Yellow
     }
 
     # 每段落一次回主件：浏览器读的就是主件，不回写它，训多久页面都不动。
     # 只换段 1 的语言块，行为网和别的段不碰（langput 负责）。
-    if ($WriteBack) {
+    # 只回写"留出变好"的段：训坏的那一段留在 run 目录里当证据，在线件不动。
+    if ($WriteBack -and $improved) {
         $lp = Join-Path $repo 'build\langput.exe'
         if (Test-Path -LiteralPath $lp) {
             $wout = & $lp $StatePath $latest 2>&1

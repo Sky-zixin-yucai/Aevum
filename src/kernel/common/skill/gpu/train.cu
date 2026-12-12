@@ -1616,8 +1616,12 @@ int main(int argc, char **argv)
              * 0.001 表示"一步改权重的千分之一"。这样存的永远是比例，不是
              * "改几个最小单位"那种有量纲的数，换张表也不会失准。
              * 0 = 这一格没记录：从人的尺度起（千分之一），不让 0 变成吸收态。 */
-            if (ml.lang_lr >= 2147483648u)
-                eta = pow(2.0, ((int64_t)ml.lang_lr - 2147483648LL) / 1000.0);
+            /* 新格式：0x80000000 起一位当标记，剩下 31 位存 log2(eta)*1000
+             * 再加 2^20 的偏置。偏置是必须的：eta 的正常取值小于 1，log2 是负数，
+             * 没有偏置时编出来的 u32 会掉到 2^31 以下，解码就把它误当成
+             * "老格式的绝对步长"，一整段的学习率凭空消失。 */
+            if ((ml.lang_lr & 0x80000000u) != 0u)
+                eta = pow(2.0, ((int64_t)(ml.lang_lr & 0x7fffffffu) - 1048576LL) / 1000.0);
             else if (ml.lang_lr > 0u)
                 eta = (double)ml.lang_lr;        /* 老格式：当年存的是"改几个最小单位" */
             else
@@ -1628,6 +1632,17 @@ int main(int argc, char **argv)
             if (eta > 0.5)
                 eta = 0.001;
             lrbase = 0;
+        }
+        /* argv[18] 是实验用的定值步长：给了就整段不自己改 eta。
+         * 段内那个 exp(10*rel) 是正反馈——训练损一好就抬步长，抬到过冲再塌，
+         * 8 万步一段会被它推到范数失控。实验要判"哪个步长稳"，就得先关掉它；
+         * 不给这一格时，行为与从前完全一样。 */
+        int eta_fixed = 0;
+        double eta_fix_val = 0.0;
+        if (argc > 18 && atof(argv[18]) > 0.0) {
+            eta = atof(argv[18]);
+            eta_fix_val = eta;
+            eta_fixed = 1;
         }
         int lst = argc > 16 ? atoi(argv[16]) : 1;
         int *dsub = NULL, *dsgb = NULL, *dsn = NULL;
@@ -1752,6 +1767,8 @@ int main(int argc, char **argv)
                      * 把批间噪声放大成跨量级的跳跃。
                      */
                     eta *= exp(10.0 * rel);
+                    if (eta_fixed)
+                        eta = eta_fix_val;
                 }
                 prev_win = ema_win;
                 if (nbatch % 10 == 0)
@@ -1968,8 +1985,8 @@ int main(int argc, char **argv)
             uint32_t enc = 0u;
 
             if (eta > 0.0)
-                enc = (uint32_t)((int64_t)(log(eta) / log(2.0) * 1000.0) +
-                                 2147483648LL);
+                enc = 0x80000000u |
+                      (uint32_t)((int64_t)(log(eta) / log(2.0) * 1000.0) + 1048576LL);
             seg_set_lang_lr(g_state, (uint32_t)g_state_sz, enc);
         }
         /* 海马槽跟着模型文件走：段末落一次，段初读一次。它不属于权重，

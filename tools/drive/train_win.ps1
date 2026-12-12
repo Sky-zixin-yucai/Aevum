@@ -11,15 +11,19 @@
 # 块数 × 132 MB 就是显存账。16 块 ≈ 2.1 GB，64 块 ≈ 8.5 GB——后者在这台机器
 # （卡上常驻已有 4 GB）会顶到边，别当 16 GB 全空着用。
 param(
-    [string]$Model = 'build\joint.state',        # 训练目标件，必须与浏览器 --state 同一份
+    [string]$Model = 'dist\live\joint.state',    # 训练目标件，必须与浏览器 --state 同一份
     [string]$Corpus = 'dist\corpus\v50257\*.u16',
     [string]$Exe = 'build\train12m.exe',
     [int]$Batch = 1024,
     [int]$Nblk = 16,
     [int]$Spk = 14,
+    [double]$Eta = 0,                             # 定值步长（实验用），0 = 由段 5 那份记录自己调
     [int]$SegSamples = 400000,                    # 约一分钟一段：进度、存档、评测都看得见
+    [long]$EvalSample = 1000000,                  # 每段留出读多少词元（约 8 MB，够看趋势不占预算）
+    [int]$EvalN = 512,                            # 留出读多少窗
     [int]$Minutes = 240,
-    [string]$OutDir = 'build\run_off',
+    [string]$OutDir = 'dist\live\run',
+    [switch]$FullPass,                             # 一片读完再换下一片，不回绕
     [switch]$CheckOnly                             # 只看路径与参数，不开窗口
 )
 
@@ -47,7 +51,7 @@ if ($files.Count -eq 0) { throw "语料没对上：$corpusPath" }
 "语料       : $($files.Count) 片，首片 $($files[0].Name)"
 "显存预算   : $Nblk 块 × 132 MB ≈ $([math]::Round($Nblk * 132 / 1024, 1)) GB"
 "批量/稀疏  : Batch $Batch，每行走 $Spk 个通道"
-"段长/时长  : 每段 $SegSamples 样本，总预算 $Minutes 分钟"
+"段长/时长  : 每段 $SegSamples 样本，总预算 $Minutes 分钟$(if ($FullPass) { '，整片读完再换片' } else { '' })"
 "日志与存档 : $outPath"
 
 if ($CheckOnly) { return }
@@ -59,7 +63,10 @@ if (-not (Test-Path $ps)) { $ps = 'powershell.exe' }
 $cmd = "& '$root\tools\drive\train_long.ps1' " +
        "-Model '$modelPath' -Corpus '$corpusPath' -Exe '$exePath' -State '$modelPath' " +
        "-OutDir '$outPath' -Batch $Batch -Nblk $Nblk -Spk $Spk " +
-       "-SegSamples $SegSamples -Minutes $Minutes -WriteBack"
+       "-SegSamples $SegSamples -Minutes $Minutes -WriteBack" +
+       " -EvalSample $EvalSample -EvalN $EvalN" +
+       $(if ($Eta -gt 0) { " -Eta $Eta" } else { "" }) +
+       $(if ($FullPass) { " -FullPass" } else { "" })
 
 $winTitle = "Aevum 离线训练 - $(Split-Path -Leaf $modelPath)"
 Start-Process -FilePath $ps -WorkingDirectory $root -ArgumentList @(
