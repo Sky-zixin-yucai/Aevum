@@ -85,3 +85,7 @@ interface/web/lab/data/
 
 # 本地语法实验目录：原料与中间产物全部留在工作机，不进版本库
 grammar/
+
+# 本地实验台：临时脚本与中间产物留在工作机，不进版本库
+# 只锚定仓库根下的 lab/，interface/web/lab 是页面，照常入库
+/lab/
