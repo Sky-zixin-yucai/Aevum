@@ -131,7 +131,7 @@ void mem_forget_once(void);
 #define MEM_CKPT_SECTION_WEIGHTS 1u
 #define MEM_CKPT_SECTION_STATUS  2u
 #define MEM_CKPT_SECTION_PLASTIC 3u
-#define MEM_CKPT_SECTION_LANG    4u   /* 语言头，由 m12mk 拼接，54 MB */
+#define MEM_CKPT_SECTION_LANG    4u   /* 词汇表：语言能力的器官数据，不含权重 */
 #define MEM_CKPT_SECTION_LEARN   5u   /* 学习参数：核与技能头共用一份 */
 #define MEM_CKPT_SECTION_THINK   6u   /* 无限思考环：子核、LAG 与读出（约 100 KB） */
 
@@ -182,6 +182,12 @@ struct mem_restore_info {
 };
 
 mem_u32 mem_checkpoint_bytes(void);
+
+/* 段 4（词汇表）由宿主填：写快照前 set 上，读快照后 restored 取回。
+   权重不在这里——行为网和语言网都在段 1。 */
+void mem_vocab_set(const void *p, mem_u32 n);
+mem_u32 mem_vocab_size(void);
+const void *mem_vocab_restored(mem_u32 *n);
 
 /* Write a checkpoint into dst (at least mem_checkpoint_bytes()); returns the
  * size written, or 0 if the buffer is too small. */

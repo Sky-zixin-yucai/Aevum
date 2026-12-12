@@ -4,6 +4,7 @@
 #include "score_predict.h"
 #include "base_learn.h"
 #include "think.h"
+#include "lang.h"
 
 /*
  * 学习参数的单例。整份定义在 mem_learn.h，默认值在 mem_learn_default。
@@ -1298,11 +1299,63 @@ int mem_learn_read(struct mem_learn *p, const void *src, mem_u32 len)
     return 0;
 }
 
+/*
+ * 段 1 的子头：一个模型、两种能力。
+ *
+ * 行为网与语言网的权重都写在这一个权重段里，不再给语言另开段 4
+ * ——段 4 只留词汇表这种"器官数据"，权重一律归段 1。
+ *
+ * 老件没有这个子头（段 1 的字节数正好等于 sizeof(struct mem_weights)），
+ * 读侧照老规则认；新件带子头，读侧按里面的长度各取一块。
+ */
+struct mem_wblk {
+    mem_u32 magic;
+    mem_u32 version;
+    mem_u32 wbytes;   /* 行为网字节数 */
+    mem_u32 lbytes;   /* 语言网字节数；没有就是 0 */
+};
+
+#define MEM_WBLK_MAGIC 0x314B4257u   /* 'W','B','K','1' */
+
+static mem_u32 mem_wblk_bytes(void)
+{
+    return (mem_u32)(sizeof(struct mem_wblk) + sizeof(struct mem_weights) + bp_size());
+}
+
+/*
+ * 段 4 只放语言能力的"器官"——词表。权重不进这里：一个模型两种能力，
+ * 两种权重都在段 1。词表是宿主填进来的一张固定宽度的字面表，核自己
+ * 不知道宽度，所以长度由填入方给，读侧原样交回。
+ */
+static const void *mem_vocab_src;
+static mem_u32 mem_vocab_len;
+static const void *mem_vocab_in;
+static mem_u32 mem_vocab_in_len;
+
+void mem_vocab_set(const void *p, mem_u32 n)
+{
+    mem_vocab_src = p;
+    mem_vocab_len = p ? n : 0u;
+}
+
+mem_u32 mem_vocab_size(void)
+{
+    return mem_vocab_len;
+}
+
+const void *mem_vocab_restored(mem_u32 *n)
+{
+    if (n)
+        *n = mem_vocab_in_len;
+    return mem_vocab_in;
+}
+
 mem_u32 mem_checkpoint_bytes(void)
 {
     return (mem_u32)(sizeof(struct mem_ckpt_head) +
-                     5u * sizeof(struct mem_ckpt_section) +
-                     sizeof(struct mem_weights) +
+                     (5u + (mem_vocab_len ? 1u : 0u)) * sizeof(struct mem_ckpt_section) +
+                     mem_wblk_bytes() +
+                     mem_vocab_len +
                      sizeof(struct mem_persist) +
                      sizeof(struct mem_plasticity) +
                      mem_learn_bytes() +
@@ -1340,11 +1393,44 @@ mem_u32 mem_checkpoint(void *dst, mem_u32 cap)
     off = (mem_u32)sizeof(head);
 
     sec.id = MEM_CKPT_SECTION_WEIGHTS;
-    sec.bytes = (mem_u32)sizeof(struct mem_weights);
-    blob_put(p + off, &sec, (mem_u32)sizeof(sec));
-    off += (mem_u32)sizeof(sec);
-    blob_put(p + off, mem_w, sec.bytes);
-    off += sec.bytes;
+    {
+        /*
+         * 语言网只有在前向/训练把表立起来之后才导得出来；导不出来就写 0，
+         * 读侧看到 lbytes == 0 就当这份件还没有语言权重。
+         * 段的字节数要等导出完才知道，所以先占位、写完回来补两个长度。
+         */
+        struct mem_wblk lb;
+        mem_u32 sec_at = off, lb_at, ln = 0;
+
+        lb.magic = MEM_WBLK_MAGIC;
+        lb.version = 1u;
+        lb.wbytes = (mem_u32)sizeof(struct mem_weights);
+        lb.lbytes = 0u;
+        blob_put(p + off, &sec, (mem_u32)sizeof(sec));
+        off += (mem_u32)sizeof(sec);
+        lb_at = off;
+        blob_put(p + off, &lb, (mem_u32)sizeof(lb));
+        off += (mem_u32)sizeof(lb);
+        blob_put(p + off, mem_w, lb.wbytes);
+        off += lb.wbytes;
+        if (bp_size() > 0u)
+            ln = bp_get(p + off, bp_size());
+        off += ln;
+        lb.lbytes = ln;
+        sec.bytes = (mem_u32)sizeof(lb) + lb.wbytes + ln;
+        blob_put(p + sec_at, &sec, (mem_u32)sizeof(sec));
+        blob_put(p + lb_at, &lb, (mem_u32)sizeof(lb));
+    }
+
+    /* 段 4：词汇表。没有词表就不写这一段，老件也不受影响。 */
+    if (mem_vocab_len && mem_vocab_src) {
+        sec.id = MEM_CKPT_SECTION_LANG;
+        sec.bytes = mem_vocab_len;
+        blob_put(p + off, &sec, (mem_u32)sizeof(sec));
+        off += (mem_u32)sizeof(sec);
+        blob_put(p + off, mem_vocab_src, sec.bytes);
+        off += sec.bytes;
+    }
 
     sec.id = MEM_CKPT_SECTION_STATUS;
     sec.bytes = (mem_u32)sizeof(keep);
@@ -1380,7 +1466,7 @@ mem_u32 mem_checkpoint(void *dst, mem_u32 cap)
     head.bytes = off - (mem_u32)sizeof(head);
     head.dim = (mem_u32)MEM_DIM;
     head.steps = mem_st.steps;
-    head.sections = 5u;
+    head.sections = mem_vocab_len ? 6u : 5u;
     head.flags = 0u;   /* nothing left behind: weights, working memory, adapt */
     head.crc = mem_crc32(p + sizeof(head), head.bytes);
     blob_put(p, &head, (mem_u32)sizeof(head));
@@ -1477,10 +1563,26 @@ int mem_restore(const void *src, mem_u32 len)
         off += (mem_u32)sizeof(sec);
         if (sec.bytes > end - off)
             return -1;
-        if (sec.id == MEM_CKPT_SECTION_WEIGHTS &&
-            sec.bytes == (mem_u32)sizeof(struct mem_weights)) {
-            blob_get(mem_w, p + off, sec.bytes);
-            got_weights = 1u;
+        if (sec.id == MEM_CKPT_SECTION_WEIGHTS) {
+            /*
+             * 两种段 1 都认：老件是裸的行为网；新件前面多了 16 字节子头，
+             * 后面还跟着语言网。语言网这一段 ring 不装——它由核那边的
+             * 语言前向自己从同一个段里取，行为网先落地。
+             */
+            if (sec.bytes == (mem_u32)sizeof(struct mem_weights)) {
+                blob_get(mem_w, p + off, sec.bytes);
+                got_weights = 1u;
+            } else if (sec.bytes >= (mem_u32)sizeof(struct mem_wblk)) {
+                struct mem_wblk lb;
+
+                blob_get(&lb, p + off, (mem_u32)sizeof(lb));
+                if (lb.magic == MEM_WBLK_MAGIC &&
+                    lb.wbytes == (mem_u32)sizeof(struct mem_weights) &&
+                    (mem_u32)sizeof(lb) + lb.wbytes <= sec.bytes) {
+                    blob_get(mem_w, p + off + (mem_u32)sizeof(lb), lb.wbytes);
+                    got_weights = 1u;
+                }
+            }
         } else if (sec.id == MEM_CKPT_SECTION_STATUS &&
                    sec.bytes == (mem_u32)sizeof(struct mem_persist)) {
             struct mem_persist keep;
@@ -1509,6 +1611,13 @@ int mem_restore(const void *src, mem_u32 len)
              */
             if (mem_learn_read(&mem_lr, p + off, sec.bytes) == 0)
                 got_learn = 1u;
+        } else if (sec.id == MEM_CKPT_SECTION_LANG) {
+            /*
+             * 段 4 现在装的是词表这张器官数据。核自己不装它，只记下位置，
+             * 由宿主（driver）决定要不要拿它当字面表。权重不在这里。
+             */
+            mem_vocab_in = (const void *)(p + off);
+            mem_vocab_in_len = sec.bytes;
         } else if (sec.id == MEM_CKPT_SECTION_THINK &&
                    sec.bytes == mem_think_size()) {
             /* 思考环：老件没有这一段，那就让它按自己的小初值重新起势。 */

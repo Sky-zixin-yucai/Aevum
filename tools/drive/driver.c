@@ -270,6 +270,11 @@ static int pick_goal(struct rig *g, double *gx, double *gz)
 }
 
 static char g_state[512];
+/*
+ * 快照段 4 带回的词表副本（器官数据）：有了它，这份件自己就带着字面，
+ * 不必依赖盘上的 txt。权重不在这里——两种权重都在段 1。
+ */
+static char (*g_vocab_org)[24];
 
 /* 嘴环已删：这台不再有固定的 128 词发声器。说话要由模型自己给分数。 */
 /* 无限思考环：开不开、每拍想几步。默认关，--think 打开。 */
@@ -353,8 +358,6 @@ static void state_save(const struct rig *g)
     mem_u32 need;
     mem_u32 n;
     unsigned char *out;
-    unsigned char *old = NULL;
-    long old_sz = 0;
     mem_u32 out_sz;
 
     if (g_state[0] == 0)
@@ -373,53 +376,12 @@ static void state_save(const struct rig *g)
         return;
 
     /*
-     * 主件可能是合并件：段 4 的语言专家不属于核，核的重写不能把它丢掉。
-     * 读一遍原文件，若段 4 在场就把它接在新快照后面，重新拼段表与 CRC。
+     * 一个模型、两种能力：语言网的权重也在段 1 里，快照本身已经是完整的，
+     * 不再去旧文件里捡段 4 拼回去。段 4 只留词汇表（见 mem_vocab 那一路），
+     * 不参与这里的拼接。
      */
-    f = fopen(g_state, "rb");
-    if (f) {
-        fseek(f, 0, SEEK_END);
-        old_sz = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (old_sz >= 40) {
-            old = (unsigned char *)malloc((size_t)old_sz);
-            if (old && fread(old, 1u, (size_t)old_sz, f) != (size_t)old_sz) {
-                free(old);
-                old = NULL;
-            }
-        }
-        fclose(f);
-    }
-
     out = g_blob;
     out_sz = n;
-    if (old) {
-        mem_u32 s4off = 0, s4len = 0;
-        mem_u32 ids[3] = { 1u, 2u, 3u };
-        mem_u32 oo, ol, no, nl;
-        mem_u32 i;
-        int ok = seg_find(old, (mem_u32)old_sz, 4u, &s4off, &s4len);
-
-        /*
-         * 合并件：段 1/2/3 归核，长度固定，原位换掉就是；段 4 语言专家与
-         * 段 5 学习参数一个字节都不碰。整份重建段表的写法把表写坏过一次，
-         * 这里不再重建。
-         */
-        for (i = 0; ok && i < 3u; i++) {
-            ok = seg_find(old, (mem_u32)old_sz, ids[i], &oo, &ol) &&
-                 seg_find(g_blob, n, ids[i], &no, &nl) && ol == nl;
-            if (ok)
-                memcpy(old + oo, g_blob + no, nl);
-            else
-                fprintf(stderr, "save: 段 %u 对不齐，保留旧文件不写\n", ids[i]);
-        }
-        if (ok) {
-            out = old;
-            out_sz = (mem_u32)old_sz;
-        }
-        if (!ok)
-            free(old);
-    }
 
     /* 累计步数取各段里的最大值：两路都写这一格，取大才不会把对方的计数盖小。 */
     {
@@ -587,6 +549,24 @@ static void state_load(struct rig *g)
         return;
     }
     ri = mem_restore_last();
+    {
+        /*
+         * 段 4 只放词汇表这种器官数据。读回来的这张表马上拷走：g_blob 后面
+         * 还要被快照重写复用，不能留指针悬在它上面。
+         */
+        mem_u32 vn = 0;
+        const void *vp = mem_vocab_restored(&vn);
+
+        if (vp && vn == (mem_u32)BP_VOCAB * 24u) {
+            g_vocab_org = (char (*)[24])malloc(vn);
+
+            if (g_vocab_org) {
+                memcpy(g_vocab_org, vp, vn);
+                fprintf(stderr, "[driver] 段 4 词汇表：%ld 行字面从快照装回\n",
+                        (long)BP_VOCAB);
+            }
+        }
+    }
     fprintf(stderr, "state: restored %ld B, v%u -> v%u, %u migration(s), "
                     "carried status %u\n",
             sz, ri->version_in, ri->version_out, ri->migrations,
@@ -1686,8 +1666,33 @@ static void lang_restore_trained(void)
         fprintf(stderr, "语言核：主件没读进来，用现初始化的权重\n");
         return;
     }
+    /*
+     * 权重归段 1：前面的 16 字节是子头（魔数/版本/行为网长度/语言网长度），
+     * 行为网之后紧跟语言网。段 4 不再放权重，它只留词汇表这种器官数据。
+     */
+    if (seg_find(g_blob, (mem_u32)g_blob_cap, 1u, &off, &len) && len >= 16u) {
+        mem_u32 hdr[4];
+
+        memcpy(hdr, g_blob + off, 16u);
+        if (hdr[0] == 0x314B4257u && hdr[3] == bp_size() &&
+            bp_size() > 0u && 16u + hdr[2] + hdr[3] <= len) {
+            const unsigned char *w = g_blob + off + 16u + hdr[2];
+
+            if (bp_set(w, hdr[3])) {
+                fprintf(stderr, "语言核：段 1 里的语言网已装进 %u B，步 %u\n",
+                        (unsigned)hdr[3], (unsigned)bp_steps());
+                return;
+            }
+            fprintf(stderr, "语言核：段 1 的语言网装不进（%u B），试段 4\n",
+                    (unsigned)hdr[3]);
+        } else if (hdr[0] == 0x314B4257u) {
+            fprintf(stderr, "语言核：段 1 的语言网是 %u B，这份二进制要 %u B，不装\n",
+                    (unsigned)hdr[3], (unsigned)bp_size());
+            return;
+        }
+    }
     if (!seg_find(g_blob, (mem_u32)g_blob_cap, 4u, &off, &len) || len < 8u) {
-        fprintf(stderr, "语言核：主件里没有段 4，用现初始化的权重\n");
+        fprintf(stderr, "语言核：段 1 与段 4 都没有可用的语言权重，用现初始化的权重\n");
         return;
     }
     fprintf(stderr, "语言核：段 4 有 %u B，这份二进制要 %u B\n",
@@ -1851,6 +1856,12 @@ static void think_load_words(void)
 
     if (th_word_n)
         return;
+    if (!g_vtext && g_vocab_org) {
+        /* 快照自带字面：先铺上，txt 在也不覆盖它。 */
+        g_vtext = (char (*)[24])malloc((size_t)BP_VOCAB * 24u);
+        if (g_vtext)
+            memcpy(g_vtext, g_vocab_org, (size_t)BP_VOCAB * 24u);
+    }
     f = fopen("dist\\corpus\\bpe50257\\vocab.txt", "rb");
     if (!f) {
         fprintf(stderr, "思考环：打不开词表，先不说字\n");
@@ -1920,7 +1931,7 @@ static void think_load_words(void)
             continue;
         if (!th_utf8_ok(raw, rn))
             continue;                       /* 半个字的碎片不进口 */
-        if (wid >= 0 && wid < BP_VOCAB && g_vtext) {
+        if (wid >= 0 && wid < BP_VOCAB && g_vtext && !g_vocab_org) {
             memcpy(g_vtext[wid], raw, rn);
             g_vtext[wid][rn] = 0;
         }
@@ -1937,6 +1948,8 @@ static void think_load_words(void)
     fclose(f);
     mem_think_vocab(th_word_tab, th_word_n);
     fprintf(stderr, "思考环：表 %u 个字\n", th_word_n);
+    if (g_vtext)
+        mem_vocab_set((const void *)g_vtext, (mem_u32)BP_VOCAB * 24u);
 }
 
 /* 一句话切成字，逐字查表；查到的推进语言前向的窗，查不到的跳过。 */

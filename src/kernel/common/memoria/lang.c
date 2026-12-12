@@ -3776,12 +3776,25 @@ mem_u32 bp_get(void *out, mem_u32 cap)
     BP_PUT(bpwp, (size_t)BP_HID * BP_EMB);
     BP_PUT(bpb2, BP_OUT);
 #undef BP_PUT
-    memcpy(z + off, bpme, (size_t)BP_OUT * BP_EMB);
-    off += (mem_u32)((size_t)BP_OUT * BP_EMB);
-    memcpy(z + off, bpm1, (size_t)BP_HID * BP_IN);
-    off += (mem_u32)((size_t)BP_HID * BP_IN);
-    memcpy(z + off, bpm2, (size_t)BP_HID * BP_EMB);
-    off += (mem_u32)((size_t)BP_HID * BP_EMB);
+    /*
+     * 成熟度只有训练那一侧才立表。核进程只做前向，这三张是空的——
+     * 空着就写零，长度照旧，读侧对不上时自己会按"没有成熟度"处理。
+     */
+    if (bpme && bpm1 && bpm2) {
+        memcpy(z + off, bpme, (size_t)BP_OUT * BP_EMB);
+        off += (mem_u32)((size_t)BP_OUT * BP_EMB);
+        memcpy(z + off, bpm1, (size_t)BP_HID * BP_IN);
+        off += (mem_u32)((size_t)BP_HID * BP_IN);
+        memcpy(z + off, bpm2, (size_t)BP_HID * BP_EMB);
+        off += (mem_u32)((size_t)BP_HID * BP_EMB);
+    } else {
+        memset(z + off, 0, (size_t)BP_OUT * BP_EMB);
+        off += (mem_u32)((size_t)BP_OUT * BP_EMB);
+        memset(z + off, 0, (size_t)BP_HID * BP_IN);
+        off += (mem_u32)((size_t)BP_HID * BP_IN);
+        memset(z + off, 0, (size_t)BP_HID * BP_EMB);
+        off += (mem_u32)((size_t)BP_HID * BP_EMB);
+    }
     memcpy(z + off, bppos, sizeof(mem_fx) * (size_t)(BP_CTX * BP_EMB));
     off += (mem_u32)(sizeof(mem_fx) * (size_t)(BP_CTX * BP_EMB));
     off += att_get(z + off, need - off);
@@ -3833,17 +3846,29 @@ int bp_set(const void *in, mem_u32 n)
     BP_TAKE(bpb2, BP_OUT);
 #undef BP_TAKE
     if (has_meta) {
-        memcpy(bpme, z + off, (size_t)BP_OUT * BP_EMB);
-        off += (mem_u32)((size_t)BP_OUT * BP_EMB);
-        memcpy(bpm1, z + off, (size_t)BP_HID * BP_IN);
-        off += (mem_u32)((size_t)BP_HID * BP_IN);
-        memcpy(bpm2, z + off, (size_t)BP_HID * BP_EMB);
-        off += (mem_u32)((size_t)BP_HID * BP_EMB);
+        /*
+         * 成熟度只对训练有用。核进程只立前向要用的表，这三张是空的；
+         * 这时照原样跳过，但偏移要照样往前走，否则后面的注意力块会错位。
+         */
+        if (bpme && bpm1 && bpm2) {
+            memcpy(bpme, z + off, (size_t)BP_OUT * BP_EMB);
+            off += (mem_u32)((size_t)BP_OUT * BP_EMB);
+            memcpy(bpm1, z + off, (size_t)BP_HID * BP_IN);
+            off += (mem_u32)((size_t)BP_HID * BP_IN);
+            memcpy(bpm2, z + off, (size_t)BP_HID * BP_EMB);
+            off += (mem_u32)((size_t)BP_HID * BP_EMB);
+        } else {
+            off += (mem_u32)((size_t)BP_OUT * BP_EMB + (size_t)BP_HID * BP_IN +
+                             (size_t)BP_HID * BP_EMB);
+        }
     } else {
         /* 旧模型没有成熟度，按全零起步，就当每一步都在长。 */
-        memset(bpme, 0, (size_t)BP_OUT * BP_EMB);
-        memset(bpm1, 0, (size_t)BP_HID * BP_IN);
-        memset(bpm2, 0, (size_t)BP_HID * BP_EMB);
+        if (bpme)
+            memset(bpme, 0, (size_t)BP_OUT * BP_EMB);
+        if (bpm1)
+            memset(bpm1, 0, (size_t)BP_HID * BP_IN);
+        if (bpm2)
+            memset(bpm2, 0, (size_t)BP_HID * BP_EMB);
     }
     if (has_att) {
         memcpy(bppos, z + off, sizeof(mem_fx) * (size_t)(BP_CTX * BP_EMB));

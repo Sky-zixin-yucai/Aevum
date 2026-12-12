@@ -16,6 +16,7 @@ param(
     [int]$Ctx = 64,           # 窗口长度
     [string]$State = '',      # -What fresh 时的产出路径，空则按词表名自动起
     [string]$Gcc = 'C:\msys64\ucrt64\bin\gcc.exe',
+    [switch]$Wide,            # 核按 -Hid/-Dim 的形状编（12M 那边），默认仍是 256x64
     [string]$Vcvars = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
 )
 
@@ -66,12 +67,19 @@ $shapeDefs = @("-DBP_HID=$Hid", "-DATT_DIM=$Dim", "-DATT_CTX=$Ctx", "-DBP_VOCAB=
 function Build-Driver {
     New-Item -ItemType Directory -Force -Path build | Out-Null
     $defs = @("-DBP_VOCAB=$Vocab")
+    # -Wide：跟训练那套形状对齐，段 4 的训练成果才装得进核（默认 256x64 那份不装）。
+    if ($Wide) {
+        $defs += $shapeDefs
+        $tag = 'wide'
+    } else {
+        $tag = 'default'
+    }
     & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria -Isrc/kernel/common/skill `
         -Itools/probe `
         @defs @kernelSources -lm -lws2_32 -o build\driver.exe
     if ($LASTEXITCODE -ne 0) { throw "编核失败，退出码 $LASTEXITCODE" }
     $sz = (Get-Item build\driver.exe).Length
-    "编好 build\driver.exe  {0} 字节  词表 {1}" -f $sz, $Vocab
+    "编好 build\driver.exe  {0} 字节  词表 {1}  形状 {2}" -f $sz, $Vocab, $tag
 }
 
 function Build-InitBig {

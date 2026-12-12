@@ -44,6 +44,13 @@ static uint32_t crc32(const unsigned char *p, uint32_t len)
     return ~crc;
 }
 
+/* 小端读 32 位：MCPK 头与段表都是这个字节序。 */
+static uint32_t le32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
 static unsigned char *slurp(const char *p, long *n)
 {
     FILE *f = fopen(p, "rb");
@@ -245,6 +252,27 @@ int main(int argc, char **argv)
     lang = slurp(argv[2], &ln);
     if (!src || !lang) { fprintf(stderr, "读不到输入\n"); return 1; }
 
+    /*
+     * 语言件两种写法都收：裸权重（.act 那种直接一段 payload），
+     * 或者 initbig 造的"单段 .state"（32 字节头 + 8 字节段头 + payload）。
+     * 后者必须剥掉 40 字节，否则段 4 会比 bp_size() 大 40，核那边按
+     * "不是同一套形状"拒装——这一条曾经把训练成果整轮白扔。
+     */
+    if (ln >= 40 && le32(lang) == MCPK) {
+        uint32_t sbytes = le32(lang + 8), sid = le32(lang + 32),
+                 slen = le32(lang + 36);
+
+        if (slen <= (uint32_t)(ln - 40) && sid == 1u) {
+            printf("语言件是单段 .state，剥头 %u B → %u B\n", 40u, slen);
+            lang += 40;
+            ln = (long)slen;
+        } else {
+            fprintf(stderr, "语言件是 MCPK 但段表读不对（bytes=%u id=%u len=%u）\n",
+                    sbytes, sid, slen);
+            return 1;
+        }
+    }
+
     memcpy(&magic, src, 4);
     memcpy(&version, src + 4, 4);
     memcpy(&bytes, src + 8, 4);
@@ -254,16 +282,31 @@ int main(int argc, char **argv)
     memcpy(&flags, src + 28, 4);
     if (magic != MCPK) { fprintf(stderr, "forest.state 不是 MCPK\n"); return 1; }
 
+    /*
+     * 源件里如果已经有段 4（旧形状的语言头），这里跳过它、用新的一份替上。
+     * 原来的写法是"原样搬所有段，再追加段 4"，在源头还没装语言头的那一代
+     * 是对的；如今主件都自带段 4，照搬会得到两个段 4，读侧只认先遇到的那个，
+     * 新训的权重等于白装。
+     */
     for (i = 0; i < secs && nsec < 8u; i++) {
-        memcpy(&id[nsec], src + off, 4);
-        memcpy(&len[nsec], src + off + 4, 4);
+        uint32_t sid, slen;
+
+        memcpy(&sid, src + off, 4);
+        memcpy(&slen, src + off + 4, 4);
         off += 8;
+        if (sid == 4u) {
+            printf("  seg id=4 bytes=%u 旧语言头，换成新的一份\n", slen);
+            off += slen;
+            continue;
+        }
+        id[nsec] = sid;
+        len[nsec] = slen;
         pay[nsec] = src + off;
-        off += len[nsec];
+        off += slen;
         nsec++;
     }
 
-    /* 新文件 = 头 + 原三段 + 语言头一段 */
+    /* 新文件 = 头 + 其余各段 + 语言头一段 */
     {
         uint32_t total = 32u;
         for (i = 0; i < nsec; i++) total += 8u + len[i];
