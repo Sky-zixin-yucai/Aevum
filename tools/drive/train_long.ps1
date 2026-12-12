@@ -38,6 +38,7 @@ param(
     # 第 14 位（train12m 的 argv[14]）就是这一格：激活稀疏，每行只走 |h| 最大的
     # Spk 个通道。默认开 14，训练改用稀疏前向的行，不再全通道稠密。0 才是关。
     [int]$Spk = 14,
+    [switch]$WriteBack,          # 每段把语言块换回 -State（浏览器读的那一份），否则只留 ckpt
     [switch]$Fresh
 )
 
@@ -329,6 +330,18 @@ for (; $seg -lt $Segments; $seg++) {
         $bestFile = Join-Path $OutDirPath ('best_{0:f4}.state' -f $evalNats)
         Copy-Item -LiteralPath $latest -Destination $bestFile -Force
         Copy-Item -LiteralPath $latest -Destination (Join-Path $OutDirPath 'best.state') -Force
+    }
+
+    # 每段落一次回主件：浏览器读的就是主件，不回写它，训多久页面都不动。
+    # 只换段 1 的语言块，行为网和别的段不碰（langput 负责）。
+    if ($WriteBack) {
+        $lp = Join-Path $repo 'build\langput.exe'
+        if (Test-Path -LiteralPath $lp) {
+            $wout = & $lp $StatePath $latest 2>&1
+            Write-Host ($wout -join ' ')
+        } else {
+            Write-Host "回写跳过：没有 $lp（先跑 .\tools\build.ps1 -What langput）" -ForegroundColor Yellow
+        }
     }
 
     # off 这一列写的是真正传给训练程序的词元偏移，不是光标本身，

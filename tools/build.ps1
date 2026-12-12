@@ -9,7 +9,7 @@
 #
 # 形状与词表只写在这一段：改宽度、改词表就改这里，别再靠记命令行。
 param(
-    [ValidateSet('driver', 'initbig', 'fresh', 'train', 'merge', 'gram', 'all')][string]$What = 'driver',
+    [ValidateSet('driver', 'initbig', 'fresh', 'train', 'merge', 'langput', 'gram', 'all')][string]$What = 'driver',
     [int]$Vocab = 50257,      # 子词表尺寸
     [int]$Hid = 3328,         # 12M 那份的隐藏宽度
     [int]$Dim = 128,          # 注意力/嵌入宽度
@@ -125,6 +125,14 @@ function Build-Merge {
     "编好 build\m12mk.exe（把语言件装成主件的段 4：m12mk <主件> <语言件> <合并件> <steps>）"
 }
 
+# langput：把训练产物的语言块换进主件段 1（浏览器读的就是主件）。
+function Build-LangPut {
+    New-Item -ItemType Directory -Force -Path build | Out-Null
+    & $Gcc -O2 -std=c99 -Wall tools\gpu\langput.c -o build\langput.exe
+    if ($LASTEXITCODE -ne 0) { throw "编 langput 失败，退出码 $LASTEXITCODE" }
+    "编好 build\langput.exe（langput <主件> <训练产物>）"
+}
+
 # grammar\ 不进版本库，但 driver 跑 --gram 要读它。手写源在 tools\gram\src\，
 # zh.auto 现场统计出来——别人克隆仓库后跑这一条就能得到自己那份。
 function Build-Gram {
@@ -144,6 +152,7 @@ switch ($What) {
     'fresh'   { Build-Fresh }
     'train'   { Build-Train }
     'merge'   { Build-Merge }
+    'langput' { Build-LangPut }
     'gram'    { Build-Gram }
-    'all'     { Build-Driver; Build-InitBig; Build-Train; Build-Merge; Build-Gram }
+    'all'     { Build-Driver; Build-InitBig; Build-Train; Build-Merge; Build-LangPut; Build-Gram }
 }
