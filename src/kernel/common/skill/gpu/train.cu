@@ -17,6 +17,12 @@
 #define BP_DEVICE 1
 #include "../../memoria/lang.c"
 #include "../../memoria/base_learn.h"
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 
 /* 把批版算好的某窗状态搬进本块的常驻那份，交给 pp_grad/pp_back 用。 */
@@ -985,6 +991,26 @@ static int load_act(const char *path, unsigned char **blob, long *sz)
              * 器官两条段号路径，训练器得按件型分叉；现在收成一条：段 1 就是
              * 语言，全族不再有第二处。段 4 只留在旧件里，读到也不认。 */
             if (p1 != 0u) {
+                uint32_t wm = 0, wb = 0, lb = 0;
+
+                /*
+                 * 新段 1：16 字节子头（'WBK1'/版本/行为网字节/语言网字节），
+                 * 后面先行为网、再语言网。训练器只碰语言那一块，指针要挪到
+                 * 子头 + 行为网之后；整个段仍从 +0 算起，写回只改语言块。
+                 */
+                if (l1 >= 16u) {
+                    memcpy(&wm, raw + p1, 4);
+                    memcpy(&wb, raw + p1 + 8, 4);
+                    memcpy(&lb, raw + p1 + 12, 4);
+                }
+                if (wm == 0x314B4257u && lb > 0u && 16u + wb + lb <= l1) {
+                    g_state = raw;
+                    g_state_sz = n;
+                    g_seg = 1u;
+                    *blob = raw + p1 + 16u + wb;
+                    *sz = (long)lb;
+                    return 1;
+                }
                 g_state = raw;
                 g_state_sz = n;
                 g_seg = 1u;
@@ -1028,6 +1054,30 @@ static void split(unsigned char *blob, struct bp_dev_net *n)
     p += SZ_M;
     n->pos = (mem_fx *)p;
     n->cf_off = 0;
+}
+
+static int put_file(const char *path, const unsigned char *data, long sz)
+{
+    char tmp[600];
+    FILE *f;
+
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    f = fopen(tmp, "wb");
+    if (!f || fwrite(data, 1, (size_t)sz, f) != (size_t)sz) {
+        if (f)
+            fclose(f);
+        return 0;
+    }
+    fclose(f);
+#ifdef _WIN32
+    /* 改名是原子动作：核那边每五秒读一次这一份，截断写会让它读到残件。 */
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING))
+        return 0;
+#else
+    if (rename(tmp, path) != 0)
+        return 0;
+#endif
+    return 1;
 }
 
 /* 落盘：权重、成熟度、位置表照原位写回，att 那段原样保留。 */
@@ -1085,23 +1135,17 @@ static int save_act(const char *path, unsigned char *blob, long sz,
         memcpy(&bytes, g_state + 8, 4);
         crc = mcpk_crc(g_state + 32, bytes);
         memcpy(g_state + 20, &crc, 4);
-        f = fopen(path, "wb");
-        if (!f || fwrite(g_state, 1, (size_t)g_state_sz, f) != (size_t)g_state_sz) {
+        if (!put_file(path, g_state, g_state_sz)) {
             fprintf(stderr, "写不进 %s\n", path);
-            if (f)
-                fclose(f);
             return 0;
         }
-        fclose(f);
         return 1;
     }
 
-    f = fopen(path, "wb");
-    if (!f || fwrite(blob, 1, (size_t)sz, f) != (size_t)sz) {
+    if (!put_file(path, blob, sz)) {
         fprintf(stderr, "写不进 %s\n", path);
         return 0;
     }
-    fclose(f);
     return 1;
 }
 
