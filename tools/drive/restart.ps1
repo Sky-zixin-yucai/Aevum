@@ -17,43 +17,19 @@ $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Set-Location $root
 
-$sources = @(
-    "tools/drive/driver.c"
-    "src/kernel/common/memoria/ring.c"
-    "src/kernel/common/memoria/read_body.c"
-    "src/kernel/common/memoria/write_habit.c"
-    "src/kernel/common/memoria/read_health.c"
-    "src/kernel/common/memoria/read_lex.c"
-    "src/kernel/common/memoria/project_math.c"
-    "src/kernel/common/memoria/score_mood.c"
-    "src/kernel/common/memoria/score_predict.c"
-    "src/kernel/common/memoria/read_tick.c"
-    "src/kernel/common/memoria/ring_core.c"
-    "src/kernel/common/memoria/cap_ring.c"
-    "src/kernel/common/memoria/diff_result.c"
-    "src/kernel/common/memoria/write_hub.c"
-    "src/kernel/common/memoria/apply_act.c"
-    "src/kernel/common/memoria/pick_safe.c"
-    "src/kernel/common/memoria/pick_goal.c"
-    "src/kernel/common/voice/voice.c"
-)
+$sources = @()   # 已迁到 tools\build.ps1 的 $kernelSources，这里留空只为兼容旧调用
 
+# 编译清单不写在这里：统一由 tools\build.ps1 管，这里只管重不重编。
 if ($Build) {
-    & "C:\msys64\ucrt64\bin\gcc.exe" -O2 -std=c99 -Wall `
-        -Isrc/kernel/common/memoria -Isrc/kernel/common/skill `
-        @sources -lm -lws2_32 -o build\driver-forest.exe
-    if ($LASTEXITCODE -ne 0) { throw "gcc failed with $LASTEXITCODE" }
-    "built build\driver-forest.exe"
+    & (Join-Path $root "tools\build.ps1") -What driver
+    if ($LASTEXITCODE -ne 0) { throw "build.ps1 编核失败，退出码 $LASTEXITCODE" }
 }
 
 # 先把旧进程停掉：不占着 build\driver.exe，才换得动文件。
 Get-Process node, driver -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 800
 
-if ($Build) {
-    Copy-Item build\driver-forest.exe build\driver.exe -Force
-    "copied to build\driver.exe"
-}
+# build.ps1 直接写 build\driver.exe，这里不再拷第二份名字。
 
 $state = "dist\weights\forest.state"
 if (-not (Test-Path $state)) { New-Item -ItemType Directory -Force -Path "dist\weights" | Out-Null }
@@ -68,3 +44,4 @@ Start-Sleep -Seconds 3
 $lines = Select-String -Path build\srv.err -Pattern "restored|units|forest:|bracket:|not there" -ErrorAction SilentlyContinue
 if ($lines) { $lines | ForEach-Object { $_.Line } } else { "no driver log yet, check build\srv.err" }
 "http://127.0.0.1:$Port/forest.html"
+

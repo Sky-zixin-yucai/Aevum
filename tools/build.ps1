@@ -1,0 +1,126 @@
+# 唯一编译入口：一份口径，编所有程序。
+#
+#   .\build.ps1 -What driver        编核（19 项清单），产出 build\driver.exe
+#   .\build.ps1 -What initbig       编"造新模型"的小工具，产出 build\initbig.exe
+#   .\build.ps1 -What fresh        编 initbig 并跑一次，产出一份全新 .state（随机初值，不继承旧件）
+#   .\build.ps1 -What train         编 GPU 训练器（train.cu），产出 build\train12m.exe
+#   .\build.ps1 -What all           三样都编
+#
+# 形状与词表只写在这一段：改宽度、改词表就改这里，别再靠记命令行。
+param(
+    [ValidateSet('driver', 'initbig', 'fresh', 'train', 'merge', 'all')][string]$What = 'driver',
+    [int]$Vocab = 50257,      # 子词表尺寸
+    [int]$Hid = 3328,         # 12M 那份的隐藏宽度
+    [int]$Dim = 128,          # 注意力/嵌入宽度
+    [int]$Ctx = 64,           # 窗口长度
+    [string]$State = '',      # -What fresh 时的产出路径，空则按词表名自动起
+    [string]$Gcc = 'C:\msys64\ucrt64\bin\gcc.exe',
+    [string]$Vcvars = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
+)
+
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+Set-Location $root
+
+# 核的编译清单：driver 侧只有这 19 项，语言那一路不在里面（要接就得往这里加）。
+$kernelSources = @(
+    'tools/drive/driver.c'
+    'src/kernel/common/memoria/ring.c'
+    'src/kernel/common/memoria/read_body.c'
+    'src/kernel/common/memoria/write_habit.c'
+    'src/kernel/common/memoria/read_health.c'
+    'src/kernel/common/memoria/read_lex.c'
+    'src/kernel/common/memoria/project_math.c'
+    'src/kernel/common/memoria/score_mood.c'
+    'src/kernel/common/memoria/score_predict.c'
+    'src/kernel/common/memoria/read_tick.c'
+    'src/kernel/common/memoria/ring_core.c'
+    'src/kernel/common/memoria/cap_ring.c'
+    'src/kernel/common/memoria/diff_result.c'
+    'src/kernel/common/memoria/write_hub.c'
+    'src/kernel/common/memoria/apply_act.c'
+    'src/kernel/common/memoria/think.c'
+    'src/kernel/common/memoria/lang.c'
+    'src/kernel/common/memoria/lang_att.c'
+    'src/kernel/common/memoria/pick_safe.c'
+    'src/kernel/common/memoria/pick_goal.c'
+    'src/kernel/common/voice/voice.c'
+    # 文法引擎：Earley + 词典，不认识汉字；给 --gram 当奖惩判据用。
+    'tools/probe/gramlib.c'
+)
+
+# 语言那一路的源（造件与训练都要），顺序无关，gcc 一起编。
+$langSources = @(
+    'tools/gpu/initbig.c'
+    'src/kernel/common/memoria/lang.c'
+    'src/kernel/common/memoria/lang_att.c'
+    'src/kernel/common/memoria/lang_bg.c'
+    'src/kernel/common/memoria/lang_tg.c'
+    'src/kernel/common/memoria/project_math.c'
+)
+
+$shapeDefs = @("-DBP_HID=$Hid", "-DATT_DIM=$Dim", "-DATT_CTX=$Ctx", "-DBP_VOCAB=$Vocab")
+
+function Build-Driver {
+    New-Item -ItemType Directory -Force -Path build | Out-Null
+    $defs = @("-DBP_VOCAB=$Vocab")
+    & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria -Isrc/kernel/common/skill `
+        -Itools/probe `
+        @defs @kernelSources -lm -lws2_32 -o build\driver.exe
+    if ($LASTEXITCODE -ne 0) { throw "编核失败，退出码 $LASTEXITCODE" }
+    $sz = (Get-Item build\driver.exe).Length
+    "编好 build\driver.exe  {0} 字节  词表 {1}" -f $sz, $Vocab
+}
+
+function Build-InitBig {
+    New-Item -ItemType Directory -Force -Path build | Out-Null
+    & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria -Isrc/kernel/common/skill `
+        @shapeDefs @langSources -lm -o build\initbig.exe
+    if ($LASTEXITCODE -ne 0) { throw "编 initbig 失败，退出码 $LASTEXITCODE" }
+    "编好 build\initbig.exe  形状 {0}x{1}x{2}  词表 {3}" -f $Hid, $Dim, $Ctx, $Vocab
+}
+
+function Build-Fresh {
+    Build-InitBig
+    $out = if ($State) { $State } else { "dist\weights\fresh_v$Vocab.state" }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $out) | Out-Null
+    if (Test-Path -LiteralPath $out) { throw "已有 $out；造新件不覆盖旧件，换个名字再来" }
+    & build\initbig.exe $out
+    if ($LASTEXITCODE -ne 0) { throw "造件失败，退出码 $LASTEXITCODE" }
+    "新件在 $out"
+}
+
+function Build-Train {
+    New-Item -ItemType Directory -Force -Path build | Out-Null
+    if (-not (Test-Path $Vcvars)) { throw "找不到 vcvars64.bat：$Vcvars" }
+    $defs = $shapeDefs -join ' '
+    # nvcc 在 Windows 上要 MSVC 作宿主编译器，vcvars 只影响这一层 cmd，退出即散。
+    # _Static_assert：base_types.h 用 C11 的写法，.cu 走 C++ 编，桥到 static_assert。
+    # /utf-8：不指定的话 cl 按 936 代码页读中文注释，一片 C4819。
+    $cmd = "call `"$Vcvars`" >nul && nvcc -O3 -std=c++17 -arch=sm_120 " +
+           "-D_Static_assert=static_assert -Xcompiler /utf-8 $defs " +
+           "-Isrc/kernel/common/memoria -Isrc/kernel/common/skill/gpu " +
+           "src/kernel/common/skill/gpu/train.cu -o build\train12m.exe"
+    cmd /c $cmd
+    if ($LASTEXITCODE -ne 0) { throw "编 train.cu 失败，退出码 $LASTEXITCODE" }
+    $sz = (Get-Item build\train12m.exe).Length
+    "编好 build\train12m.exe  {0} 字节" -f $sz
+}
+
+function Build-Merge {
+    New-Item -ItemType Directory -Force -Path build | Out-Null
+    & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria -Isrc/kernel/common/skill `
+        tools\gpu\m12mk.c -o build\m12mk.exe
+    if ($LASTEXITCODE -ne 0) { throw "编 m12mk 失败，退出码 $LASTEXITCODE" }
+    "编好 build\m12mk.exe（把语言件装成主件的段 4：m12mk <主件> <语言件> <合并件> <steps>）"
+}
+
+switch ($What) {
+    'driver'  { Build-Driver }
+    'initbig' { Build-InitBig }
+    'fresh'   { Build-Fresh }
+    'train'   { Build-Train }
+    'merge'   { Build-Merge }
+    'all'     { Build-Driver; Build-InitBig; Build-Train; Build-Merge }
+}
