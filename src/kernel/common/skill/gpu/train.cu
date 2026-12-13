@@ -25,6 +25,103 @@
 #endif
 
 
+/*
+ * 诊断开关：g_out2=1 时，pp_grad 算完把每窗的 dlog 里除"目标行 + argmax 行"之外的
+ * 全清掉，再照常反传。这样"输出侧只更新两行"和"通道闸门(g_spk)"就解耦了：
+ * 闸门照旧、输出侧单独截断，就能判稀疏变差到底是容量不够还是方向被截断。
+ * 默认 0，行为与从前完全一样；只有 argv[19] 给 1 才生效。
+ */
+__device__ int g_out2 = 0;
+__global__ void k_setout2(int v) { g_out2 = v; }
+
+/*
+ * 连接项（第三档：快=重放、慢=主权重、连接=这一项）。
+ *
+ * 规则：一窗里的共现伙伴行朝本窗 h 的方向推，另外抽几个随机行朝反方向推。
+ * 它不直接写权重，只往输出层梯度账（pbpge）里累加，结算时照样过 bp_adam——
+ * 所以"连接"和"慢记忆"共用同一档灵敏度（每格步长 ≈ lr），不会另开一条
+ * 不受控的大步长通路。argv[20] = 每窗抽多少行（0 = 关，默认关）；
+ * argv[21] = 幅度（Q20 相对 h 的比例，默认 BONE/64）。
+ */
+__device__ int g_conn = 0;
+__device__ int g_connamp = 16384;
+__global__ void k_setconn(int p, int a) { g_conn = p; g_connamp = a; }
+
+/*
+ * 突触信用（"连接"这一档的门）：上面那项一窗就推一次，谁都在写、谁都不沉淀，
+ * 所以接触面长不出来。这里给每一行记两样东西——
+ *   g_clast[row]：上次被选中是第几窗（快痕迹的时钟，不做衰减扫描）；
+ *   g_ccnt[row]：在 g_cgap 窗之内又被选中的累计次数（信用）。
+ * 只有信用到 g_cth 才真推；第一次碰到只是记一笔，不算连接。
+ * argv[22] = 阈值（0 = 关，退回每窗都推）；argv[23] = 痕迹窗口跨度（默认 256 窗）。
+ */
+__device__ int g_cth = 0;
+__device__ int g_cgap = 256;
+__device__ int g_clast[BP_OUT];
+__device__ unsigned char g_ccnt[BP_OUT];
+__device__ unsigned long long g_cform = 0ULL;   /* 累积的"新长成接触面"次数 */
+__device__ unsigned long long g_cpush = 0ULL;   /* 真正推出去的方向条数 */
+__global__ void k_setcth(int t, int gap) { g_cth = t; g_cgap = gap; }
+__global__ void k_clrconn(void)
+{
+    int i;
+
+    for (i = (int)threadIdx.x; i < BP_OUT; i += (int)blockDim.x) {
+        g_clast[i] = -1073741824;
+        g_ccnt[i] = 0;
+    }
+    if (threadIdx.x == 0u) {
+        g_cform = 0ULL;
+        g_cpush = 0ULL;
+    }
+}
+
+/* 少量比特就够用的散列：决定某一行这一次有没有"接触机会"。 */
+static __device__ unsigned bp_h32(unsigned x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+static __device__ void trim_dlog(const unsigned int *tgts, int nt, int off)
+{
+    int t;
+    int i;
+
+    for (t = 0; t < nt; t++) {
+        struct bp_dev_st *b = &g_bst[(size_t)blockIdx.x * BP_TILE + off + t];
+        int pos = (int)tgts[t];
+        int neg = 0;
+        unsigned seed;
+
+        if (g_out2 == 1) {
+            /* 1 = 只留目标行 + argmax 行（原来的稀疏语义） */
+            for (i = 1; i < BP_OUT; i++)
+                if (b->l[i] > b->l[neg])
+                    neg = i;
+            for (i = (int)threadIdx.x; i < BP_OUT; i += (int)blockDim.x)
+                if (i != pos && i != neg)
+                    b->dlog[i] = 0;
+        } else {
+            /*
+             * >1 = 接触面抽样：每行按同一个概率 g_out2/BP_OUT 被留（目标行永远留）。
+             * 这就是"每个突触都有机会被碰到"，而不是固定两行。
+             * 抽中的行 dlog 原样保留：bp_adam 每格按 m/√v 归一化，V/K 的尺度会自己约掉，
+             * 所以不必再乘重要性权重。
+             */
+            seed = (unsigned)(blockIdx.x * BP_TILE + off + t) * 2654435761u;
+            for (i = (int)threadIdx.x; i < BP_OUT; i += (int)blockDim.x)
+                if (i != pos && (int)(bp_h32(seed ^ (unsigned)i) % (unsigned)BP_OUT) >= g_out2)
+                    b->dlog[i] = 0;
+        }
+    }
+    __syncthreads();
+}
+
 /* 把批版算好的某窗状态搬进本块的常驻那份，交给 pp_grad/pp_back 用。 */
 static __device__ void st_move(struct bp_dev_st *d, const struct bp_dev_st *s)
 {
@@ -49,6 +146,8 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
 {
     int s;
 
+    __shared__ int s_gok;
+
     for (s = (int)blockIdx.x * BP_TILE; s < n; s += (int)gridDim.x * BP_TILE) {
         int nt = (n - s) < BP_TILE ? (n - s) : BP_TILE;
         int t;
@@ -61,6 +160,8 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
             pp_grad_batch<BP_TILE>(tgts + s, loss != NULL ? loss + s : NULL,
                                    NULL, lps != NULL ? lps + s : NULL, 0);
             if (fwd_only != 2) {
+                if (g_out2)
+                    trim_dlog(tgts + s, nt, 0);
                 if (g_spk > 0)
                     pp_back_sp<BP_TILE>(0, tgts + s);
                 else
@@ -72,10 +173,76 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
                                  loss != NULL ? loss + s + t : NULL, NULL,
                                  lps != NULL ? lps + s + t : NULL, t);
                 if (fwd_only != 2) {
+                    if (g_out2)
+                        trim_dlog(tgts + s + t, 1, t);
                     if (g_spk > 0)
                         pp_back_sp<1>(t, tgts + s + t);
                     else
                         pp_back_batch<1>(t);
+                }
+            }
+        }
+        /* 连接项：见文件头 g_conn 的注释。只在本块反传之后累账，不进前向。 */
+        if (fwd_only == 0 && g_conn > 0) {
+            int tc;
+
+            for (tc = 0; tc < nt; tc++) {
+                struct bp_dev_st *bc = &g_bst[(size_t)blockIdx.x * BP_TILE + tc];
+                const unsigned short *cx = ctxs + (size_t)(s + tc) * BP_CTX;
+                int pos = (int)tgts[s + tc];
+                unsigned int sd = (unsigned int)(s + tc) * 2654435761u + 0x9e3779b9u;
+                int npos = g_conn * 2 / 3;   /* 前 2/3 抽共现伙伴，其余抽随机行当反例 */
+                int p;
+                int k2;
+
+                for (p = 0; p < g_conn; p++) {
+                    int row;
+                    int neg = 0;
+
+                    if (p < npos) {
+                        row = (int)cx[bp_h32(sd ^ (unsigned)(p + 17)) % (unsigned)BP_CTX];
+                    } else {
+                        row = (int)(bp_h32(sd ^ (unsigned)(p * 131u + 7u)) % (unsigned)BP_OUT);
+                        neg = 1;
+                    }
+                    if (row == pos)
+                        continue;
+                    /* 信用门：短期内反复被选中的行才允许写，一次性的噪声不长边。
+                     * 记账只让 0 号线程做（计数的账只有一份），结果放共享再广播。 */
+                    if (g_cth > 0) {
+                        if (threadIdx.x == 0u) {
+                            int win = s + tc;
+                            int before = (int)g_ccnt[row];
+                            int ok;
+
+                            if (win - g_clast[row] <= g_cgap) {
+                                if (g_ccnt[row] < 255u)
+                                    g_ccnt[row]++;
+                            } else {
+                                g_ccnt[row] = 1;
+                            }
+                            g_clast[row] = win;
+                            ok = ((int)g_ccnt[row] >= g_cth);
+                            if (ok) {
+                                atomicAdd(&g_cpush, 1ULL);
+                                if (before < g_cth)
+                                    atomicAdd(&g_cform, 1ULL);   /* 这一笔是首次长成 */
+                            }
+                            s_gok = ok;
+                        }
+                        __syncthreads();
+                        if (s_gok == 0)
+                            continue;
+                    }
+                    for (k2 = (int)threadIdx.x; k2 < BP_EMB; k2 += (int)blockDim.x) {
+                        /* 方向用本窗的 128 维嵌入投影 zp（输出层梯度也是这么用的），
+                         * 不是 3328 维的 h——h 的维数和输出行的 128 维对不上。 */
+                        mem_i64 g = ((mem_i64)bc->zp[k2] * (mem_i64)g_connamp) >> BSHIFT;
+
+                        /* 账是 64 位有符号：CUDA 没有 64 位 atomicAdd，按补码当无符号加。 */
+                        atomicAdd((unsigned long long *)&pbpge[(size_t)row * BP_EMB + k2],
+                                  (unsigned long long)(neg ? -g : g));
+                    }
                 }
             }
         }
@@ -1596,6 +1763,15 @@ int main(int argc, char **argv)
         int dbg = argc > 12 ? atoi(argv[12]) : 0;
         int shuf = argc > 13 ? atoi(argv[13]) : 0;
         int spk = argc > 14 ? atoi(argv[14]) : 0;
+        /* argv[19] = 1：输出层只回传目标行 + argmax 行（诊断用，默认关）。
+         * 与 spk（通道闸门）独立，用来判"稀疏变差"是容量不够还是输出被截断。 */
+        int out2 = argc > 19 ? atoi(argv[19]) : 0;
+        /* argv[20] = 连接项每窗抽几行（0=关）；argv[21] = 幅度（Q20 比例）。 */
+        int conn = argc > 20 ? atoi(argv[20]) : 0;
+        int connamp = argc > 21 ? atoi(argv[21]) : 16384;
+        /* argv[22] = 信用阈值（0=关，每窗都推）；argv[23] = 痕迹窗口跨度。 */
+        int cth = argc > 22 ? atoi(argv[22]) : 0;
+        int cgap = argc > 23 ? atoi(argv[23]) : 256;
         /* argv[8] 是取样步进（词元）：一窗 64 字，步进 8 则相邻样本重叠 87.5%，
          * 等效独立上下文只有 1/8；步进 64 则每个样本都是新位置。
          * train_long.ps1 传 64，光标也按 64 前进。 */
@@ -1662,6 +1838,14 @@ int main(int argc, char **argv)
                        (size_t)nblk * BP_HID * sizeof(unsigned short));
             k_setspk<<<1, 1>>>(spk, dspi);
             k_setspb<<<1, 1>>>(dsub, dsgb, dsn, dsul);
+        }
+        if (out2)
+            k_setout2<<<1, 1>>>(out2);
+        if (conn > 0)
+            k_setconn<<<1, 1>>>(conn, connamp);
+        if (conn > 0 && cth > 0) {
+            k_clrconn<<<1, 256>>>();
+            k_setcth<<<1, 1>>>(cth, cgap);
         }
         int nbatch = 0;
         unsigned long long touch_sum = 0;   /* 本段被改动的突触格累计（稀疏写入实测） */
@@ -2054,6 +2238,25 @@ int main(int argc, char **argv)
             printf("SEG done=%lld total=%lld ms=%.1f loss=%.4f fp=%llu lock=%d lr=%.4f%%\n",
                    done, base_step + done, ms, chk, fp,
                    (int)lr_last, eta * 100.0);
+            /* 接触面实测：到底长出多少条、门拦掉多少（不许手改，直接读）。 */
+            if (conn > 0) {
+                unsigned long long cfm = 0ULL, cps = 0ULL;
+                int crow = 0;
+
+                if (cth > 0) {
+                    static unsigned char hcnt[BP_OUT];
+                    int ci;
+
+                    cudaMemcpyFromSymbol(&cfm, g_cform, sizeof(cfm));
+                    cudaMemcpyFromSymbol(&cps, g_cpush, sizeof(cps));
+                    cudaMemcpyFromSymbol(hcnt, g_ccnt, BP_OUT);
+                    for (ci = 0; ci < BP_OUT; ci++)
+                        if ((int)hcnt[ci] >= cth)
+                            crow++;
+                }
+                printf("CONN wall=%d amp=%d th=%d gap=%d formed=%llu push=%llu rows=%d/%d\n",
+                       conn, connamp, cth, cgap, cfm, cps, crow, (int)BP_OUT);
+            }
             /* 稀疏写入的实测：一批平均碰多少格、占整张权重表的多少。 */
             {
                 unsigned long long tpm =
