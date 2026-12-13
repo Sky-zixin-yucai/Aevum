@@ -1043,7 +1043,7 @@ static int bp_grad(unsigned int target, mem_fx *dlog)
      * 放大到 ±32768 是为了在 Q20 下还能占住整数位。
      */
     for (i = 0; i < BP_OUT; i++)
-        dlog[i] = (mem_fx)(((i == target ? 1.0 : 0.0) - p[i]) * 32768.0);
+        dlog[i] = (mem_fx)(((i == target ? 1.0 : 0.0) - p[i]) * (double)BONE);
     /*
      * 这一拍比基线好还是差，就是成熟度的账。基线跟得慢（千分之二），
      * 跟快了等于每一步都和自己比，adv 永远是零。
@@ -2175,7 +2175,7 @@ static __device__ void pp_grad_batch(const unsigned int *tgts, int *loss,
 
             bs[t].dlog[i] =
                 (mem_fx)(((i == (int)(tgts[t] & 0xFFFFFFFFu) ? 1.0 : 0.0) - pi) *
-                         32768.0);
+                         (double)BONE);
         }
     }
     __syncthreads();
@@ -3039,7 +3039,7 @@ BP_PPF int pp_grad(unsigned int target, mem_fx *dlog, double *lp_out)
     for (i = BP_T0; i < (unsigned int)BP_OUT; i += BP_NT) {
         double pi = sp[i] / ssum;
 
-        dlog[i] = (mem_fx)(((i == target ? 1.0 : 0.0) - pi) * 32768.0);
+        dlog[i] = (mem_fx)(((i == target ? 1.0 : 0.0) - pi) * (double)BONE);
     }
     BP_SYNC();
     return loss;
@@ -3655,7 +3655,7 @@ int bp_train_soft(const unsigned short *ctx, const double *tgt)
         if (tgt[i] > 1e-4)
             loss -= tgt[i] * log(p[i] > 1e-12 ? p[i] : 1e-12);
     for (i = 0; i < BP_OUT; i++)
-        dlog[i] = (mem_fx)((tgt[i] - p[i]) * 32768.0);
+        dlog[i] = (mem_fx)((tgt[i] - p[i]) * (double)BONE);
 
     bp_back_head(base, dlog);
     bp_back_input(bplr);

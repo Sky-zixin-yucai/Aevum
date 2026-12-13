@@ -1894,27 +1894,30 @@ int main(int argc, char **argv)
                     }
                 }
             }
-            /* 逐块结算：一块 8 个样本算完就结自己那份账，64 块依次轮。
-             * 一次结算碰的是这 8 个样本真碰过的那些格（约 2.5 万格 = 全表 0.2%），
-             * 而不是把 512 个样本的并集（13%）一口气改完。 */
+            /* 一批结一次。
+             *
+             * 旧做法是把 nblk 本局部账各结一次：同一格被拆成 16 次小步、
+             * 每步的 lr 又先除以 16，等于把一整步的学习量按块数切碎；
+             * 而且一次结算只覆盖 BP_TILE 个样本碰到的格，同一格要等很久
+             * 才轮到下一次。
+             *
+             * 现在先把 16 本局部账合成一本总账（k_led），再用这一批真正的
+             * 样本数当分母、整份 lr 结算一遍：梯度是被平均过的，方向才对，
+             * 覆盖也从"一块的并集"变成"整批的并集"。 */
             {
-                int b;
-                struct bp_dev_gr *src;
                 unsigned int tot = (unsigned int)BPSZ_TOT;
+                int kg = 512;
+                int btx = bt > 0 ? bt : 1;
 
-                /* 拆成 nblk 次结算，每次只对 BP_TILE 个样本结账；学习率按
-                 * 一批里这一块占的份额同比例缩，批大小变了会自动跟着变，
-                 * 不是一个可以手调的常数。 */
-                lrb = (nblk > 0) ? (lr / (double)nblk) : lr;
+                lrb = lr;
                 sg = (int)((tot + 255u) / 256u);
                 if (sg > 1024)
                     sg = 1024;
                 cudaEventRecord(ev2b);
-                for (b = 0; b < nblk; b++) {
-                    k_setgr<<<1, 1>>>(dgr + b);
-                    k_settle<<<sg, 256>>>(BP_TILE, lrb, advq, 0u, tot);
-                }
                 k_setgr<<<1, 1>>>(dled);
+                k_led<<<kg, 256>>>(nblk);
+                k_setgr<<<1, 1>>>(dled);
+                k_settle<<<sg, 256>>>(btx, lrb, advq, 0u, tot);
             }
             /* 结算完，问一下这次到底碰了多少格。梯度为零的格子在
              * bp_settle_one 里早就 return 了，所以这个数就是"稀疏写入"的实测值。 */
