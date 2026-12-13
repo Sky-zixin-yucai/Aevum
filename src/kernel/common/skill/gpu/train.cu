@@ -1731,6 +1731,9 @@ int main(int argc, char **argv)
                 cudaMemsetAsync(dsgb, 0,
                                 (size_t)nblk * (BP_OUT / 32 + 1) * sizeof(int));
             }
+            /* 每批先把损失槽清零：不清的话，这一批没写到的槽会留着上一批（甚至
+             * 第一批）的旧值，累加出来的"平均损失"就永远停在开局那个数上。 */
+            cudaMemsetAsync(dloss, 0, (size_t)bt * 4);
             k_run<<<grid, block, shb>>>( dctx, dtgt, bt, dloss, NULL, 0, dlp);
             cudaMemcpy(hloss, dloss, (size_t)bt * 4, cudaMemcpyDeviceToHost);
             if (!hp_replay) {
@@ -1742,7 +1745,18 @@ int main(int argc, char **argv)
                 hp_rn += bt;
             }
             {
-                double now = (double)(lsum - lseg) / (double)lsegcnt;
+                double now = 0.0;
+
+                /* 均损直接用这一批刚从设备上拷回来的 per-sample 损失算，
+                 * 不再去碰那个跨批累加的老账（它会把开局的读数一直带到段末）。 */
+                if (!hp_replay && bt > 0) {
+                    long long q4;
+                    double s4 = 0.0;
+
+                    for (q4 = 0; q4 < bt; q4++)
+                        s4 += hloss[q4];
+                    now = s4 / (double)bt / 1000.0;
+                }
 
                 /* 一批一个窗口、逐批跟，但先把"读到的损失"过一层平滑：
                  * 单批五百多样本的均损本身在 5.4～6.0 之间跳，直接拿它做差分会把
@@ -2000,13 +2014,58 @@ int main(int argc, char **argv)
         {
             unsigned long long fp = 0;
             long long lden = done - hp_rn;
+            double chk = 0.0;
 
+            /* 段末复查：拿段尾若干窗用当前权重重新前向一遍，只算损失、不更新。
+             * 训练循环里那个 loss 是逐批累加的老账，这一项是同一批权重上当场
+             * 量出来的值——两个数对不上，就说明老账那边有问题。 */
+            {
+                int cn = 256;
+                int q2;
+                int got = 0;
+                long long t2 = 0;
+                FILE *rf = fopen(ip, "rb");
+
+                if (cn > batch)
+                    cn = batch;
+                if (rf != NULL)
+                    for (q2 = 0; q2 < cn; q2++) {
+                        long long ix = done - 1 - q2;
+
+                        if (ix < 0)
+                            break;
+                        if (fseek(rf, (off + ix * stride) * 2, SEEK_SET) != 0 ||
+                            fread(buf, 2, BP_CTX + 1, rf) != BP_CTX + 1)
+                            break;
+                        memcpy(hctx + (size_t)q2 * BP_CTX, buf, BP_CTX * 2);
+                        htgt[q2] = buf[BP_CTX];
+                        got++;
+                    }
+                if (rf != NULL)
+                    fclose(rf);
+                if (got > 0) {
+                    cudaMemcpy(dctx, hctx, (size_t)got * BP_CTX * 2,
+                               cudaMemcpyHostToDevice);
+                    cudaMemcpy(dtgt, htgt, (size_t)got * 4, cudaMemcpyHostToDevice);
+                    cudaMemsetAsync(dloss, 0, (size_t)got * 4);
+                    k_run<<<grid, block, shb>>>(dctx, dtgt, got, dloss, NULL, 2,
+                                                NULL);
+                    cudaDeviceSynchronize();
+                    cudaMemcpy(hloss, dloss, (size_t)got * 4,
+                               cudaMemcpyDeviceToHost);
+                    for (q2 = 0; q2 < got; q2++)
+                        t2 += hloss[q2];
+                    chk = (double)t2 / (double)got / 1000.0;
+                    fprintf(stderr, "复查 got=%d head=%d avg=%.4f\n", got,
+                            hloss[0], chk);
+                }
+            }
             for (k = 0; k < (int)sz; k++)
                 fp = fp * 131 + blob[k];
             printf("gpu fp %llu step %u lock %d\n", fp,
                    (mem_u32)(base_step + done), (int)lr_last);
-            printf("SEG done=%lld total=%lld ms=%.1f loss=%.4f fp=%llu lock=%d lr=%.4f%%\n",
-                   done, base_step + done, ms,
+            printf("SEG done=%lld total=%lld ms=%.1f loss=%.4f old=%.4f fp=%llu lock=%d lr=%.4f%%\n",
+                   done, base_step + done, ms, chk,
                    (double)lsum / (double)(lden > 0 ? lden : 1) / 1000.0, fp,
                    (int)lr_last, eta * 100.0);
             /* 稀疏写入的实测：一批平均碰多少格、占整张权重表的多少。 */
