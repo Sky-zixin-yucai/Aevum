@@ -214,6 +214,9 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
                 struct bp_dev_st *bc = &g_bst[(size_t)blockIdx.x * BP_TILE + tc];
                 const unsigned short *cx = ctxs + (size_t)(s + tc) * BP_CTX;
                 int pos = (int)tgts[s + tc];
+                /* 锚词只从上下文里取，绝不取目标词：输入侧（理解）由上下文自己长，
+                 * 目标词属于输出侧（预测）。上一版用 bpe[pos] 当方向，等于把预测接到理解上。 */
+                int anc = (int)cx[BP_CTX - 1];   /* 锚 = 本窗最后一个词（真正在"看"的那个） */
                 unsigned int sd = (unsigned int)(s + tc) * 2654435761u + 0x9e3779b9u;
                 int npos = g_conn * 2 / 3;   /* 前 2/3 抽共现伙伴，其余抽随机行当反例 */
                 int p;
@@ -229,7 +232,7 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
                         row = (int)(bp_h32(sd ^ (unsigned)(p * 131u + 7u)) % (unsigned)BP_OUT);
                         neg = 1;
                     }
-                    if (row == pos)
+                    if (row == pos || row == anc)
                         continue;
                     /* 信用门：短期内反复被选中的行才允许写，一次性的噪声不长边。
                      * 记账只让 0 号线程做（计数的账只有一份），结果放共享再广播。 */
@@ -259,12 +262,17 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
                             continue;
                     }
                     for (k2 = (int)threadIdx.x; k2 < BP_EMB; k2 += (int)blockDim.x) {
-                        /* 方向用"本词行 − 这一行"：成对的方向，不是整窗共用的上下文投影。
-                         * 用 zp 的话所有伙伴被推向同一个方向，最后是全局塌缩（实测 cos 0.24→0.43，
-                         * CE 崩到 13–15）。成对方向拉到自己相等就停，不会滚成一团。 */
-                        mem_i64 d = (mem_i64)bpe[(size_t)pos * BP_EMB + k2] -
-                                    (mem_i64)bpe[(size_t)row * BP_EMB + k2];
-                        mem_i64 g = (d * (mem_i64)g_connamp) >> BSHIFT;
+                        /* 方向 = 输入侧"锚词行 − 伙伴行"（含增量表）。两边都是理解侧的行，
+                         * 目标词不参与，所以这一笔在教"这两个词怎么连"，不教"下一个词是什么"。
+                         * 用 zp 的话所有伙伴被推向同一个方向，最后是全局塌缩（实测 cos 0.24→0.43）。 */
+                        mem_i64 da = (mem_i64)bpe[(size_t)anc * BP_EMB + k2];
+                        mem_i64 db = (mem_i64)bpe[(size_t)row * BP_EMB + k2];
+
+                        if (bp_qi != NULL) {
+                            da += (mem_i64)bp_qi[(size_t)anc * BP_EMB + k2];
+                            db += (mem_i64)bp_qi[(size_t)row * BP_EMB + k2];
+                        }
+                        mem_i64 g = ((da - db) * (mem_i64)g_connamp) >> BSHIFT;
 
                         /* 账是 64 位有符号：CUDA 没有 64 位 atomicAdd，按补码当无符号加。 */
                         if (g_cfold > 0)
