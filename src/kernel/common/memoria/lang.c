@@ -51,9 +51,19 @@
 #define BP_L2W 16
 #define BONE (1 << BSHIFT)
 /*
+ * 输出分数的边界（±16 nats）。
+ *
+ * 这不是给学习设上限：5 万词表上均匀分布本身就是 10.8 nats，模型能到
+ * 十几 nats 的分数差已经是"分布被压得很尖"了。这条边界只挡溢出——
+ * 分数是 int32 存的，一旦累加回绕成符号相反的大数，p[target] 会被 exp
+ * 压成 0，损失就被钳到 ln(1e12)=27.63，于是训练报的损失和留出报告变成
+ * 两把对不上的尺子。
+ */
+#define BP_LOG_CAP (16LL << BSHIFT)
+/*
  * 夹子已经全部拆掉：没有权重上限、没有嵌入上限、没有位置上限，也没有
  * "按命中次数抬档"的天花板。值落到 32 位放不下的地方就是 32 位的事，
- * 这里不再提前替它决定能长到多大。
+ * 这里不再提前替它决定能长到多大。——唯一的例外是输出分数，见上面一段。
  */
 
 /*
@@ -385,6 +395,11 @@ static int bp_rand(void)
  * i64 进 32 位定点就截位，没有阈值、没有 if。 */
 #define bp_wcv(v) ((int)(v))
 #define bp_acv(v) ((int)(v))
+/* 输出分数专用：唯一一处还留着的边界，只为挡 int32 回绕，见 BP_LOG_CAP。 */
+#define bp_lc(v)                                                               \
+    ((int)((v) > BP_LOG_CAP                                                    \
+               ? (int)BP_LOG_CAP                                               \
+               : ((v) < -BP_LOG_CAP ? (int)-BP_LOG_CAP : (int)(v))))
 #define bp_ecv(v) ((mem_i64)(v))
 #define bp_pcv(v) ((mem_i64)(v))
 
@@ -882,7 +897,7 @@ static void bp_put(const unsigned short *ctx)
      */
     mem_linear(bpl, bpe, bpb2, bpzp, BP_OUT, BP_EMB, BSHIFT);
     for (i = 0; i < BP_OUT; i++)
-        bpl[i] = (mem_fx)bp_acv(bpl[i]);
+        bpl[i] = (mem_fx)bp_lc(bpl[i]);
     /*
      * 外部偏置垫在 softmax 之前。它只跟窗里 base-1 那一位有关，与权重无关，
      * 所以后面算 p - 独热 时梯度照样只回给网络——表抢不走网络的活。
@@ -895,7 +910,7 @@ static void bp_put(const unsigned short *ctx)
             bpbias[i] = 0;
         bp_biasfn(bpctx, base, bpbias);
         for (i = 0; i < BP_OUT; i++)
-            bpl[i] = (mem_fx)bp_acv((mem_i64)bpl[i] + (mem_i64)bpbias[i]);
+            bpl[i] = (mem_fx)bp_lc((mem_i64)bpl[i] + (mem_i64)bpbias[i]);
     }
 }
 
@@ -1776,7 +1791,7 @@ BP_PPF void pp_run(void)
 
         for (k = 0; k < (unsigned int)BP_EMB; k++)
             s += ((mem_i64)w[k] * pbpzp[k]) >> BSHIFT;
-        pbpl[i] = (mem_fx)bp_acv(s);
+        pbpl[i] = (mem_fx)bp_lc(s);
     }
     BP_SYNC();
 }
@@ -2074,7 +2089,7 @@ static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
         }
 #pragma unroll
         for (t = 0; t < NT; t++)
-            bs[t].l[i] = (mem_fx)bp_acv(acc[t]);
+            bs[t].l[i] = (mem_fx)bp_lc(acc[t]);
     }
     __syncthreads();
 }
