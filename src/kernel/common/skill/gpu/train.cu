@@ -1663,10 +1663,7 @@ int main(int argc, char **argv)
             k_setspk<<<1, 1>>>(spk, dspi);
             k_setspb<<<1, 1>>>(dsub, dsgb, dsn, dsul);
         }
-        long long lsum = 0;
-        long long lseg = 0;
         int nbatch = 0;
-        long long lsegcnt = 0;
         unsigned long long touch_sum = 0;   /* 本段被改动的突触格累计（稀疏写入实测） */
         long long touch_batches = 0;
         int bacc[BP_SETTLE_R];              /* 每块攒了多少样本，结算时当分母 */
@@ -1675,7 +1672,6 @@ int main(int argc, char **argv)
             bacc[k] = 0;
         unsigned int hp_rs = 2463534242u;   /* 重放取样种子，每段从同一个起点走 */
         int hp_replay = 0;                  /* 本批是不是重放批 */
-        long long hp_rn = 0;                /* 本段重放样本数，段损失要把它们剔除 */
 
         if (!cf) {
             fprintf(stderr, "no ids %s\n", ip);
@@ -1736,19 +1732,14 @@ int main(int argc, char **argv)
             cudaMemsetAsync(dloss, 0, (size_t)bt * 4);
             k_run<<<grid, block, shb>>>( dctx, dtgt, bt, dloss, NULL, 0, dlp);
             cudaMemcpy(hloss, dloss, (size_t)bt * 4, cudaMemcpyDeviceToHost);
-            if (!hp_replay) {
-                for (k = 0; k < bt; k++)
-                    lsum += hloss[k];
+            if (!hp_replay)
                 nbatch++;
-                lsegcnt += bt;
-            } else {
-                hp_rn += bt;
-            }
             {
                 double now = 0.0;
 
-                /* 均损直接用这一批刚从设备上拷回来的 per-sample 损失算，
-                 * 不再去碰那个跨批累加的老账（它会把开局的读数一直带到段末）。 */
+                /* 均损直接用这一批刚从设备上拷回来的 per-sample 损失算。
+                 * 跨批累加的那本老账已经删干净：它会把开局那份权重的读数一路
+                 * 带到段末，看上去像"损失不动"。 */
                 if (!hp_replay && bt > 0) {
                     long long q4;
                     double s4 = 0.0;
@@ -1788,8 +1779,6 @@ int main(int argc, char **argv)
                 if (nbatch % 10 == 0)
                     fprintf(stderr, "批 %d 样本 %lld 均损 %.4f 平滑 %.4f eta %.6f (%.4f%%)\n", nbatch,
                             done + bt, now, ema_win, eta, eta * 100.0);
-                lseg = lsum;
-                lsegcnt = 0;
             }
             /* 各块不再并成一本：每块结算时直接读自己那份 g_gr[b]，
              * 结完它自己清。块间冲突不存在（同一格被两块碰到时按块序先后结算）。 */
@@ -2013,12 +2002,10 @@ int main(int argc, char **argv)
             return 1;
         {
             unsigned long long fp = 0;
-            long long lden = done - hp_rn;
             double chk = 0.0;
 
             /* 段末复查：拿段尾若干窗用当前权重重新前向一遍，只算损失、不更新。
-             * 训练循环里那个 loss 是逐批累加的老账，这一项是同一批权重上当场
-             * 量出来的值——两个数对不上，就说明老账那边有问题。 */
+             * 段损失就报这个数——老账（跨批累加）已经删掉，读数只有这一条通路。 */
             {
                 int cn = 256;
                 int q2;
@@ -2064,9 +2051,8 @@ int main(int argc, char **argv)
                 fp = fp * 131 + blob[k];
             printf("gpu fp %llu step %u lock %d\n", fp,
                    (mem_u32)(base_step + done), (int)lr_last);
-            printf("SEG done=%lld total=%lld ms=%.1f loss=%.4f old=%.4f fp=%llu lock=%d lr=%.4f%%\n",
-                   done, base_step + done, ms, chk,
-                   (double)lsum / (double)(lden > 0 ? lden : 1) / 1000.0, fp,
+            printf("SEG done=%lld total=%lld ms=%.1f loss=%.4f fp=%llu lock=%d lr=%.4f%%\n",
+                   done, base_step + done, ms, chk, fp,
                    (int)lr_last, eta * 100.0);
             /* 稀疏写入的实测：一批平均碰多少格、占整张权重表的多少。 */
             {
