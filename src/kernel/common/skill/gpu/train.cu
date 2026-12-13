@@ -57,6 +57,28 @@ __global__ void k_setconn(int p, int a) { g_conn = p; g_connamp = a; }
  */
 __device__ int g_cth = 0;
 __device__ int g_cgap = 256;
+/* 连接账（快路径）：原始和，不归一、不过 Adam。慢记忆（bpe 行）不直接吃这一笔——
+ * 它只在结算后按折入率收"已经攒厚的那部分"，收完账按保留率衰减（快 = 会忘）。
+ * argv[24] = 折入率（Q20，0 = 关，直接走 pbpge 老路）；argv[25] = 保留率（/256）。 */
+__device__ mem_i32 *g_ce = NULL;
+__device__ int g_cfold = 0;
+__device__ int g_ckeep = 128;
+__global__ void k_setcfold(int f, int k) { g_cfold = f; g_ckeep = k; }
+__global__ void k_confold(int fold)
+{
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t tot = (size_t)BP_OUT * BP_EMB;
+
+    for (; i < tot; i += (size_t)gridDim.x * blockDim.x) {
+        mem_i32 a = g_ce[i];
+
+        if (a == 0)
+            continue;
+        /* 慢记忆只收折入的这一份；Adam 的 m/v 一概不碰，频次不会被归一化抹平。 */
+        bpe[i] = (mem_fx)((mem_i64)bpe[i] + (((mem_i64)a * (mem_i64)fold) >> BSHIFT));
+        g_ce[i] = (mem_i32)(((mem_i64)a * (mem_i64)g_ckeep) >> 8);   /* 忘掉一部分，反复出现的才留下 */
+    }
+}
 __device__ int g_clast[BP_OUT];
 __device__ unsigned char g_ccnt[BP_OUT];
 __device__ unsigned long long g_cform = 0ULL;   /* 累积的"新长成接触面"次数 */
@@ -235,13 +257,20 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
                             continue;
                     }
                     for (k2 = (int)threadIdx.x; k2 < BP_EMB; k2 += (int)blockDim.x) {
-                        /* 方向用本窗的 128 维嵌入投影 zp（输出层梯度也是这么用的），
-                         * 不是 3328 维的 h——h 的维数和输出行的 128 维对不上。 */
-                        mem_i64 g = ((mem_i64)bc->zp[k2] * (mem_i64)g_connamp) >> BSHIFT;
+                        /* 方向用"本词行 − 这一行"：成对的方向，不是整窗共用的上下文投影。
+                         * 用 zp 的话所有伙伴被推向同一个方向，最后是全局塌缩（实测 cos 0.24→0.43，
+                         * CE 崩到 13–15）。成对方向拉到自己相等就停，不会滚成一团。 */
+                        mem_i64 d = (mem_i64)bpe[(size_t)pos * BP_EMB + k2] -
+                                    (mem_i64)bpe[(size_t)row * BP_EMB + k2];
+                        mem_i64 g = (d * (mem_i64)g_connamp) >> BSHIFT;
 
                         /* 账是 64 位有符号：CUDA 没有 64 位 atomicAdd，按补码当无符号加。 */
-                        atomicAdd((unsigned long long *)&pbpge[(size_t)row * BP_EMB + k2],
-                                  (unsigned long long)(neg ? -g : g));
+                        if (g_cfold > 0)
+                            atomicAdd(&g_ce[(size_t)row * BP_EMB + k2],
+                                      (mem_i32)(neg ? -g : g));
+                        else
+                            atomicAdd((unsigned long long *)&pbpge[(size_t)row * BP_EMB + k2],
+                                      (unsigned long long)(neg ? -g : g));
                     }
                 }
             }
@@ -1772,6 +1801,9 @@ int main(int argc, char **argv)
         /* argv[22] = 信用阈值（0=关，每窗都推）；argv[23] = 痕迹窗口跨度。 */
         int cth = argc > 22 ? atoi(argv[22]) : 0;
         int cgap = argc > 23 ? atoi(argv[23]) : 256;
+        /* argv[24] = 连接账折入率（Q20，0=关，退回 pbpge+Adam 老路）；argv[25]=保留率/256。 */
+        int cfold = argc > 24 ? atoi(argv[24]) : 0;
+        int ckeep = argc > 25 ? atoi(argv[25]) : 128;
         /* argv[8] 是取样步进（词元）：一窗 64 字，步进 8 则相邻样本重叠 87.5%，
          * 等效独立上下文只有 1/8；步进 64 则每个样本都是新位置。
          * train_long.ps1 传 64，光标也按 64 前进。 */
@@ -1846,6 +1878,17 @@ int main(int argc, char **argv)
         if (conn > 0 && cth > 0) {
             k_clrconn<<<1, 256>>>();
             k_setcth<<<1, 1>>>(cth, cgap);
+        }
+        if (conn > 0 && cfold > 0) {
+            void *ce = NULL;
+
+            if (cudaMalloc(&ce, (size_t)BP_OUT * BP_EMB * sizeof(mem_i32)) != cudaSuccess) {
+                fprintf(stderr, "连接账要不到显存\n");
+                return 2;
+            }
+            cudaMemset(ce, 0, (size_t)BP_OUT * BP_EMB * sizeof(mem_i32));
+            cudaMemcpyToSymbol(g_ce, &ce, sizeof(void *));
+            k_setcfold<<<1, 1>>>(cfold, ckeep);
         }
         int nbatch = 0;
         unsigned long long touch_sum = 0;   /* 本段被改动的突触格累计（稀疏写入实测） */
@@ -2105,6 +2148,10 @@ int main(int argc, char **argv)
                 k_led<<<kg, 256>>>(nblk);
                 k_setgr<<<1, 1>>>(dled);
                 k_settle<<<sg, 256>>>(btx, lrb, advq, 0u, tot);
+                /* 连接账结算：快路径攒的原始和，按折入率进慢记忆，剩余按保留率衰减。
+                 * 这一笔不过 Adam——频次就是厚度。 */
+                if (conn > 0 && cfold > 0)
+                    k_confold<<<(int)((BPSZ_TOT + 255u) / 256u), 256>>>(cfold);
             }
             /* 结算完，问一下这次到底碰了多少格。梯度为零的格子在
              * bp_settle_one 里早就 return 了，所以这个数就是"稀疏写入"的实测值。 */
