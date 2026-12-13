@@ -74,8 +74,10 @@ __global__ void k_confold(int fold)
 
         if (a == 0)
             continue;
-        /* 慢记忆只收折入的这一份；Adam 的 m/v 一概不碰，频次不会被归一化抹平。 */
-        bpe[i] = (mem_fx)((mem_i64)bpe[i] + (((mem_i64)a * (mem_i64)fold) >> BSHIFT));
+        /* 落点是输入侧的增量表 bp_qi，不是慢记忆 bpe：慢记忆继续只管判别。
+         * 增量表自己也是漏的（按 keep 衰减），反复出现的边才留得住。 */
+        bp_qi[i] = (mem_i32)(((mem_i64)bp_qi[i] * (mem_i64)g_ckeep) >> 8) +
+                   (mem_i32)(((mem_i64)a * (mem_i64)fold) >> BSHIFT);
         g_ce[i] = (mem_i32)(((mem_i64)a * (mem_i64)g_ckeep) >> 8);   /* 忘掉一部分，反复出现的才留下 */
     }
 }
@@ -1881,13 +1883,17 @@ int main(int argc, char **argv)
         }
         if (conn > 0 && cfold > 0) {
             void *ce = NULL;
+            void *qi = NULL;
 
-            if (cudaMalloc(&ce, (size_t)BP_OUT * BP_EMB * sizeof(mem_i32)) != cudaSuccess) {
+            if (cudaMalloc(&ce, (size_t)BP_OUT * BP_EMB * sizeof(mem_i32)) != cudaSuccess ||
+                cudaMalloc(&qi, (size_t)BP_OUT * BP_EMB * sizeof(mem_i32)) != cudaSuccess) {
                 fprintf(stderr, "连接账要不到显存\n");
                 return 2;
             }
             cudaMemset(ce, 0, (size_t)BP_OUT * BP_EMB * sizeof(mem_i32));
+            cudaMemset(qi, 0, (size_t)BP_OUT * BP_EMB * sizeof(mem_i32));
             cudaMemcpyToSymbol(g_ce, &ce, sizeof(void *));
+            cudaMemcpyToSymbol(bp_qi, &qi, sizeof(void *));
             k_setcfold<<<1, 1>>>(cfold, ckeep);
         }
         int nbatch = 0;
@@ -2303,6 +2309,33 @@ int main(int argc, char **argv)
                 }
                 printf("CONN wall=%d amp=%d th=%d gap=%d formed=%llu push=%llu rows=%d/%d\n",
                        conn, connamp, cth, cgap, cfm, cps, crow, (int)BP_OUT);
+                /* 输入侧的增量表跟权重分开放：评估时必须把它一起带上，
+                 * 否则量到的是"没有快记忆的冷模型"。文件名 <state>.qi。 */
+                if (cfold > 0 && argc > 11) {
+                    void *qip = NULL;
+                    char qn[512];
+
+                    snprintf(qn, sizeof(qn), "%s.qi", argv[11]);
+                    /* 符号里存的是指针本身，先取指针值再拷数据（取地址会拷到指针字节）。 */
+                    if (cudaMemcpyFromSymbol(&qip, bp_qi, sizeof(void *)) == cudaSuccess &&
+                        qip != NULL) {
+                        mem_i32 *hb = (mem_i32 *)malloc((size_t)BP_OUT * BP_EMB * sizeof(mem_i32));
+
+                        if (hb != NULL) {
+                            cudaMemcpy(hb, qip, (size_t)BP_OUT * BP_EMB * sizeof(mem_i32),
+                                       cudaMemcpyDeviceToHost);
+                            FILE *qf = fopen(qn, "wb");
+
+                            if (qf != NULL) {
+                                fwrite(hb, sizeof(mem_i32),
+                                       (size_t)BP_OUT * BP_EMB, qf);
+                                fclose(qf);
+                                fprintf(stderr, "输入侧增量已落盘 %s\n", qn);
+                            }
+                            free(hb);
+                        }
+                    }
+                }
             }
             /* 稀疏写入的实测：一批平均碰多少格、占整张权重表的多少。 */
             {
@@ -2347,6 +2380,34 @@ int main(int argc, char **argv)
     }
 
     if (is_eval) {
+        /* 有没有输入侧增量表（快记忆）：有就一起带上，量的才是同一个模型。 */
+        {
+            char qn[512];
+            FILE *qf;
+
+            snprintf(qn, sizeof(qn), "%s.qi", mp);
+            qf = fopen(qn, "rb");
+            if (qf != NULL) {
+                void *qip = NULL;
+
+                if (cudaMalloc(&qip, (size_t)BP_OUT * BP_EMB * sizeof(mem_i32)) == cudaSuccess) {
+                    mem_i32 *hb = (mem_i32 *)malloc((size_t)BP_OUT * BP_EMB * sizeof(mem_i32));
+
+                    if (hb != NULL &&
+                        fread(hb, sizeof(mem_i32), (size_t)BP_OUT * BP_EMB, qf) ==
+                            (size_t)BP_OUT * BP_EMB) {
+                        cudaMemcpy(qip, hb, (size_t)BP_OUT * BP_EMB * sizeof(mem_i32),
+                                   cudaMemcpyHostToDevice);
+                        cudaMemcpyToSymbol(bp_qi, &qip, sizeof(void *));
+                        fprintf(stderr, "eval: 带上输入侧增量 %s\n", qn);
+                    }
+                    if (hb != NULL)
+                        free(hb);
+                }
+                fclose(qf);
+            }
+        }
+
         /* 留出集必须和训练报的 loss 走同一条前向：训练用 spk 稀疏前向，
          * 这里不设 g_spk 就会退回稠密全通道，两个数不可比。 */
         int espk = argc > 14 ? atoi(argv[14]) : 0;

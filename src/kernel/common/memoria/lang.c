@@ -136,6 +136,10 @@ BP_PPF mem_i64 bp_adam(double *m, double *v, mem_i64 grad, double lr)
 
 BP_PPF void bp_touch(unsigned char *m, mem_i64 d, mem_i64 advq);
 
+/* 输入侧的增量表（BP_OUT × BP_EMB，int32）：快+连接两条路径攒出来的东西只落在这里，
+ * 上下文取向量时加进去，输出打分读的仍是 bpe 那份。NULL 时整条路径静默。 */
+__device__ mem_i32 *bp_qi = NULL;
+
 #ifndef BP_DEVICE
 static mem_fx *bpe;    /* BP_OUT × BP_EMB，每个字一个向量 */
 static mem_fx *bpw1;   /* 第一层细核：BP_L1 × BP_L1W，与 BP_HID × BP_IN 同尺寸，直接复用这块 */
@@ -1677,9 +1681,12 @@ BP_PPF void pp_put(const unsigned short *ctx)
         unsigned int t = n / BP_EMB;
         unsigned int k = n % BP_EMB;
         const mem_fx *row = &bpe[(size_t)ctx[t] * BP_EMB];
+        /* 输入侧增量（快+连接那本账）：只进上下文，不进输出打分。
+         * 慢记忆（bpe）继续走 Adam 管判别；这一份由连接账按频次攒、按保留率漏。 */
+        mem_fx add = bp_qi != NULL ? (mem_fx)bp_qi[(size_t)ctx[t] * BP_EMB + k] : 0;
 
         pbpctx[t] = ctx[t];
-        pbpxw[n] = (mem_fx)bp_acv((mem_i64)row[k] + bppos[n]);
+        pbpxw[n] = (mem_fx)bp_acv((mem_i64)row[k] + (mem_i64)add + bppos[n]);
     }
     BP_SYNC();
 }
@@ -1843,11 +1850,12 @@ static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
             kk = (unsigned int)n % BP_EMB;
             {
                 unsigned short c = ctxs[(size_t)t * BP_CTX + tt];
+                mem_fx add = bp_qi != NULL ? (mem_fx)bp_qi[(size_t)c * BP_EMB + kk] : 0;
 
                 bs[t].ctx[tt] = c;
                 bs[t].pxw[n] =
                     (mem_fx)bp_acv((mem_i64)bpe[(size_t)c * BP_EMB + kk] +
-                                      bppos[n]);
+                                      (mem_i64)add + bppos[n]);
             }
         }
     }
