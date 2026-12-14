@@ -64,7 +64,7 @@ static mem_fx th_ear[MEM_THINK_WORLD];
 
 /* 刚说出去的那一串：奖励回来时按"说它时的想法"改这几行。
    一句能说多少个字由内容定，不是写死 3 个：上限放到 32，够装一整句话。 */
-#define TH_SAY_MAX 32u
+#define TH_SAY_MAX 128u    /* 一句话的上限：得装得下 MEM_THINK_SAY_MAX */
 static mem_u32 th_said[TH_SAY_MAX];
 static mem_fx th_said_ctx[TH_SAY_MAX][MEM_THINK_DIM];
 static mem_u32 th_said_n;
@@ -286,6 +286,10 @@ mem_u32 mem_think_get(mem_fx *buf, mem_u32 cap)
 
     if (!buf || cap < need)
         return 0;
+    /* 没起势就起势再导：训练器不跑思考环，表一直是静态零；
+       直接导出会写一整段零，读侧装回去就成了"想法恒零、读出恒零"死的卡。
+       这里先种一遍小初值，落盘的就是可用的起点。 */
+    mem_think_seed();
     memcpy(p, th_wq, sizeof th_wq);     p += sizeof th_wq;
     memcpy(p, th_wk, sizeof th_wk);     p += sizeof th_wk;
     memcpy(p, th_wv, sizeof th_wv);     p += sizeof th_wv;
@@ -297,6 +301,13 @@ mem_u32 mem_think_get(mem_fx *buf, mem_u32 cap)
     return need;
 }
 
+/**
+ * 装回思考环。
+ *
+ * 一整段全零的件不是"学成了空白"，是"从来没起势"（训练器不跑思考环时导出的就是这样）。
+ * 装它等于把想法钉在零上：读出表里每一行点积都是 0，卡片取前五个字永远不变。
+ * 这种件当没有装过处理，让调用方走"缺段就按自己的小初值重新起势"那条路。
+ */
 mem_u32 mem_think_set(const mem_fx *buf, mem_u32 n)
 {
     mem_u32 need = mem_think_size();
@@ -304,6 +315,20 @@ mem_u32 mem_think_set(const mem_fx *buf, mem_u32 n)
 
     if (!buf || n < need)
         return 0;
+    /* 读出表整段是零 = 从来没起势（训练器不跑思考环时导出的就是这种件）。
+       别拿它盖掉初值，交回调用方按"缺段"处理：想法为零、表为零，
+       两侧点积恒为零，卡片只能取词表前五个字，一动不动。 */
+    {
+        const unsigned char *ow = p + sizeof th_wq + sizeof th_wk + sizeof th_wv +
+                                  sizeof th_mk + sizeof th_mq;
+        mem_u32 k;
+
+        for (k = 0; k < (mem_u32)sizeof th_ow; k++)
+            if (ow[k])
+                break;
+        if (k >= (mem_u32)sizeof th_ow)
+            return 0;
+    }
     memcpy(th_wq, p, sizeof th_wq);     p += sizeof th_wq;
     memcpy(th_wk, p, sizeof th_wk);     p += sizeof th_wk;
     memcpy(th_wv, p, sizeof th_wv);     p += sizeof th_wv;
@@ -404,7 +429,7 @@ mem_u32 mem_think_say(char *out, mem_u32 cap, mem_u32 ntok)
             /* 说了几个字之后，给句末符号一点探索偏置。
                不这样做，它一辈子也挑不到"。"，收尾奖励就永远发不出去，
                学不到"把话说完"。只在这一句够长时给，句首不会被它带偏。 */
-            if (k >= 8u && th_is_stop(s))
+            if (k >= MEM_THINK_SAY_MIN && th_is_stop(s))
                 sc += 1500;
             if (!have || sc > bv) { bv = sc; best = j; have = 1; }
         }
@@ -412,7 +437,7 @@ mem_u32 mem_think_say(char *out, mem_u32 cap, mem_u32 ntok)
             break;
         /* 想说完就说完：说了两三个之后，若已经没有一个字的分是正的，
            再往下挑就是凑数，收住。句长因此由想法决定，不是由调用方写死。 */
-        if (k >= 2u && bv < 0)
+        if (k >= MEM_THINK_SAY_MIN && bv < 0)
             break;
         {
             const char *s = th_tok[best];
@@ -433,8 +458,8 @@ mem_u32 mem_think_say(char *out, mem_u32 cap, mem_u32 ntok)
             memcpy(th_said_ctx[th_said_n], th_thought, sizeof th_thought);
             th_said_n++;
         }
-        /* 说出句末符号，这句就到此为止，不再往后拼。 */
-        if (th_is_stop(th_tok[best]))
+        /* 说出句末符号、且已够下限，这句才收口。不够下限时"。"只当普通字用。 */
+        if (k + 1u >= MEM_THINK_SAY_MIN && th_is_stop(th_tok[best]))
             break;
     }
     return written;

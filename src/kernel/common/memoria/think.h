@@ -50,7 +50,18 @@ mem_u32 mem_think_set(const mem_fx *buf, mem_u32 n);
 void mem_think_vocab(const char **tok, mem_u32 n);
 mem_u32 mem_think_ntok(void);
 
-/* 说一句：从想法挑 ntok 个字，写进 out（最多 cap 字节）。返回写出的字节数。 */
+/*
+ * 一句话的字数区间：50 到 100。
+ *
+ * 定在这里而不是由调用方随手写 24：说得太短，两句三字也能被文法收尾判成
+ * "完整"，奖励就全被这种碎片领走——表上学的不是"把话说完"，是"赶紧收口"。
+ * 下限放在这里，说、判两端读的是同一个数。
+ */
+#define MEM_THINK_SAY_MIN 50u
+#define MEM_THINK_SAY_MAX 100u
+
+/* 说一句：从想法挑 ntok 个字，写进 out（最多 cap 字节）。返回写出的字节数。
+   少于 MEM_THINK_SAY_MIN 个字时不收口：想法再没劲也得凑够下限才允许停。 */
 mem_u32 mem_think_say(char *out, mem_u32 cap, mem_u32 ntok);
 
 /* 听见一句：把这句话里认得的词压成一组世界偏置，往后几步慢慢退掉。 */
