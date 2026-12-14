@@ -13,9 +13,11 @@
 param(
     [string]$Model = 'dist\live\joint.state',    # 训练目标件，必须与浏览器 --state 同一份
     [string]$Corpus = 'dist\corpus\v50257\*.u16',
+    [string]$Exclude = '',                        # 按文件名排除的小片，逗号分隔
+    [string]$Holdout = '',                        # 留出片：不参与训练，只用来量泛化
     [string]$Exe = 'build\train12m.exe',
     [int]$Batch = 1024,
-    [int]$Nblk = 16,
+    [int]$Nblk = 8,
     [int]$Spk = 14,
     [double]$Eta = 0,                             # 定值步长（实验用），0 = 由段 5 那份记录自己调
     [int]$SegSamples = 400000,                    # 约一分钟一段：进度、存档、评测都看得见
@@ -65,6 +67,8 @@ $cmd = "& '$root\tools\drive\train_long.ps1' " +
        "-OutDir '$outPath' -Batch $Batch -Nblk $Nblk -Spk $Spk " +
        "-SegSamples $SegSamples -Minutes $Minutes -WriteBack" +
        " -EvalSample $EvalSample -EvalN $EvalN" +
+       $(if ($Exclude) { " -Exclude '$Exclude'" } else { "" }) +
+       $(if ($Holdout) { " -Holdout '$(Abs $Holdout)'" } else { "" }) +
        $(if ($Eta -gt 0) { " -Eta $Eta" } else { "" }) +
        $(if ($FullPass) { " -FullPass" } else { "" })
 

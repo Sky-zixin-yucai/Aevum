@@ -128,9 +128,15 @@ int main(int argc, char **argv)
     tlb = le32(t + toff + 12);
     swb = le32(s + soff + 8);
     slb = le32(s + soff + 12);
-    if (twb != swb || tlb != slb) {
-        fprintf(stderr, "langput: 形状不一样（主件 %u+%u，产物 %u+%u），不换\n",
-                twb, tlb, swb, slb);
+    /*
+     * 只要求语言块长度一致，不要求行为网长度一致：新造件的段 1 里可能还没有
+     * 行为网（wb=0），而核落盘时会把它的行为网补进去（wb=462124），两边
+     * wb 不同但语言块是同一块 76004304 字节。以前按 wb+lb 一起比，碰到
+     * "新件 → 核写过一次" 的文件就永远换不进去，训练进度只能在 run 目录里打转。
+     */
+    if (tlb != slb) {
+        fprintf(stderr, "langput: 语言块形状不一样（主件 %u，产物 %u），不换\n",
+                tlb, slb);
         return 2;
     }
     if (16u + twb + tlb > tlen || 16u + swb + slb > slen) {

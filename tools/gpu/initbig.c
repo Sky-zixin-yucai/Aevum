@@ -53,14 +53,60 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    total = 32u + 8u + n;
-    out = (unsigned char *)calloc(1, total);
-    if (!out)
-        return 1;
+    /*
+     * 新件自带段 5：一份能从零开始训的模型，学习参数也该是它自己的初值，
+     * 不该先去旧件里借段 5 才训得动。数就是 mem_learn.h 里写的那份默认值
+     * （行为核习惯化、读出头 Hebb、技能头策略/价值/门控/成熟度、语言学习率、
+     * 环的账与采样），一个字节都不从别处拿。
+     */
+    {
+        static const uint32_t lr_default[33] = {
+            6554u, 32768u, 16u, 1311u, 262144u, 64u, 2048u, 61604u, 164u,
+            1966u, 3000u, 6554u, 131072u, 58982u, 58982u, 196608u,
+            3277u, 262144u, 983u, 32768u, 160u, 32u, 1u, 1u, 8192u, 8192u,
+            /* 语言学习率用新格式写：0x80000000 标记 + log2(3e-5)*1000 + 2^20。
+             * 起点放在 [1e-5, 1e-4]（人的灵敏度 0.1 到 1）这条带的中线上：
+             * 以前写的是带的上限 1e-4，自适应一开局就贴顶，m>1 每批都被上限夹回，
+             * 整趟只有 lock 30 一个读数——等于固定。放中线之后它才有上有下。 */
+            0x800FC550u, 40000u, 16384u, 65536u, 30u, 65536u, 0u
+        };
+        /*
+         * 段 1 要写成核与训练器都认的那种形状：16 字节子头（'WBK1' / 版本 /
+         * 行为网字节 / 语言网字节），后面跟行为网、再跟语言网。新件没有行为网，
+         * 行为段记 0，语言段就是 bp_size 那一整块。
+         *
+         * 以前这里把语言块直接铺进段 1，读侧找不到 'WBK1' 就只能当整段是语言网，
+         * driver 干脆判成"没有可用的语言权重"，另起一份随机初值——同一份文件里
+         * 训的和看的就是两张网了。
+         */
+        static const uint32_t wbk1 = 0x314B4257u, wver = 1u, wb = 0u;
+        uint32_t learn_magic = 0x4D52504Cu, learn_len = 140u, id5 = 5u;
+        uint32_t at = 56u + n;
 
-    bytes = n;
-    dim = (uint32_t)BP_EMB;
-    len = n;
+        total = 32u + 8u + 16u + n + 8u + learn_len;
+        out = (unsigned char *)calloc(1, total);
+        if (!out)
+            return 1;
+
+        bytes = total - 32u;
+        dim = (uint32_t)BP_EMB;
+        len = 16u + n;
+        secs = 1u;
+        memcpy(out + 24, &secs, 4);
+        memcpy(out + 32, &id, 4);
+        memcpy(out + 36, &len, 4);
+        memcpy(out + 40, &wbk1, 4);
+        memcpy(out + 44, &wver, 4);
+        memcpy(out + 48, &wb, 4);
+        memcpy(out + 52, &n, 4);
+        memcpy(out + 56, buf, n);
+        memcpy(out + at, &id5, 4);
+        memcpy(out + at + 4, &learn_len, 4);
+        memcpy(out + at + 8, &learn_magic, 4);
+        memcpy(out + at + 12, &learn_len, 4);
+        memcpy(out + at + 16, lr_default, sizeof lr_default);
+        secs = 2u;
+    }
     memcpy(out, &magic, 4);
     memcpy(out + 4, &ver, 4);
     memcpy(out + 8, &bytes, 4);
@@ -68,9 +114,6 @@ int main(int argc, char **argv)
     memcpy(out + 16, &steps, 4);
     memcpy(out + 24, &secs, 4);
     memcpy(out + 28, &flags, 4);
-    memcpy(out + 32, &id, 4);
-    memcpy(out + 36, &len, 4);
-    memcpy(out + 40, buf, n);
 
     crc = crc32v(out + 32, total - 32u);
     memcpy(out + 20, &crc, 4);

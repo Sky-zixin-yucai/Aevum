@@ -397,7 +397,7 @@ static void state_save(const struct rig *g)
                 mem_u32 wb = le32(g_blob + ko + 8);
                 mem_u32 lb = le32(g_blob + ko + 12);
 
-                if (dwb == wb && dlb == lb && lb > 0u && 16u + wb + lb <= kl &&
+                if (dlb == lb && lb > 0u && 16u + wb + lb <= kl &&
                     fseek(df, (long)(56u + dwb), SEEK_SET) == 0 &&
                     fread(g_blob + ko + 16u + wb, 1u, (size_t)lb, df) == (size_t)lb) {
                     mem_u32 dsteps = le32(dh + 16);
@@ -1769,8 +1769,8 @@ static void lang_restore_trained(void)
  * 引擎不认识任何汉字；核这边只拿到"这个字合不合"的判定，不碰文件。
  */
 static int g_gram;
-/* 刚说那串的逐字判定：1 合 / 2 破 / 0 破格后不判。一句能说到 32 个字。 */
-static unsigned char g_say_kind[32];
+/* 刚说那串的逐字判定：1 合 / 2 破 / 0 破格后不判。一句到 100 字，表得装得下。 */
+static unsigned char g_say_kind[128];   /* 一句到 100 字，判定表跟着放宽 */
 static mem_u32 g_say_kn;
 /* 判过的句子数 / 其中能收尾的句子数。卡上要一个"说完整的比例"——
    奖惩次数只会单调往上爬，看不出学没学到，这个比例才有上限。 */
@@ -1813,7 +1813,7 @@ static void gram_judge(const char *s, unsigned char *kind, mem_u32 cap,
 {
     static GlTok tok[GL_MAXTOK];
     static int allow[GLC_NCLASS];
-    static char pre[256];
+    static char pre[512];
     size_t off = 0;
     mem_u32 k = 0;
     int broken = 0, done = 0, ntok, nallow, i, a;
@@ -2059,15 +2059,15 @@ static void handle_cmd(struct rig *g, const char *line)
     /* 有人问它一句：先把这句话里认得的词压进输入（听见的那一层），
        再让它多想一会儿，最后用它自己的读出把那句回答说出来。 */
     if (strncmp(line, "ask ", 4) == 0) {
-        char said[256];
+        char said[512];
 
         mem_think_heard(line + 4);
         if (g_lang)
             lang_push_text(line + 4);     /* 问的这一句也进语言窗，前向照着它走 */
         mem_think_run(240);
         said[0] = 0;
-        /* 答话长度也交给想法定：上限 24 个字，够一句完整的回答。 */
-        mem_think_say(said, sizeof said, 24);
+        /* 答话长度也交给想法定：50 到 100 字，短句不收口。 */
+        mem_think_say(said, sizeof said, MEM_THINK_SAY_MAX);
         printf("{\"type\":\"say\",\"kind\":\"dialog\",\"text\":");
         json_text(said);
         printf("}\n");
@@ -2221,18 +2221,21 @@ static int run_serve(void)
                     printf("%s%.4f", j ? "," : "", (double)th[j] / 65536.0);
                 printf("]}\n");
             }
-            /* 它想说的话：每 10 拍说一句，句长不写死——说多少由想法自己定，
-               这里只给一个上限 24 个字，够一句话。只进车头的思考框。 */
+            /* 它想说的话：每 10 拍说一句，50 到 100 字。短于下限不算说完，
+               文法那一端也不认。只进车头的思考框。 */
             if (g.steps % 10u == 0u) {
-                char said[256];
+                char said[512];
 
                 said[0] = 0;
-                mem_think_say(said, sizeof said, 24);
+                mem_think_say(said, sizeof said, MEM_THINK_SAY_MAX);
                 g_say_kn = 0;
                 if (g_gram && said[0]) {
                     int fin = 0;
 
                     gram_judge(said, g_say_kind, (mem_u32)sizeof g_say_kind, &g_say_kn, &fin);
+                    /* 说完 = 文法能收尾 且 字数落在 50..100：短句不许混成"完整"。 */
+                    if (fin && (g_say_kn < MEM_THINK_SAY_MIN || g_say_kn > MEM_THINK_SAY_MAX))
+                        fin = 0;
                     mem_think_gram_reward(g_say_kind, g_say_kn, fin);
                     g_sent_n++;
                     if (fin)
