@@ -38,6 +38,8 @@ struct bp_dev_net {
     mem_fx *b1;
     mem_fx *b2;
     mem_fx *pos;
+    /* LAG 段（卷积→三值的 V→K→Q）：3×16×LAGN + 2×16×16 一个连续块。 */
+    mem_fx *lag;
     /* 成熟度：每个权重一个字节，和主机那三张表一一对应。 */
     unsigned char *me;
     unsigned char *m1;
@@ -87,6 +89,9 @@ struct bp_dev_st {
     int lmx;               /* 输出层最大分（整数比大小，与顺序无关） */
     mem_i64 sat1[BP_L1];   /* 第一层饱和导数，一轮算好给两条通路共用 */
     mem_i64 satv[BP_HID * BPCV_N];
+    /* LAG 末段：lagp 是饱和前的值，lagv 是末段 V —— 反向要这两份。 */
+    mem_fx lagp[BP_LAGD];
+    mem_fx lagv[BP_LAGD];
     /*
      * softmax 概率表。2048 字时 16 KB 放共享内存最省，扩到 16384 后
      * 是 128 KB，超过 sm_120 的 48 KB 静态上限；改放每块一份的显存，
@@ -107,6 +112,8 @@ struct bp_dev_gr {
     mem_i64 gck[BP_HID * BPCV_N * BPCV_W * BP_EMB];
     mem_i64 gcn[BP_HID * BPCV_N];
     mem_i64 gcs[BP_HID];
+    /* LAG 的 V 段投影（16×LAGN）——这条接线下只有它为输出负责。 */
+    mem_i64 glag[BP_LAGD * BP_LAGN];
 };
 
 /*
@@ -163,6 +170,7 @@ extern __device__ int *g_spn;
 #define bpb1 (g_net.b1)
 #define bpb2 (g_net.b2)
 #define bppos (g_net.pos)
+#define bplagw (g_net.lag)
 #define bp_cf_off (g_net.cf_off)
 
 #define pbpxw (g_st[blockIdx.x].pxw)
@@ -200,6 +208,7 @@ extern __device__ int *g_spn;
 #define pbcgck (g_gr[blockIdx.x].gck)
 #define pbcgcn (g_gr[blockIdx.x].gcn)
 #define pbcgcs (g_gr[blockIdx.x].gcs)
+#define pbcglag (g_gr[blockIdx.x].glag)
 
 #endif  /* __CUDACC__ || __INTELLISENSE__ */
 #endif  /* BP_DEV_H */

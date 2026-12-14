@@ -22,6 +22,13 @@
  */
 #define BSHIFT 20
 /*
+ * 直读旁路：窗口末尾几个词的嵌入直接叠进输出空间，不经 bpwp 的隐层投影。
+ * 密度的图装在 bpe 里，只有这条通路能让输出层直接读到它。
+ * BP_DR_W 取几位；BP_DR_GAIN 是这一项的强度（Q16，65536 = 1.0）。
+ */
+#define BP_DR_W 4
+#define BP_DR_GAIN 0   /* 实验暂停：直读项归零，尺子回到干净状态 */
+/*
  * 交叉熵上限（千分之一 nats）。它只挡两件事：整数溢出、一条离群样本把整批
  * 均值拉爆；它不是学习信号的上限。旧值 6000（6 nats）低于 50257 词表均匀
  * 分布的 ln(50257)=10.8 nats，随机初值从第一步就被钳在 6.0000，损失读数因此
@@ -50,6 +57,13 @@
 #define BP_L1W 16
 #define BP_L2W 16
 #define BONE (1 << BSHIFT)
+/* LAG 段的形状：两端编译都要看见（主机那一段在 154 的 #ifndef BP_DEVICE 里也有定义，同值）。 */
+#ifndef BP_LAGD
+#define BP_LAGD 16
+#endif
+#ifndef BP_LAGN
+#define BP_LAGN (BP_HID * 2)
+#endif
 /*
  * 输出分数的边界（±16 nats）。
  *
@@ -138,7 +152,11 @@ BP_PPF void bp_touch(unsigned char *m, mem_i64 d, mem_i64 advq);
 
 /* 输入侧的增量表（BP_OUT × BP_EMB，int32）：快+连接两条路径攒出来的东西只落在这里，
  * 上下文取向量时加进去，输出打分读的仍是 bpe 那份。NULL 时整条路径静默。 */
+#ifdef BP_DEVICE
 __device__ mem_i32 *bp_qi = NULL;
+#else
+mem_i32 *bp_qi = NULL;   /* 主机侧同名的全局：造件与 host 测试也要看到它 */
+#endif
 
 #ifndef BP_DEVICE
 static mem_fx *bpe;    /* BP_OUT × BP_EMB，每个字一个向量 */
@@ -894,6 +912,17 @@ static void bp_put(const unsigned short *ctx)
         for (u = 0; u < BP_HID; u++)
             s += (mem_i64)bpwp[(size_t)u * BP_EMB + k] * bph[u];
         bpzp[k] = (mem_fx)bp_acv(s >> BSHIFT);
+        /* 直读旁路：上下文自己那几行的嵌入，直接叠进输出空间。
+           图在嵌入表里，这条不经过 bpwp 的随机投影，输出层才读得到。 */
+        {
+            mem_i64 a = 0;
+            int j;
+
+            for (j = 0; j < BP_DR_W; j++)
+                a += (mem_i64)bpe[(size_t)bpctx[BP_CTX - BP_DR_W + j] * BP_EMB + k];
+            bpzp[k] = (mem_fx)mem_sat((mem_i64)bpzp[k] +
+                                      ((a / BP_DR_W) * (mem_i64)BP_DR_GAIN >> MEM_FX_BITS));
+        }
     }
     /*
      * 输出层是连续的嵌入打分，交给 mem_linear，shift 传 20（这个器官的位数）。
@@ -985,10 +1014,123 @@ void bp_stats(void)
     }
 }
 
+/*
+ * ── 突触直读（连接点 · 全局累积 · 直接加在 logit 上，不经隐层） ──
+ * 理论形态：
+ *   1 身份门：只有词表里的 id 才是节点（这里以 0..BP_OUT-1 为准）；
+ *   2 连接点：同一接触窗内共现的一对关键词成一条突触，无序、去重；
+ *   3 强度：每接触一次，那一格加一次，跨窗口/跨文本/跨训练段都不清零；
+ *   4 读出面：强度归一化成密度，直接叠到 logit 层。
+ * 表由外部工具统计成文件（.syn），这里只负责装载与读。
+ * 环境变量：AESYN=<path> 打开；AEGAIN=<double> 读出面增益；AEU=<double> 一个 1.0 的定点刻度。
+ */
+static int syn_on = 0;
+static int syn_ready = 0;
+static double syn_gain = 1.0;
+static double syn_unit = 1048576.0;
+static int *syn_head = NULL;          /* BP_OUT 行头，-1 表示空 */
+static unsigned short *syn_tb = NULL; /* 每格另一端的词 id */
+static unsigned int *syn_tc = NULL;   /* 每格的累积次数（强度） */
+static int *syn_tn = NULL;            /* 同行下一条 */
+static unsigned int syn_nent = 0;
+static unsigned long long *syn_row = NULL; /* 每一行强度之和 */
+
+static int syn_load(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    unsigned int n = 0, i;
+    unsigned short a, b;
+    char mg[4];
+
+    if (!f)
+        return -1;
+    if (fread(mg, 1, 4, f) != 4 || mg[0] != 'S' || mg[1] != 'Y' || mg[2] != 'N' ||
+        mg[3] != '1' || fread(&n, 4, 1, f) != 1 || n == 0) {
+        fclose(f);
+        return -1;
+    }
+    syn_head = (int *)malloc(sizeof(int) * BP_OUT);
+    syn_tb = (unsigned short *)malloc(sizeof(unsigned short) * 2 * n);
+    syn_tc = (unsigned int *)malloc(sizeof(unsigned int) * 2 * n);
+    syn_tn = (int *)malloc(sizeof(int) * 2 * n);
+    syn_row = (unsigned long long *)calloc(BP_OUT, sizeof(unsigned long long));
+    if (!syn_head || !syn_tb || !syn_tc || !syn_tn || !syn_row) {
+        fclose(f);
+        return -1;
+    }
+    for (i = 0; i < (unsigned int)BP_OUT; i++)
+        syn_head[i] = -1;
+    for (i = 0; i < 2 * n; i++)
+        syn_tn[i] = -1;
+    for (i = 0; i < n; i++) {
+        unsigned int c;
+
+        if (fread(&a, 2, 1, f) != 1 || fread(&b, 2, 1, f) != 1 ||
+            fread(&c, 4, 1, f) != 1)
+            break;
+        /* 双向登记：无序的一对，从任意一端出发都要查得到 */
+        syn_tb[2 * i] = b;
+        syn_tc[2 * i] = c;
+        syn_tn[2 * i] = syn_head[a];
+        syn_head[a] = (int)(2 * i);
+        syn_row[a] += c;
+        syn_tb[2 * i + 1] = a;
+        syn_tc[2 * i + 1] = c;
+        syn_tn[2 * i + 1] = syn_head[b];
+        syn_head[b] = (int)(2 * i + 1);
+        syn_row[b] += c;
+    }
+    fclose(f);
+    syn_nent = 2 * i;
+    syn_ready = 1;
+    fprintf(stderr, "突触表：%u 格，%u 行有强度\n", syn_nent, (unsigned int)BP_OUT);
+    return 0;
+}
+
+static void syn_init_env(void)
+{
+    const char *p, *g, *u;
+
+    if (syn_ready)
+        return;
+    syn_ready = 1;
+    p = getenv("AESYN");
+    if (!p || !p[0])
+        return;
+    g = getenv("AEGAIN");
+    if (g && g[0])
+        syn_gain = atof(g);
+    u = getenv("AEU");
+    if (u && u[0])
+        syn_unit = atof(u);
+    if (syn_load(p) == 0)
+        syn_on = 1;
+}
+
+static void syn_bias(const unsigned short *ctx, int base, mem_fx *out)
+{
+    unsigned short a = ctx[base];
+    unsigned long long rs = syn_row ? syn_row[a] : 0;
+    int e;
+
+    if (!syn_on || !rs)
+        return;
+    for (e = syn_head[a]; e >= 0; e = syn_tn[e]) {
+        double d = (double)syn_tc[e] / (double)rs;
+
+        out[syn_tb[e]] = (mem_fx)(syn_gain * d * syn_unit);
+    }
+}
+
 const mem_fx *bp_forward(const unsigned short *ctx)
 {
     if (!bpe)
         bp_init();
+    if (!syn_ready) {
+        syn_init_env();
+        if (syn_on)
+            bp_biasfn = syn_bias;
+    }
     bp_put(ctx);
     if (!bp_noatt)
         att_forward(bpxw);
@@ -1815,6 +1957,42 @@ BP_PPF void pp_run(void)
  * 交给 pp_back 时回拷即可。
  */
 __device__ unsigned long long g_tm[16];
+/* 设备侧的"关注意力"开关：主机那个 bp_noatt 不在这一编译侧。 */
+__device__ int g_noatt = 0;
+/*
+ * 设备侧 LAG 段：卷积子核响应 → V→K→Q 链式 → 三值网络输入。
+ * 数学与主机 mem_net_lag 同一套（project_math.c:351），这里只是设备可调用。
+ * 权重 g_lagw 由主机 bplagw 拷上来；布局同一份：
+ *   [wq: 16×LAGN][wk: 16×LAGN][wv: 16×LAGN][mk: 16×16][mq: 16×16]
+ */
+__device__ int g_lag_on = 0;
+/* 并进三值输入的增益，Q20：BONE = 1.0，即机制原样并进，不放大也不压缩。 */
+__device__ mem_fx g_lag_g = BONE;
+__device__ int g_lag_dbg = 0;       /* |v| 的最大值，Q20，给主机读 */
+__device__ int g_lag_dbg2 = 0;      /* |cv_c| 的最大值，Q20，给主机读 */
+__device__ int g_lag_dbg3 = 0;      /* |dvp| 的最大值，Q20，给主机读 */
+
+void lag_dev_open(void)
+{
+    const char *e = getenv("AELAG");
+    const char *ge;
+    mem_fx g = BONE;
+    int one = 1;
+
+    if (e != NULL && e[0] == '0') {
+        fprintf(stderr, "LAG：关（默认开，只有显式 AELAG=0 才关）\n");
+        return;
+    }
+    if (g_lag_on)
+        return;
+    ge = getenv("AELAG_G");
+    if (ge != NULL && ge[0] != '\0')
+        g = (mem_fx)atoi(ge);
+    cudaMemcpyToSymbol(g_lag_g, &g, sizeof(mem_fx));
+    cudaMemcpyToSymbol(g_lag_on, &one, sizeof(int));
+    fprintf(stderr, "LAG：设备段已接，增益 %d\n", (int)g);
+}
+
 #define __TMARK(i) __syncthreads(); if (threadIdx.x == 0) { unsigned long long _c = clock64(); atomicAdd((unsigned long long *)&g_tm[i], _c - g_tc); g_tc = _c; }
 
 static __device__ mem_fx bp_soft(mem_i64 v)
@@ -1829,11 +2007,27 @@ static __device__ mem_fx bp_soft(mem_i64 v)
  * 每窗的累加器（acc/ds）落在寄存器里，不落 local memory。
  * off 是本批在本块状态池里的起点。
  */
+/* 直读项：窗口末尾 BP_DR_W 个词的嵌入取平均，Q16，和 zp 同档。 */
+template <int NT>
+static __device__ mem_i64 bp_dr_k(const struct bp_dev_st *s, unsigned int k)
+{
+    mem_i64 a = 0;
+    int j;
+
+    for (j = 0; j < BP_DR_W; j++)
+        a += (mem_i64)bpe[(size_t)s->ctx[BP_CTX - BP_DR_W + j] * BP_EMB + k];
+    return (((a / BP_DR_W) * (mem_i64)BP_DR_GAIN) >> MEM_FX_BITS);
+}
+
 template <int NT>
 static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
 {
     struct bp_dev_st *bs = &g_bst[(size_t)blockIdx.x * BP_TILE + off];
     extern __shared__ int sh[];
+    /* LAG 三段的输出按窗放着，组合层要读 */
+    static __shared__ mem_fx s_lagv[BP_TILE * BP_LAGD];
+    static __shared__ mem_fx s_lagk[BP_TILE * BP_LAGD];
+    static __shared__ mem_fx s_lagq[BP_TILE * BP_LAGD];
     int t, n, m, u, i, k, j2;
     unsigned int tt, kk;
 
@@ -1864,12 +2058,29 @@ static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
     for (t = 0; t < NT; t++) {
         struct bp_dev_st *s = &bs[t];
 
+        /*
+         * 整窗读满 · 位置保留版。
+         * 上一版（段均值）把 8 个位置的顺序平均掉了：内容进来了，位置没了，
+         * 规则（谁在谁后面）失去载体，实测 1.6M 样本只降 0.41 nat、比旧链还慢。
+         * 这一版换成"64 个位置 × 每个位置 8 维"：512 维仍然不变，但每个位置
+         * 独占一个 8 维槽（q 是帧内第几个位置，d 是这一位置的维组），位置和顺序
+         * 原样保留，只把每个词的 64 维压成 8 维。
+         * 布局：px[f*64 + q*8 + d]，f=帧(8)，q=帧内位置(8)，d=维组(8)。
+         */
         for (n = threadIdx.x; n < ATT_TAIL * BP_EMB; n += blockDim.x) {
-            int tt2 = BP_CTX - 1 - (ATT_TAIL - 1) + (int)((unsigned int)n / BP_EMB);
-            unsigned int i2 = (unsigned int)n % BP_EMB;
+            const int POSF = BP_CTX / ATT_TAIL;   /* 每帧位置数 8 */
+            const int DG = BP_EMB / POSF;         /* 每位置维组数 8 */
+            unsigned int f = (unsigned int)n / BP_EMB;
+            unsigned int r = (unsigned int)n % BP_EMB;
+            unsigned int q = r / (unsigned int)DG;
+            unsigned int d = r % (unsigned int)DG;
+            int tpos = (int)f * POSF + (int)q;
+            int j;
+            mem_i64 acc = 0;
 
-            s->px[n] = (tt2 >= 0 && tt2 < BP_CTX)
-                           ? s->pxw[(size_t)tt2 * BP_EMB + i2] : 0;
+            for (j = 0; j < DG; j++)
+                acc += (mem_i64)s->pxw[(size_t)tpos * BP_EMB + (int)d * DG + j];
+            s->px[n] = (mem_fx)(acc / DG);
         }
         __syncthreads();
         for (n = threadIdx.x; n < ATT_TAIL * BP_EMB; n += blockDim.x) {
@@ -1915,6 +2126,76 @@ static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
         }
     }
     __syncthreads();
+    /*
+     * 卷积之后、三值输入之前：LAG 那一段（V→K→Q 依次接）。
+     * 输入是这一窗自己的子核响应 cv_c，按滞后切三份：Q 取 0/1、K 取 2/3、V 取 4/5。
+     * 输出留在共享里，组合层按单元并进 acc（每 16 个单元共享一维）。
+     */
+    if (g_lag_on) {
+        const mem_u32 ns = (mem_u32)BP_LAGN;
+        const mem_fx *wq = bplagw;
+        const mem_fx *wk = bplagw + (size_t)BP_LAGD * ns;
+        const mem_fx *wv = bplagw + (size_t)2 * BP_LAGD * ns;
+        const mem_fx *mk = bplagw + (size_t)3 * BP_LAGD * ns;
+        const mem_fx *mq = mk + (size_t)BP_LAGD * BP_LAGD;
+        int stage;
+
+        for (stage = 0; stage < 3; stage++) {
+            for (n = threadIdx.x; n < NT * BP_LAGD; n += blockDim.x) {
+                int tw = n / BP_LAGD;
+                int jd = n % BP_LAGD;
+                const mem_fx *w = (stage == 0) ? wv : ((stage == 1) ? wk : wq);
+                int lag0 = (stage == 0) ? 4 : ((stage == 1) ? 2 : 0);
+                mem_i64 a = 0;
+                mem_u32 e;
+                int m2;
+
+                for (e = 0; e < ns; e++) {
+                    int unit = (int)(e >> 1);
+                    /* 这里不 >>4：设备按 BSHIFT=20 移位，比 mem_mul64 的 16 位多砍 16×，
+                     * 取原档正好把它补回来，末段才够满量程。 */
+                    /* 按机制本身的口径：主机 mem_net_lag 收到的就是 cv 右移四位后的值，
+                     * 不额外放大，能力多大就多大。 */
+                    mem_fx sb = (mem_fx)(bs[tw].cv_c[(size_t)unit * BPCV_N + lag0 +
+                                                       (int)(e & 1)] >> 4);
+                    if (e == 0) {
+                        int as = (int)(sb < 0 ? -sb : sb);
+
+                        atomicMax(&g_lag_dbg2, as);
+                    }
+
+                    a += ((mem_i64)w[(size_t)jd * ns + e] * sb) >> BSHIFT;
+                }
+                if (stage == 1)
+                    for (m2 = 0; m2 < BP_LAGD; m2++)
+                        a += ((mem_i64)mk[(size_t)jd * BP_LAGD + m2] *
+                              s_lagv[tw * BP_LAGD + m2]) >> BSHIFT;
+                if (stage == 2)
+                    for (m2 = 0; m2 < BP_LAGD; m2++)
+                        a += ((mem_i64)mq[(size_t)jd * BP_LAGD + m2] *
+                              s_lagk[tw * BP_LAGD + m2]) >> BSHIFT;
+                {
+                    mem_fx pre = bp_acv((mem_fx)(a * 16));
+                    mem_fx y = BSOFT(pre);
+
+                    if (stage == 0) {
+                        int ay = (int)(y < 0 ? -y : y);
+
+                        atomicMax(&g_lag_dbg, ay);
+                        bs[tw].lagp[jd] = pre;
+                        bs[tw].lagv[jd] = y;
+                    }
+                    if (stage == 0)
+                        s_lagv[tw * BP_LAGD + jd] = y;
+                    else if (stage == 1)
+                        s_lagk[tw * BP_LAGD + jd] = y;
+                    else
+                        s_lagq[tw * BP_LAGD + jd] = y;
+                }
+            }
+            __syncthreads();
+        }
+    }
     /* 第三段：第一层细切片，一份 w1 行喂满 NT 个窗。 */
     for (k = threadIdx.x; k < BP_L1; k += blockDim.x) {
         const mem_fx *w = &bpw1[(size_t)k * BP_L1W];
@@ -1988,6 +2269,11 @@ static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
                     acc[t] += (wv * bs[t].cv_c[(size_t)u * BPCV_N + i]) >> BSHIFT;
             }
         }
+        /* LAG 末段 V 并进三值输入：每 BP_LAGD 个单元共享一维，增益 g_lag_g。 */
+        if (g_lag_on)
+            for (t = 0; t < NT; t++)
+                acc[t] += ((mem_i64)g_lag_g *
+                           s_lagv[t * BP_LAGD + (u & (BP_LAGD - 1))]) >> BSHIFT;
 #pragma unroll
         for (t = 0; t < NT; t++) {
             int z = bp_acv(acc[t]);
@@ -2054,7 +2340,7 @@ static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
                 }
 #pragma unroll
             for (t = 0; t < NT; t++) {
-                bs[t].zp[k] = (mem_fx)bp_acv(acc[t] >> BSHIFT);
+                bs[t].zp[k] = (mem_fx)bp_lc((mem_i64)bp_acv(acc[t] >> BSHIFT) + bp_dr_k<NT>(&bs[t], k));
                 sh[t * BP_EMB + k] = (int)bs[t].zp[k];
             }
         }
@@ -2075,7 +2361,7 @@ static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
         }
 #pragma unroll
         for (t = 0; t < NT; t++) {
-            bs[t].zp[k] = (mem_fx)bp_acv(acc[t] >> BSHIFT);
+            bs[t].zp[k] = (mem_fx)bp_lc((mem_i64)bp_acv(acc[t] >> BSHIFT) + bp_dr_k<NT>(&bs[t], k));
             sh[t * BP_EMB + k] = (int)bs[t].zp[k];
         }
     }
@@ -2121,6 +2407,184 @@ static __device__ void pp_run_batch(const unsigned short *ctxs, int nt)
  * 最大值与指数按窗并行；归一化那一步仍由每窗一个线程按 0..BP_OUT-1
  * 顺序走，与单窗实现逐位同序；dlog 落在 g_bst 的每窗状态里。
  */
+/* 突触直读（理论实现）：表在显存里常驻，批前向算完 logit 就按密度直接叠偏置，
+ * 不经隐层转译。AESYN 指向 .syn 才打开，关掉时整条路径不碰。 */
+__device__ int g_syn_on = 0;
+/* 连接账的接口：训练器把它的显存指针拷进来，突触命中时往这里记输入。 */
+__device__ mem_i32 *g_fast = NULL;
+/* 读口（慢→快）：慢表算出的输入侧误差单独记一本，只有快表可以读。 */
+__device__ mem_i32 *g_pqi = NULL;
+__device__ double g_syn_gain = 1.0;
+__device__ double g_syn_unit = 1048576.0;
+__device__ int *g_syn_head = NULL;
+__device__ unsigned short *g_syn_b = NULL;
+__device__ unsigned int *g_syn_c = NULL;
+__device__ int *g_syn_n = NULL;
+__device__ unsigned long long *g_syn_row = NULL;
+
+void syn_open_env(void)
+{
+    const char *p = getenv("AESYN");
+    const char *ge = getenv("AEGAIN");
+    const char *ue = getenv("AEU");
+    FILE *f;
+    unsigned int n = 0, i;
+    unsigned short a, b;
+    unsigned int c;
+    char mg[4];
+    int *head, *nxt;
+    unsigned short *tb;
+    unsigned int *tc;
+    unsigned long long *row;
+    void *dev;
+    int one = 1;
+    double gain = 1.0, unit = 1048576.0;
+
+    if (p == NULL || p[0] == '\0') {
+        /* 默认开：没给 AESYN 就用仓库里那份扫好的表；AESYN=off 才是关。 */
+        p = "lab/lrprobe/train3m.syn";
+    }
+    if (strcmp(p, "off") == 0) {
+        fprintf(stderr, "突触直读：关（AESYN=off）\n");
+        return;
+    }
+    if (ge != NULL && ge[0] != '\0')
+        gain = atof(ge);
+    if (ue != NULL && ue[0] != '\0')
+        unit = atof(ue);
+    f = fopen(p, "rb");
+    if (f == NULL) {
+        fprintf(stderr, "突触表打不开：%s\n", p);
+        return;
+    }
+    if (fread(mg, 1, 4, f) != 4 || mg[0] != 'S' || mg[1] != 'Y' || mg[2] != 'N' ||
+        mg[3] != '1' || fread(&n, 4, 1, f) != 1 || n == 0) {
+        fclose(f);
+        fprintf(stderr, "突触表头不对：%s\n", p);
+        return;
+    }
+    head = (int *)malloc(sizeof(int) * BP_OUT);
+    row = (unsigned long long *)calloc(BP_OUT, sizeof(unsigned long long));
+    tb = (unsigned short *)malloc(sizeof(unsigned short) * 2 * n);
+    tc = (unsigned int *)malloc(sizeof(unsigned int) * 2 * n);
+    nxt = (int *)malloc(sizeof(int) * 2 * n);
+    if (head == NULL || row == NULL || tb == NULL || tc == NULL || nxt == NULL) {
+        fclose(f);
+        fprintf(stderr, "突触表内存不够\n");
+        return;
+    }
+    for (i = 0; i < BP_OUT; i++)
+        head[i] = -1;
+    {
+        unsigned short *pa = (unsigned short *)malloc(sizeof(unsigned short) * n);
+        unsigned short *pb = (unsigned short *)malloc(sizeof(unsigned short) * n);
+        unsigned int *pc = (unsigned int *)malloc(sizeof(unsigned int) * n);
+
+        if (pa == NULL || pb == NULL || pc == NULL) {
+            fclose(f);
+            fprintf(stderr, "突触表内存不够\n");
+            return;
+        }
+        /* 落盘是"先整列 a、再整列 b、再整列 cnt"，不是逐条三元组。 */
+        if (fread(pa, 2, n, f) != n || fread(pb, 2, n, f) != n ||
+            fread(pc, 4, n, f) != n) {
+            fclose(f);
+            fprintf(stderr, "突触表读不全：%s\n", p);
+            return;
+        }
+        fclose(f);
+        for (i = 0; i < n; i++) {
+            a = pa[i];
+            b = pb[i];
+            c = pc[i];
+            if ((int)a >= BP_OUT || (int)b >= BP_OUT)
+                continue;
+            tb[2 * i] = b; tc[2 * i] = c; nxt[2 * i] = head[a]; head[a] = (int)(2 * i);
+            row[a] += c;
+            tb[2 * i + 1] = a; tc[2 * i + 1] = c; nxt[2 * i + 1] = head[b];
+            head[b] = (int)(2 * i + 1);
+            row[b] += c;
+        }
+        free(pa); free(pb); free(pc);
+    }
+
+    dev = NULL;
+    if (cudaMalloc(&dev, sizeof(int) * BP_OUT) != cudaSuccess)
+        goto fail;
+    cudaMemcpy(dev, head, sizeof(int) * BP_OUT, cudaMemcpyHostToDevice);
+    cudaMemcpyToSymbol(g_syn_head, &dev, sizeof(void *));
+    dev = NULL;
+    if (cudaMalloc(&dev, sizeof(unsigned long long) * BP_OUT) != cudaSuccess)
+        goto fail;
+    cudaMemcpy(dev, row, sizeof(unsigned long long) * BP_OUT, cudaMemcpyHostToDevice);
+    cudaMemcpyToSymbol(g_syn_row, &dev, sizeof(void *));
+    dev = NULL;
+    if (cudaMalloc(&dev, sizeof(unsigned short) * 2 * n) != cudaSuccess)
+        goto fail;
+    cudaMemcpy(dev, tb, sizeof(unsigned short) * 2 * n, cudaMemcpyHostToDevice);
+    cudaMemcpyToSymbol(g_syn_b, &dev, sizeof(void *));
+    dev = NULL;
+    if (cudaMalloc(&dev, sizeof(unsigned int) * 2 * n) != cudaSuccess)
+        goto fail;
+    cudaMemcpy(dev, tc, sizeof(unsigned int) * 2 * n, cudaMemcpyHostToDevice);
+    cudaMemcpyToSymbol(g_syn_c, &dev, sizeof(void *));
+    dev = NULL;
+    if (cudaMalloc(&dev, sizeof(int) * 2 * n) != cudaSuccess)
+        goto fail;
+    cudaMemcpy(dev, nxt, sizeof(int) * 2 * n, cudaMemcpyHostToDevice);
+    cudaMemcpyToSymbol(g_syn_n, &dev, sizeof(void *));
+    cudaMemcpyToSymbol(g_syn_gain, &gain, sizeof(double));
+    cudaMemcpyToSymbol(g_syn_unit, &unit, sizeof(double));
+    cudaMemcpyToSymbol(g_syn_on, &one, sizeof(int));
+    fprintf(stderr, "突触表上显存：%u 格 / gain=%.3g unit=%.6g\n", n, gain, unit);
+    free(head); free(row); free(tb); free(tc); free(nxt);
+    return;
+
+fail:
+    fprintf(stderr, "突触表上显存失败\n");
+    free(head); free(row); free(tb); free(tc); free(nxt);
+}
+
+static __device__ void syn_bias_dev(struct bp_dev_st *s, int tgt)
+{
+    int a = (int)s->ctx[BP_CTX - 1];
+    unsigned long long rs;
+    int e;
+
+    if (!g_syn_on)
+        return;
+    rs = g_syn_row[a];
+    if (!rs)
+        return;
+    for (e = g_syn_head[a]; e >= 0; e = g_syn_n[e]) {
+        double d = (double)g_syn_c[e] / (double)rs;
+        mem_i64 v = (mem_i64)s->l[g_syn_b[e]] +
+                    (mem_i64)(g_syn_gain * d * g_syn_unit);
+
+        if (v > 2147483000LL)
+            v = 2147483000LL;
+        if (v < -2147483000LL)
+            v = -2147483000LL;
+        s->l[g_syn_b[e]] = (mem_fx)v;
+        /*
+         * 直连突触与连接账通电：这条边真的指向本窗要预测的词，才给目的地
+         * 行按密度把来源词的内容记一笔（输入，不是能力）。其余边只影响
+         * 当下判断，不在账上长肉——否则等于把整张表抄一遍。
+         */
+        if (g_fast != NULL && (int)g_syn_b[e] == tgt) {
+            size_t rb = (size_t)tgt * BP_EMB;
+            size_t ra = (size_t)a * BP_EMB;
+            int k;
+
+            for (k = 0; k < BP_EMB; k++) {
+                long long inc = (long long)(d * (double)bpe[ra + k]);
+
+                atomicAdd((int *)&g_fast[rb + k], (int)inc);
+            }
+        }
+    }
+}
+
 template <int NT>
 static __device__ void pp_grad_batch(const unsigned int *tgts, int *loss,
                                      mem_fx *dlogs, double *lps, int off)
@@ -2129,6 +2593,12 @@ static __device__ void pp_grad_batch(const unsigned int *tgts, int *loss,
     __shared__ double ssum[NT];
     int t, i;
     long long n;
+
+    if (g_syn_on && threadIdx.x == 0) {
+        for (t = 0; t < NT; t++)
+            syn_bias_dev(&bs[t], (int)tgts[t]);
+    }
+    __syncthreads();
 
     if (threadIdx.x < (unsigned int)NT) {
         t = (int)threadIdx.x;
@@ -2513,21 +2983,25 @@ static __device__ void pp_back_batch(int off)
         }
         __syncthreads();
     }
-    /* 窗口那一路：差分落到注意力表的账上。 */
+    /* 窗口那一路：差分落到注意力表的账上。整窗读满（位置保留），梯度按维组摊回源维。 */
     {
-        int t0 = BP_CTX - 1 - (ATT_TAIL - 1);
+        const int POSF = BP_CTX / ATT_TAIL;
+        const int DG = BP_EMB / POSF;
 
         for (n = threadIdx.x; n < (long long)NT * ATT_TAIL * BP_EMB;
              n += blockDim.x) {
-            int kk2 = (int)((n % (long long)(ATT_TAIL * BP_EMB)) / BP_EMB);
-            int tt = t0 + kk2;
-            int idx = (int)(n % BP_EMB);
+            int f = (int)((n % (long long)(ATT_TAIL * BP_EMB)) / BP_EMB);
+            int r = (int)(n % BP_EMB);
+            int q = r / DG;
+            int d = r % DG;
+            int tpos = f * POSF + q;
+            int j;
+            mem_fx dg;
 
             t = (int)(n / (long long)(ATT_TAIL * BP_EMB));
-            if (tt < 0 || tt >= BP_CTX)
-                continue;
-            bs[t].dax[(size_t)tt * BP_EMB + idx] +=
-                bs[t].din[(size_t)kk2 * BP_EMB + idx];
+            dg = (mem_fx)(bs[t].din[(size_t)f * BP_EMB + r] / DG);
+            for (j = 0; j < DG; j++)
+                bs[t].dax[(size_t)tpos * BP_EMB + d * DG + j] += dg;
         }
     }
     __syncthreads();
@@ -2545,6 +3019,10 @@ static __device__ void pp_back_batch(int off)
                                                    BP_EMB + q % BP_EMB],
                   (unsigned long long)gw);
         atomicAdd((unsigned long long *)&pbpgpos[q], (unsigned long long)gw);
+        /* 读口：慢表算出的这笔误差同时记一份给快表读（除快以外无人可读）。 */
+        if (g_pqi != NULL)
+            atomicAdd((int *)&g_pqi[(size_t)bs[t].ctx[q / BP_EMB] * BP_EMB +
+                                    q % BP_EMB], (int)gw);
     }
     __syncthreads();
 }
@@ -2697,6 +3175,43 @@ static __device__ void pp_back_sp(int off, const unsigned int *tgts)
             mem_i64 g = ((mem_i64)bpcn[ib] * bs[t2].dh[u]) >> BSHIFT;
 
             bs[t2].satv[ib] = (g * BONE * BONE) / ((BONE + a) * (BONE + a));
+        }
+    }
+    /*
+     * LAG 段反向（V 段）：并进时 acc[u] += v[u & 15]，所以 dv[j] 就是
+     * 同余那一组单元的 dh 之和；过末段饱和导数后，落到 wv 那一份账上。
+     */
+    if (g_lag_on) {
+        int ln;
+
+        for (ln = (int)threadIdx.x; ln < NT * BP_LAGD; ln += (int)blockDim.x) {
+            int tw = ln / BP_LAGD;
+            int jd = ln % BP_LAGD;
+            mem_i64 dv = 0;
+            mem_i64 lpv;
+            mem_i64 dvp;
+            int uu;
+            int le;
+
+            for (uu = jd; uu < BP_HID; uu += BP_LAGD)
+                dv += (mem_i64)bs[tw].dh[uu];
+            lpv = bs[tw].lagp[jd] < 0 ? -(mem_i64)bs[tw].lagp[jd]
+                                      : (mem_i64)bs[tw].lagp[jd];
+            dvp = (dv * (mem_i64)BONE * (mem_i64)BONE) /
+                  ((BONE + lpv) * (BONE + lpv));
+            {
+                mem_i64 am = dvp < 0 ? -dvp : dvp;
+
+                atomicMax(&g_lag_dbg3, (int)(am >> BSHIFT));
+            }
+            for (le = 0; le < BP_LAGN; le++) {
+                size_t e2 = (size_t)jd * BP_LAGN + (size_t)le;
+                int unit = le >> 1;
+                mem_fx sb = (mem_fx)(bs[tw].cv_c[(size_t)unit * BPCV_N + 4 +
+                                                  (le & 1)] >> 4);
+
+                pbcglag[e2] += (dvp * sb) >> BSHIFT;
+            }
         }
     }
     __syncthreads();
@@ -2933,21 +3448,25 @@ static __device__ void pp_back_sp(int off, const unsigned int *tgts)
             sdin[(size_t)t * BP_IN + it] = (int)acc[t];
     }
     __syncthreads();
-    __TMARK(11); /* ── 窗口那一路：差分落到注意力表的账上 ── */
+    __TMARK(11); /* ── 窗口那一路：整窗读满（位置保留），梯度按维组摊回源维 ── */
     {
-        int t0 = BP_CTX - 1 - (ATT_TAIL - 1);
+        const int POSF = BP_CTX / ATT_TAIL;
+        const int DG = BP_EMB / POSF;
 
         for (n = threadIdx.x; n < (long long)NT * ATT_TAIL * BP_EMB;
              n += blockDim.x) {
-            int kk2 = (int)((n % (long long)(ATT_TAIL * BP_EMB)) / BP_EMB);
-            int tt = t0 + kk2;
-            int idx = (int)(n % BP_EMB);
+            int f = (int)((n % (long long)(ATT_TAIL * BP_EMB)) / BP_EMB);
+            int r = (int)(n % BP_EMB);
+            int q = r / DG;
+            int d = r % DG;
+            int tpos = f * POSF + q;
+            int j;
+            mem_fx dg;
 
             t = (int)(n / (long long)(ATT_TAIL * BP_EMB));
-            if (tt < 0 || tt >= BP_CTX)
-                continue;
-            bs[t].dax[(size_t)tt * BP_EMB + idx] +=
-                sdin[(size_t)t * BP_IN + (size_t)kk2 * BP_EMB + idx];
+            dg = (mem_fx)(sdin[(size_t)t * BP_IN + (size_t)f * BP_EMB + r] / DG);
+            for (j = 0; j < DG; j++)
+                bs[t].dax[(size_t)tpos * BP_EMB + d * DG + j] += dg;
         }
     }
     __syncthreads();
@@ -2972,6 +3491,10 @@ static __device__ void pp_back_sp(int off, const unsigned int *tgts)
                                                    BP_EMB + q % BP_EMB],
                   (unsigned long long)gw);
         atomicAdd((unsigned long long *)&pbpgpos[q], (unsigned long long)gw);
+        /* 读口：慢表算出的这笔误差同时记一份给快表读（除快以外无人可读）。 */
+        if (g_pqi != NULL)
+            atomicAdd((int *)&g_pqi[(size_t)bs[t].ctx[q / BP_EMB] * BP_EMB +
+                                    q % BP_EMB], (int)gw);
     }
     __syncthreads();
 }
@@ -3902,6 +4425,7 @@ int bp_set(const void *in, mem_u32 n)
 }
 
 #endif  /* BP_DEVICE：装载、落盘、批结算都是主机侧的活 */
+
 
 
 

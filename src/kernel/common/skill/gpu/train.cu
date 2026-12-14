@@ -63,22 +63,54 @@ __device__ int g_cgap = 256;
 __device__ mem_i32 *g_ce = NULL;
 __device__ int g_cfold = 0;
 __device__ int g_ckeep = 128;
+__device__ int g_etaq = 0;
 __global__ void k_setcfold(int f, int k) { g_cfold = f; g_ckeep = k; }
-__global__ void k_confold(int fold)
+__global__ void k_setetaq(int e) { g_etaq = e; }
+/*
+ * 快 | 慢 ：这一核同时做三件事，顺序就是接线的顺序。
+ *   1) 读口（慢→快）：慢表算出的 dax 记在 g_pqi，快表按 etaq 读它纠偏；
+ *   2) 写门（快→慢）：快表按 absorb 沉淀一份进慢表 bpe；
+ *   3) 连接→快：连接账按 fold 折进快表（原有那条）。
+ * 只有快表能读 g_pqi，别人不碰慢表。
+ */
+__global__ void k_confold(int fold, int absorb)
 {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t tot = (size_t)BP_OUT * BP_EMB;
 
     for (; i < tot; i += (size_t)gridDim.x * blockDim.x) {
-        mem_i32 a = g_ce[i];
+        mem_i32 a;
+        mem_i32 q;
 
-        if (a == 0)
-            continue;
-        /* 落点是输入侧的增量表 bp_qi，不是慢记忆 bpe：慢记忆继续只管判别。
-         * 增量表自己也是漏的（按 keep 衰减），反复出现的边才留得住。 */
-        bp_qi[i] = (mem_i32)(((mem_i64)bp_qi[i] * (mem_i64)g_ckeep) >> 8) +
-                   (mem_i32)(((mem_i64)a * (mem_i64)fold) >> BSHIFT);
-        g_ce[i] = (mem_i32)(((mem_i64)a * (mem_i64)g_ckeep) >> 8);   /* 忘掉一部分，反复出现的才留下 */
+        /* 读口：慢→快。这笔是慢表算出来的误差，只有快表能读。 */
+        if (g_pqi != NULL) {
+            mem_i32 g = g_pqi[i];
+
+            if (g != 0) {
+                bp_qi[i] += (mem_i32)(((mem_i64)g * (mem_i64)g_etaq) >> BSHIFT);
+                g_pqi[i] = 0;
+            }
+        }
+        a = g_ce[i];
+        q = bp_qi[i];
+        if (a != 0)
+            q += (mem_i32)(((mem_i64)a * (mem_i64)fold) >> BSHIFT);
+        /* 写门：快→慢。快表按 absorb 沉淀进慢表，快表本身不折损。 */
+        if (q != 0 && absorb > 0) {
+            mem_i64 step = ((mem_i64)q * (mem_i64)absorb) >> BSHIFT;
+            mem_i64 nv = (mem_i64)bpe[i] + step;
+            mem_i64 lim = (mem_i64)BONE * 32;
+
+            if (nv > lim)
+                nv = lim;
+            if (nv < -lim)
+                nv = -lim;
+            bpe[i] = (mem_fx)nv;
+            q -= (mem_i32)step;              /* 沉淀过的那份从快表出账，不重复计资本 */
+        }
+        bp_qi[i] = q;
+        if (a != 0)
+            g_ce[i] = (mem_i32)(((mem_i64)a * (mem_i64)g_ckeep) >> 8);
     }
 }
 __device__ int g_clast[BP_OUT];
@@ -857,6 +889,61 @@ __global__ void k_settle(int n, double lr, mem_i64 advq,
  * 设备全局没法从主机按名字拷（nvcc 把 extern 当成本 TU 的 static），
  * 就开一个 1 线程的核把它们填上，一次而已。
  */
+__global__ void k_scale(int *out)
+{
+    struct bp_dev_st *bs = g_bst;
+    int i;
+
+    /* 0：嵌入表 |e| 峰；1：隐藏 |h| 峰；2：输出前 zp 峰；3：输出偏置 b2 峰 */
+    for (i = (int)threadIdx.x; i < BP_OUT * BP_EMB; i += (int)blockDim.x) {
+        int e = (int)bpe[i];
+
+        if (e < 0)
+            e = -e;
+        atomicMax(&out[0], e);
+    }
+    for (i = (int)threadIdx.x; i < BP_HID; i += (int)blockDim.x) {
+        int v = (int)bs->h[i];
+
+        if (v < 0)
+            v = -v;
+        atomicMax(&out[1], v);
+    }
+    for (i = (int)threadIdx.x; i < BP_EMB; i += (int)blockDim.x) {
+        int v = (int)bs->zp[i];
+
+        if (v < 0)
+            v = -v;
+        atomicMax(&out[2], v);
+    }
+    for (i = (int)threadIdx.x; i < BP_OUT; i += (int)blockDim.x) {
+        int v = (int)bpb2[i];
+
+        if (v < 0)
+            v = -v;
+        atomicMax(&out[3], v);
+    }
+}
+
+__global__ void k_logit(int *out)
+{
+    struct bp_dev_st *bs = g_bst;
+    int i;
+
+    for (i = (int)threadIdx.x; i < BP_OUT; i += (int)blockDim.x) {
+        int v = (int)bs->l[i];
+
+        atomicMax(&out[0], v);
+        atomicMin(&out[1], v);
+    }
+}
+
+__global__ void k_getlag(int *out){
+    out[0] = g_lag_dbg;
+    out[1] = g_lag_dbg2;
+    out[2] = g_lag_dbg3;
+}
+
 __global__ void k_set(struct bp_dev_net n, struct bp_dev_st *s,
                       struct bp_dev_gr *g, struct bp_dev_gr *l,
                       struct bp_dev_st *gb)
@@ -1448,6 +1535,7 @@ int main(int argc, char **argv)
     mem_fx *de = NULL, *dw1 = NULL, *dcf = NULL, *dcvk = NULL, *dcn = NULL;
     mem_fx *dcs = NULL, *dw2 = NULL, *db1 = NULL, *dwp = NULL, *db2 = NULL;
     mem_fx *dpos = NULL;
+    mem_fx *dlag = NULL;
     unsigned char *dme = NULL, *dm1 = NULL, *dm2 = NULL;
     double *dame = NULL, *dave = NULL, *dam1 = NULL, *dav1 = NULL;
     double *dam2 = NULL, *dav2 = NULL, *dam6 = NULL, *dav6 = NULL;
@@ -1559,6 +1647,7 @@ int main(int argc, char **argv)
     cudaGetDeviceProperties(&prop, 0);
 
 #define ALLOC(dstp, cnt) cudaMalloc((void **)&dstp, (size_t)(cnt) * sizeof(mem_fx))
+#define SZLAG (3 * BP_LAGD * BP_LAGN + 2 * BP_LAGD * BP_LAGD)
     ALLOC(de, SZ_E);
     ALLOC(dw1, SZ_W1);
     ALLOC(dcf, SZ_CF);
@@ -1570,6 +1659,7 @@ int main(int argc, char **argv)
     ALLOC(dwp, SZ_WP);
     ALLOC(db2, SZ_B2);
     ALLOC(dpos, SZ_POS);
+    ALLOC(dlag, SZLAG);
     net.e = de;
     net.w1 = dw1;
     net.cfw = dcf;
@@ -1581,6 +1671,30 @@ int main(int argc, char **argv)
     net.wp = dwp;
     net.b2 = db2;
     net.pos = dpos;
+    net.lag = dlag;
+    /* LAG 起步权重：照主机 bplagw 的配方（同一串 LCG、同一档幅度），
+     * 投影 1/8、混合 1/10，零以外全非零，接上就有东西可量。 */
+    {
+        mem_fx *h = (mem_fx *)malloc((size_t)SZLAG * sizeof(mem_fx));
+        unsigned int s2 = 0x9e3779b9u;
+        unsigned int i2;
+
+        if (h != NULL) {
+            for (i2 = 0; i2 < (unsigned int)SZLAG; i2++) {
+                s2 = s2 * 1664525u + 1013904223u;
+                if (i2 < (unsigned int)(3 * BP_LAGD * BP_LAGN))
+                    h[i2] = (mem_fx)(((int)((s2 >> 16) - 32768) * 4096) / 32768);
+                else
+                    h[i2] = (mem_fx)(((int)((s2 >> 16) - 32768) * 3277) / 32768);
+            }
+            cudaMemcpy(dlag, h, (size_t)SZLAG * sizeof(mem_fx),
+                       cudaMemcpyHostToDevice);
+            free(h);
+        }
+        /* 开关要在训练分支里也打开——以前只在评测前打开，训练时整段是关的。 */
+        lag_dev_open();
+        syn_open_env();   /* 突触直读同理：训练分支以前根本没装表 */
+    }
 
 #undef ALLOC
     /* 成熟度和 Adam 的两份矩：成熟度从 .act 里跟着来，矩从零起步。 */
@@ -1797,6 +1911,8 @@ int main(int argc, char **argv)
         int k;
         mem_i32 lr_last = 0;
         double eta = 0.0;          /* 相对步长：一步改权重自身的多少比例（无量纲） */
+        double eta_eff = 0.0;      /* 真正交给核的那一格：带退火与带宽的 eta */
+        uint32_t hor = 40000u;     /* 段 5 的 lang_lr_horizon：退火除数 */
         double prev_win = 0.0;     /* 上一批的均损（平滑后），用来量这一批降了多少 */
         double ema_win = 0.0;      /* 均损的指数平滑：只平滑"读到的数"，不设 ler 的区间 */
         int dbg = argc > 12 ? atoi(argv[12]) : 0;
@@ -1806,14 +1922,16 @@ int main(int argc, char **argv)
          * 与 spk（通道闸门）独立，用来判"稀疏变差"是容量不够还是输出被截断。 */
         int out2 = argc > 19 ? atoi(argv[19]) : 0;
         /* argv[20] = 连接项每窗抽几行（0=关）；argv[21] = 幅度（Q20 比例）。 */
-        int conn = argc > 20 ? atoi(argv[20]) : 0;
+        int conn = argc > 20 ? atoi(argv[20]) : 8;
         int connamp = argc > 21 ? atoi(argv[21]) : 16384;
         /* argv[22] = 信用阈值（0=关，每窗都推）；argv[23] = 痕迹窗口跨度。 */
-        int cth = argc > 22 ? atoi(argv[22]) : 0;
+        int cth = argc > 22 ? atoi(argv[22]) : 1;
         int cgap = argc > 23 ? atoi(argv[23]) : 256;
         /* argv[24] = 连接账折入率（Q20，0=关，退回 pbpge+Adam 老路）；argv[25]=保留率/256。 */
-        int cfold = argc > 24 ? atoi(argv[24]) : 0;
-        int ckeep = argc > 25 ? atoi(argv[25]) : 128;
+        int cfold = argc > 24 ? atoi(argv[24]) : 1024;
+        int ckeep = argc > 25 ? atoi(argv[25]) : 256;
+        /* argv[26] = 写门吸收率（快→慢，Q20，0 = 关） */
+        int absorb = argc > 26 ? atoi(argv[26]) : 1024;
         /* argv[8] 是取样步进（词元）：一窗 64 字，步进 8 则相邻样本重叠 87.5%，
          * 等效独立上下文只有 1/8；步进 64 则每个样本都是新位置。
          * train_long.ps1 传 64，光标也按 64 前进。 */
@@ -1849,6 +1967,16 @@ int main(int argc, char **argv)
              * 一律按"没有可用记录"处理，从人的尺度起。 */
             if (eta > 0.5)
                 eta = 0.001;
+            /* 起手那次也得在带宽里：段 5 若是老格式或旧坏值，第一个批就不该
+             * 用 0.1% 去打一步。带宽就是"灵敏度 1 到 0.1"，基准 1e-4。 */
+            if (eta < 1e-5)
+                eta = 1e-5;
+            if (eta > 1e-4)
+                eta = 1e-4;
+            /* 段 5 里那一格退火除数只读进来留档：自适应这条路现在不用长退火，
+             * 步长由"损失变好就抬、变坏就落"驱动，区间就是上面那条带。 */
+            hor = ml.lang_lr_horizon > 0u ? ml.lang_lr_horizon : 40000u;
+            (void)hor;
             lrbase = 0;
         }
         /* argv[18] 是实验用的定值步长：给了就整段不自己改 eta。
@@ -1900,8 +2028,55 @@ int main(int argc, char **argv)
             }
             cudaMemset(ce, 0, (size_t)BP_OUT * BP_EMB * sizeof(mem_i32));
             cudaMemset(qi, 0, (size_t)BP_OUT * BP_EMB * sizeof(mem_i32));
+            /* 读取接口：上一段落下的快记忆要读回来，否则快机制每段都从零起，
+             * 慢吸收攒下的东西永远当不成下一轮的资本。 */
+            {
+                char qn[512];
+                FILE *qf;
+
+                snprintf(qn, sizeof(qn), "%s.qi", mp);
+                qf = fopen(qn, "rb");
+                if (qf != NULL) {
+                    mem_i32 *hb = (mem_i32 *)malloc((size_t)BP_OUT * BP_EMB *
+                                                    sizeof(mem_i32));
+
+                    if (hb != NULL) {
+                        size_t got = fread(hb, sizeof(mem_i32),
+                                           (size_t)BP_OUT * BP_EMB, qf);
+
+                        if (got == (size_t)BP_OUT * BP_EMB) {
+                            cudaMemcpy(qi, hb, (size_t)BP_OUT * BP_EMB *
+                                          sizeof(mem_i32), cudaMemcpyHostToDevice);
+                            fprintf(stderr, "快记忆已读回 %s\n", qn);
+                        }
+                        free(hb);
+                    }
+                    fclose(qf);
+                }
+            }
             cudaMemcpyToSymbol(g_ce, &ce, sizeof(void *));
+            cudaMemcpyToSymbol(g_fast, &ce, sizeof(void *));
             cudaMemcpyToSymbol(bp_qi, &qi, sizeof(void *));
+            /* 读口的账：慢→快，只有快表读它。 */
+            {
+                void *pqi = NULL;
+
+                if (cudaMalloc(&pqi, (size_t)BP_OUT * BP_EMB *
+                                        sizeof(mem_i32)) == cudaSuccess) {
+                    cudaMemset(pqi, 0, (size_t)BP_OUT * BP_EMB * sizeof(mem_i32));
+                    cudaMemcpyToSymbol(g_pqi, &pqi, sizeof(void *));
+                }
+            }
+            /* 读口（慢→快）与写门（快→慢）缺省打开：读口步长 = 主学习率，
+             * 写门吸收率 = 连接折入率；AENETA / AENABS（Q20 整数）仅用于开合对照。 */
+            {
+                const char *ev = getenv("AENETA");
+                const char *ab = getenv("AENABS");
+
+                k_setetaq<<<1, 1>>>(ev ? atoi(ev) : (int)(eta * BONE));
+                if (ab != NULL)
+                    absorb = atoi(ab);
+            }
             k_setcfold<<<1, 1>>>(cfold, ckeep);
         }
         int nbatch = 0;
@@ -2012,7 +2187,41 @@ int main(int argc, char **argv)
                      * 改善 0.3% 只上调 3%——仍是纯比例、无界的指数，只是不再
                      * 把批间噪声放大成跨量级的跳跃。
                      */
-                    eta *= exp(10.0 * rel);
+                    double m = exp(10.0 * rel);
+
+                    /*
+                     * 一行只让学习率动 ±50%：读数是一窗一窗的，同向好几窗就叠成
+                     * 跨量级的跳跃（实测两千批能从 1e-4 叠到 1e759，lr 直接溢出、
+                     * 整段发散到 18.8）。限幅之后它还是按比例跟，只是不再把批间
+                     * 噪声当成趋势放大。
+                     */
+                    if (!(m > 0.0) || m != m || m > 1e6)
+                        m = 1.5;
+                    if (m > 1.5)
+                        m = 1.5;
+                    if (m < 0.66666666666666663)
+                        m = 0.66666666666666663;
+                    eta *= m;
+                    /*
+                     * 只朝中线回拉一档：纯乘性走在"损失一路变好"时会把步长顶到
+                     * 带上限，然后整趟只剩一个读数（实测 3e-5 起步，四万样本就
+                     * 贴到 lock 30）。指数 0.85 = 每批有 15% 回到带的中线，
+                     * 带本身不变（1e-5 到 1e-4），只是不再单调地往上贴。
+                     */
+                    {
+                        double mid = 3.1622776601683795e-05;   /* sqrt(1e-5*1e-4) */
+                        double r0 = eta / mid;
+
+                        if (r0 > 0.0)
+                            eta = mid * sqrt(r0);
+                    }
+                    /* 基准步长的量程就按"人的灵敏度 1 到 0.1"关：基准 1e-4 是 1，
+                     * 下限 1e-5 是它的十分之一。1e-3（约 lock 300）实测二十万样本
+                     * 已经把它打散（14.84），所以上限留 1e-4 不动。 */
+                    if (eta < 1e-5)
+                        eta = 1e-5;
+                    if (eta > 1e-4)
+                        eta = 1e-4;
                     if (eta_fixed)
                         eta = eta_fix_val;
                 }
@@ -2086,8 +2295,25 @@ int main(int argc, char **argv)
              * 也不垫高任何小数。
              */
             /* 交给核的不是"改几个最小单位"，而是"改权重的多少比例"再乘权重尺度。
-             * eta 无量纲，乘上 BP_WSCALE 才变成核里 Q20 的位移。 */
-            lr = eta * BP_WSCALE;
+             * eta 无量纲，乘上 BP_WSCALE 才变成核里 Q20 的位移。
+             * 退火这一半是原基类文件里的 lr = lr/(1+step/H)（H 就是段 5 的
+             * lang_lr_horizon）：这一版曾经只剩正反馈、丢掉了退火，于是步长一旦
+             * 被抬上去就再没有东西往下压。累计步数含 argv[15] 的起点步数。 */
+            if (eta_fixed) {
+                eta_eff = eta_fix_val;
+            } else {
+                /* 自适应的步长本身就在 1e-4 ~ 1e-5（1 到 0.1）这条带里走：
+                 * 损失变好就抬、变坏就落，从"满灵敏度"慢慢松到"十分灵敏度"。
+                 * 这里不再乘 horizon 那条长退火——40,000 是"一段的步数尺度"，
+                 * 拿它除整趟几百段的累计步数，两百万步就把步长除成 3e-6、
+                 * lock 掉到 1，损失原地打转，那正是上一趟卡住的原因。 */
+                eta_eff = eta;
+                if (eta_eff < 1e-5)
+                    eta_eff = 1e-5;
+                if (eta_eff > 1e-4)
+                    eta_eff = 1e-4;
+            }
+            lr = eta_eff * BP_WSCALE;
             lr_last = (mem_i32)lr;
             if (dbg && done == 0) {
                 struct bp_dev_gr *hg = (struct bp_dev_gr *)malloc(sizeof(struct bp_dev_gr));
@@ -2165,7 +2391,7 @@ int main(int argc, char **argv)
                 /* 连接账结算：快路径攒的原始和，按折入率进慢记忆，剩余按保留率衰减。
                  * 这一笔不过 Adam——频次就是厚度。 */
                 if (conn > 0 && cfold > 0)
-                    k_confold<<<(int)((BPSZ_TOT + 255u) / 256u), 256>>>(cfold);
+                    k_confold<<<(int)((BPSZ_TOT + 255u) / 256u), 256>>>(cfold, absorb);
             }
             /* 结算完，问一下这次到底碰了多少格。梯度为零的格子在
              * bp_settle_one 里早就 return 了，所以这个数就是"稀疏写入"的实测值。 */
@@ -2234,10 +2460,19 @@ int main(int argc, char **argv)
          * 那一份），blob 只覆盖段 4 的 payload，够不到段表。 */
         if (g_state) {
             uint32_t enc = 0u;
+            double ep = eta;
 
-            if (eta > 0.0)
+            /* 落盘的只存基准步长（不存已经退火的那个，否则下一段会双重衰减），
+             * 并且先在带宽里夹一次：坏值写回去，下一段就从坏值起手。 */
+            if (!(ep > 0.0) || ep != ep)
+                ep = 0.0;
+            if (ep > 2e-4)
+                ep = 2e-4;
+            if (ep > 0.0 && ep < 1e-6)
+                ep = 1e-6;
+            if (ep > 0.0)
                 enc = 0x80000000u |
-                      (uint32_t)((int64_t)(log(eta) / log(2.0) * 1000.0) + 1048576LL);
+                      (uint32_t)((int64_t)(log(ep) / log(2.0) * 1000.0) + 1048576LL);
             seg_set_lang_lr(g_state, (uint32_t)g_state_sz, enc);
         }
         /* 海马槽跟着模型文件走：段末落一次，段初读一次。它不属于权重，
@@ -2298,7 +2533,65 @@ int main(int argc, char **argv)
                    (mem_u32)(base_step + done), (int)lr_last);
             printf("SEG done=%lld total=%lld ms=%.1f loss=%.4f fp=%llu lock=%d lr=%.4f%%\n",
                    done, base_step + done, ms, chk, fp,
-                   (int)lr_last, eta * 100.0);
+                   (int)lr_last, eta_eff * 100.0);
+            /* LAG 反向探针：这一段的实测幅度（Q20）。 */
+            {
+                const char *db = getenv("AELAG_DBG");
+
+                if (db != NULL && db[0] == '1') {
+                    int h4[3] = {0, 0, 0};
+                    int *dd = NULL;
+                    if (cudaMalloc((void **)&dd, 3 * sizeof(int)) == cudaSuccess) {
+                        cudaDeviceSynchronize();
+                        cudaMemset(dd, 0, 3 * sizeof(int));
+                        k_getlag<<<1, 1>>>(dd);
+                        cudaMemcpy(h4, dd, 3 * sizeof(int),
+                                   cudaMemcpyDeviceToHost);
+                        cudaFree(dd);
+                    }
+                    fprintf(stderr,
+                            "LAG 段 |v| %d 输入 |cv_c| %d 梯度 |dvp| %d（Q20）\n",
+                            h4[0], h4[1], h4[2]);
+                    /* logit 铺开的实测：全表 max−min，Q20 换成 nats。
+                     * 若是随机分布，这一栏会小到看不出结构。 */
+                    {
+                        int hl[2];
+                        int *ld = NULL;
+
+                        hl[0] = -2147483647;
+                        hl[1] = 2147483647;
+                        if (cudaMalloc((void **)&ld, 2 * sizeof(int)) ==
+                            cudaSuccess) {
+                            cudaMemcpy(ld, hl, 2 * sizeof(int),
+                                       cudaMemcpyHostToDevice);
+                            k_logit<<<1, 256>>>(ld);
+                            cudaMemcpy(hl, ld, 2 * sizeof(int),
+                                       cudaMemcpyDeviceToHost);
+                            cudaFree(ld);
+                            fprintf(stderr,
+                                    "LOGIT 铺开 max %d min %d 差 %.3f nats\n",
+                                    hl[0], hl[1],
+                                    (double)(hl[0] - hl[1]) / (double)BONE);
+                            {
+                                int hs[4] = {0, 0, 0, 0};
+                                int *sd = NULL;
+
+                                if (cudaMalloc((void **)&sd, 4 * sizeof(int)) ==
+                                    cudaSuccess) {
+                                    cudaMemset(sd, 0, 4 * sizeof(int));
+                                    k_scale<<<1, 256>>>(sd);
+                                    cudaMemcpy(hs, sd, 4 * sizeof(int),
+                                               cudaMemcpyDeviceToHost);
+                                    cudaFree(sd);
+                                    fprintf(stderr,
+                                            "幅度 |e| %d |h| %d |zp| %d |b2| %d（Q20，BONE %d）\n",
+                                            hs[0], hs[1], hs[2], hs[3], BONE);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             /* 接触面实测：到底长出多少条、门拦掉多少（不许手改，直接读）。 */
             if (conn > 0) {
                 unsigned long long cfm = 0ULL, cps = 0ULL;
@@ -2387,8 +2680,12 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    if (is_eval) {
-        /* 有没有输入侧增量表（快记忆）：有就一起带上，量的才是同一个模型。 */
+    /* 突触直读（理论实现）：AESYN 指向 .syn 表；装上就按密度直接叠 logit。
+     * 训练和评测都必须装，否则两条路径量到的不是同一个模型。 */
+    syn_open_env();
+    lag_dev_open();
+
+    if (is_eval) {        /* 有没有输入侧增量表（快记忆）：有就一起带上，量的才是同一个模型。 */
         {
             char qn[512];
             FILE *qf;
@@ -2491,6 +2788,24 @@ int main(int argc, char **argv)
                 (double)lsum / (double)done / 1000.0);
         printf("EVAL done=%lld nats=%.4f\n", done,
                (double)lsum / (double)done / 1000.0);
+        {
+            const char *db = getenv("AELAG_DBG");
+
+            if (db != NULL && db[0] == '1') {
+                int h2[3] = {0, 0, 0};
+                int *dd = NULL;
+
+                if (cudaMalloc((void **)&dd, 3 * sizeof(int)) == cudaSuccess) {
+                    cudaMemset(dd, 0, 3 * sizeof(int));
+                    k_getlag<<<1, 1>>>(dd);
+                    cudaMemcpy(h2, dd, 3 * sizeof(int), cudaMemcpyDeviceToHost);
+                    cudaFree(dd);
+                }
+                fprintf(stderr,
+                        "LAG 末段 |v| 最大 %d（Q20，满量程 %d = BONE）；输入 |cv_c| 最大 %d；梯度 |dvp| 最大 %d\n",
+                        h2[0], BONE, h2[1], h2[2]);
+            }
+        }
         return 0;
     }
 
@@ -2663,6 +2978,24 @@ int main(int argc, char **argv)
 
     for (int w = 0; w < nwin; w++)
         printf("gpu %d %d\n", w, hloss[w]);
+    {
+        const char *db = getenv("AELAG_DBG");
+
+        if (db != NULL && db[0] == '1') {
+            int h3[3] = {0, 0, 0};
+            int *dd = NULL;
+
+            if (cudaMalloc((void **)&dd, 3 * sizeof(int)) == cudaSuccess) {
+                cudaMemset(dd, 0, 3 * sizeof(int));
+                k_getlag<<<1, 1>>>(dd);
+                cudaMemcpy(h3, dd, 3 * sizeof(int), cudaMemcpyDeviceToHost);
+                cudaFree(dd);
+            }
+            fprintf(stderr,
+                    "LAG 训练探针 |v| %d 输入 |cv_c| %d 梯度 |dvp| %d（Q20）\n",
+                    h3[0], h3[1], h3[2]);
+        }
+    }
     return 0;
 }
 
