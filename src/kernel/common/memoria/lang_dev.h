@@ -16,15 +16,31 @@
 #ifndef BP_DEV_H
 #define BP_DEV_H
 
-#if !defined(__CUDACC__) && !defined(AE_CUDA_IDE)
-/* 编辑器替身：__device__ 退化成空，blockIdx 给个假的三维下标。 */
+/*
+ * 自含：BP_CTX/BP_EMB/BP_HID/BP_OUT/BP_IN 与 BP_LAGD/BP_LAGN 在 lang.h，
+ * mem_fx/mem_i64 在 base_types.h。不补这两行，只解析这份头的地方
+ *（编辑器、按 TU 索引进来的读者）看不到这些名字，整段声明都会报未定义。
+ */
+#include "base_types.h"
+#include "lang.h"
+
+/* 宿主/编辑器：没有 nvcc 就没有 __device__ 和块下标，这里退化一套。
+ * 条件只看"是不是 nvcc"——以前把 AE_CUDA_IDE 也排除在外，编辑器定义了
+ * 这个开关就两头都落空。若 cuda_ide.h 已经把这一层铺好（AE_CUDA_IDE_H
+ * 已定义），就不再重复定义，免得两份 blockIdx 打架。 */
+#if !defined(__CUDACC__)
+#ifndef AE_CUDA_IDE_H
 #define __device__
 #define __syncthreads() ((void)0)
 struct bp_ide_idx { unsigned x; };
 static const struct bp_ide_idx blockIdx = { 0u };
 #endif
+#endif
 
-#if defined(__CUDACC__) || defined(__INTELLISENSE__)
+/* 声明段不再按编译器分岔：nvcc、宿主 gcc、编辑器看到的是同一份声明。
+ * 以前它只认 __CUDACC__ 与 __INTELLISENSE__，而 .vscode 的 GPU 档给的是
+ * AE_CUDA_IDE=1 + g++，两个都不成立，整段被跳过，编辑器里 bpe/pbpx 全红。
+ * 宿主编译时 __device__ 已在上面退化成空，xtern 声明照样合法。 */
 
 struct bp_dev_net {
     mem_fx *e;
@@ -61,6 +77,9 @@ struct bp_dev_net {
     double *cvvn;
     double *cvmk;
     double *cvvk;
+    /* LAG 的 V 段（16×LAGN）自己的两份矩：它以前没有结算口，账烂在块里。 */
+    double *aml;
+    double *avl;
     int cf_off;
 };
 
@@ -210,5 +229,4 @@ extern __device__ int *g_spn;
 #define pbcgcs (g_gr[blockIdx.x].gcs)
 #define pbcglag (g_gr[blockIdx.x].glag)
 
-#endif  /* __CUDACC__ || __INTELLISENSE__ */
 #endif  /* BP_DEV_H */

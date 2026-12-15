@@ -43,6 +43,38 @@
 /* 输入宽度：注意力给出末位与均值两份。 */
 #define BP_IN ATT_OUT
 
+/*
+ * LAG 段的形状：主机、设备、编辑器三端都从这里拿。
+ * 以前它写在 lang.c 里（还重复写了两遍），凡是只解析头的地方——编辑器、
+ * GPU 侧的 bp_dev_gr——都看不见，于是 glag 那一格被报成未定义。
+ */
+#ifndef BP_LAGD
+#define BP_LAGD 16
+#endif
+#ifndef BP_LAGN
+#define BP_LAGN (BP_HID * 2)
+#endif
+
+/*
+ * 结构形状同理：lang_dev.h 里的每块状态数组要按这几个数开长度，
+ * 它们原来只在 lang.c 里，头文件自立解析时全报未定义，一并收到这里。
+ */
+#ifndef BPCV_N
+#define BPCV_N 6
+#endif
+#ifndef BPCV_W
+#define BPCV_W 1
+#endif
+#ifndef BP_L1
+#define BP_L1 4096
+#endif
+#ifndef BP_L1W
+#define BP_L1W 16
+#endif
+#ifndef BP_L2W
+#define BP_L2W 16
+#endif
+
 void bp_init(void);
 
 /* 一步训练：ctx 是最近 BP_CTX 个字 id（越靠后越新），target 是要猜的下一个。

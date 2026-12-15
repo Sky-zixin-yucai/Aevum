@@ -35,8 +35,7 @@
  * 一直不动、看不出在学。取 3 倍均匀分布约 33 nats，坏样本也留得住。
  */
 #define BP_LOSS_CAP 33000
-#define BPCV_N 6  /* 每个局部卷积单元内部挂几个子核 */
-#define BPCV_W 1  /* 每个子核看几帧；BP_HID×BPCV_N×BPCV_W×BP_EMB 总乘加与两核三帧相同 */
+/* BPCV_N / BPCV_W 已挪进 lang.h：lang_dev.h 的每块状态要按它开长度。 */
 /*
  * 子核看哪几帧：总跨度不动（仍是 ATT_TAIL 尾部那一段），把这一段分给各子核。
  * 第 n 个子核拿 [BPCV_FRAME(n,0) .. BPCV_FRAME(n,BPCV_W-1)] 这几帧，n 越大越靠近当前。
@@ -50,20 +49,10 @@
  * 切片丢掉的跨维关系由第二层（BP_HID 个，每个看 BP_L2W 个第一层神经元）重新拼回。
  * 这就是 depthwise 之后再 pointwise：细可以便宜，但必须有组合层接住。
  */
-/* 细切片条数，只改计算路径不改表长：BP_L1×BP_L1W 必须 ≤ BP_HID×BP_IN。 */
-#ifndef BP_L1
-#define BP_L1 4096
-#endif
-#define BP_L1W 16
-#define BP_L2W 16
+/* 细切片条数，只改计算路径不改表长：BP_L1×BP_L1W 必须 ≤ BP_HID×BP_IN。
+ * 这三个数（BP_L1/BP_L1W/BP_L2W）与 LAG 的 BP_LAGD/BP_LAGN 都在 lang.h 里：
+ * 主机、设备、编辑器三端都从那一处拿，只解析头的地方不会再看见未定义。 */
 #define BONE (1 << BSHIFT)
-/* LAG 段的形状：两端编译都要看见（主机那一段在 154 的 #ifndef BP_DEVICE 里也有定义，同值）。 */
-#ifndef BP_LAGD
-#define BP_LAGD 16
-#endif
-#ifndef BP_LAGN
-#define BP_LAGN (BP_HID * 2)
-#endif
 /*
  * 输出分数的边界（±16 nats）。
  *
@@ -73,7 +62,13 @@
  * 压成 0，损失就被钳到 ln(1e12)=27.63，于是训练报的损失和留出报告变成
  * 两把对不上的尺子。
  */
-#define BP_LOG_CAP (16LL << BSHIFT)
+/* 分数的边界只剩"物理能装下多少"，不再是行为上的上限：
+ * int32 + Q20 的满量程是 ±2047 nats（2^31-1 / 2^20）。16 nats 是旧的安全值，
+ * 模型一尖化就顶死在那里，softmax 与梯度都失真。 */
+#define BP_LOG_CAP (2047LL << BSHIFT)
+/* 特征（zp，输入侧的落点）用它自己的尺度：16 nats。这是它原来就在用的那条线，
+ * 与分数上限是两件事，只是以前共用一个常量，改分数时被一并改掉了。 */
+#define BP_FEAT_CAP (16LL << BSHIFT)
 /*
  * 夹子已经全部拆掉：没有权重上限、没有嵌入上限、没有位置上限，也没有
  * "按命中次数抬档"的天花板。值落到 32 位放不下的地方就是 32 位的事，
@@ -198,9 +193,8 @@ static mem_fx bpcsn[BP_HID];  /* 差分合成后的总量，反向要用 */
 /*
  * 2 号 网络层：卷积 → 三值网络之间那一段 LAG。权重只有这一份，
  * 三份切片（Q/K/V 各两个滞后）与两个段间混合都在这里。
+ * BP_LAGD/BP_LAGN 的形状定义在 lang.h，这里不再重复一遍。
  */
-#define BP_LAGD 16
-#define BP_LAGN (BP_HID * 2)
 static mem_fx *bplagw;
 static unsigned int bplag_sq[BP_LAGN], bplag_sk[BP_LAGN], bplag_sv[BP_LAGN];
 static mem_fx *bpb1;   /* BP_HID */
@@ -239,6 +233,10 @@ static double *bpav6;   /* 第二阶 */
 static mem_i64 *bcgw2;  /* 第二层组合权重的批梯度 */
 static double *bpav2;
 static double *bpave;
+/* LAG 的 V 段（16×LAGN）：账、两份矩。它以前只有账没有结算口。 */
+static mem_i64 *bcglag;
+static double *bpaml;
+static double *bpavl;
 
 /*
  * 基线和对数概率的差都改走 Q20 定点：原来用 double 存，主机与显卡的 log()
@@ -422,6 +420,11 @@ static int bp_rand(void)
     ((int)((v) > BP_LOG_CAP                                                    \
                ? (int)BP_LOG_CAP                                               \
                : ((v) < -BP_LOG_CAP ? (int)-BP_LOG_CAP : (int)(v))))
+/* 输入侧特征（zp）的边界：按它自己的 16 nats 尺度，不跟分数共用。 */
+#define bp_fc(v)                                                               \
+    ((int)((v) > BP_FEAT_CAP                                                   \
+               ? (int)BP_FEAT_CAP                                              \
+               : ((v) < -BP_FEAT_CAP ? (int)-BP_FEAT_CAP : (int)(v))))
 #define bp_ecv(v) ((mem_i64)(v))
 #define bp_pcv(v) ((mem_i64)(v))
 
@@ -566,6 +569,11 @@ void bp_init(void)
     bpav6 = (double *)calloc((size_t)BP_HID * BP_L2W, sizeof(double));
     bcgw2 = (mem_i64 *)calloc((size_t)BP_HID * BP_L2W, sizeof(mem_i64));
     bpgpos = (mem_i64 *)calloc((size_t)BP_CTX * BP_EMB, sizeof(mem_i64));
+    /* BPSZ_LAG 那组宏写在文件后半（结算段才用得上），这里用等价的字面量：
+     * 主机侧 initbig 也要编这个函数，宏在那儿还没声明。 */
+    bcglag = (mem_i64 *)calloc((size_t)(BP_LAGD * BP_LAGN), sizeof(mem_i64));
+    bpaml = (double *)calloc((size_t)(BP_LAGD * BP_LAGN), sizeof(double));
+    bpavl = (double *)calloc((size_t)(BP_LAGD * BP_LAGN), sizeof(double));
     if (!bpe || !bpw1 || !bpw2 || !bpb1 || !bpwp || !bpb2 || !bpme || !bpm1 || !bpm2 ||
         !bpam6 || !bpav6 || !bcgw2 ||
         !bpcfw ||
@@ -1547,6 +1555,8 @@ static void bp_back_input(mem_i32 lr)
 #define bcvvn (g_net.cvvn)
 #define bcvmk (g_net.cvmk)
 #define bcvvk (g_net.cvvk)
+#define bpaml (g_net.aml)
+#define bpavl (g_net.avl)
 /*
  * 结算读的那本账：平时是总账 g_led，轮到哪一块结算时由 host 把 g_led
  * 临时指到那一块自己的 g_gr[b]，结完再指回来。这样一块 8 个样本
@@ -1563,6 +1573,7 @@ static void bp_back_input(mem_i32 lr)
 #define bcgck (g_led->gck)
 #define bcgcn (g_led->gcn)
 #define bcgcs (g_led->gcs)
+#define bcglag (g_led->glag)
 #endif  /* BP_DEVICE：结算用到的名字都落到显存 */
 
 /*
@@ -1605,9 +1616,11 @@ BP_PPF void bp_touch(unsigned char *m, mem_i64 d, mem_i64 advq)
 #define BPSZ_B1  ((unsigned int)BP_HID)
 #define BPSZ_B2  ((unsigned int)BP_OUT)
 #define BPSZ_POS ((unsigned int)BP_CTX * BP_EMB)
+/* LAG 的 V 段：它是这条接线下唯一为输出负责的那一份权重（16×LAGN）。 */
+#define BPSZ_LAG ((unsigned int)(BP_LAGD * BP_LAGN))
 #define BPSZ_TOT                                                              \
     (BPSZ_E + BPSZ_G1 + BPSZ_W2 + BPSZ_CF + BPSZ_CS + BPSZ_CN + BPSZ_CK +   \
-     BPSZ_WP + BPSZ_B1 + BPSZ_B2 + BPSZ_POS)
+     BPSZ_WP + BPSZ_B1 + BPSZ_B2 + BPSZ_POS + BPSZ_LAG)
 
 BP_PPF void bp_settle_one(unsigned int k, int n, double lr, mem_i64 advq)
 {
@@ -1724,6 +1737,18 @@ BP_PPF void bp_settle_one(unsigned int k, int n, double lr, mem_i64 advq)
                       (((bpgpos[i] / n) * (mem_i64)lr) >> BSHIFT));
         bppos[i] = (mem_fx)v;
         bpgpos[i] = 0;
+        return;
+    }
+    i -= BPSZ_POS;
+    if (i < BPSZ_LAG) {
+        mem_i64 d;
+        size_t off = (size_t)2 * BP_LAGD * BP_LAGN + i;
+
+        if (!bcglag[i])
+            return;
+        d = bp_adam(&bpaml[i], &bpavl[i], bcglag[i] / n, lr);
+        bcglag[i] = 0;
+        bplagw[off] = (mem_fx)bp_wcv((mem_i64)bplagw[off] + d);
         return;
     }
 }
@@ -2340,7 +2365,7 @@ static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
                 }
 #pragma unroll
             for (t = 0; t < NT; t++) {
-                bs[t].zp[k] = (mem_fx)bp_lc((mem_i64)bp_acv(acc[t] >> BSHIFT) + bp_dr_k<NT>(&bs[t], k));
+                bs[t].zp[k] = (mem_fx)bp_fc((mem_i64)bp_acv(acc[t] >> BSHIFT) + bp_dr_k<NT>(&bs[t], k));
                 sh[t * BP_EMB + k] = (int)bs[t].zp[k];
             }
         }
@@ -2361,7 +2386,7 @@ static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
         }
 #pragma unroll
         for (t = 0; t < NT; t++) {
-            bs[t].zp[k] = (mem_fx)bp_lc((mem_i64)bp_acv(acc[t] >> BSHIFT) + bp_dr_k<NT>(&bs[t], k));
+            bs[t].zp[k] = (mem_fx)bp_fc((mem_i64)bp_acv(acc[t] >> BSHIFT) + bp_dr_k<NT>(&bs[t], k));
             sh[t * BP_EMB + k] = (int)bs[t].zp[k];
         }
     }
@@ -3210,7 +3235,9 @@ static __device__ void pp_back_sp(int off, const unsigned int *tgts)
                 mem_fx sb = (mem_fx)(bs[tw].cv_c[(size_t)unit * BPCV_N + 4 +
                                                   (le & 1)] >> 4);
 
-                pbcglag[e2] += (dvp * sb) >> BSHIFT;
+                /* sb 是 Q16（cv_c 右移了 4 位），dvp 是 Q20。账要按 Q20 记，
+                 * 所以补回那 4 位——否则结算时 bp_adam 会把它当 Q20 读，少算 16 倍。 */
+                pbcglag[e2] += (dvp * sb) >> (BSHIFT - 4);
             }
         }
     }
