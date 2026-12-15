@@ -19,6 +19,9 @@ param(
     [string]$OutDir = 'build\run',
     [string]$Exe = '',         # 必填：训练可执行文件，由调用方指
     [int]$SegSamples = 0,      # 0 = 一段正好走一遍语料（推荐，段长恒定、无碎片）
+    [double]$WarmCe = 0,       # 预热终点（可选，按损失）：首个 ce ≤ 这个值的那一步起算"正式"（0 = 不用这个判据）
+    [double]$WarmMin = 3,      # 预热终点（按时间，分钟）：开跑满这么多分钟后的第一条 PROG 起算"正式"
+    [long]$PreheatWin = 20000, # 正式期每段开头的预热窗口（样本）：这一小段仍出 PROG，之后不再出
     [int]$Segments = 200,
     [long]$StartSample = 0,
     [long]$BaseStep = -1,      # >=0 时用它当累计步数，等于重置学习率（换数据重训时用）
@@ -29,6 +32,7 @@ param(
     [int]$Nsh = 8,
     [int]$Block = 256,
     [int]$KeepCkpt = 3,
+    [double]$RollbackMargin = 0.1, # 留出比最好差超过这么多才回退：小于它只当读数噪声
     [double]$Minutes = 240,
     [string]$State = '',       # 通用主件（必给）：学习率只从它的段 5 取，不接受命令行
     [int]$Lst = 1,
@@ -39,6 +43,10 @@ param(
     # Spk 个通道。默认开 14，训练改用稀疏前向的行，不再全通道稠密。0 才是关。
     [int]$Spk = 14,
     [double]$Eta = 0,           # 定值步长（实验用）：0 表示照旧由段 5 里那份记录自己调
+    # 段长自适应：上一段训练损失降幅小于 SlowDrop，就把下一段切成 FastSegSamples 的
+    # 快步（段短、反馈快）；降幅够大则回长段。WarmCe=0 时不走预热，一直是正式。
+    [int]$FastSegSamples = 25000,
+    [double]$SlowDrop = 0.03,
     [switch]$WriteBack,          # 每段把语言块换回 -State（浏览器读的那一份），否则只留 ckpt
     [switch]$Fresh
 )
@@ -137,6 +145,13 @@ if (-not (Test-Path -LiteralPath $OutDirPath)) {
 $stateFile = Join-Path $OutDirPath 'state.json'
 $logPath = Join-Path $OutDirPath 'train.log'
 $csvPath = Join-Path $OutDirPath 'train.csv'
+# 旁支噪声单独一份：续训提示、段末复查、CONN、fp 这些不属于"看曲线"，
+# 混在 train.log 里只会把预热和正式两条主线搅乱。
+$detailPath = Join-Path $OutDirPath 'detail.log'
+$formal = $false              # $false = 这一段是预热段（只出 PROG）；$true = 正式段（出块）
+$WarmDone = $false            # 预热段里 ce 曾进到门槛以下 = 预热达标，此后一律正式、不再回预热
+$warmN = 194400               # 预热段长先用 3 分钟 × 1080 样本/秒的估值，跑起来按实测速度重算
+$lastPerSec = 1080.0
 
 # 光标按「每次前进 Stride 个词元」计数，和传给训练程序的偏移 $cursor * $Stride 同一口径。
 # 以前这里按 64 算、偏移却按 8 走，上限只有片长的 1/8，于是每片永远只在开头循环。
@@ -157,6 +172,8 @@ if ($FullPass) {
     $perSeg = [long]$SegSamples * [long]$Stride
     if ($perSeg -le 0) { throw "段长算成 0" }
     $Segments = [int][Math]::Ceiling([double]$totalWords / [double]$perSeg)
+    # 预热段比正式段短（按 3 分钟折），段数上限要放宽，否则还没读完一遍就被段数截断。
+    if ($WarmCe -gt 0) { $Segments = [int]($Segments * 3) }
     Write-Host ("全遍：训练集 {0:N0} 词元，一段 {1:N0} 词元，共 {2:N0} 段" -f $totalWords, $perSeg, $Segments)
 }
 
@@ -194,7 +211,7 @@ if ((-not $Fresh) -and (Test-Path -LiteralPath $stateFile)) {
         $cursor = [long]$st.cursor
         $offTotal = [long]$st.cursor
     }
-    $curPi = if ($FullPass -and $st.curPi) { [int]$st.curPi } else { $seg % $CorpusList.Count }
+    $curPi = if ($FullPass -and ($null -ne $st.curPi)) { [int]$st.curPi } else { $seg % $CorpusList.Count }
     $curOff = $cursor
     if ($st.model -and (Test-Path -LiteralPath (Res $st.model))) {
         $ModelPath = Res $st.model
@@ -207,8 +224,26 @@ if ((-not $Fresh) -and (Test-Path -LiteralPath $stateFile)) {
         $stepBase, $CorpusList.Count, ($SegSamples * $CorpusList.Count), [System.IO.Path]::GetFileName($EvalCorpusPath), $Minutes)
 }
 
+# -Fresh 是一次重开：旧日志必须清掉。不清的话新老两轮会接在同一个文件里，
+# 而两轮的进度行口径可能已经变了——一份日志里混两种数，看的人只会判成"日志错了"。
+if ($Fresh -and (Test-Path -LiteralPath $logPath)) {
+    Remove-Item -LiteralPath $logPath -Force
+}
+if ($Fresh -and (Test-Path -LiteralPath $csvPath)) {
+    Remove-Item -LiteralPath $csvPath -Force
+}
+if ($Fresh -and (Test-Path -LiteralPath (Join-Path $OutDirPath 'probe.log'))) {
+    Remove-Item -LiteralPath (Join-Path $OutDirPath 'probe.log') -Force
+}
+if ($Fresh -and (Test-Path -LiteralPath $detailPath)) {
+    Remove-Item -LiteralPath $detailPath -Force
+}
 if (-not (Test-Path -LiteralPath $logPath)) {
-    Add-Content -LiteralPath $logPath -Encoding utf8 -Value "# 段号, 累计步数, 样本/秒, 训练平均 nats, 留出 nats, lock, fp"
+    # 表头不许写死门槛：门槛是参数，日志就必须报同一个数，否则看日志的人拿 9 去对 10 的读数。
+    $gate = if ($WarmCe -gt 0) { "{0:f2}" -f $WarmCe } else { "关" }
+    Add-Content -LiteralPath $logPath -Encoding utf8 -Value (
+        "# 节奏：预热 {0:f0} 分钟（只出 PROG）↔ 正式一段（{1:N0} 样本一块）。预热段内 ce 一进 {2} 以下就立刻转正式且此后一直正式；没进 {2} 就到点转正式输出一段，再回预热。旁支噪声见 detail.log" -f `
+            $WarmMin, $SegSamples, $gate)
 }
 if (-not (Test-Path -LiteralPath $csvPath)) {
     Add-Content -LiteralPath $csvPath -Encoding utf8 -Value 'seg,total_step,samples,ms,per_sec,train_nats,eval_nats,lock,fp,off_sample,part'
@@ -234,6 +269,9 @@ $savedState = {
 }
 
 $stopReason = '完成预设段数'
+# 段长自适应：起步用 -SegSamples，之后由上一段的降幅改写。
+$segWant = [long]$SegSamples
+$prevTrain = [double]::NaN
 for (; $seg -lt $Segments; $seg++) {
     if ((Get-Date) -ge $deadline) { $stopReason = '到时间预算'; break }
 
@@ -252,12 +290,34 @@ for (; $seg -lt $Segments; $seg++) {
     $maxNow = $maxPer[$pi]
     $cursor = $cursors[$pi]
 
+    # 节奏：预热段 ↔ 正式段交替。预热段跑满 3 分钟（只打 PROG）：
+    #   段内 ce 一进 9 以下就立刻转正式，此后一直正式；
+    #   没进 9 就到 3 分钟结束，转正式输出一段（10 万样本一块），再回预热 3 分钟。
+    if ($WarmDone) {
+        $formal = $true
+    } elseif ($WarmCe -gt 0 -and $WarmMin -gt 0) {
+        $formal = (($seg % 2) -eq 1)
+    } else {
+        $formal = $true
+    }
+
     # 光标越过片尾就回片头，从头再来一遍。
     if ($cursor -ge $maxNow) { $cursor = 0 }
-    $n = [long][Math]::Min([long]$SegSamples, $maxNow - $cursor)
-    if ($n -le 0) { $cursor = 0; $n = [long][Math]::Min([long]$SegSamples, $maxNow) }
+    # 预热段长 = 3 分钟 × 实测速度（不按 SegSamples 截断）；正式段按 $segWant，
+    # $segWant 由上一段的降幅决定（降得慢就切小段快步走）。
+    $want = [long]$segWant
+    if (-not $formal -and $WarmMin -gt 0) {
+        $want = [long][Math]::Max(1000, [Math]::Round($lastPerSec * 60.0 * $WarmMin))
+    }
+    $n = [long][Math]::Min($want, $maxNow - $cursor)
+    if ($n -le 0) { $cursor = 0; $n = [long][Math]::Min($want, $maxNow) }
 
     $segOut = Join-Path $OutDirPath ('ckpt_{0:d5}.state' -f $seg)
+    # 旁路（LAG 增益 + 动量）的路径必须与"下一段要读的那份权重"同一份，
+    # 否则回退时权重退了、动量没退，状态就错配。这里钉死在 latest.state 旁边。
+    if ($env:AESTAB) { $env:AESIDE = (Join-Path $OutDirPath 'latest.state') + '.ct' }
+    # 这一段的起手步数：正式期判断"段内预热窗口"要用它，不能拿全局去比。
+    $segStartStep = [long]$stepBase
     $args = @('train', $ModelPath, $corpusNow, "$($cursor * $Stride)", "$n",
         "$Block", "$Nblk", "$Stride", "$Nsh", "$Batch", $segOut, '0', '0', "$Spk", "$stepBase",
         "$Lst")
@@ -272,11 +332,53 @@ for (; $seg -lt $Segments; $seg++) {
 
     $out = $null
     $code = 1
+    # 参数对账：AEARGS=1 时把这一段的完整命令行写进 detail.log，
+    # 段界"学习状态有没有接上"只能靠这行看（传进去的步数、lr 源件、落盘点）。
+    if ($env:AEARGS) {
+        Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
+            "{0} seg{1} ARGS {2}" -f (Get-Date -Format 'HH:mm:ss'), $seg, ($args -join ' | '))
+    }
     for ($try = 1; $try -le 2; $try++) {
         # 5.1 把原生程序的 stderr 包成 ErrorRecord，脚本级 Stop 会直接抛；这里临时降到 Continue。
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        $out = & $ExePath @args 2>&1
+        # 严格分阶段，两种格式不混用：
+        #   预热段：train.log 只有 [预热 时刻] PROG 一条条；SENS/稀疏/[段] 一律进 detail.log。
+        #   正式段：train.log 只有这一段的一块 [正式 时刻]；PROG 一律进 detail.log。
+        # 一段只属于一个阶段，段与段之间串行，不会有两个阶段同时往主日志里写。
+        $lines = New-Object System.Collections.ArrayList
+        & $ExePath @args 2>&1 | ForEach-Object {
+            [void]$lines.Add($_)
+            $ln = "$_"
+            $now = Get-Date -Format 'HH:mm:ss'
+            if ($ln -match '^PROG ') {
+                $cet = 0.0
+                $downt = [long]0
+                if ($ln -match 'ce=([\d.]+)') { $cet = [double]$Matches[1] }
+                if ($ln -match 'done=(\d+)') { $downt = [long]$Matches[1] }
+                if (-not $formal -and -not $WarmDone) {
+                    $elapsedMin = ((Get-Date) - $t0).TotalMinutes
+                    if ($WarmCe -gt 0 -and $cet -le $WarmCe) {
+                        Add-Content -LiteralPath $logPath -Encoding utf8 -Value (
+                            "# 预热达标（{0}，{1:N1} 分钟 / step {2:N0} / ce {3:f4} ≤ {4:f2}）→ 立刻转正式，此后一直正式" -f `
+                                $now, $elapsedMin, $downt, $cet, $WarmCe)
+                        $WarmDone = $true
+                        $formal = $true
+                    }
+                }
+                $dest = if ($formal) { $detailPath } else { $logPath }
+                Add-Content -LiteralPath $dest -Encoding utf8 -Value (
+                    "[预热 {0}] {1}" -f $now, $ln)
+            } elseif ($ln -match '^SENS |^稀疏 |^\[') {
+                $dest = if ($formal) { $logPath } else { $detailPath }
+                Add-Content -LiteralPath $dest -Encoding utf8 -Value (
+                    "[{0} {1}] {2}" -f $(if ($formal) { '正式' } else { '预热' }), $now, $ln)
+            } elseif ($ln.Trim().Length -gt 0) {
+                Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
+                    "{0} seg{1} {2}" -f $now, $seg, $ln)
+            }
+        }
+        $out = $lines
         $code = $LASTEXITCODE
         $ErrorActionPreference = $prevEap
         if ($code -eq 0) { break }
@@ -290,6 +392,11 @@ for (; $seg -lt $Segments; $seg++) {
     }
 
     $segLine = ($out | Where-Object { $_ -match '^SEG ' } | Select-Object -Last 1)
+    # 原始 SEG 行留在旁支：total 是不是接着上一段、lr 是不是段末那一格，都靠它核。
+    if ($segLine) {
+        Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
+            "{0} seg{1} SEGRAW {2}" -f (Get-Date -Format 'HH:mm:ss'), $seg, $segLine)
+    }
     if (-not $segLine) {
         Add-Content -LiteralPath $logPath -Encoding utf8 -Value ("[{0}] 无 SEG 行，输出：{1}" -f $seg, ($out -join ' | '))
         & $savedState $ModelPath
@@ -297,14 +404,30 @@ for (; $seg -lt $Segments; $seg++) {
         break
     }
     $mSeg = [regex]::Match($segLine, 'done=(\d+) total=(\d+) ms=([\d.]+) loss=([\d.]+) fp=(\d+) lock=(-?\d+)')
-    # 稀疏写入与每格自定步长的实测，原样记进日志。
-    $spLines = ($out | Where-Object { $_ -match '稀疏|SENS' })
-    foreach ($ln in $spLines) { Add-Content -LiteralPath $logPath -Encoding utf8 -Value $ln.ToString() }
+    # SENS / 稀疏 已经在流水线上按时刻和阶段写进 train.log 了，这里不再重复写。
     $ms = [double]$mSeg.Groups[3].Value
     $trainNats = [double]$mSeg.Groups[4].Value
+    # 段长自适应：上一段降得慢就切快步（段短、结算频繁）；降得够多就回长段。
+    # 判据用训练损失（每段末最后一批的平滑损失），不掺留出噪声。
+    if ($prevTrain -eq $prevTrain) {
+        $dropS = $prevTrain - $trainNats
+        if ($dropS -lt $SlowDrop) {
+            $segWant = [long]$FastSegSamples
+            $whySeg = "降幅 {0:f3} < {1:f2} → 快步" -f $dropS, $SlowDrop
+        } else {
+            $segWant = [long]$SegSamples
+            $whySeg = "降幅 {0:f3} ≥ {1:f2} → 长段" -f $dropS, $SlowDrop
+        }
+        Add-Content -LiteralPath $logPath -Encoding utf8 -Value (
+            "[策略 {0}] 上段训练降幅 {1:f3} nats → 下段 {2:N0} 样本（{3}）" -f `
+                (Get-Date -Format 'HH:mm:ss'), $dropS, $segWant, $whySeg)
+    }
+    $prevTrain = $trainNats
     $fp = $mSeg.Groups[5].Value
     $lock = $mSeg.Groups[6].Value
     $perSec = $n / ($ms / 1000.0)
+    $lastPerSec = $perSec          # 下一段预热段长按这一段实测速度折 3 分钟
+    $warmN = [long][Math]::Max(1000, [Math]::Round($lastPerSec * 60.0 * [Math]::Max(1, $WarmMin)))
     $stepBase = [long]$mSeg.Groups[2].Value
     $cursor = $cursor + $n
     $cursors[$pi] = $cursor
@@ -315,13 +438,21 @@ for (; $seg -lt $Segments; $seg++) {
     $ModelPath = $segOut
     $latest = Join-Path $OutDirPath 'latest.state'
     Copy-Item -LiteralPath $segOut -Destination $latest -Force
+    # 快记忆（<state>.qi）必须跟着走：训练启动时读的是 <模型>.qi，段末写的却是
+    # <段检查点>.qi。只拷 .state 不拷 .qi，下一段的快机制就从零起，等于每段把
+    # 攒下的东西清零——1 万段时这就是损失降不下去的主因。
+    if (Test-Path -LiteralPath ($segOut + '.qi')) {
+        Copy-Item -LiteralPath ($segOut + '.qi') -Destination ($latest + '.qi') -Force
+    }
     $ModelPath = $latest
 
     $evalNats = [double]::NaN
     if ($EvalN -gt 0) {
         $prevEap2 = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        $eout = & $ExePath eval $latest $EvalCorpusPath "$($EvalSample * 8)" "$EvalN" 256 64 "$Stride" 0 0 0 0 0 "$Spk" 2>&1
+        # 块数必须跟训练同规格：这里写死 64，训练用 -Nblk 24，eval 就会按 64 块
+        # × 8 窗去申请显存，紧一点就"批前向状态分配失败"，没有 EVAL 行，留出被记成 NaN。
+        $eout = & $ExePath eval $latest $EvalCorpusPath "$($EvalSample * 8)" "$EvalN" 256 $Nblk "$Stride" 0 0 0 0 0 "$Spk" 2>&1
         $ErrorActionPreference = $prevEap2
         $eLine = ($eout | Where-Object { $_ -match '^EVAL ' } | Select-Object -Last 1)
         if ($eLine) {
@@ -331,17 +462,36 @@ for (; $seg -lt $Segments; $seg++) {
 
     # 这一段到底是学了还是伤了：留出比历史最好还小才算学了。
     # 没有留出读数时（-EvalN 0）没有判据，照旧回写。
+    # 留出是一段一次的读数，本身有噪声；只差一点点不算"伤了"，否则每段都在
+    # 回退、每段都从同一个起点重来——那就永远接不上预热段攒下的势能。
     $improved = ($EvalN -le 0) -or ($evalNats -lt $bestNats)
+    $hurt = ($EvalN -gt 0) -and ($evalNats -gt ($bestNats + $RollbackMargin))
     if ($improved) {
         $bestNats = $evalNats
         $bestStep = $stepBase
         $bestFile = Join-Path $OutDirPath ('best_{0:f4}.state' -f $evalNats)
         Copy-Item -LiteralPath $latest -Destination $bestFile -Force
         Copy-Item -LiteralPath $latest -Destination (Join-Path $OutDirPath 'best.state') -Force
-    } elseif ($EvalN -gt 0 -and (Test-Path -LiteralPath (Join-Path $OutDirPath 'best.state'))) {
+        # 学习状态必须跟权重一起存成"好段那一份"：快记忆 .qi、旁路动量 .ct。
+        # 只备权重不备这两样，回退时就是把好权重配上一副坏脑子。
+        foreach ($bp in @($bestFile, (Join-Path $OutDirPath 'best.state'))) {
+            foreach ($sfx in @('.qi', '.ct')) {
+                $src = $latest + $sfx
+                if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination ($bp + $sfx) -Force }
+            }
+        }
+    } elseif ($hurt -and (Test-Path -LiteralPath (Join-Path $OutDirPath 'best.state'))) {
         # 这一段把权重训伤了：别让它成为下一段的起点，退回最好那份接着走。
         # 光标不回退——坏的是这一步的更新，不是这批语料。
         Copy-Item -LiteralPath (Join-Path $OutDirPath 'best.state') -Destination $latest -Force
+        # 退权重，就要把那一份的快记忆与动量一起退回来。只退 .state 不退 .qi/.ct，
+        # 下一段就是"好权重 + 坏快记忆 + 坏动量"，读数会一直坏在 12 上不下来。
+        foreach ($sfx in @('.qi', '.ct')) {
+            $src = (Join-Path $OutDirPath 'best.state') + $sfx
+            if (Test-Path -LiteralPath $src) {
+                Copy-Item -LiteralPath $src -Destination ($latest + $sfx) -Force
+            }
+        }
         $ModelPath = $latest
         if ($null -ne $bestStep) { $stepBase = $bestStep }
         Write-Host ("[{0}] 留出 {1:f4} 不如最好 {2:f4}，退回最好那份" -f $seg, $evalNats, $bestNats) -ForegroundColor Yellow
@@ -362,9 +512,12 @@ for (; $seg -lt $Segments; $seg++) {
 
     # off 这一列写的是真正传给训练程序的词元偏移，不是光标本身，
     # 免得再把「样本计数」当成「词元位置」看错。
+    $tag = if ($formal) { '正式' } else { '预热' }
     $line = "[{0}] 片{1} {2}  {3:N0} 样本  {4:N0} 样本/秒  训练 {5:f4}  留出 {6:f4}  step {7:N0}  lock {8}  off {9:N0}" -f `
         $seg, $pi, [System.IO.Path]::GetFileName($corpusNow), $n, $perSec, $trainNats, $evalNats, $stepBase, $lock, $offTotal
-    Add-Content -LiteralPath $logPath -Encoding utf8 -Value $line
+    $dest = if ($formal) { $logPath } else { $detailPath }
+    Add-Content -LiteralPath $dest -Encoding utf8 -Value (
+        "[{0} {1}] {2}" -f $tag, (Get-Date -Format 'HH:mm:ss'), $line)
     Add-Content -LiteralPath $csvPath -Encoding utf8 -Value (
         "$seg,$stepBase,$n,$([math]::Round($ms,1)),$([math]::Round($perSec,0)),$trainNats,$evalNats,$lock,$fp,$offTotal,$pi")
     Write-Host $line
