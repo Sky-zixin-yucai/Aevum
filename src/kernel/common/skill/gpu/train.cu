@@ -3547,10 +3547,14 @@ int main(int argc, char **argv)
                            tot4 > 0 ? 100.0 * (double)ah4 / tot4 : 0.0, al4 + am4 + ah4,
                            cudaGetErrorString(cudaGetLastError()));
                     fflush(stdout);
-                    printf("稀疏 批均触及 %llu 格 / 全表 %u = %.2f%%，每样本 %.1f 格\n",
+                    /* 换行单独用一条纯 ASCII 的 printf 打：这条格式串含中文，
+                     * cudafe 会把串尾的 \n 转义成字面两个字符（实测二进制里是 92 110），
+                     * 于是后面的 SEG 行被粘成同一行。纯 ASCII 那条的换行是正常的。 */
+                    printf("稀疏 批均触及 %llu 格 / 全表 %u = %.2f%%，每样本 %.1f 格",
                            tpm4, (unsigned)BPSZ_TOT,
                            tpm4 > 0 ? 100.0 * (double)tpm4 / (double)BPSZ_TOT : 0.0,
                            batch > 0 ? (double)tpm4 / (double)batch : 0.0);
+                    printf("\n");
                     fflush(stdout);
                     /* 留出：AEHOLD 指向留出片，每段末用刚更新完的权重对同一批窗做一次
                      * 纯前向（固定窗、不回传），报平均 nats。同一把尺子，块间才可比。
@@ -4032,9 +4036,11 @@ int main(int argc, char **argv)
                     touch_batches > 0 ? touch_sum / (unsigned long long)touch_batches : 0ULL;
                 double pct = 100.0 * (double)tpm / (double)BPSZ_TOT;
 
-                printf("稀疏 批均触及 %llu 格 / 全表 %u = %.2f%%，每样本 %.1f 格\n",
+                /* 同前：中文格式串里的 \n 会被 cudafe 转义成字面字符，换行分开打。 */
+                printf("稀疏 批均触及 %llu 格 / 全表 %u = %.2f%%，每样本 %.1f 格",
                        tpm, (unsigned)BPSZ_TOT, pct,
                        batch > 0 ? (double)tpm / (double)batch : 0.0);
+                printf("\n");
                 fflush(stdout);
             }
         }

@@ -477,8 +477,15 @@ if ($KeepGoing) {
             $lastEval = [double]$Matches[1]
             Add-Content -LiteralPath $detailPath -Encoding utf8 -Value ("{0} {1}" -f $now, $ln)
         } elseif ($ln -match '^SENS |^稀疏 ') {
-            # cu 每 1 万吐这两行（原字符串、原输出流），照参照进 train.log。
-            Add-Content -LiteralPath $logPath -Encoding utf8 -Value ("[正式 {0}] {1}" -f $now, $ln)
+            # cu 每 segLen 个样本吐这两行（原字符串、原输出流），照参照进 train.log。
+            # 空账行（n=0 / 0 格）不落 train.log：那是段末没结算那一批的空读数，
+            # 只留 detail.log 存档，免得 train.log 里凭空多出几行、也免得这两行
+            # 末尾的字面 \n 把后面的 SEG 粘成同一行。
+            if ($ln -match '^SENS .* n=0 ' -or $ln -match '^稀疏 批均触及 0 格') {
+                Add-Content -LiteralPath $detailPath -Encoding utf8 -Value ("{0} EMPTY {1}" -f $now, $ln)
+            } else {
+                Add-Content -LiteralPath $logPath -Encoding utf8 -Value ("[正式 {0}] {1}" -f $now, $ln)
+            }
         } else {
             Add-Content -LiteralPath $detailPath -Encoding utf8 -Value ("{0} {1}" -f $now, $ln)
         }
@@ -691,7 +698,10 @@ for (; $seg -lt $Segments; $seg++) {
         #   正式段：train.log 只有这一段的一块 [正式 时刻]；PROG 一律进 detail.log。
         # 一段只属于一个阶段，段与段之间串行，不会有两个阶段同时往主日志里写。
         $lines = New-Object System.Collections.ArrayList
-        & $ExePath @args 2>&1 | ForEach-Object {
+        # cu 里含中文的格式串，串尾的 \n 会被 cudafe 转义成字面两个字符（二进制里 92 110），
+        # 于是"稀疏 …格\nSEG done=…"在管道里是一整个字符串：SEG 计数被吞、日志看着多行粘连。
+        # 这里按字面的 \n 拆开，当两行分别处理——脚本侧一处修，不必逐条改 printf。
+        & $ExePath @args 2>&1 | ForEach-Object { "$_" -split '\\n' } | ForEach-Object {
             [void]$lines.Add($_)
             $ln = "$_"
             $now = Get-Date -Format 'HH:mm:ss'
@@ -714,9 +724,16 @@ for (; $seg -lt $Segments; $seg++) {
                 Add-Content -LiteralPath $dest -Encoding utf8 -Value (
                     "[{0} {1}] {2}" -f $(if ($formal) { '正式' } else { '预热' }), $now, $ln)
             } elseif ($ln -match '^SENS |^稀疏 |^\[') {
-                $dest = if ($formal) { $logPath } else { $detailPath }
-                Add-Content -LiteralPath $dest -Encoding utf8 -Value (
-                    "[{0} {1}] {2}" -f $(if ($formal) { '正式' } else { '预热' }), $now, $ln)
+                # 空账行（SENS n=0 / 稀疏 0 格）只留 detail：它是段末没结算那一批的空读数，
+                # 写进 train.log 只多出几行；而且这两行尾部来自字面 \n，会把后面的 SEG 粘进来。
+                if ($ln -match '^SENS .* n=0 ' -or $ln -match '^稀疏 批均触及 0 格') {
+                    Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
+                        "{0} EMPTY seg{1} {2}" -f $now, $seg, $ln)
+                } else {
+                    $dest = if ($formal) { $logPath } else { $detailPath }
+                    Add-Content -LiteralPath $dest -Encoding utf8 -Value (
+                        "[{0} {1}] {2}" -f $(if ($formal) { '正式' } else { '预热' }), $now, $ln)
+                }
             } elseif ($ln.Trim().Length -gt 0) {
                 Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
                     "{0} seg{1} {2}" -f $now, $seg, $ln)
