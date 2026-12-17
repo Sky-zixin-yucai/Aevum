@@ -110,8 +110,11 @@ __device__ unsigned long long bp_a_hi = 0ULL;   /* > 50% */
 
 /* 一步 Adam：返回 Q20 位移（未乘成熟度）。结算和反向两边都要用。
  * 学习率走 double：没有整数截断，也没有任何夹子的位置。 */
-BP_PPF mem_i64 bp_adam(double *m, double *v, mem_i64 grad, double lr)
+BP_PPF mem_i64 bp_adam(float *m, float *v, mem_i64 grad, double lr)
 {
+    /* 存储改 float：显存减半、搬运减半；算仍旧 double，抬成 double 算完再写回。 */
+    double mm = (double)*m;
+    double vv = (double)*v;
     double g = (double)grad / (double)BONE;
 #ifdef BP_DEVICE
     atomicAdd(&bp_touch_n, 1ULL);
@@ -119,11 +122,13 @@ BP_PPF mem_i64 bp_adam(double *m, double *v, mem_i64 grad, double lr)
 
     /* 一阶矩、二阶矩照标准 EMA 累积：m = 0.9m + 0.1g，v = 0.999v + 0.001g²；
      * 不再对“第一次触碰”另开一支。 */
-    *m = *m * 0.9 + g * 0.1;
-    *v = *v * 0.999 + g * g * 0.001;
+    mm = mm * 0.9 + g * 0.1;
+    vv = vv * 0.999 + g * g * 0.001;
+    *m = (float)mm;
+    *v = (float)vv;
 #ifdef BP_DEVICE
     {
-        double a = fabs(*m) / (sqrt(*v) + 1e-6);
+        double a = fabs(mm) / (sqrt(vv) + 1e-6);
 
         if (a < 0.05)
             atomicAdd(&bp_a_lo, 1ULL);
@@ -134,7 +139,7 @@ BP_PPF mem_i64 bp_adam(double *m, double *v, mem_i64 grad, double lr)
     }
 #endif
     {
-        double s = (*m / (sqrt(*v) + 1e-6)) * lr;
+        double s = (mm / (sqrt(vv) + 1e-6)) * lr;
 
         /* 截断会把每一格的小步都抹成 0（而且是朝零抹，带系统性缩水）。
          * 四舍五入把这一步的分辨率翻一倍，且不再偏心。 */
@@ -252,19 +257,19 @@ static mem_m32 *bpm2;
  * 的后半截。这里用 double 只因为开方在定点上要额外一张近似表，
  * 每步三十多万次开方，double 也就是一毫秒，不值得为它再造一套常数。
  */
-static double *bpam1;
-static double *bpam2;
-static double *bpame;
-static double *bpav1;
-static double *bpam6;   /* 第二层组合权重的一阶动量 */
-static double *bpav6;   /* 第二阶 */
+static float *bpam1;
+static float *bpam2;
+static float *bpame;
+static float *bpav1;
+static float *bpam6;   /* 第二层组合权重的一阶动量 */
+static float *bpav6;   /* 第二阶 */
 static mem_i64 *bcgw2;  /* 第二层组合权重的批梯度 */
-static double *bpav2;
-static double *bpave;
+static float *bpav2;
+static float *bpave;
 /* LAG 的 V 段（16×LAGN）：账、两份矩。它以前只有账没有结算口。 */
 static mem_i64 *bcglag;
-static double *bpaml;
-static double *bpavl;
+static float *bpaml;
+static float *bpavl;
 
 /*
  * 基线和对数概率的差都改走 Q20 定点：原来用 double 存，主机与显卡的 log()
@@ -304,11 +309,11 @@ static mem_fx bpdx[BP_CTX * BP_EMB];
  */
 static int bp_batchn = 1;      /* 一批几步，1 就是老路子 */
 static int bp_batchn_now;      /* 这一批已经记了几步 */
-static double *bcfmw, *bcfvw;   /* BP_HID × BP_IN，差分组合的动量账 */
+static float *bcfmw, *bcfvw;   /* BP_HID × BP_IN，差分组合的动量账 */
 static mem_i64 *bcfgcf;         /* BP_HID × BP_IN，差分组合的批账 */
-static double *bcvmk, *bcvvk;   /* 局部核的动量账 */
-static double *bcvmn, *bcvvn;   /* 子核幅度的动量账 */
-static double *bcvms, *bcvvs;   /* BP_HID，局部增益的动量账 */
+static float *bcvmk, *bcvvk;   /* 局部核的动量账 */
+static float *bcvmn, *bcvvn;   /* 子核幅度的动量账 */
+static float *bcvms, *bcvvs;   /* BP_HID，局部增益的动量账 */
 static mem_i64 *bcgck;          /* 局部核的批账 */
 static mem_i64 *bcgcn;          /* 子核幅度的批账 */
 static mem_i64 *bcgcs;          /* BP_HID */
@@ -570,22 +575,22 @@ void bp_init(void)
     bpme = (mem_m32 *)calloc((size_t)BP_OUT * BP_EMB, sizeof(mem_m32));
     bpm1 = (mem_m32 *)calloc((size_t)BP_HID * BP_IN, sizeof(mem_m32));
     bpm2 = (mem_m32 *)calloc((size_t)BP_HID * BP_EMB, sizeof(mem_m32));
-    bpame = (double *)calloc((size_t)BP_OUT * BP_EMB, sizeof(double));
-    bpam1 = (double *)calloc((size_t)BP_HID * BP_IN, sizeof(double));
-    bpam2 = (double *)calloc((size_t)BP_HID * BP_EMB, sizeof(double));
-    bpave = (double *)calloc((size_t)BP_OUT * BP_EMB, sizeof(double));
-    bpav1 = (double *)calloc((size_t)BP_HID * BP_IN, sizeof(double));
-    bpav2 = (double *)calloc((size_t)BP_HID * BP_EMB, sizeof(double));
+    bpame = (float *)calloc((size_t)BP_OUT * BP_EMB, sizeof(float));
+    bpam1 = (float *)calloc((size_t)BP_HID * BP_IN, sizeof(float));
+    bpam2 = (float *)calloc((size_t)BP_HID * BP_EMB, sizeof(float));
+    bpave = (float *)calloc((size_t)BP_OUT * BP_EMB, sizeof(float));
+    bpav1 = (float *)calloc((size_t)BP_HID * BP_IN, sizeof(float));
+    bpav2 = (float *)calloc((size_t)BP_HID * BP_EMB, sizeof(float));
     bpge = (mem_i64 *)calloc((size_t)BP_OUT * BP_EMB, sizeof(mem_i64));
-    bcfmw = (double *)calloc((size_t)BP_HID * BP_IN, sizeof(double));
-    bcfvw = (double *)calloc((size_t)BP_HID * BP_IN, sizeof(double));
+    bcfmw = (float *)calloc((size_t)BP_HID * BP_IN, sizeof(float));
+    bcfvw = (float *)calloc((size_t)BP_HID * BP_IN, sizeof(float));
     bcfgcf = (mem_i64 *)calloc((size_t)BP_HID * BP_IN, sizeof(mem_i64));
-    bcvmk = (double *)calloc((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB, sizeof(double));
-    bcvmn = (double *)calloc((size_t)BP_HID * BPCV_N, sizeof(double));
-    bcvvn = (double *)calloc((size_t)BP_HID * BPCV_N, sizeof(double));
-    bcvvk = (double *)calloc((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB, sizeof(double));
-    bcvms = (double *)calloc(BP_HID, sizeof(double));
-    bcvvs = (double *)calloc(BP_HID, sizeof(double));
+    bcvmk = (float *)calloc((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB, sizeof(float));
+    bcvmn = (float *)calloc((size_t)BP_HID * BPCV_N, sizeof(float));
+    bcvvn = (float *)calloc((size_t)BP_HID * BPCV_N, sizeof(float));
+    bcvvk = (float *)calloc((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB, sizeof(float));
+    bcvms = (float *)calloc(BP_HID, sizeof(float));
+    bcvvs = (float *)calloc(BP_HID, sizeof(float));
     bcgck = (mem_i64 *)calloc((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB, sizeof(mem_i64));
     bcgcn = (mem_i64 *)calloc((size_t)BP_HID * BPCV_N, sizeof(mem_i64));
     bcgcs = (mem_i64 *)calloc(BP_HID, sizeof(mem_i64));
@@ -593,15 +598,15 @@ void bp_init(void)
     bpgp = (mem_i64 *)calloc((size_t)BP_HID * BP_EMB, sizeof(mem_i64));
     bpga1 = (mem_i64 *)calloc(BP_HID, sizeof(mem_i64));
     bpga2 = (mem_i64 *)calloc(BP_OUT, sizeof(mem_i64));
-    bpam6 = (double *)calloc((size_t)BP_HID * BP_L2W, sizeof(double));
-    bpav6 = (double *)calloc((size_t)BP_HID * BP_L2W, sizeof(double));
+    bpam6 = (float *)calloc((size_t)BP_HID * BP_L2W, sizeof(float));
+    bpav6 = (float *)calloc((size_t)BP_HID * BP_L2W, sizeof(float));
     bcgw2 = (mem_i64 *)calloc((size_t)BP_HID * BP_L2W, sizeof(mem_i64));
     bpgpos = (mem_i64 *)calloc((size_t)BP_CTX * BP_EMB, sizeof(mem_i64));
     /* BPSZ_LAG 那组宏写在文件后半（结算段才用得上），这里用等价的字面量：
      * 主机侧 initbig 也要编这个函数，宏在那儿还没声明。 */
     bcglag = (mem_i64 *)calloc((size_t)(BP_LAGD * BP_LAGN), sizeof(mem_i64));
-    bpaml = (double *)calloc((size_t)(BP_LAGD * BP_LAGN), sizeof(double));
-    bpavl = (double *)calloc((size_t)(BP_LAGD * BP_LAGN), sizeof(double));
+    bpaml = (float *)calloc((size_t)(BP_LAGD * BP_LAGN), sizeof(float));
+    bpavl = (float *)calloc((size_t)(BP_LAGD * BP_LAGN), sizeof(float));
     if (!bpe || !bpw1 || !bpw2 || !bpb1 || !bpwp || !bpb2 || !bpme || !bpm1 || !bpm2 ||
         !bpam6 || !bpav6 || !bcgw2 ||
         !bpcfw ||
@@ -2082,7 +2087,7 @@ static __device__ mem_i64 bp_dr_k(const struct bp_dev_st *s, unsigned int k)
 template <int NT>
 static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
 {
-    struct bp_dev_st *bs = &g_bst[(size_t)blockIdx.x * BP_TILE + off];
+    struct bp_dev_st *bs = &g_bst[(size_t)bp_slot() * BP_TILE + off];
     extern __shared__ int sh[];
     /* LAG 三段的输出按窗放着，组合层要读 */
     static __shared__ mem_fx s_lagv[BP_TILE * BP_LAGD];
@@ -2378,7 +2383,7 @@ static __device__ void pp_batch_t(const unsigned short *ctxs, int off)
                 for (j = 0; j < nk; j++)
                     sh[SPIOFF + t * BP_SK + j] = ix[j];
                 for (j = 0; j < nk; j++)
-                    g_spi[((size_t)(blockIdx.x * BP_TILE + t)) * BP_SK + j] =
+                    g_spi[((size_t)(bp_slot() * BP_TILE + t)) * BP_SK + j] =
                         (unsigned short)ix[j];
             }
         }
@@ -2649,7 +2654,7 @@ template <int NT>
 static __device__ void pp_grad_batch(const unsigned int *tgts, int *loss,
                                      mem_fx *dlogs, double *lps, int off)
 {
-    struct bp_dev_st *bs = &g_bst[(size_t)blockIdx.x * BP_TILE + off];
+    struct bp_dev_st *bs = &g_bst[(size_t)bp_slot() * BP_TILE + off];
     __shared__ double ssum[NT];
     int t, i;
     long long n;
@@ -2737,7 +2742,7 @@ static __device__ void pp_grad_batch(const unsigned int *tgts, int *loss,
 template <int NT>
 static __device__ void pp_back_batch(int off)
 {
-    struct bp_dev_st *bs = &g_bst[(size_t)blockIdx.x * BP_TILE + off];
+    struct bp_dev_st *bs = &g_bst[(size_t)bp_slot() * BP_TILE + off];
     unsigned int u, i, k, ii, n2, j2, kk, uu, dd, jj, nn;
     long long n;
     int t;
@@ -3098,7 +3103,7 @@ static __device__ void pp_back_batch(int off)
 template <int NT>
 static __device__ void pp_back_sp(int off, const unsigned int *tgts)
 {
-    struct bp_dev_st *bs = &g_bst[(size_t)blockIdx.x * BP_TILE + off];
+    struct bp_dev_st *bs = &g_bst[(size_t)bp_slot() * BP_TILE + off];
     extern __shared__ int sh[];
     __shared__ int sp_pos[BP_TILE];
     __shared__ int sp_neg[BP_TILE];
@@ -3116,7 +3121,7 @@ static __device__ void pp_back_sp(int off, const unsigned int *tgts)
     for (t = 0; t < NT; t++)
         for (j2 = threadIdx.x; j2 < (unsigned)g_spk; j2 += blockDim.x) {
             unsigned u2 =
-                g_spi[((size_t)(blockIdx.x * BP_TILE + t)) * BP_SK + j2];
+                g_spi[((size_t)(bp_slot() * BP_TILE + t)) * BP_SK + j2];
 
             if (u2 < (unsigned)BP_HID)
                 atomicOr(&bm[u2 >> 5], 1 << (u2 & 31));

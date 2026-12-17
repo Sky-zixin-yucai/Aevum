@@ -65,25 +65,25 @@ struct bp_dev_net {
     mem_m32 *m1;
     mem_m32 *m2;
     /* Adam 的两份矩。主机从 .act 起步时是零，这里也从零起步。 */
-    double *ame;
-    double *ave;
-    double *am1;
-    double *av1;
-    double *am2;
-    double *av2;
-    double *am6;
-    double *av6;
-    double *cfmw;
-    double *cfvw;
-    double *cvms;
-    double *cvvs;
-    double *cvmn;
-    double *cvvn;
-    double *cvmk;
-    double *cvvk;
+    float *ame;
+    float *ave;
+    float *am1;
+    float *av1;
+    float *am2;
+    float *av2;
+    float *am6;
+    float *av6;
+    float *cfmw;
+    float *cfvw;
+    float *cvms;
+    float *cvvs;
+    float *cvmn;
+    float *cvvn;
+    float *cvmk;
+    float *cvvk;
     /* LAG 的 V 段（16×LAGN）自己的两份矩：它以前没有结算口，账烂在块里。 */
-    double *aml;
-    double *avl;
+    float *aml;
+    float *avl;
     int cf_off;
 };
 
@@ -159,6 +159,19 @@ extern __device__ struct bp_dev_gr *g_led;
 #define BP_TILE 8
 #endif
 extern __device__ struct bp_dev_st *g_bst;
+
+/* 状态槽号：许诺层把槽按「驻留块数」收窄时（g_slot_res>0），超出驻留的块
+ * 排进后面的波、复用前一波的槽，显存只按同时能算的块数给。
+ * g_slot_res=0（默认）时就是自己的块号，与从前逐位一致。
+ * 定义放在本头里（static，翻译单元内一份）：train.cu 把 lang.c 整份包进来，
+ * 设备代码因此只有一个翻译单元，host 侧 cudaMemcpyToSymbol 打的就是这一份。 */
+static __device__ int g_slot_res = 0;
+static __device__ __forceinline__ int bp_slot(void)
+{
+    return g_slot_res > 0
+               ? (int)((unsigned int)blockIdx.x % (unsigned int)g_slot_res)
+               : (int)blockIdx.x;
+}
 /*
  * 激活稀疏度：0 稠密；>0 每窗只保留 |h| 最大的 g_spk 个通道汇回嵌入。
  * 前向一稀疏，梯度自然只在同几行非零，反传才谈得上「真而少算」。
