@@ -1217,8 +1217,8 @@ typedef struct side_hd {
 } side_hd;
 
 typedef struct side_mom {
-    float *m[8];
-    float *v[8];
+    bp_opt *m[8];
+    bp_opt *v[8];
     size_t n[8];
 } side_mom;
 
@@ -1281,7 +1281,10 @@ static int side_read_raw(const char *mp, const char *name, void *buf, size_t byt
     return ok;
 }
 
-/* 盘上 mom.bin 仍旧是 double（老档照读）：写时抬成 double，读时压回 float。 */
+/* 盘上 mom.bin 就是 double，和显存里的两份矩同一个宽度：
+ * 写时主机缓冲直拷，读时直灌，中间不再经过任何 float。
+ * 前提是 bp_opt 本身为 double（lang_dev.h 的 typedef），改动时这里会先报警。 */
+static_assert(sizeof(bp_opt) == sizeof(double), "mom.bin 按 double 落盘，bp_opt 必须是 double");
 static size_t mom_bytes(const side_mom *s)
 {
     size_t i, t = 0;
@@ -1295,39 +1298,28 @@ static int mom_write(const char *mp, const side_mom *s)
 {
     size_t bytes = mom_bytes(s);
     double *h = (double *)malloc(bytes);
-    float *f = (float *)malloc(bytes / 2);
-    size_t off = 0, k = 0;
+    size_t off = 0;
     int i, ok = 1;
 
-    if (h == NULL || f == NULL) {
-        if (h) free(h);
-        if (f) free(f);
+    if (h == NULL)
         return 0;
-    }
     for (i = 0; i < 8; i++) {
-        if (cudaMemcpy(f + k, s->m[i], s->n[i] * sizeof(float),
+        if (cudaMemcpy(h + off, s->m[i], s->n[i] * sizeof(double),
                        cudaMemcpyDeviceToHost) != cudaSuccess) {
             ok = 0;
             break;
         }
-        for (size_t q = 0; q < s->n[i]; q++)
-            h[off + q] = (double)f[k + q];
         off += s->n[i];
-        k += s->n[i];
-        if (cudaMemcpy(f + k, s->v[i], s->n[i] * sizeof(float),
+        if (cudaMemcpy(h + off, s->v[i], s->n[i] * sizeof(double),
                        cudaMemcpyDeviceToHost) != cudaSuccess) {
             ok = 0;
             break;
         }
-        for (size_t q = 0; q < s->n[i]; q++)
-            h[off + q] = (double)f[k + q];
         off += s->n[i];
-        k += s->n[i];
     }
     if (ok)
         ok = side_write_raw(mp, "mom.bin", h, bytes);
     free(h);
-    free(f);
     return ok;
 }
 
@@ -1335,42 +1327,30 @@ static int mom_read(const char *mp, const side_mom *s)
 {
     size_t bytes = mom_bytes(s);
     double *h = (double *)malloc(bytes);
-    float *f = (float *)malloc(bytes / 2);
-    size_t off = 0, k = 0;
+    size_t off = 0;
     int i, ok = 1;
 
-    if (h == NULL || f == NULL) {
-        if (h) free(h);
-        if (f) free(f);
+    if (h == NULL)
         return 0;
-    }
     if (!side_read_raw(mp, "mom.bin", h, bytes)) {
         free(h);
-        free(f);
         return 0;
     }
     for (i = 0; i < 8; i++) {
-        for (size_t q = 0; q < s->n[i]; q++)
-            f[k + q] = (float)h[off + q];
-        if (cudaMemcpy(s->m[i], f + k, s->n[i] * sizeof(float),
+        if (cudaMemcpy(s->m[i], h + off, s->n[i] * sizeof(double),
                        cudaMemcpyHostToDevice) != cudaSuccess) {
             ok = 0;
             break;
         }
         off += s->n[i];
-        k += s->n[i];
-        for (size_t q = 0; q < s->n[i]; q++)
-            f[k + q] = (float)h[off + q];
-        if (cudaMemcpy(s->v[i], f + k, s->n[i] * sizeof(float),
+        if (cudaMemcpy(s->v[i], h + off, s->n[i] * sizeof(double),
                        cudaMemcpyHostToDevice) != cudaSuccess) {
             ok = 0;
             break;
         }
         off += s->n[i];
-        k += s->n[i];
     }
     free(h);
-    free(f);
     return ok;
 }
 
@@ -1860,36 +1840,42 @@ static int learn_from(const char *p, struct mem_learn *ml)
  * 步长必然一路滑到 30 再也回不来；这里改回 90~900。 */
 static double ae_lo(void)
 {
-    static double v = -1.0;
+    static int inited = 0;
+    static double v = 3e-4;
 
-    if (v < 0.0) {
+    if (!inited) {
         const char *e = getenv("AELO");
 
         v = e ? atof(e) : 3e-4;
+        inited = 1;
     }
     return v;
 }
 
 static double ae_hi(void)
 {
-    static double v = -1.0;
+    static int inited = 0;
+    static double v = 3e-3;
 
-    if (v < 0.0) {
+    if (!inited) {
         const char *e = getenv("AEHI");
 
         v = e ? atof(e) : 3e-3;
+        inited = 1;
     }
     return v;
 }
 
 static double ae_mid(void)
 {
-    static double v = -1.0;
+    static int inited = 0;
+    static double v = 9.486832980505138e-04;
 
-    if (v < 0.0) {
+    if (!inited) {
         const char *e = getenv("AEMID");
 
         v = e ? atof(e) : 9.486832980505138e-04;   /* sqrt(3e-4*3e-3) = lock 287 */
+        inited = 1;
     }
     return v;
 }
@@ -1903,11 +1889,11 @@ static double ae_mid(void)
 #define CT_AMN (BP_LAGD * BP_LAGN)
 
 /* 盘上仍旧存 double（老 ckpt 照读），设备里已是 float：进出各转一道。 */
-static int ct_write(const char *path, const mem_fx *dl, const float *am,
-                    const float *av, long long step)
+static int ct_write(const char *path, const mem_fx *dl, const bp_opt *am,
+                    const bp_opt *av, long long step)
 {
-    float *fm;
-    float *fv;
+    bp_opt *fm;
+    bp_opt *fv;
     size_t i;
     FILE *f = fopen(path, "wb");
     mem_fx *hl;
@@ -1930,15 +1916,15 @@ static int ct_write(const char *path, const mem_fx *dl, const float *am,
     }
     cudaMemcpy(hl, dl, (size_t)CT_LAGN * sizeof(mem_fx),
                cudaMemcpyDeviceToHost);
-    fm = (float *)malloc((size_t)CT_AMN * sizeof(float));
-    fv = (float *)malloc((size_t)CT_AMN * sizeof(float));
+    fm = (bp_opt *)malloc((size_t)CT_AMN * sizeof(bp_opt));
+    fv = (bp_opt *)malloc((size_t)CT_AMN * sizeof(bp_opt));
     if (fm != NULL && fv != NULL) {
-        cudaMemcpy(fm, am, (size_t)CT_AMN * sizeof(float),
+        cudaMemcpy(fm, am, (size_t)CT_AMN * sizeof(bp_opt),
                    cudaMemcpyDeviceToHost);
-        cudaMemcpy(fv, av, (size_t)CT_AMN * sizeof(float),
+        cudaMemcpy(fv, av, (size_t)CT_AMN * sizeof(bp_opt),
                    cudaMemcpyDeviceToHost);
         for (i = 0; i < (size_t)CT_AMN; i++) {
-            hm[i] = (double)fm[i];
+                hm[i] = (double)fm[i];
             hv[i] = (double)fv[i];
         }
     }
@@ -1960,11 +1946,11 @@ static int ct_write(const char *path, const mem_fx *dl, const float *am,
     return ok;
 }
 
-static int ct_read(const char *path, mem_fx *dl, float *am, float *av,
+static int ct_read(const char *path, mem_fx *dl, bp_opt *am, bp_opt *av,
                    long long *step)
 {
-    float *fm;
-    float *fv;
+    bp_opt *fm;
+    bp_opt *fv;
     size_t i;
     FILE *f = fopen(path, "rb");
     mem_fx *hl;
@@ -1993,16 +1979,16 @@ static int ct_read(const char *path, mem_fx *dl, float *am, float *av,
     if (ok) {
         cudaMemcpy(dl, hl, (size_t)CT_LAGN * sizeof(mem_fx),
                    cudaMemcpyHostToDevice);
-        fm = (float *)malloc((size_t)CT_AMN * sizeof(float));
-        fv = (float *)malloc((size_t)CT_AMN * sizeof(float));
+        fm = (bp_opt *)malloc((size_t)CT_AMN * sizeof(bp_opt));
+        fv = (bp_opt *)malloc((size_t)CT_AMN * sizeof(bp_opt));
         if (fm != NULL && fv != NULL) {
             for (i = 0; i < (size_t)CT_AMN; i++) {
-                fm[i] = (float)hm[i];
+                fm[i] = (bp_opt)hm[i];
                 fv[i] = (float)hv[i];
             }
-            cudaMemcpy(am, fm, (size_t)CT_AMN * sizeof(float),
+            cudaMemcpy(am, fm, (size_t)CT_AMN * sizeof(bp_opt),
                        cudaMemcpyHostToDevice);
-            cudaMemcpy(av, fv, (size_t)CT_AMN * sizeof(float),
+            cudaMemcpy(av, fv, (size_t)CT_AMN * sizeof(bp_opt),
                        cudaMemcpyHostToDevice);
         }
         if (fm) free(fm);
@@ -2181,11 +2167,11 @@ int main(int argc, char **argv)
     mem_fx *dpos = NULL;
     mem_fx *dlag = NULL;
     mem_m32 *dme = NULL, *dm1 = NULL, *dm2 = NULL;
-    float *dame = NULL, *dave = NULL, *dam1 = NULL, *dav1 = NULL;
-    float *dam2 = NULL, *dav2 = NULL, *dam6 = NULL, *dav6 = NULL;
-    float *dcfm = NULL, *dcfv = NULL, *dcsm = NULL, *dcsv = NULL;
-    float *dcnm = NULL, *dcnv = NULL, *dckm = NULL, *dckv = NULL;
-    float *daml = NULL, *davl = NULL;
+    bp_opt *dame = NULL, *dave = NULL, *dam1 = NULL, *dav1 = NULL;
+    bp_opt *dam2 = NULL, *dav2 = NULL, *dam6 = NULL, *dav6 = NULL;
+    bp_opt *dcfm = NULL, *dcfv = NULL, *dcsm = NULL, *dcsv = NULL;
+    bp_opt *dcnm = NULL, *dcnv = NULL, *dckm = NULL, *dckv = NULL;
+    bp_opt *daml = NULL, *davl = NULL;
     double *dlp = NULL, *hlp = NULL;
     struct bp_dev_gr *dled = NULL;
     unsigned short *dctx;
@@ -2399,7 +2385,7 @@ int main(int argc, char **argv)
 #undef ALLOC
     /* 成熟度和 Adam 的两份矩：成熟度从 .act 里跟着来，矩从零起步。 */
 #define ALLOCB(dstp, cnt) cudaMalloc((void **)&dstp, (size_t)(cnt))
-#define ALLOCD(dstp, cnt) cudaMalloc((void **)&dstp, (size_t)(cnt) * sizeof(float))
+#define ALLOCD(dstp, cnt) cudaMalloc((void **)&dstp, (size_t)(cnt) * sizeof(bp_opt))
     ALLOCB(dme, (size_t)SZ_E * sizeof(mem_m32));
     ALLOCB(dm1, (size_t)SZ_W1 * sizeof(mem_m32));
     ALLOCB(dm2, (size_t)SZ_WP * sizeof(mem_m32));
@@ -2423,24 +2409,24 @@ int main(int argc, char **argv)
     ALLOCD(davl, BPSZ_LAG);
 #undef ALLOCB
 #undef ALLOCD
-    cudaMemset(dame, 0, (size_t)SZ_E * sizeof(float));
-    cudaMemset(dave, 0, (size_t)SZ_E * sizeof(float));
-    cudaMemset(dam1, 0, (size_t)SZ_W1 * sizeof(float));
-    cudaMemset(dav1, 0, (size_t)SZ_W1 * sizeof(float));
-    cudaMemset(dam2, 0, (size_t)SZ_WP * sizeof(float));
-    cudaMemset(dav2, 0, (size_t)SZ_WP * sizeof(float));
-    cudaMemset(dam6, 0, (size_t)SZ_W2 * sizeof(float));
-    cudaMemset(dav6, 0, (size_t)SZ_W2 * sizeof(float));
-    cudaMemset(dcfm, 0, (size_t)SZ_CF * sizeof(float));
-    cudaMemset(dcfv, 0, (size_t)SZ_CF * sizeof(float));
-    cudaMemset(dcsm, 0, (size_t)SZ_CS * sizeof(float));
-    cudaMemset(dcsv, 0, (size_t)SZ_CS * sizeof(float));
-    cudaMemset(dcnm, 0, (size_t)SZ_CN * sizeof(float));
-    cudaMemset(dcnv, 0, (size_t)SZ_CN * sizeof(float));
-    cudaMemset(dckm, 0, (size_t)SZ_CVK * sizeof(float));
-    cudaMemset(dckv, 0, (size_t)SZ_CVK * sizeof(float));
-    cudaMemset(daml, 0, (size_t)BPSZ_LAG * sizeof(float));
-    cudaMemset(davl, 0, (size_t)BPSZ_LAG * sizeof(float));
+    cudaMemset(dame, 0, (size_t)SZ_E * sizeof(bp_opt));
+    cudaMemset(dave, 0, (size_t)SZ_E * sizeof(bp_opt));
+    cudaMemset(dam1, 0, (size_t)SZ_W1 * sizeof(bp_opt));
+    cudaMemset(dav1, 0, (size_t)SZ_W1 * sizeof(bp_opt));
+    cudaMemset(dam2, 0, (size_t)SZ_WP * sizeof(bp_opt));
+    cudaMemset(dav2, 0, (size_t)SZ_WP * sizeof(bp_opt));
+    cudaMemset(dam6, 0, (size_t)SZ_W2 * sizeof(bp_opt));
+    cudaMemset(dav6, 0, (size_t)SZ_W2 * sizeof(bp_opt));
+    cudaMemset(dcfm, 0, (size_t)SZ_CF * sizeof(bp_opt));
+    cudaMemset(dcfv, 0, (size_t)SZ_CF * sizeof(bp_opt));
+    cudaMemset(dcsm, 0, (size_t)SZ_CS * sizeof(bp_opt));
+    cudaMemset(dcsv, 0, (size_t)SZ_CS * sizeof(bp_opt));
+    cudaMemset(dcnm, 0, (size_t)SZ_CN * sizeof(bp_opt));
+    cudaMemset(dcnv, 0, (size_t)SZ_CN * sizeof(bp_opt));
+    cudaMemset(dckm, 0, (size_t)SZ_CVK * sizeof(bp_opt));
+    cudaMemset(dckv, 0, (size_t)SZ_CVK * sizeof(bp_opt));
+    cudaMemset(daml, 0, (size_t)BPSZ_LAG * sizeof(bp_opt));
+    cudaMemset(davl, 0, (size_t)BPSZ_LAG * sizeof(bp_opt));
     /* 动量接上：主件八张表的 m/√v 不再每段从零起（LAG 那两张由 .ct 带）。
      * 文件不在就还是从零，行为和以前一样。 */
     memset(&sm, 0, sizeof(sm));
@@ -2777,7 +2763,7 @@ int main(int argc, char **argv)
          * 不给这一格时，行为与从前完全一样。 */
         int eta_fixed = 0;
         double eta_fix_val = 0.0;
-        if (argc > 18 && atof(argv[18]) > 0.0) {
+        if (argc > 18 && atof(argv[18]) != 0.0) {
             eta = atof(argv[18]);
             eta_fix_val = eta;
             eta_fixed = 1;
@@ -3545,7 +3531,11 @@ int main(int argc, char **argv)
                             free(h0);
                             fflush(stdout);
                         }
+                        /* AEPIN 非空即开的老判据把 AEPIN=0 也当成开：连跑里关不掉钉长，
+                         * 每块白花 4~5 秒（6 块 9 万样本从 5,000+ 掉到 2,106）。
+                         * 现在 0 就是关，别的值（含空）按开。 */
                         if (dn0 != NULL && getenv("AEPIN") != NULL &&
+                            strcmp(getenv("AEPIN"), "0") != 0 &&
                             *getenv("AEPIN") != '\0') {
                             int nb = (BP_OUT + 127) / 128;
                             k_pin_rows<<<nb, 128>>>(de, dn0, BP_OUT, BP_EMB);
@@ -3650,9 +3640,17 @@ int main(int argc, char **argv)
                     if (acc_n > 0)
                         seg_last = acc_now / (double)acc_n;
                     printf("SEG done=%lld total=%lld ms=%.1f loss=%.4f fp=%llu lock=%d lr=%.4f%%\n",
-                           (long long)(done - (nextSegD - segLen)), base_step + done,
+                           (long long)done, base_step + done,
                            (double)t_set, acc_n > 0 ? acc_now / (double)acc_n : seg_last, 0ULL,
                            (int)lr_last, eta_eff * 100.0);
+                    /* 块行（驱动那边的"段"）：一块一条，和 SEG 同一个边界、同一个数。
+                     * 原来那条 PROG 按全局 10,000 打点，和 15,000 的块错位，最后一块
+                     * 落在循环外，一块段行都打不出来。 */
+                    printf("PROG done=%lld ce=%.4f eta=%.6f lock=%d\n",
+                           (long long)(base_step + done),
+                           acc_n > 0 ? acc_now / (double)acc_n : seg_last, eta_eff,
+                           (int)lr_last);
+                    fflush(stdout);
                     fflush(stdout);
                     {
                         void *sa4 = NULL;
@@ -3680,12 +3678,17 @@ int main(int argc, char **argv)
             {
                 static long long nextg = -1;
                 static long long capg = 0;
+                /* 打点间隔跟段长走：段界是 AESEG（=批），PROG 也按批打，一块一行；
+                 * 以前钉死 1 万，和 15,000 的批对不齐，一次跨两格还会重复打。 */
+                const char *es9 = getenv("AESEG");
+
+                long long pstep = (es9 != NULL && atoll(es9) > 0) ? atoll(es9) : 10000;
 
                 if (nextg < 0) {
                     const char *ep = getenv("AEPROBE");
 
                     capg = ep != NULL ? atoll(ep) : 0;
-                    nextg = ((base_step + done) / 10000 + 1) * 10000;
+                    nextg = ((base_step + done) / pstep + 1) * pstep;
                 }
                 while (capg > 0 && base_step + done >= nextg && nextg <= capg) {
                     double lp = 0.0;
@@ -3694,14 +3697,14 @@ int main(int argc, char **argv)
                     for (q4 = 0; q4 < bt; q4++)
                         lp += hlp[q4];
                     lp /= (double)(bt > 0 ? bt : 1);
-                    /* 走 stdout 并与 EVAL 同一条流：两条管道各自缓冲，跨流合并的先后
-                     * 没有保证；一旦 PROG 抢在 EVAL 前面到驱动，块行的留出就会拿到
-                     * 上一块的数（实测滞后一块）。这里统一成 stdout + 立刻 flush。 */
+                    /* hlp 里存的是取负后的 Q20 损失，所以这里要取反才是正的 nats：
+                     * 之前误把 -lp 改成 lp，驱动收到 ce=-10.6xxx，正则匹配不上，
+                     * 一块段行都落不下来（这正是"少打印一条段"的真正原因）。 */
                     printf("PROG done=%lld ce=%.4f eta=%.6f lock=%d\n",
                             (long long)(base_step + done), -lp, eta_eff,
                             (int)lr_last);
                     fflush(stdout);
-                    nextg += 10000;
+                    nextg += pstep;
                 }
             }
             /* 中途检查点：进程不退出，按样本间隔滚动落盘。
@@ -3904,6 +3907,12 @@ int main(int argc, char **argv)
                 fp = fp * 131 + blob[k];
             printf("gpu fp %llu step %u lock %d\n", fp,
                    (mem_u32)(base_step + done), (int)lr_last);
+            /* 最后一块也要一条 PROG：它落在循环之外，只靠循环里那条就打不出来。 */
+            printf("PROG done=%lld ce=%.4f eta=%.6f lock=%d\n",
+                   (long long)(base_step + done),
+                   acc_n > 0 ? acc_now / (double)acc_n : (chk > 0.0 ? chk : seg_last),
+                   eta_eff, (int)lr_last);
+            fflush(stdout);
             printf("SEG done=%lld total=%lld ms=%.1f loss=%.4f fp=%llu lock=%d lr=%.4f%%\n",
                    done, base_step + done, ms,
                    acc_n > 0 ? acc_now / (double)acc_n : (chk > 0.0 ? chk : seg_last), fp,

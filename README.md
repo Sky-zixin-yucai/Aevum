@@ -44,7 +44,7 @@ Code is MPL-2.0. Models, motions and textures keep their own licenses; putting t
 | x86 kernel | Boots in QEMU, 3R arm control, ring3 tasks, COW fork, signals, pipes, console fds, pool stress | FS, ELF loader, SMP; features frozen |
 | Fortuna | Boots in QEMU RV32 `virt` and on the RV32 machine, U-mode shell, fork/wait, signals, pipes, FortunaFS, demand-paged shards, memoria as pid 2 | swap, COW, `mmap`, nested directories, full job control |
 | RV32 machine | Loads Fortuna ELFs into a Win32 window at ~62 fps instruction budget, console build runs the same images | virtio-blk/net devices, window resize |
-| Behaviour intelligence | 16384-entry vocabulary covering the corpus with zero unknowns; 12M-step weights migrated, a whole step runs on the card and matches the host bit for bit | Not yet retrained to convergence under the 16384 table |
+| Behaviour intelligence | 12M-parameter token-level language model on a 50,257 BPE table, 59 shards of corpus, holdout 9.89 nats (best 9.8927); one step on the card matches the host bit for bit | Holdout has stopped moving; architecture not yet changed |
 
 ## Render engine
 
@@ -236,7 +236,7 @@ The full P2–P8 construction log lives in [`src/kernel/host/console/robot/READM
 | File system | Read-only ramfs with the test binaries, plus FortunaFS v1 on virtio-blk: create, append, truncate, remove, rename, inode and root directory writeback |
 | Devices | virtio-blk legacy and modern MMIO with an 8-slot write-through cache; virtio-net; PCIe/xHCI/USB host stack, HCI, L2CAP/RFCOMM, HFP SLC, A2DP source |
 | memoria | `memoria` as PID 2, 10 Hz, 462 KB of weights resident in its own shard |
-| Behaviour intelligence | Character-level fixed-point Q20, 16384-entry vocabulary, 1,447,936 parameters, running on host and GPU |
+| Behaviour intelligence | Cognition core stays character-level fixed-point Q20, 1,447,936 parameters, 16 inputs of kernel truth at 10 Hz; beside it the language model is token-level, 12M on a 50,257 table |
 | Machine | `tools/machine/` boots these ELFs in a window or a console, no QEMU |
 
 #### Virtual memory and shards
@@ -275,17 +275,25 @@ The build is clang + `ld.lld`, `--target=riscv32-unknown-elf -march=rv32imac -ma
 
 #### Behaviour intelligence
 
-The object of learning moves from data that is guessed back to the world it stands in: no dataset built, just the next character as it arrives. The ceiling on scale moves from compute to bandwidth with it.
+The object of learning moves from data that is guessed back to the world it stands in: no dataset built, just the next token as it arrives off a shard. What changed since the first version of this section is that there is now a real model under that sentence and a number that can be argued with.
 
-Now, a hundred billion is one personal machine, one minute. 40 GB of weights laid out as 9,765,625 pages of 4 KiB on a single 1 TB NVMe drive, one per cent touched per step along a ring; the machine is an i5-14600K with 32 GB of memory, an RTX 5060 Ti, and a consumer SSD.
+The shape is token level: 12M parameters, 50,257-entry BPE table, context 64, hidden 3,328, attention width 128, VQ codebook 8. The corpus is 59 shards, 25.1 GB, about 12.5 billion tokens, eaten 10,000 samples at a time. One RTX 5060 Ti holds about 5,300 samples per second.
+
+The number: holdout cross-entropy 9.89 nats, best 9.8927, against training loss 9.75–9.85 on the same segments. That gap is the honest state of the thing — it is fitting the shard in front of it faster than it is learning the language on the shard it has never seen.
+
+Step is addressed as a lattice index, `lock = eta × 302,672`, never as a bare float. A midpoint goes out with a ±20% band and the engine picks inside it; the midpoint itself walks one lattice step at a time, judged only by the holdout: a new low presses one step down for free, three segments with no effect move one step, and past zero the step turns negative — an anti-learning rate that eats the overshoot it just produced. That negative step recovered 0.030 nats of overshoot in twelve segments, and the deepest point that still helped was around lock -700 (2.4e-3); past it the run collapses instead of improving.
+
+Honest limits. 9.89 nats is a perplexity of roughly 19,900, against 10.82 nats / 50,257 for picking uniformly at random — 2.5× better than blind guessing, no more. Generation through `src/kernel/common/skill/lang/chat_talk.py` returns real words (人民币汇率, 跆拳道, 文化遗址) that refuse to become a sentence, and greedy decoding falls back to commas. And the 12M budget is more than half embedding: the 50,257 × 128 table alone is 6.43M.
+
+The medium was already shown not to be the wall. 40 GB of weights as 9,765,625 pages of 4 KiB on a single 1 TB NVMe drive, one per cent touched per step along a ring; the machine was an i5-14600K with 32 GB of memory, an RTX 5060 Ti, and a consumer SSD.
 
 - Writing the file: 87.7 s at 435 MB/s.
 - Training: 60 s for 45 steps, 4.5 billion parameter-passes, 17,166 MB read and written, 571 MB/s effective, 0.75 G multiply-adds per second on the compute side.
 - One full pass over the 40 GB: 102 steps, 136 seconds.
 
-What ran was a capability test, not a convergence run: pseudorandom initial values, no corpus fed. It shows this road runs on personal hardware; it does not show the model has learned. Laying 40 GB onto a disk and putting it through page-by-page reads, writes and fixed-point multiply-adds is the step that used to be out of reach.
+That was a capability test, not a convergence run: pseudorandom initial values, no corpus fed. It shows this road runs on personal hardware; it does not show the model has learned.
 
-Scale is also capped by data. The corpus is 380 million characters: enough for the 1.45 M-parameter structure a dozen times over, not enough for a hundred billion, which would want 200 billion.
+Scale is no longer capped by data. 12.5 billion tokens is far more than a 12M model can absorb in a useful pass; the binding constraint has moved back to the model itself and to the step schedule that drives it.
 
 The media has to be named. An NVMe drive writes at 1,915 MB/s, so 40 GB lands in 21 seconds; a USB-attached exFAT drive at 15–35 MB/s takes 20–39 minutes for the same 40 GB.
 

@@ -26,6 +26,12 @@
 #ifndef BP_MEM_M32_DEFINED
 #define BP_MEM_M32_DEFINED
 typedef mem_i32 mem_m32;   /* 成熟度：int32 存，可以超过 160 */
+#ifndef BP_OPT_DEFINED
+#define BP_OPT_DEFINED
+/* Adam 两份矩的存储类型：double。float 只有 24 位有效位，
+ * m/v 的 EMA 每步都被截一次，步长历史失真。 */
+typedef double bp_opt;
+#endif
 #endif
 
 /* 宿主/编辑器：没有 nvcc 就没有 __device__ 和块下标，这里退化一套。
@@ -33,6 +39,16 @@ typedef mem_i32 mem_m32;   /* 成熟度：int32 存，可以超过 160 */
  * 这个开关就两头都落空。若 cuda_ide.h 已经把这一层铺好（AE_CUDA_IDE_H
  * 已定义），就不再重复定义，免得两份 blockIdx 打架。 */
 #if !defined(__CUDACC__)
+/* 宿主编译器没有 __forceinline__（MSVC 是单下划线 __forceinline，gcc 是
+ * inline + always_inline 属性）。不补这一条，`static __forceinline__ int f(void)`
+ * 里的 __forceinline__ 会被当成隐式 int，报"缺少类型说明符 - 假定为 int"。 */
+#ifndef __forceinline__
+#if defined(_MSC_VER)
+#define __forceinline__ __forceinline
+#else
+#define __forceinline__ inline __attribute__((always_inline))
+#endif
+#endif
 #ifndef AE_CUDA_IDE_H
 #define __device__
 #define __syncthreads() ((void)0)
@@ -65,25 +81,25 @@ struct bp_dev_net {
     mem_m32 *m1;
     mem_m32 *m2;
     /* Adam 的两份矩。主机从 .act 起步时是零，这里也从零起步。 */
-    float *ame;
-    float *ave;
-    float *am1;
-    float *av1;
-    float *am2;
-    float *av2;
-    float *am6;
-    float *av6;
-    float *cfmw;
-    float *cfvw;
-    float *cvms;
-    float *cvvs;
-    float *cvmn;
-    float *cvvn;
-    float *cvmk;
-    float *cvvk;
+    bp_opt *ame;
+    bp_opt *ave;
+    bp_opt *am1;
+    bp_opt *av1;
+    bp_opt *am2;
+    bp_opt *av2;
+    bp_opt *am6;
+    bp_opt *av6;
+    bp_opt *cfmw;
+    bp_opt *cfvw;
+    bp_opt *cvms;
+    bp_opt *cvvs;
+    bp_opt *cvmn;
+    bp_opt *cvvn;
+    bp_opt *cvmk;
+    bp_opt *cvvk;
     /* LAG 的 V 段（16×LAGN）自己的两份矩：它以前没有结算口，账烂在块里。 */
-    float *aml;
-    float *avl;
+    bp_opt *aml;
+    bp_opt *avl;
     int cf_off;
 };
 

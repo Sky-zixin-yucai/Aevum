@@ -22,6 +22,18 @@
  */
 #define BSHIFT 20
 /*
+ * 虚拟精度：权重恒为 Q20（一个字的位宽不变），只把"梯度攒账"那一段往下多留
+ * BP_VQ 位。Q20 下一个乘积不足 2^20 就被右移抹成 0，攒不起来；多留 8 位以后
+ * 门槛降到 2^12，同一个乘积至少留下尾数。账仍是 int64，内存不涨。
+ * BP_VQ=0 时全部位移与 898300c 逐位相同。
+ */
+#ifndef BP_VQ
+#define BP_VQ 0
+#endif
+#define BVQ (1LL << BP_VQ)
+#define BVQSH (BSHIFT - BP_VQ)
+/* 动量账（m/v）用 double 存，见 lang_dev.h 的 bp_opt。 */
+/*
  * 直读旁路：窗口末尾几个词的嵌入直接叠进输出空间，不经 bpwp 的隐层投影。
  * 密度的图装在 bpe 里，只有这条通路能让输出层直接读到它。
  * BP_DR_W 取几位；BP_DR_GAIN 是这一项的强度（Q16，65536 = 1.0）。
@@ -110,25 +122,22 @@ __device__ unsigned long long bp_a_hi = 0ULL;   /* > 50% */
 
 /* 一步 Adam：返回 Q20 位移（未乘成熟度）。结算和反向两边都要用。
  * 学习率走 double：没有整数截断，也没有任何夹子的位置。 */
-BP_PPF mem_i64 bp_adam(float *m, float *v, mem_i64 grad, double lr)
+BP_PPF mem_i64 bp_adam(double *m, double *v, mem_i64 grad, double lr)
 {
-    /* 存储改 float：显存减半、搬运减半；算仍旧 double，抬成 double 算完再写回。 */
-    double mm = (double)*m;
-    double vv = (double)*v;
+    /* 动量账就是 double：存的是 double，算的也是 double，中间不落任何低精度。
+     * 这版与"改精度"之前的实现逐句相同。 */
     double g = (double)grad / (double)BONE;
 #ifdef BP_DEVICE
     atomicAdd(&bp_touch_n, 1ULL);
 #endif
 
     /* 一阶矩、二阶矩照标准 EMA 累积：m = 0.9m + 0.1g，v = 0.999v + 0.001g²；
-     * 不再对“第一次触碰”另开一支。 */
-    mm = mm * 0.9 + g * 0.1;
-    vv = vv * 0.999 + g * g * 0.001;
-    *m = (float)mm;
-    *v = (float)vv;
+     * 不对"第一次触碰"另开一支。 */
+    *m = *m * 0.9 + g * 0.1;
+    *v = *v * 0.999 + g * g * 0.001;
 #ifdef BP_DEVICE
     {
-        double a = fabs(mm) / (sqrt(vv) + 1e-6);
+        double a = fabs(*m) / (sqrt(*v) + 1e-6);
 
         if (a < 0.05)
             atomicAdd(&bp_a_lo, 1ULL);
@@ -139,7 +148,7 @@ BP_PPF mem_i64 bp_adam(float *m, float *v, mem_i64 grad, double lr)
     }
 #endif
     {
-        double s = (mm / (sqrt(vv) + 1e-6)) * lr;
+        double s = (*m / (sqrt(*v) + 1e-6)) * lr;
 
         /* 截断会把每一格的小步都抹成 0（而且是朝零抹，带系统性缩水）。
          * 四舍五入把这一步的分辨率翻一倍，且不再偏心。 */
@@ -148,6 +157,16 @@ BP_PPF mem_i64 bp_adam(float *m, float *v, mem_i64 grad, double lr)
 }
 
 #define BP_META_CAP 160
+/*
+ * 虚拟成熟度上限（许诺层）：乘子是 (CAP + m)/CAP，m 封在 CAP 时上限恒为 2 倍，
+ * 所以把 CAP 从 160 改到 320 也读不出差别——是公式把天花板锁死在 2，不是精度不够。
+ * 这里不改任何一步的 Q20 算术（真精度局限照旧），只让"分数"这一侧的许诺额度放大
+ * BP_VP 倍：m 可以记到 CAP*BP_VP，乘子随之到 1+BP_VP 倍。BP_VP=1 与老行为逐位相同。
+ */
+#ifndef BP_VP
+#define BP_VP 1
+#endif
+#define BP_META_VCAP (BP_META_CAP * BP_VP)
 #define BP_META_FLOOR 32
 #define BP_REL_DEN 2048  /* 相对步长：一步最多走自身幅度的 1/2048 */
 #define BP_META_EVENTQ 104858LL /* 0.10 的 Q20 上取整，判"有进展"用整数比 */
@@ -257,19 +276,19 @@ static mem_m32 *bpm2;
  * 的后半截。这里用 double 只因为开方在定点上要额外一张近似表，
  * 每步三十多万次开方，double 也就是一毫秒，不值得为它再造一套常数。
  */
-static float *bpam1;
-static float *bpam2;
-static float *bpame;
-static float *bpav1;
-static float *bpam6;   /* 第二层组合权重的一阶动量 */
-static float *bpav6;   /* 第二阶 */
+static bp_opt *bpam1;
+static bp_opt *bpam2;
+static bp_opt *bpame;
+static bp_opt *bpav1;
+static bp_opt *bpam6;   /* 第二层组合权重的一阶动量 */
+static bp_opt *bpav6;   /* 第二阶 */
 static mem_i64 *bcgw2;  /* 第二层组合权重的批梯度 */
-static float *bpav2;
-static float *bpave;
+static bp_opt *bpav2;
+static bp_opt *bpave;
 /* LAG 的 V 段（16×LAGN）：账、两份矩。它以前只有账没有结算口。 */
 static mem_i64 *bcglag;
-static float *bpaml;
-static float *bpavl;
+static bp_opt *bpaml;
+static bp_opt *bpavl;
 
 /*
  * 基线和对数概率的差都改走 Q20 定点：原来用 double 存，主机与显卡的 log()
@@ -309,11 +328,11 @@ static mem_fx bpdx[BP_CTX * BP_EMB];
  */
 static int bp_batchn = 1;      /* 一批几步，1 就是老路子 */
 static int bp_batchn_now;      /* 这一批已经记了几步 */
-static float *bcfmw, *bcfvw;   /* BP_HID × BP_IN，差分组合的动量账 */
+static bp_opt *bcfmw, *bcfvw;   /* BP_HID × BP_IN，差分组合的动量账 */
 static mem_i64 *bcfgcf;         /* BP_HID × BP_IN，差分组合的批账 */
-static float *bcvmk, *bcvvk;   /* 局部核的动量账 */
-static float *bcvmn, *bcvvn;   /* 子核幅度的动量账 */
-static float *bcvms, *bcvvs;   /* BP_HID，局部增益的动量账 */
+static bp_opt *bcvmk, *bcvvk;   /* 局部核的动量账 */
+static bp_opt *bcvmn, *bcvvn;   /* 子核幅度的动量账 */
+static bp_opt *bcvms, *bcvvs;   /* BP_HID，局部增益的动量账 */
 static mem_i64 *bcgck;          /* 局部核的批账 */
 static mem_i64 *bcgcn;          /* 子核幅度的批账 */
 static mem_i64 *bcgcs;          /* BP_HID */
@@ -575,22 +594,22 @@ void bp_init(void)
     bpme = (mem_m32 *)calloc((size_t)BP_OUT * BP_EMB, sizeof(mem_m32));
     bpm1 = (mem_m32 *)calloc((size_t)BP_HID * BP_IN, sizeof(mem_m32));
     bpm2 = (mem_m32 *)calloc((size_t)BP_HID * BP_EMB, sizeof(mem_m32));
-    bpame = (float *)calloc((size_t)BP_OUT * BP_EMB, sizeof(float));
-    bpam1 = (float *)calloc((size_t)BP_HID * BP_IN, sizeof(float));
-    bpam2 = (float *)calloc((size_t)BP_HID * BP_EMB, sizeof(float));
-    bpave = (float *)calloc((size_t)BP_OUT * BP_EMB, sizeof(float));
-    bpav1 = (float *)calloc((size_t)BP_HID * BP_IN, sizeof(float));
-    bpav2 = (float *)calloc((size_t)BP_HID * BP_EMB, sizeof(float));
+    bpame = (bp_opt *)calloc((size_t)BP_OUT * BP_EMB, sizeof(bp_opt));
+    bpam1 = (bp_opt *)calloc((size_t)BP_HID * BP_IN, sizeof(bp_opt));
+    bpam2 = (bp_opt *)calloc((size_t)BP_HID * BP_EMB, sizeof(bp_opt));
+    bpave = (bp_opt *)calloc((size_t)BP_OUT * BP_EMB, sizeof(bp_opt));
+    bpav1 = (bp_opt *)calloc((size_t)BP_HID * BP_IN, sizeof(bp_opt));
+    bpav2 = (bp_opt *)calloc((size_t)BP_HID * BP_EMB, sizeof(bp_opt));
     bpge = (mem_i64 *)calloc((size_t)BP_OUT * BP_EMB, sizeof(mem_i64));
-    bcfmw = (float *)calloc((size_t)BP_HID * BP_IN, sizeof(float));
-    bcfvw = (float *)calloc((size_t)BP_HID * BP_IN, sizeof(float));
+    bcfmw = (bp_opt *)calloc((size_t)BP_HID * BP_IN, sizeof(bp_opt));
+    bcfvw = (bp_opt *)calloc((size_t)BP_HID * BP_IN, sizeof(bp_opt));
     bcfgcf = (mem_i64 *)calloc((size_t)BP_HID * BP_IN, sizeof(mem_i64));
-    bcvmk = (float *)calloc((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB, sizeof(float));
-    bcvmn = (float *)calloc((size_t)BP_HID * BPCV_N, sizeof(float));
-    bcvvn = (float *)calloc((size_t)BP_HID * BPCV_N, sizeof(float));
-    bcvvk = (float *)calloc((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB, sizeof(float));
-    bcvms = (float *)calloc(BP_HID, sizeof(float));
-    bcvvs = (float *)calloc(BP_HID, sizeof(float));
+    bcvmk = (bp_opt *)calloc((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB, sizeof(bp_opt));
+    bcvmn = (bp_opt *)calloc((size_t)BP_HID * BPCV_N, sizeof(bp_opt));
+    bcvvn = (bp_opt *)calloc((size_t)BP_HID * BPCV_N, sizeof(bp_opt));
+    bcvvk = (bp_opt *)calloc((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB, sizeof(bp_opt));
+    bcvms = (bp_opt *)calloc(BP_HID, sizeof(bp_opt));
+    bcvvs = (bp_opt *)calloc(BP_HID, sizeof(bp_opt));
     bcgck = (mem_i64 *)calloc((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB, sizeof(mem_i64));
     bcgcn = (mem_i64 *)calloc((size_t)BP_HID * BPCV_N, sizeof(mem_i64));
     bcgcs = (mem_i64 *)calloc(BP_HID, sizeof(mem_i64));
@@ -598,15 +617,15 @@ void bp_init(void)
     bpgp = (mem_i64 *)calloc((size_t)BP_HID * BP_EMB, sizeof(mem_i64));
     bpga1 = (mem_i64 *)calloc(BP_HID, sizeof(mem_i64));
     bpga2 = (mem_i64 *)calloc(BP_OUT, sizeof(mem_i64));
-    bpam6 = (float *)calloc((size_t)BP_HID * BP_L2W, sizeof(float));
-    bpav6 = (float *)calloc((size_t)BP_HID * BP_L2W, sizeof(float));
+    bpam6 = (bp_opt *)calloc((size_t)BP_HID * BP_L2W, sizeof(bp_opt));
+    bpav6 = (bp_opt *)calloc((size_t)BP_HID * BP_L2W, sizeof(bp_opt));
     bcgw2 = (mem_i64 *)calloc((size_t)BP_HID * BP_L2W, sizeof(mem_i64));
     bpgpos = (mem_i64 *)calloc((size_t)BP_CTX * BP_EMB, sizeof(mem_i64));
     /* BPSZ_LAG 那组宏写在文件后半（结算段才用得上），这里用等价的字面量：
      * 主机侧 initbig 也要编这个函数，宏在那儿还没声明。 */
     bcglag = (mem_i64 *)calloc((size_t)(BP_LAGD * BP_LAGN), sizeof(mem_i64));
-    bpaml = (float *)calloc((size_t)(BP_LAGD * BP_LAGN), sizeof(float));
-    bpavl = (float *)calloc((size_t)(BP_LAGD * BP_LAGN), sizeof(float));
+    bpaml = (bp_opt *)calloc((size_t)(BP_LAGD * BP_LAGN), sizeof(bp_opt));
+    bpavl = (bp_opt *)calloc((size_t)(BP_LAGD * BP_LAGN), sizeof(bp_opt));
     if (!bpe || !bpw1 || !bpw2 || !bpb1 || !bpwp || !bpb2 || !bpme || !bpm1 || !bpm2 ||
         !bpam6 || !bpav6 || !bcgw2 ||
         !bpcfw ||
