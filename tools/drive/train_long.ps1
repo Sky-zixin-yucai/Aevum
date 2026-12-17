@@ -29,6 +29,12 @@ param(
     [int]$EvalN = 4096,
     [int]$Batch = 4096,
     [int]$Nblk = 64,
+    # 许诺层（分片机 + 虚拟内存）：额度块数按 GPU 实际驻留块 × 波数给，不吃 -Nblk。
+    # 缺省开；做对照用 -NoAutoGrid / -NoVmSlot / -Shard 0 逐格关。
+    [int]$Waves = 30,        # 波数：额度块 = 驻留块 × 波（144 × 30 = 4,320 块，每块 BP_TILE 窗）
+    [switch]$NoAutoGrid,     # 关额度层：块数退回 -Nblk 那一格
+    [switch]$NoVmSlot,       # 关虚拟槽：状态表按块数全给，不按驻留数取模
+    [int]$Shard = 0,         # 分片机绑片：0 = 不绑（片数在程序里按语料片核）
     [int]$Nsh = 8,
     [int]$Block = 256,
     [int]$KeepCkpt = 3,
@@ -523,6 +529,16 @@ $stopReason = '完成预设段数'# 段长自适应：起步用 -SegSamples，�
 $segWant = [long]$SegSamples
 $prevTrain = [double]::NaN
 $prevEval = [double]::NaN
+# 许诺层（分片机 + 虚拟内存）：exe 里这几格缺省是关（ag=0 / vm=0），
+# 所以"脚本驱动"跑出来的可能是一台没点亮的机器。这里在主循环之前钉住，
+# 两条路径（-KeepGoing 与逐段重启）都吃同一份：
+#   额度块 = SM × 每 SM 驻留块 × 波数；状态槽按驻留数取模（虚拟内存式）。
+# 点亮后 exe 开头必打一行「许诺层：SM=.. 每SM驻留=.. 驻留块=.. 波=.. 额度块=..」，
+# 日志里没有这一行就是没开——看读数之前先看它。
+$env:BP_AUTOGRID = if ($NoAutoGrid) { '0' } else { '1' }
+$env:BP_WAVES = "$Waves"
+$env:BP_VMSLOT = if ($NoVmSlot) { '0' } else { '1' }
+$env:BP_SHARD = "$Shard"
 for (; $seg -lt $Segments; $seg++) {
     if ((Get-Date) -ge $deadline) { $stopReason = '到时间预算'; break }
 
