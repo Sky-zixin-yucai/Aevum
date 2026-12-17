@@ -220,6 +220,27 @@ extern __device__ int *g_spn;
 #define pbpsat1 (g_st[blockIdx.x].sat1)
 #define pbpsatv (g_st[blockIdx.x].satv)
 
+/*
+ * 账的两种放法：
+ *   缺省：每块一本 g_gr[blockIdx.x]，块内直接 +=，批末由 k_led 并成一本。
+ *   BP_SHARE_LED：一本总账 g_led，所有块原子加进去，显存里只留一份 131.8 MB。
+ * 后者省的是 nblk 份复制（24 块 3.16 GB），换来的是同格多块碰到的累加顺序
+ * 由硬件定，不再按块序固定。
+ */
+#ifdef BP_SHARE_LED
+#define pbpge (g_led->ge)
+#define pbpg1 (g_led->g1)
+#define pbpg2w (g_led->g2w)
+#define pbpgs (g_led->gs)
+#define pbpga1 (g_led->ga1)
+#define pbpga2 (g_led->ga2)
+#define pbpgpos (g_led->gpos)
+#define pbcgcf (g_led->gcf)
+#define pbcgck (g_led->gck)
+#define pbcgcn (g_led->gcn)
+#define pbcgcs (g_led->gcs)
+#define pbcglag (g_led->glag)
+#else
 #define pbpge (g_gr[blockIdx.x].ge)
 #define pbpg1 (g_gr[blockIdx.x].g1)
 #define pbpg2w (g_gr[blockIdx.x].g2w)
@@ -232,5 +253,6 @@ extern __device__ int *g_spn;
 #define pbcgcn (g_gr[blockIdx.x].gcn)
 #define pbcgcs (g_gr[blockIdx.x].gcs)
 #define pbcglag (g_gr[blockIdx.x].glag)
+#endif
 
 #endif  /* BP_DEV_H */

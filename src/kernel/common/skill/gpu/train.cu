@@ -2383,14 +2383,37 @@ int main(int argc, char **argv)
     }
 
     cudaMalloc((void **)&dst, (size_t)nblk * sizeof(struct bp_dev_st));
-    cudaMalloc((void **)&dgr, (size_t)nblk * sizeof(struct bp_dev_gr));
+    if (dst == NULL) {
+        fprintf(stderr, "状态表分配失败：%d 块 × %zu B（%s）\n", nblk,
+                sizeof(struct bp_dev_st), cudaGetErrorString(cudaGetLastError()));
+        return 1;
+    }
     cudaMalloc((void **)&dled, sizeof(struct bp_dev_gr));
+    if (dled == NULL) {
+        fprintf(stderr, "总账分配失败：%.1f MB（%s）\n",
+                (double)sizeof(struct bp_dev_gr) / 1048576.0,
+                cudaGetErrorString(cudaGetLastError()));
+        return 1;
+    }
     cudaMemset(dled, 0, sizeof(struct bp_dev_gr));
+#ifdef BP_SHARE_LED
+    /* 不复制：块直接原子加进这一本总账，g_gr 也指到这里，多块共用一份。 */
+    dgr = dled;
+#else
+    cudaMalloc((void **)&dgr, (size_t)nblk * sizeof(struct bp_dev_gr));
+    if (dgr == NULL) {
+        fprintf(stderr, "梯度账分配失败：%d 块 × %.1f MB（%s）\n", nblk,
+                (double)sizeof(struct bp_dev_gr) / 1048576.0,
+                cudaGetErrorString(cudaGetLastError()));
+        return 1;
+    }
+#endif
     cudaMalloc((void **)&dbst,
                (size_t)nblk * BP_TILE * sizeof(struct bp_dev_st));
     if (dbst == NULL) {
-        fprintf(stderr, "批前向状态分配失败：%d 块 × %d 窗 × %zu B\n",
-                nblk, BP_TILE, sizeof(struct bp_dev_st));
+        fprintf(stderr, "批前向状态分配失败：%d 块 × %d 窗 × %zu B（%s）\n",
+                nblk, BP_TILE, sizeof(struct bp_dev_st),
+                cudaGetErrorString(cudaGetLastError()));
         return 1;
     }
     k_set<<<1, 1>>>(net, dst, dgr, dled, dbst);
@@ -2408,7 +2431,9 @@ int main(int argc, char **argv)
     dim3 grid(nblk);
     dim3 block(bsz);
 
+#ifndef BP_SHARE_LED
     cudaMemset(dgr, 0, (size_t)nblk * sizeof(struct bp_dev_gr));
+#endif
     cudaMalloc((void **)&dchk, 11 * sizeof(mem_i64));
     cudaMemset(dchk, 0, 11 * sizeof(mem_i64));
 
@@ -3056,7 +3081,9 @@ int main(int argc, char **argv)
                     sg = 1024;
                 cudaEventRecord(ev2b);
                 k_setgr<<<1, 1>>>(dled);
+#ifndef BP_SHARE_LED
                 k_led<<<kg, 256>>>(nblk);
+#endif
                 k_setgr<<<1, 1>>>(dled);
                 /* Q20 量子账只能在这里数：k_led 合完账、k_settle 还没把它清掉。
                  * 段末再数就只剩零——第一版就是那样白跑了一趟。 */
@@ -3326,7 +3353,7 @@ int main(int argc, char **argv)
                            tot4 > 0 ? 100.0 * (double)ah4 / tot4 : 0.0, al4 + am4 + ah4,
                            cudaGetErrorString(cudaGetLastError()));
                     fflush(stdout);
-                    printf("稀疏 批均触及 %llu 格 / 全表 %u = %.2f%%，每样本 %.1f 格\\n\n",
+                    printf("稀疏 批均触及 %llu 格 / 全表 %u = %.2f%%，每样本 %.1f 格\n",
                            tpm4, (unsigned)BPSZ_TOT,
                            tpm4 > 0 ? 100.0 * (double)tpm4 / (double)BPSZ_TOT : 0.0,
                            batch > 0 ? (double)tpm4 / (double)batch : 0.0);
@@ -3811,7 +3838,7 @@ int main(int argc, char **argv)
                     touch_batches > 0 ? touch_sum / (unsigned long long)touch_batches : 0ULL;
                 double pct = 100.0 * (double)tpm / (double)BPSZ_TOT;
 
-                printf("稀疏 批均触及 %llu 格 / 全表 %u = %.2f%%，每样本 %.1f 格\\n\n",
+                printf("稀疏 批均触及 %llu 格 / 全表 %u = %.2f%%，每样本 %.1f 格\n",
                        tpm, (unsigned)BPSZ_TOT, pct,
                        batch > 0 ? (double)tpm / (double)batch : 0.0);
                 fflush(stdout);

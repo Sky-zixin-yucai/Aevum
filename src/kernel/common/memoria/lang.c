@@ -117,20 +117,10 @@ BP_PPF mem_i64 bp_adam(double *m, double *v, mem_i64 grad, double lr)
     atomicAdd(&bp_touch_n, 1ULL);
 #endif
 
-    /* 一格第一次被碰到时 v 还是 0：此时 m/√v 会算出 3 倍于真实梯度的
-     * 虚高步长，一格被碰一次就把自己改掉一大块。第一次就把 v 垫成 g²，
-     * 之后照常累积，步长才和该格真实的梯度尺度对齐。 */
-    /* 一格第一次被碰到时按 n=1 的精确修正落账：m=g、v=g²，于是 a=|m|/√v=1，
-     * 这一步正好走满 lr——与标准 Adam 第一步 step=lr·sign(g) 等价。
-     * 旧写法只把 v 垫成 g²、m 仍从 0.1g 起，等于开局把步长压小 10 倍，
-     * 前 50 次触碰都在"慢十拍"里跑。 */
-    if (*v <= 0.0 && g != 0.0) {
-        *m = g;
-        *v = g * g;
-    } else {
-        *m = *m * 0.9 + g * 0.1;
-        *v = *v * 0.999 + g * g * 0.001;
-    }
+    /* 一阶矩、二阶矩照标准 EMA 累积：m = 0.9m + 0.1g，v = 0.999v + 0.001g²；
+     * 不再对“第一次触碰”另开一支。 */
+    *m = *m * 0.9 + g * 0.1;
+    *v = *v * 0.999 + g * g * 0.001;
 #ifdef BP_DEVICE
     {
         double a = fabs(*m) / (sqrt(*v) + 1e-6);
@@ -1618,6 +1608,13 @@ static void bp_back_input(mem_i32 lr)
 #define bcglag (g_led->glag)
 #endif  /* BP_DEVICE：结算用到的名字都落到显存 */
 
+/* 账上加：共享账时多块会碰到同一格，必须原子；每块一本时直接加就够。 */
+#if defined(BP_DEVICE) && defined(BP_SHARE_LED)
+#define LED_ADD(p, v) atomicAdd((unsigned long long *)&(p), (unsigned long long)(v))
+#else
+#define LED_ADD(p, v) ((p) += (v))
+#endif
+
 BP_PPF void bp_touch(mem_m32 *m, mem_i64 d, mem_i64 advq)
 {
     mem_i64 step;
@@ -2821,12 +2818,12 @@ static __device__ void pp_back_batch(int off)
 #pragma unroll
             for (t = 0; t < NT; t++)
                 g += ((mem_i64)bs[t].zp[k] * d[t]) >> BSHIFT;
-            pbpge[(size_t)i * BP_EMB + k] += g;
+            LED_ADD(pbpge[(size_t)i * BP_EMB + k], g);
         }
 #pragma unroll
         for (t = 0; t < NT; t++)
             a2 += d[t];
-        pbpga2[i] += a2;
+        LED_ADD(pbpga2[i], a2);
     }
     /* 隐层到嵌入宽的权重账。 */
     for (u = threadIdx.x; u < (unsigned int)BP_HID; u += blockDim.x) {
@@ -2841,7 +2838,7 @@ static __device__ void pp_back_batch(int off)
 #pragma unroll
             for (t = 0; t < NT; t++)
                 g += ((mem_i64)hh[t] * bs[t].dz[k]) >> BSHIFT;
-            pbpgs[(size_t)u * BP_EMB + k] += g;
+            LED_ADD(pbpgs[(size_t)u * BP_EMB + k], g);
         }
     }
     /* 每窗的 da1 与 din 从零起。 */
@@ -2870,12 +2867,12 @@ static __device__ void pp_back_batch(int off)
                     (mem_i64)bs[t].da1[ia] +
                     (((mem_i64)w[i] * bs[t].dh[u]) >> BSHIFT));
             }
-            pbpg2w[(size_t)u * BP_L2W + i] += g2;
+            LED_ADD(pbpg2w[(size_t)u * BP_L2W + i], g2);
         }
 #pragma unroll
         for (t = 0; t < NT; t++)
             ga += bs[t].dh[u];
-        pbpga1[u] += ga;
+        LED_ADD(pbpga1[u], ga);
     }
     /* 第一层饱和导数，权重账与输入账共用。 */
     for (k = threadIdx.x; k < (unsigned int)BP_L1; k += blockDim.x) {
@@ -2900,7 +2897,7 @@ static __device__ void pp_back_batch(int off)
 #pragma unroll
             for (t = 0; t < NT; t++)
                 g += ((mem_i64)bs[t].px[ix] * bs[t].sat1[k]) >> BSHIFT;
-            pbpg1[(size_t)k * BP_L1W + j2] += g;
+            LED_ADD(pbpg1[(size_t)k * BP_L1W + j2], g);
         }
     }
     __syncthreads();
@@ -3315,7 +3312,7 @@ static __device__ void pp_back_sp(int off, const unsigned int *tgts)
         k = idx % (unsigned)BP_EMB;
         for (t2 = 0; t2 < NT; t2++)
             g += ((mem_i64)bs[t2].h[u] * bs[t2].dz[k]) >> BSHIFT;
-        pbpgs[(size_t)u * BP_EMB + k] += g;
+        LED_ADD(pbpgs[(size_t)u * BP_EMB + k], g);
     }
     /* da1 与 din 清零：din 落共享内存，避开跨步读 */
     for (n = threadIdx.x; n < (long long)NT * BP_L1; n += blockDim.x) {
@@ -3343,12 +3340,12 @@ static __device__ void pp_back_sp(int off, const unsigned int *tgts)
                     (mem_i64)bs[t].da1[ia] +
                     (((mem_i64)w[i] * bs[t].dh[u]) >> BSHIFT));
             }
-            pbpg2w[(size_t)u * BP_L2W + i] += g2;
+            LED_ADD(pbpg2w[(size_t)u * BP_L2W + i], g2);
         }
 #pragma unroll
         for (t = 0; t < NT; t++)
             ga += bs[t].dh[u];
-        pbpga1[u] += ga;
+        LED_ADD(pbpga1[u], ga);
     }
     __syncthreads();
     __TMARK(6); /* ── 第一层：只看活跃 (u,i) 对应的 ai，算 sat1、g1 权重账与 din ── */
@@ -3377,7 +3374,7 @@ static __device__ void pp_back_sp(int off, const unsigned int *tgts)
             for (t = 0; t < NT; t++) {
                 g += ((mem_i64)bs[t].px[ix] * s1[t]) >> BSHIFT;
             }
-            pbpg1[(size_t)ai * BP_L1W + j2] += g;
+            LED_ADD(pbpg1[(size_t)ai * BP_L1W + j2], g);
 #pragma unroll
             for (t = 0; t < NT; t++) {
                 mem_i64 d = ((mem_i64)wv * s1[t]) >> BSHIFT;
@@ -3715,14 +3712,12 @@ BP_PPF void pp_back(mem_fx *dlog)
     BP_SYNC();
     for (i = BP_T0; i < (unsigned int)BP_OUT; i += BP_NT) {
         for (k = 0; k < (unsigned int)BP_EMB; k++)
-            pbpge[(size_t)i * BP_EMB + k] +=
-                ((mem_i64)pbpzp[k] * dlog[i]) >> BSHIFT;
-        pbpga2[i] += dlog[i];
+            LED_ADD(pbpge[(size_t)i * BP_EMB + k], ((mem_i64)pbpzp[k] * dlog[i]) >> BSHIFT);
+        LED_ADD(pbpga2[i], dlog[i]);
     }
     for (u = BP_T0; u < BP_HID; u += BP_NT) {
         for (k = 0; k < (unsigned int)BP_EMB; k++)
-            pbpgs[(size_t)u * BP_EMB + k] +=
-                ((mem_i64)pbph[u] * BPDZ[k]) >> BSHIFT;
+            LED_ADD(pbpgs[(size_t)u * BP_EMB + k], ((mem_i64)pbph[u] * BPDZ[k]) >> BSHIFT);
     }
     for (k = BP_T0; k < (unsigned int)BP_L1; k += BP_NT)
         pbda1[k] = 0;
@@ -3735,12 +3730,11 @@ BP_PPF void pp_back(mem_fx *dlog)
         for (i = 0; i < (unsigned int)BP_L2W; i++) {
             size_t ia = (size_t)((i * BP_HID + u) & (BP_L1 - 1));
 
-            pbpg2w[(size_t)u * BP_L2W + i] +=
-                ((mem_i64)pba1[ia] * pbpdh[u]) >> BSHIFT;
+            LED_ADD(pbpg2w[(size_t)u * BP_L2W + i], ((mem_i64)pba1[ia] * pbpdh[u]) >> BSHIFT);
             pbda1[ia] = (mem_fx)bp_acv((mem_i64)pbda1[ia] +
                                           (((mem_i64)w[i] * pbpdh[u]) >> BSHIFT));
         }
-        pbpga1[u] += pbpdh[u];
+        LED_ADD(pbpga1[u], pbpdh[u]);
     }
     /* 第一层的饱和导数：一轮算完，权重账与输入账共用，省掉两倍的 64 位除法。 */
     for (k = BP_T0; k < (unsigned int)BP_L1; k += BP_NT) {
@@ -3755,8 +3749,7 @@ BP_PPF void pp_back(mem_fx *dlog)
         for (j2 = 0; j2 < (unsigned int)BP_L1W; j2++) {
             size_t ix = (size_t)((k * BP_L1W + j2) & (BP_IN - 1));
 
-            pbpg1[(size_t)k * BP_L1W + j2] +=
-                ((mem_i64)pbpx[ix] * BPS1[k]) >> BSHIFT;
+            LED_ADD(pbpg1[(size_t)k * BP_L1W + j2], ((mem_i64)pbpx[ix] * BPS1[k]) >> BSHIFT);
         }
     }
     BP_SYNC();
