@@ -2699,6 +2699,11 @@ int main(int argc, char **argv)
          * 出的是这一段真正的段均。 */
         double acc_now = 0.0;
         long long acc_n = 0;
+        /* 段末那条 SEG 的兜底：段长是批的整数倍时，段中间会先打印一条有 acc 的
+         * 边界读数（随后 acc 被清零），末尾那条就只剩 0；若末尾这一批正好撞上
+         * 回放批（nbatch%6==5，不累计损失），末尾也是 0，段行就被写成 0.0000。
+         * 记下最后一条有读数的段均，末尾真取不到时拿它顶上，别报 0 骗人。 */
+        double seg_last = 0.0;
         /* AESTAB 实验的跨段变量：批内先记损失，等 k_led 合完账再按梯度定步长。 */
         double stab_now = 0.0, stab_ema = 0.0, stab_prev = 0.0;
         int dbg = argc > 12 ? atoi(argv[12]) : 0;
@@ -2917,10 +2922,27 @@ int main(int argc, char **argv)
             int sg;
             float dml = 0.0f;
 
+            /* 段尾不够一批的样本不训练：这种半批不计损失（acc_n 不涨），段行只能打
+             * 0.0000，还把一段的结算拖到下一段。直接收尾，段长一律按整批算。
+             * AESKIP=0 可关掉（做对照偶用）。 */
+            if (bt < batch) {
+                const char *sk = getenv("AESKIP");
+
+                if (sk == NULL || sk[0] != '0') {
+                    fprintf(stderr, "skipleft=%d（不满 %d 的尾批不训，直接收尾）\n", bt, batch);
+                    break;
+                }
+            }
+
             /* 每六批插一批重放：样本全部从海马槽里取。皮层因此同时见到
              * "新来的"和"记着的"，后者把前面的东西拉回来，不再被冲掉。
              * 比例由 nbatch 决定，不按样本数算，保证段内节奏均匀。 */
             hp_replay = (g_hp_on && nbatch > 0 && (nbatch % 6) == 5);
+            /* 本段的最后一批不许当回放批：回放批不累计损失（acc_n 不涨），段只有一批
+             * 的时候，段行就整格取不到读数，打成 0.0000——40 段里每隔六段出一次。
+             * 末批改成正常读语料，段末至少有一批真读数。 */
+            if (done + bt >= total)
+                hp_replay = 0;
             /* 绑片时关掉海马重放：重放窗是从记忆槽里随机取的，会跨片，
              * 会把某片的段里塞进别片的窗，绑片就不成立了。 */
             if (shard_n > 1)
@@ -3547,14 +3569,10 @@ int main(int argc, char **argv)
                            tot4 > 0 ? 100.0 * (double)ah4 / tot4 : 0.0, al4 + am4 + ah4,
                            cudaGetErrorString(cudaGetLastError()));
                     fflush(stdout);
-                    /* 换行单独用一条纯 ASCII 的 printf 打：这条格式串含中文，
-                     * cudafe 会把串尾的 \n 转义成字面两个字符（实测二进制里是 92 110），
-                     * 于是后面的 SEG 行被粘成同一行。纯 ASCII 那条的换行是正常的。 */
-                    printf("稀疏 批均触及 %llu 格 / 全表 %u = %.2f%%，每样本 %.1f 格",
+                    printf("稀疏 批均触及 %llu 格 / 全表 %u = %.2f%%，每样本 %.1f 格\n",
                            tpm4, (unsigned)BPSZ_TOT,
                            tpm4 > 0 ? 100.0 * (double)tpm4 / (double)BPSZ_TOT : 0.0,
                            batch > 0 ? (double)tpm4 / (double)batch : 0.0);
-                    printf("\n");
                     fflush(stdout);
                     /* 留出：AEHOLD 指向留出片，每段末用刚更新完的权重对同一批窗做一次
                      * 纯前向（固定窗、不回传），报平均 nats。同一把尺子，块间才可比。
@@ -3629,9 +3647,11 @@ int main(int argc, char **argv)
                             }
                         }
                     }
+                    if (acc_n > 0)
+                        seg_last = acc_now / (double)acc_n;
                     printf("SEG done=%lld total=%lld ms=%.1f loss=%.4f fp=%llu lock=%d lr=%.4f%%\n",
                            (long long)(done - (nextSegD - segLen)), base_step + done,
-                           (double)t_set, acc_n > 0 ? acc_now / (double)acc_n : 0.0, 0ULL,
+                           (double)t_set, acc_n > 0 ? acc_now / (double)acc_n : seg_last, 0ULL,
                            (int)lr_last, eta_eff * 100.0);
                     fflush(stdout);
                     {
@@ -3644,8 +3664,9 @@ int main(int argc, char **argv)
                         if (cudaGetSymbolAddress(&sa4, bp_a_hi) == cudaSuccess && sa4)
                             cudaMemset(sa4, 0, sizeof(ah4));
                     }
-                    acc_now = 0.0;
-                    acc_n = 0;
+                    /* acc 不在这里清：段长是批的整数倍时（如 30,000 = 两批），清掉以后
+                     * 段末那条 SEG 就只剩后半截甚至 0，训练那一格开始跳数。段均一直累到
+                     * 段末；SENS/稀疏 这两行的采样账仍旧按 segLen 归零，各算各的。 */
                     touch_sum = 0ULL;
                     touch_batches = 0;
                     nextSegD += segLen;
@@ -3885,7 +3906,7 @@ int main(int argc, char **argv)
                    (mem_u32)(base_step + done), (int)lr_last);
             printf("SEG done=%lld total=%lld ms=%.1f loss=%.4f fp=%llu lock=%d lr=%.4f%%\n",
                    done, base_step + done, ms,
-                   acc_n > 0 ? acc_now / (double)acc_n : chk, fp,
+                   acc_n > 0 ? acc_now / (double)acc_n : (chk > 0.0 ? chk : seg_last), fp,
                    (int)lr_last, eta_eff * 100.0);
             /* LAG 反向探针：这一段的实测幅度（Q20）。 */
             {
@@ -4036,11 +4057,9 @@ int main(int argc, char **argv)
                     touch_batches > 0 ? touch_sum / (unsigned long long)touch_batches : 0ULL;
                 double pct = 100.0 * (double)tpm / (double)BPSZ_TOT;
 
-                /* 同前：中文格式串里的 \n 会被 cudafe 转义成字面字符，换行分开打。 */
-                printf("稀疏 批均触及 %llu 格 / 全表 %u = %.2f%%，每样本 %.1f 格",
+                printf("稀疏 批均触及 %llu 格 / 全表 %u = %.2f%%，每样本 %.1f 格\n",
                        tpm, (unsigned)BPSZ_TOT, pct,
                        batch > 0 ? (double)tpm / (double)batch : 0.0);
-                printf("\n");
                 fflush(stdout);
             }
         }
