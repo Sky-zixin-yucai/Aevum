@@ -1,4 +1,4 @@
-﻿# 长时间训练驱动：按固定样本数分段调用训练程序，天然断点续训。
+﻿# 长时间训练驱动：按固定样本数分段调用训练程序，天然续训。
 #
 # 训的是完整的一个 .state（段 1 是权重）：读它、改它、写回它，其余段原样带着。
 # 每段落一份段检查点，把 SEG / EVAL 行追加进日志；
@@ -47,8 +47,19 @@ param(
     # 快步（段短、反馈快）；降幅够大则回长段。WarmCe=0 时不走预热，一直是正式。
     [int]$FastSegSamples = 25000,
     [double]$SlowDrop = 0.03,
+    # B 方案（探针定步长）：段内步长定值，段与段之间不自己调；每 ProbeEvery 段用三条
+    # 探针（步长 ×2^{-1/2}、×1、×2^{+1/2}，同一份权重、同一个 offset、各 ProbeSamples 样本）
+    # 拟一条抛物线，顶点就是这一步的谷底步长。判据同数据同起点，不受语料难度差污染。
+    [switch]$ProbeEta,
+    [int]$ProbeSamples = 25000,
+    [int]$ProbeEvery = 20,
+    [double]$EtaLo = 0.00029735,  # 步长下沿 = lock 90（规矩：自适应只在 lock 90~900 之间走）
+    [double]$EtaHi = 0.00297352,  # 步长上沿 = lock 900
     [switch]$WriteBack,          # 每段把语言块换回 -State（浏览器读的那一份），否则只留 ckpt
-    [switch]$Fresh
+    [switch]$KeepGoing,          # 连续训练：一个进程吃完整条语料，循环里不切段
+    [int]$CkptEvery = 1000000,   # 连续训练的中途检查点间隔（样本），进程不退出
+    [switch]$Fresh,
+    [switch]$Replay
 )
 
 $ErrorActionPreference = 'Stop'
@@ -160,8 +171,11 @@ foreach ($p in $CorpusList) {
     $words = (Get-Item -LiteralPath $p).Length / 2
     $maxPer += [long][Math]::Floor(($words - 65) / $Stride)
 }
-$segCap = ($maxPer | Measure-Object -Minimum).Minimum
+$segCap = ($maxPer | Measure-Object -Maximum).Maximum
 if ($segCap -le 0) { throw "语料太短" }
+# 段长上沿只跟"最大一片能跑多少"比。跟最小一片比的话，语料里那几片碎片
+# （bpe_0018 10MB、bpe_0043/0044 18MB）会把段长一路夹到 83,877，整轮训练全成短段。
+# 碎片片自己跑的时候按片内余量裁短，不影响别的片。
 if ($SegSamples -le 0 -or $SegSamples -gt $segCap) { $SegSamples = [int]$segCap }
 
 # 全遍模式：段数不再手给，按训练集总词元算。一段吃 SegSamples × Stride 个词元，
@@ -191,6 +205,8 @@ $seg = 0
 $bestNats = [double]::PositiveInfinity
 $bestStep = $null
 $bestFile = ''
+$etaCur = 0.0   # 探针定下来的当前步长（eta，不是 lock）；0 = 还没定过
+$probeNow = $true  # 事件触发：刷新最好留出、或留出明显变差，下一段开跑前立刻重探谷底
 $t0 = Get-Date
 $deadline = $t0.AddMinutes($Minutes)
 
@@ -201,6 +217,7 @@ if ((-not $Fresh) -and (Test-Path -LiteralPath $stateFile)) {
     $seg = [int]$st.seg
     $bestNats = [double]$st.bestNats
     $bestFile = [string]$st.bestFile
+    if ($st.etaCur) { $etaCur = [double]$st.etaCur }
     if ($st.cursors) {
         for ($i = 0; $i -lt $CorpusList.Count -and $i -lt $st.cursors.Count; $i++) {
             $cursors[$i] = [long]$st.cursors[$i]
@@ -211,7 +228,9 @@ if ((-not $Fresh) -and (Test-Path -LiteralPath $stateFile)) {
         $cursor = [long]$st.cursor
         $offTotal = [long]$st.cursor
     }
-    $curPi = if ($FullPass -and ($null -ne $st.curPi)) { [int]$st.curPi } else { $seg % $CorpusList.Count }
+    # 起点片以 state.json 的 curPi 为准。用 $seg % 片数 去推是错的：段号跟片号没关系，
+    # 871 % 58 = 1，就把"片0 游标 25000"硬生生推到片1，白训一段别人的片。
+    $curPi = if ($null -ne $st.curPi) { [int]$st.curPi } else { $seg % $CorpusList.Count }
     $curOff = $cursor
     if ($st.model -and (Test-Path -LiteralPath (Res $st.model))) {
         $ModelPath = Res $st.model
@@ -238,13 +257,6 @@ if ($Fresh -and (Test-Path -LiteralPath (Join-Path $OutDirPath 'probe.log'))) {
 if ($Fresh -and (Test-Path -LiteralPath $detailPath)) {
     Remove-Item -LiteralPath $detailPath -Force
 }
-if (-not (Test-Path -LiteralPath $logPath)) {
-    # 表头不许写死门槛：门槛是参数，日志就必须报同一个数，否则看日志的人拿 9 去对 10 的读数。
-    $gate = if ($WarmCe -gt 0) { "{0:f2}" -f $WarmCe } else { "关" }
-    Add-Content -LiteralPath $logPath -Encoding utf8 -Value (
-        "# 节奏：预热 {0:f0} 分钟（只出 PROG）↔ 正式一段（{1:N0} 样本一块）。预热段内 ce 一进 {2} 以下就立刻转正式且此后一直正式；没进 {2} 就到点转正式输出一段，再回预热。旁支噪声见 detail.log" -f `
-            $WarmMin, $SegSamples, $gate)
-}
 if (-not (Test-Path -LiteralPath $csvPath)) {
     Add-Content -LiteralPath $csvPath -Encoding utf8 -Value 'seg,total_step,samples,ms,per_sec,train_nats,eval_nats,lock,fp,off_sample,part'
 }
@@ -260,6 +272,7 @@ $savedState = {
         baseStep   = $script:stepBase
         bestNats   = $script:bestNats
         bestFile   = $script:bestFile
+        etaCur     = $script:etaCur
         # 5.1 没有 Path.GetRelativePath，直接存绝对路径；读取处 Res 对绝对路径原样返回。
         model      = $mdlp
         startedAt  = $t0.ToString('s')
@@ -268,10 +281,244 @@ $savedState = {
     [System.IO.File]::WriteAllText($stateFile, ($o | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
 }
 
-$stopReason = '完成预设段数'
-# 段长自适应：起步用 -SegSamples，之后由上一段的降幅改写。
+# 探针一格：拿主训练现场原样复制一份到 probe 目录，只在这份副本上跑一小段定值步长。
+# 副本含权重、.qi、.ct 和四个旁路 + slots，所以探针绝不会改动正式训练的状态。
+$probeOne = {
+    param([string]$Src, [string]$Corp, [long]$OffTok, [long]$Base, [double]$Eta, [int]$Np)
+    $pd = Join-Path $OutDirPath 'probe'
+    if (-not (Test-Path -LiteralPath $pd)) { New-Item -ItemType Directory -Force -Path $pd | Out-Null }
+    Copy-Item -LiteralPath $Src -Destination (Join-Path $pd 'model.state') -Force
+    foreach ($f in @('.qi', '.ct')) {
+        if (Test-Path -LiteralPath "$Src$f") {
+            Copy-Item -LiteralPath "$Src$f" -Destination (Join-Path $pd "model.state$f") -Force
+        }
+    }
+    foreach ($f in @('mom.bin', 'conn.bin', 'connce.bin', 'nbat.bin', 'slots.bin')) {
+        $s = Join-Path $OutDirPath $f
+        if (Test-Path -LiteralPath $s) { Copy-Item -LiteralPath $s -Destination (Join-Path $pd $f) -Force }
+    }
+    $env:AESTAB = '0'
+    $env:AELO = ('{0:F9}' -f $Eta)
+    $env:AEHI = ('{0:F9}' -f $Eta)
+    $env:AESIDE = (Join-Path $pd 'model.state.ct')
+    $a = @('train', (Join-Path $pd 'model.state'), $Corp, "$OffTok", "$Np",
+           "$Block", "$Nblk", "$Stride", "$Nsh", "$Batch", (Join-Path $pd 'probe.state'),
+           '0', '0', "$Spk", "$Base", "$Lst", (Join-Path $pd 'model.state'))
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $lines = & $ExePath @a 2>&1
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    $lost = [double]::NaN
+    $seg = ($lines | Where-Object { $_ -match '^SEG ' } | Select-Object -Last 1)
+    if ($seg -and ("$seg" -match 'loss=([\d.]+)')) { $lost = [double]$Matches[1] }
+    return @($lost, $code)
+}
+
+# ---- 连续训练（-KeepGoing）：一个进程吃完整条语料，中途不重启 ----------------
+# 段界不再是进程界：片按当前光标排好顺序，用 ',' 串成一个入参交给 train12m，
+# 由它在同一个进程里一路读下去（跨片界也在这个进程内处理）。
+# 记录照原口径：每 10,000 样本一条 [正式 时刻] PROG 进 train.log；收工补一块段结
+# 进 train.log 与 train.csv 一行，state.json 前推；中途检查点进 detail.log。
+if ($KeepGoing) {
+    $pi0 = [int]$curPi
+    $order = @()
+    for ($i = 0; $i -lt $CorpusList.Count; $i++) {
+        $order += $CorpusList[($pi0 + $i) % $CorpusList.Count]
+    }
+    $cap = [long]0
+    foreach ($p in $order) {
+        $cap += [long][Math]::Floor((((Get-Item -LiteralPath $p).Length / 2) - 65) / $Stride)
+    }
+    $cur0 = [long]$cursors[$pi0]
+    $list = ($order -join ',')
+    $off0 = $cur0 * [long]$Stride
+    $n = $cap - $cur0
+    $segOut = Join-Path $OutDirPath ('ckpt_{0:d5}.state' -f $seg)
+    $ak = @('train', $ModelPath, $list, "$off0", "$n", "$Block", "$Nblk", "$Stride",
+        "$Nsh", "$Batch", $segOut, '0', '0', "$Spk", "$stepBase", "$Lst",
+        $(if ($LearnFile) { $LearnFile } else { $ModelPath }))
+    if ($Eta -gt 0) { $ak += "$Eta" }
+    $env:AEPROBE = '999999999'
+    $env:AEKEEP = "$CkptEvery"
+    # SENS / 稀疏这两行由 cu 按"每 segLen 个样本"吐一次，segLen 缺省 1 万。
+    # 批一大，1 万和一步(批)对不齐：不在结算边界上取样就会吐出"批均触及 0 格"的空账。
+    # 把它钉成批，正好一次结算一行，不再出现空行。
+    $env:AESEG = "$Batch"
+    # 回放（海马槽，每 6 批插 1 批）。单进程连续跑的时候槽是空表，回放批取不到旧窗
+    # 退回读语料，却又不算损失、不改势能——等于每 6 批白吃一批样本和训练打架。
+    # 默认关；要开就显式 -Replay。
+    $env:AEHP = if ($Replay) { '1' } else { '0' }
+    # 留出：每段末用同一批固定窗做一次纯前向。留出片路径与窗数交给程序。
+    $env:AEHOLD = $EvalCorpusPath
+    $env:AEHOLDN = "$EvalN"
+    # 段长环境变量不需要了：cu 不再按段结算，日志全由脚本从 PROG 拼。
+    # 步长带宽：规矩是 lock 90 到 900，也就是 0.00029735 到 0.00297352。
+    $env:AELO = ('{0:F9}' -f $EtaLo)
+    $env:AEHI = ('{0:F9}' -f $EtaHi)
+    Write-Host ("续训：接上 {0}（step {1}），起片 {2}，游标 {3}，共 {4:N0} 样本；接上就开始正式训练，之后不再重启进程" -f `
+        [System.IO.Path]::GetFileName($ModelPath), $stepBase,
+        [System.IO.Path]::GetFileName($order[0]), $cur0, $n)
+    Add-Content -LiteralPath $logPath -Encoding utf8 -Value (
+        "[续训 {0}] 接上 {1}（step {2}），起片 {3} 游标 {4}，共 {5:N0} 样本；此后是连续正式训练，不再重启" -f `
+            (Get-Date -Format 'HH:mm:ss'), [System.IO.Path]::GetFileName($ModelPath), $stepBase,
+            [System.IO.Path]::GetFileName($order[0]), $cur0, $n)
+    $tStart = Get-Date
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $segLine = ''
+    # 每 10,000 一条的正式块：照参照的形状——
+    #   [正式 时刻] [seg] 片号 片文件  样本  样本/秒  训练  全局  step  lock  off
+    # 全局 = 这个进程从启动到现在、已经吃过的全部样本的累计平均损失（按样本数加权）。
+    # 不是某一段的局部均值：进程依然是一个，读数也一直是一个。
+    # 真留出（bpe_0058）不再每块量，收工单独量一次写进 detail.log。
+    $cumEnd = @()
+    $acc = [long]0
+    foreach ($p in $order) {
+        $acc += [long][Math]::Floor((((Get-Item -LiteralPath $p).Length / 2) - 65) / $Stride)
+        $cumEnd += $acc
+    }
+    $blocks = 0
+    $seen = [long]0
+    $cumLoss = [double]0
+    $prevDn = [long]0
+    $dnBase = [long]-1
+    $holdN = [long]0
+    $holdEl = [double]0
+    $rows = [long]0   # 真正落账的行数（段号只按它走，不按 PROG 条数）
+    $Chunk = [int]$Batch   # 报表块长 = 一步的样本数（批），不再写死 1 万
+    $lastStep = [long]0
+    $lastPtr = [long]0
+    $lastLoss = [double]::NaN
+    $pendEval = [double]::NaN
+    $lastEval = [double]::NaN
+    $lastBlockAt = Get-Date
+    $bestLoss = [double]::MaxValue
+    $bestSeg = 0
+    & $ExePath @ak 2>&1 | ForEach-Object {
+        $ln = "$_"
+        $now = Get-Date -Format 'HH:mm:ss'
+        if ($ln -match '^PROG done=(\d+) ce=([\d.]+) eta=([\d.eE+-]+) lock=(\d+)') {
+            # 段长 1 万：块长按 1 万整，不从 cu 的 done 取余数。
+            # 样本 / step / off 三格都按块数整加 10,000，段号从 state 的段号连号往下数。
+            # 改成按 exe 真实的 done 增量：批一改，10,000 这个常量就对不上，
+            # 会多出"没结算"的重复行（训练值不变、留出空白、速度是假的）。
+            $dn = [long]$Matches[1]
+            if ($dnBase -lt 0) {
+                # 起点基准：预热吃掉的那些样本不计入步数、off，也不计入速度的钟
+                $dnBase = $dn
+                $prevDn = $dn
+                $lastBlockAt = Get-Date
+                $holdEl = [double]0
+            }
+            $dnRel = $dn - $dnBase
+            $ce = [double]$Matches[2]
+            $lk = [int]$Matches[4]
+            $blocks++
+            $ldn = $dn - $prevDn
+            $prevDn = $dn
+            $el = [Math]::Max(0.001, ((Get-Date) - $lastBlockAt).TotalSeconds)
+            if ($pendEval -ne $pendEval -or $ldn -le 0) {
+                # 这一条 PROG 没有结算（或就是起点的基准行）：先攒着，等下一次带留出的 PROG 一起落一行
+                $holdN += $ldn
+                $holdEl += $el
+            } else {
+            $ldn += $holdN
+            $holdN = [long]0
+            $el += $holdEl
+            $holdEl = [double]0
+            $lastBlockAt = Get-Date
+            $ptr = $cur0 + $dnRel
+            $bi = 0
+            while ($bi -lt $cumEnd.Count - 1 -and $ptr -gt $cumEnd[$bi]) { $bi++ }
+            $pnum = ($pi0 + $bi) % $CorpusList.Count
+            $pnam = [System.IO.Path]::GetFileName($order[$bi])
+            $stp = [long]$stepBase + $dnRel
+            $rows++
+            $segNum = [long]$seg + $rows
+            $seen += $ldn
+            $cumLoss += $ce * $ldn
+            $evs = "{0:F4}" -f $pendEval
+            Add-Content -LiteralPath $logPath -Encoding utf8 -Value (
+                "[正式 {0}] [{1}] 片{2} {3}  {4:N0} 样本  {5:N0} 样本/秒  训练 {6:F4}  留出 {7}  step {8:N0}  lock {9}  off {10:N0}" -f `
+                    $now, $segNum, $pnum, $pnam, $ldn,
+                    [Math]::Round($ldn / $el), $ce, $evs, $stp, $lk, ($offTotal + $dnRel))
+            $lastStep = $stp
+            $lastPtr = $ptr
+            $lastLoss = $ce
+            if ($pendEval -eq $pendEval) { $evalNats = $pendEval }
+            $pendEval = [double]::NaN
+            # 最好那一块必须留得住：检查点文件名固定，每 1 万覆盖一次，
+            # 这里在块行落账之后按训练损失记最优，一有更好的就把当前
+            # 检查点复制成 best.state（只在变好时复制，76 MB/次）。
+            if ($ce -lt $bestLoss) {
+                $bestLoss = $ce
+                $bestSeg = $segNum
+                if (Test-Path -LiteralPath $segOut) {
+                    Copy-Item -LiteralPath $segOut -Destination (Join-Path $OutDirPath 'best.state') -Force
+                    Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
+                        "{0} BEST 段{1} 训练 {2:F4} 已另存 best.state" -f $now, $segNum, $ce)
+                }
+            }
+            }
+        } elseif ($ln -match '^EVAL nats=([\d.]+)') {
+            # 这一段自己的留出读数（同一批固定窗，进程内前向量出来的）。
+            $pendEval = [double]$Matches[1]
+            $lastEval = [double]$Matches[1]
+            Add-Content -LiteralPath $detailPath -Encoding utf8 -Value ("{0} {1}" -f $now, $ln)
+        } elseif ($ln -match '^SENS |^稀疏 ') {
+            # cu 每 1 万吐这两行（原字符串、原输出流），照参照进 train.log。
+            Add-Content -LiteralPath $logPath -Encoding utf8 -Value ("[正式 {0}] {1}" -f $now, $ln)
+        } else {
+            Add-Content -LiteralPath $detailPath -Encoding utf8 -Value ("{0} {1}" -f $now, $ln)
+        }
+    }
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    $ms = ((Get-Date) - $tStart).TotalMilliseconds
+    $trainNats = [double]::NaN
+    $evalNats = [double]::NaN
+    if ($segLine -match 'loss=([\d.]+)') { $trainNats = [double]$Matches[1] }
+    if ($EvalN -gt 0 -and (Test-Path -LiteralPath $segOut)) {
+        $eout = & $ExePath eval $segOut $EvalCorpusPath "$($EvalSample * 8)" "$EvalN" 256 `
+            $Nblk "$Stride" 0 0 0 0 0 "$Spk" 2>&1
+        $eLine = ($eout | Where-Object { $_ -match '^EVAL ' } | Select-Object -Last 1)
+        if ($eLine) { $evalNats = [double]([regex]::Match($eLine, 'nats=([\d.]+)').Groups[1].Value) }
+    }
+    $evs = if ($evalNats -eq $evalNats) { "{0:F4}" -f $evalNats } else { 'NaN' }
+    $perSec = if ($ms -gt 0) { [Math]::Round($lastPtr / ($ms / 1000.0)) } else { 0 }
+    # 收工：不写段结、不进 csv，也不拿"剩余全部"当已训量。
+    # 只按最后一条真实 SEG 前推光标，写 detail.log；日志里那个假块就是从这里来的，已去掉。
+    if ($lastStep -gt 0) {
+        Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
+            "[收工 {0}] 进程退出码 {1}，最后一段 step {2}，本进程已吃 {3:N0} 样本，训练 {4:F4}，{5:F1} 分钟" -f `
+                (Get-Date -Format 'HH:mm:ss'), $code, $lastStep, $lastPtr, $lastLoss, ($ms / 60000.0))
+        $bi2 = 0
+        while ($bi2 -lt $cumEnd.Count - 1 -and $lastPtr -gt $cumEnd[$bi2]) { $bi2++ }
+        $prevCum = if ($bi2 -gt 0) { [long]$cumEnd[$bi2 - 1] } else { [long]0 }
+        $piReal = ($pi0 + $bi2) % $CorpusList.Count
+        $curPi = $piReal
+        $cursor = [long]($lastPtr - $prevCum)
+        $cursors[$piReal] = $cursor
+        $offTotal = $offTotal + $lastPtr
+        $stepBase = $lastStep
+        $seg = [long][Math]::Floor([double]$lastStep / [double]$Chunk) + 1
+        & $savedState $ModelPath
+        Write-Host ("连续训练收工：最后 step {0}，本进程 {1:N0} 样本，{2:F1} 分钟，退出码 {3}，训练 {4:F4}" -f `
+            $lastStep, $lastPtr, ($ms / 60000.0), $code, $lastLoss)
+    } else {
+        Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
+            "[收工 {0}] 进程退出码 {1}，一段都没结算（{2:F1} 分钟），state.json 不动" -f `
+                (Get-Date -Format 'HH:mm:ss'), $code, ($ms / 60000.0))
+        Write-Host ("连续训练收工：没有段结，退出码 {0}" -f $code)
+    }
+    return
+}
+
+$stopReason = '完成预设段数'# 段长自适应：起步用 -SegSamples，之后由上一段的降幅改写。
 $segWant = [long]$SegSamples
 $prevTrain = [double]::NaN
+$prevEval = [double]::NaN
 for (; $seg -lt $Segments; $seg++) {
     if ((Get-Date) -ge $deadline) { $stopReason = '到时间预算'; break }
 
@@ -303,14 +550,32 @@ for (; $seg -lt $Segments; $seg++) {
 
     # 光标越过片尾就回片头，从头再来一遍。
     if ($cursor -ge $maxNow) { $cursor = 0 }
-    # 预热段长 = 3 分钟 × 实测速度（不按 SegSamples 截断）；正式段按 $segWant，
-    # $segWant 由上一段的降幅决定（降得慢就切小段快步走）。
-    $want = [long]$segWant
-    if (-not $formal -and $WarmMin -gt 0) {
-        $want = [long][Math]::Max(1000, [Math]::Round($lastPerSec * 60.0 * $WarmMin))
+    # 连续模式（-KeepGoing）：不切段。这一段就从这个光标一路吃到片尾，
+    # 一个进程跑到底，账由程序自己每 10,000 样本打一条（AEPROBE）。段长不再由
+    # SegSamples 决定，也不会为了"凑满一段"去换片——换片就是重启进程，正是要避免的。
+    if ($KeepGoing) {
+        $want = [long]($maxNow - $cursor)
+        if ($want -lt 1000) { $cursor = 0; $want = [long]$maxNow }
+    } else {
+        # 预热段长 = 3 分钟 × 实测速度（不按 SegSamples 截断）；正式段按 $segWant，
+        # $segWant 由上一段的降幅决定（降得慢就切小段快步走）。
+        $want = [long]$segWant
+        if (-not $formal -and $WarmMin -gt 0) {
+            $want = [long][Math]::Max(1000, [Math]::Round($lastPerSec * 60.0 * $WarmMin))
+        }
     }
     $n = [long][Math]::Min($want, $maxNow - $cursor)
     if ($n -le 0) { $cursor = 0; $n = [long][Math]::Min($want, $maxNow) }
+    # 片尾余量不够一整段：换到下一片从头起，宁可丢掉这条尾巴，也不让段长被切短。
+    # 段长被切短就变成"半段"，批数不够，连续性判据全废（曾经出现过 83,877 这种半段）。
+    if (-not $KeepGoing -and $n -lt $want) {
+        $pi = ($pi + 1) % $CorpusList.Count
+        $corpusNow = $CorpusList[$pi]
+        $maxNow = $maxPer[$pi]
+        $cursors[$pi] = 0
+        $cursor = 0
+        $n = [long][Math]::Min($want, $maxNow)
+    }
 
     $segOut = Join-Path $OutDirPath ('ckpt_{0:d5}.state' -f $seg)
     # 旁路（LAG 增益 + 动量）的路径必须与"下一段要读的那份权重"同一份，
@@ -318,9 +583,68 @@ for (; $seg -lt $Segments; $seg++) {
     if ($env:AESTAB) { $env:AESIDE = (Join-Path $OutDirPath 'latest.state') + '.ct' }
     # 这一段的起手步数：正式期判断"段内预热窗口"要用它，不能拿全局去比。
     $segStartStep = [long]$stepBase
+
+    # ===== B 方案：探针定步长 =====
+    # 每 ProbeEvery 段（以及第一次）跑三条探针：同一份权重、同一个 offset、各
+    # ProbeSamples 样本，只有步长不同——三点固定跨带，测 lock 90 / 285 / 900。
+    # 三点在 log2(eta) 上拟一条抛物线，顶点就是这一步的谷底步长；抛物线开口朝下
+    # 或顶点出带就不采纳。判据全是同一批数据上的实测损失，语料难度差在这里被消掉了。
+    if ($ProbeEta) {
+        if ($probeNow -or $etaCur -le 0 -or ($seg % [Math]::Max(1, $ProbeEvery)) -eq 0) {
+            $probeNow = $false
+            # 三点跨带：固定测带的下沿、几何中点、上沿（lock 90 / 285 / 900）。
+            # 带内任何高度都被实测过，顶点落在带外就等于落在三点外，不会拿外推值当谷底。
+            $etas = @( $EtaLo, [Math]::Sqrt($EtaLo * $EtaHi), $EtaHi )
+            $pl = @()
+            for ($pj = 0; $pj -lt 3; $pj++) {
+                $pr = & $probeOne $ModelPath $corpusNow ($cursor * $Stride) $stepBase $etas[$pj] $ProbeSamples
+                $pl += [double]$pr[0]
+            }
+            $xs = @( ([Math]::Log($etas[0], 2)), ([Math]::Log($etas[1], 2)), ([Math]::Log($etas[2], 2)) )
+            $whyProbe = ''
+            $okProbe = $true
+            foreach ($lv in $pl) { if ($lv -ne $lv) { $okProbe = $false } }
+            if ($okProbe) {
+                $den = ($xs[0] - $xs[1]) * ($xs[0] - $xs[2]) * ($xs[1] - $xs[2])
+                $aa = 0.0; $bb = 0.0
+                if ([Math]::Abs($den) -gt 0) {
+                    $aa = ($pl[0] * ($xs[1] - $xs[2]) + $pl[1] * ($xs[2] - $xs[0]) + $pl[2] * ($xs[0] - $xs[1])) / $den
+                    $bb = ($pl[0] * ($xs[2] * $xs[2] - $xs[1] * $xs[1]) + $pl[1] * ($xs[0] * $xs[0] - $xs[2] * $xs[2]) + $pl[2] * ($xs[1] * $xs[1] - $xs[0] * $xs[0])) / $den
+                }
+                if ($aa -gt 1e-9) {
+                    $xstar = -$bb / (2.0 * $aa)
+                    $cand = [Math]::Pow(2, $xstar)
+                    if ($cand -ge $EtaLo -and $cand -le $EtaHi) {
+                        $etaCur = $cand
+                        $whyProbe = '谷底在带内（三点实测覆盖全带），采纳'
+                    } else {
+                        $whyProbe = ('谷底 {0:F7} 出带，保持 {1:F7}' -f $cand, $etaCur)
+                    }
+                } else {
+                    $whyProbe = '曲率非正（抛物线开口朝下），保持'
+                }
+            } else {
+                $whyProbe = '探针没读到 loss，保持'
+            }
+            # 兜底：第一次探针若没采纳（顶点出带 / 探针失败），etaCur 还是 0，
+            # 拿 0 去跑就等于这一段一步没走（lock=0）。没有采纳就用带的中点。
+            if ($etaCur -le 0) { $etaCur = $etas[1] }
+            Add-Content -LiteralPath (Join-Path $OutDirPath 'probe.log') -Encoding utf8 -Value (
+                "[探针 {0}] seg{1} off={2} 三点 L({3:F7})={4:F4} L({5:F7})={6:F4} L({7:F7})={8:F4} a={9:F4} → eta {10:F7}（lock {11:F0}），{12}" -f `
+                    (Get-Date -Format 'HH:mm:ss'), $seg, $cursor, $etas[0], $pl[0], $etas[1], $pl[1], $etas[2], $pl[2],
+                    $aa, $etaCur, ($etaCur * 302672.0), $whyProbe)
+        }
+        $env:AESTAB = '0'
+        $env:AELO = ('{0:F9}' -f $etaCur)
+        $env:AEHI = ('{0:F9}' -f $etaCur)
+    }
+
     $args = @('train', $ModelPath, $corpusNow, "$($cursor * $Stride)", "$n",
         "$Block", "$Nblk", "$Stride", "$Nsh", "$Batch", $segOut, '0', '0', "$Spk", "$stepBase",
         "$Lst")
+    # 段内连续读数：每 10,000 样本一条 PROG（按全局步数算，跨段接着数）。
+    # 这是预热那条线的形状——一段连续跑 3 分钟、47 批，中途不给判据，只在段末结算。
+    $env:AEPROBE = '999999999'
     # 学习率只有一个来源：当前模型段 5 里训练自己上一次写下的值。主件只在第一段
     # 用，之后每段读的是上一段的产物，段末落定的 lr 就这样一段接一段传下去。
     # 命令行不再有 lr 这一路。
@@ -368,7 +692,7 @@ for (; $seg -lt $Segments; $seg++) {
                 }
                 $dest = if ($formal) { $detailPath } else { $logPath }
                 Add-Content -LiteralPath $dest -Encoding utf8 -Value (
-                    "[预热 {0}] {1}" -f $now, $ln)
+                    "[{0} {1}] {2}" -f $(if ($formal) { '正式' } else { '预热' }), $now, $ln)
             } elseif ($ln -match '^SENS |^稀疏 |^\[') {
                 $dest = if ($formal) { $logPath } else { $detailPath }
                 Add-Content -LiteralPath $dest -Encoding utf8 -Value (
@@ -409,7 +733,11 @@ for (; $seg -lt $Segments; $seg++) {
     $trainNats = [double]$mSeg.Groups[4].Value
     # 段长自适应：上一段降得慢就切快步（段短、结算频繁）；降得够多就回长段。
     # 判据用训练损失（每段末最后一批的平滑损失），不掺留出噪声。
-    if ($prevTrain -eq $prevTrain) {
+    # 探针模式（B 方案）下段长必须恒定：段均只在同段长下可比，长短混着比就是拿
+    # 统计口径差当机制差。
+    if ($ProbeEta) {
+        $segWant = [long]$SegSamples
+    } elseif ($prevTrain -eq $prevTrain) {
         $dropS = $prevTrain - $trainNats
         if ($dropS -lt $SlowDrop) {
             $segWant = [long]$FastSegSamples
@@ -421,6 +749,25 @@ for (; $seg -lt $Segments; $seg++) {
         Add-Content -LiteralPath $logPath -Encoding utf8 -Value (
             "[策略 {0}] 上段训练降幅 {1:f3} nats → 下段 {2:N0} 样本（{3}）" -f `
                 (Get-Date -Format 'HH:mm:ss'), $dropS, $segWant, $whySeg)
+    }
+    # 探针模式下步长仍然逐段自适应，不许定死：段均 vs 上段段均，小增益、每段限幅 ±10%。
+    # 一段只动一次，所以它是最慢的那一格；每 ProbeEvery 段再由探针把 η 拉回谷底做锚，
+    # 防止这条段级律一路漂走（批级律在 25k 段上只有 6 个读数，量的是噪声，不用）。
+    if ($ProbeEta -and $prevTrain -eq $prevTrain) {
+        $relS = ($prevTrain - $trainNats) / [Math]::Abs($prevTrain)
+        # 死区：|降幅| < 0.01 就是噪声，这一段不动。10,000 样本一段只有两批多，
+        # 段末单点差分只能当噪声，不能让它推着步长走。
+        if ([Math]::Abs($relS) -ge 0.01) {
+            $mulS = [Math]::Exp(1.5 * $relS)
+            if ($mulS -gt 1.10) { $mulS = 1.10 }
+            if ($mulS -lt 0.90) { $mulS = 0.90 }
+            $etaCur = $etaCur * $mulS
+            if ($etaCur -lt $EtaLo) { $etaCur = $EtaLo }
+            if ($etaCur -gt $EtaHi) { $etaCur = $EtaHi }
+            Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
+                "{0} seg{1} ETASTEP 降幅 {2:f4} → ×{3:f3} → eta {4:F7}（lock {5:F0}）" -f `
+                    (Get-Date -Format 'HH:mm:ss'), $seg, $relS, $mulS, $etaCur, ($etaCur * 302672.0))
+        }
     }
     $prevTrain = $trainNats
     $fp = $mSeg.Groups[5].Value
@@ -447,6 +794,8 @@ for (; $seg -lt $Segments; $seg++) {
     $ModelPath = $latest
 
     $evalNats = [double]::NaN
+    # eval 是训练进程退出之后才起的独立进程，它不打断那一段的连续性，
+    # 所以 -KeepGoing 也照测；只有"回退 / 拷 best"（要求重启训练）才关掉。
     if ($EvalN -gt 0) {
         $prevEap2 = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
@@ -460,15 +809,21 @@ for (; $seg -lt $Segments; $seg++) {
         }
     }
 
-    # 这一段到底是学了还是伤了：留出比历史最好还小才算学了。
-    # 没有留出读数时（-EvalN 0）没有判据，照旧回写。
-    # 留出是一段一次的读数，本身有噪声；只差一点点不算"伤了"，否则每段都在
-    # 回退、每段都从同一个起点重来——那就永远接不上预热段攒下的势能。
-    $improved = ($EvalN -le 0) -or ($evalNats -lt $bestNats)
-    $hurt = ($EvalN -gt 0) -and ($evalNats -gt ($bestNats + $RollbackMargin))
+    # 这一段到底是学了还是伤了：跟**上一段**比，不跟历史最好比。
+    # 跟历史最好比的话，只要曾经刷过一次好成绩（比如段798 的 10.0524），之后
+    # 每一段都会被判成"伤了"，于是每段回退到同一份权重——训练永远从那一档重跑，
+    # 看起来就是原地踏步、跨不过 10。
+    # 留出是一段一次的读数，本身有噪声；只差一点点不算"伤了"。
+    # 连续训练（-KeepGoing）时这一环整个不参与：没有留出读数，就没有"好/坏"的判据，
+    # 也就不存在回退和拷 best——回退本身就要重启一次进程，等于把连续性打断。
+    $improved = (-not $KeepGoing) -and (($EvalN -le 0) -or ($evalNats -lt $bestNats))
+    $hurt = (-not $KeepGoing) -and ($EvalN -gt 0) -and ($prevEval -eq $prevEval) -and ($evalNats -gt ($prevEval + $RollbackMargin))
     if ($improved) {
         $bestNats = $evalNats
         $bestStep = $stepBase
+        # 刚刷新最好留出，说明损失又往下走了一档：曲率变了，旧的步长是按旧谷底定的，
+        # 下一段沿用它就是"用上一条河的步长过这一条河"。立刻重探一次。
+        $probeNow = $true
         $bestFile = Join-Path $OutDirPath ('best_{0:f4}.state' -f $evalNats)
         Copy-Item -LiteralPath $latest -Destination $bestFile -Force
         Copy-Item -LiteralPath $latest -Destination (Join-Path $OutDirPath 'best.state') -Force
@@ -494,8 +849,19 @@ for (; $seg -lt $Segments; $seg++) {
         }
         $ModelPath = $latest
         if ($null -ne $bestStep) { $stepBase = $bestStep }
-        Write-Host ("[{0}] 留出 {1:f4} 不如最好 {2:f4}，退回最好那份" -f $seg, $evalNats, $bestNats) -ForegroundColor Yellow
+        # 一步把留出训坏了（不是读数噪声，是越过了谷底）：那一档步长对当前曲率太大，
+        # 先降一档再重探，别退回去之后还用同一档再撞一次。
+        if ($ProbeEta) {
+            $etaCur = $etaCur * 0.85
+            if ($etaCur -lt $EtaLo) { $etaCur = $EtaLo }
+            $probeNow = $true
+            Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
+                "{0} seg{1} ETAHURT 留出 {2:f4} 比上段 {3:f4} 差 → eta ×0.85 → {4:F7}（lock {5:F0}）" -f `
+                    (Get-Date -Format 'HH:mm:ss'), $seg, $evalNats, $prevEval, $etaCur, ($etaCur * 302672.0))
+        }
+        Write-Host ("[{0}] 留出 {1:f4} 比上段 {2:f4} 差，退回最好那份" -f $seg, $evalNats, $prevEval) -ForegroundColor Yellow
     }
+    $prevEval = $evalNats
 
     # 每段落一次回主件：浏览器读的就是主件，不回写它，训多久页面都不动。
     # 只换段 1 的语言块，行为网和别的段不碰（langput 负责）。

@@ -23,6 +23,10 @@
  */
 #include "base_types.h"
 #include "lang.h"
+#ifndef BP_MEM_M32_DEFINED
+#define BP_MEM_M32_DEFINED
+typedef mem_i32 mem_m32;   /* 成熟度：int32 存，可以超过 160 */
+#endif
 
 /* 宿主/编辑器：没有 nvcc 就没有 __device__ 和块下标，这里退化一套。
  * 条件只看"是不是 nvcc"——以前把 AE_CUDA_IDE 也排除在外，编辑器定义了
@@ -57,9 +61,9 @@ struct bp_dev_net {
     /* LAG 段（卷积→三值的 V→K→Q）：3×16×LAGN + 2×16×16 一个连续块。 */
     mem_fx *lag;
     /* 成熟度：每个权重一个字节，和主机那三张表一一对应。 */
-    unsigned char *me;
-    unsigned char *m1;
-    unsigned char *m2;
+    mem_m32 *me;
+    mem_m32 *m1;
+    mem_m32 *m2;
     /* Adam 的两份矩。主机从 .act 起步时是零，这里也从零起步。 */
     double *ame;
     double *ave;

@@ -277,7 +277,9 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
                             if (win - g_clast[row] <= g_cgap) {
                                 if (g_ccnt[row] < 255u)
                                     g_ccnt[row]++;
-                            } else {
+                            } else if ((int)g_ccnt[row] < g_cth) {
+                                /* 已经够格的信用不因"隔了很久"被打回 1：
+                                 * 信用是跨段接着记的资本，不是段内的临时计数器。 */
                                 g_ccnt[row] = 1;
                             }
                             g_clast[row] = win;
@@ -644,8 +646,8 @@ k_emb(const unsigned short *ctxs, const unsigned int *tgts, int n,
                             /* dzu = dh * satv(z) */
                             a = bb->z[uu];
                             a = a < 0 ? -a : a;
-                            dz2 = (part * BONE) / (BONE + a);
-                            dz2 = (dz2 * BONE) / (BONE + a);
+                            dz2 = ((mem_i64)part * (mem_i64)BONE * (mem_i64)BONE) /
+                                  (((mem_i64)BONE + a) * ((mem_i64)BONE + a));
                             /* 每个活跃通道占 16 个 a1 位置，一个 lane 一个 */
                             if (lane < (unsigned int)BP_L2W) {
                                 int i3 = lane;
@@ -656,8 +658,8 @@ k_emb(const unsigned short *ctxs, const unsigned int *tgts, int n,
                                 mem_i64 sa;
 
                                 a2 = a2 < 0 ? -a2 : a2;
-                                sa = (da * BONE) / (BONE + a2);
-                                sa = (sa * BONE) / (BONE + a2);
+                                sa = ((mem_i64)da * (mem_i64)BONE * (mem_i64)BONE) /
+                                     (((mem_i64)BONE + a2) * ((mem_i64)BONE + a2));
                                 for (j2 = 0; j2 < BP_L1W; j2++) {
                                     int ix = (ai * BP_L1W + j2) & (BP_IN - 1);
                                     mem_i64 g = ((mem_i64)bpw1[(size_t)ai * BP_L1W + j2] *
@@ -1167,6 +1169,219 @@ static const char *hp_path(const char *mp)
     return p;
 }
 
+/* ── 旁路：段与段之间会丢的四样东西 ──────────────────────────────
+ * 1) 慢机制的动量（主件八张表的 m/√v，每段 memset 成零，进程一换就丢）；
+ * 2) 连接账 g_ce（快机制沉淀进慢机制的那本，每段 memset 成零）；
+ * 3) 连接信用 g_ccnt（够不够格推连接，每段清零）；
+ * 4) 重放节奏 nbatch（段内第几批，每段归零）。
+ * 落盘口径跟海马槽一样：跟着"这一轮的目录"走，不跟着某个文件名走；
+ * 文件不在就按老行为从零起，老件照样跑。 */
+#define SIDE_MAGIC 0x31445341u   /* "ASD1" */
+
+typedef struct side_hd {
+    unsigned int magic;
+    unsigned int ver;
+    unsigned long long bytes;
+} side_hd;
+
+typedef struct side_mom {
+    double *m[8];
+    double *v[8];
+    size_t n[8];
+} side_mom;
+
+static const char *side_path(const char *mp, const char *name)
+{
+    static char p[1024];
+    const char *s0 = mp, *s1;
+    size_t d;
+
+    for (s1 = mp; *s1; s1++)
+        if (*s1 == '/' || *s1 == '\\')
+            s0 = s1 + 1;
+    d = (size_t)(s0 - mp);
+    if (d > sizeof(p) - 64)
+        d = sizeof(p) - 64;
+    memcpy(p, mp, d);
+    snprintf(p + d, sizeof(p) - d, "%s", name);
+    return p;
+}
+
+static int side_write_raw(const char *mp, const char *name, const void *buf, size_t bytes)
+{
+    char dst[1024], tmp[1024];
+    side_hd hd;
+    FILE *f;
+    int ok;
+
+    snprintf(dst, sizeof(dst), "%s", side_path(mp, name));
+    snprintf(tmp, sizeof(tmp), "%s.tmp", dst);
+    f = fopen(tmp, "wb");
+    if (f == NULL)
+        return 0;
+    hd.magic = SIDE_MAGIC;
+    hd.ver = 1u;
+    hd.bytes = (unsigned long long)bytes;
+    ok = fwrite(&hd, sizeof(hd), 1, f) == 1 && fwrite(buf, 1, bytes, f) == bytes;
+    fclose(f);
+    if (!ok) {
+        remove(tmp);
+        return 0;
+    }
+    remove(dst);
+    return rename(tmp, dst) == 0;
+}
+
+static int side_read_raw(const char *mp, const char *name, void *buf, size_t bytes)
+{
+    char dst[1024];
+    side_hd hd;
+    FILE *f;
+    int ok;
+
+    snprintf(dst, sizeof(dst), "%s", side_path(mp, name));
+    f = fopen(dst, "rb");
+    if (f == NULL)
+        return 0;
+    ok = fread(&hd, sizeof(hd), 1, f) == 1 && hd.magic == SIDE_MAGIC &&
+         hd.bytes == (unsigned long long)bytes && fread(buf, 1, bytes, f) == bytes;
+    fclose(f);
+    return ok;
+}
+
+static size_t mom_bytes(const side_mom *s)
+{
+    size_t i, t = 0;
+
+    for (i = 0; i < 8; i++)
+        t += s->n[i];
+    return t * 2 * sizeof(double);
+}
+
+static int mom_write(const char *mp, const side_mom *s)
+{
+    size_t bytes = mom_bytes(s);
+    double *h = (double *)malloc(bytes);
+    size_t off = 0;
+    int i, ok = 1;
+
+    if (h == NULL)
+        return 0;
+    for (i = 0; i < 8; i++) {
+        if (cudaMemcpy(h + off, s->m[i], s->n[i] * sizeof(double),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+            ok = 0;
+            break;
+        }
+        off += s->n[i];
+        if (cudaMemcpy(h + off, s->v[i], s->n[i] * sizeof(double),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+            ok = 0;
+            break;
+        }
+        off += s->n[i];
+    }
+    if (ok)
+        ok = side_write_raw(mp, "mom.bin", h, bytes);
+    free(h);
+    return ok;
+}
+
+static int mom_read(const char *mp, const side_mom *s)
+{
+    size_t bytes = mom_bytes(s);
+    double *h = (double *)malloc(bytes);
+    size_t off = 0;
+    int i, ok = 1;
+
+    if (h == NULL)
+        return 0;
+    if (!side_read_raw(mp, "mom.bin", h, bytes)) {
+        free(h);
+        return 0;
+    }
+    for (i = 0; i < 8; i++) {
+        if (cudaMemcpy(s->m[i], h + off, s->n[i] * sizeof(double),
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            ok = 0;
+            break;
+        }
+        off += s->n[i];
+        if (cudaMemcpy(s->v[i], h + off, s->n[i] * sizeof(double),
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            ok = 0;
+            break;
+        }
+        off += s->n[i];
+    }
+    free(h);
+    return ok;
+}
+
+static int ce_write(const char *mp, void *dev)
+{
+    size_t bytes = (size_t)BP_OUT * BP_EMB * sizeof(mem_i32);
+    mem_i32 *h = (mem_i32 *)malloc(bytes);
+    int ok;
+
+    if (h == NULL)
+        return 0;
+    ok = cudaMemcpy(h, dev, bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+         side_write_raw(mp, "connce.bin", h, bytes);
+    free(h);
+    return ok;
+}
+
+static int ce_read(const char *mp, void *dev)
+{
+    size_t bytes = (size_t)BP_OUT * BP_EMB * sizeof(mem_i32);
+    mem_i32 *h = (mem_i32 *)malloc(bytes);
+    int ok;
+
+    if (h == NULL)
+        return 0;
+    ok = side_read_raw(mp, "connce.bin", h, bytes) &&
+         cudaMemcpy(dev, h, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+    free(h);
+    return ok;
+}
+
+/* 只带信用，不带"上次被选中是第几窗"：窗号每段从 0 数，带过来会误判成
+ * "一直落在窗口内"。所以 g_clast 一律回哨兵，够格的信用靠 k_conn 那行保住。 */
+static int cc_write(const char *mp)
+{
+    static unsigned char h[BP_OUT];
+
+    if (cudaMemcpyFromSymbol(h, g_ccnt, BP_OUT, 0, cudaMemcpyDeviceToHost) != cudaSuccess)
+        return 0;
+    return side_write_raw(mp, "conn.bin", h, BP_OUT);
+}
+
+static int cc_read(const char *mp)
+{
+    static unsigned char h[BP_OUT];
+
+    if (!side_read_raw(mp, "conn.bin", h, BP_OUT))
+        return 0;
+    return cudaMemcpyToSymbol(g_ccnt, h, BP_OUT, 0, cudaMemcpyHostToDevice) ==
+           cudaSuccess;
+}
+
+static int nb_write(const char *mp, int nb)
+{
+    return side_write_raw(mp, "nbat.bin", &nb, sizeof(nb));
+}
+
+static int nb_read(const char *mp, int *nb)
+{
+    int v = 0;
+
+    if (!side_read_raw(mp, "nbat.bin", &v, sizeof(v)) || v < 0)
+        return 0;
+    *nb = v;
+    return 1;
+}
+
 static unsigned int hp_hash(const unsigned short *t)
 {
     unsigned int h = 2166136261u;
@@ -1380,6 +1595,30 @@ static int load_act(const char *path, unsigned char **blob, long *sz)
 }
 
 /* .act 布局与 bp_get 一致：magic/step 之后是十张权重表，跳过成熟度，再是位置表。 */
+/* 钉身高：每行向量按启动时的 L2 范数缩回去，只改长度、不改方向。
+ * 人不用再长高，房间的高度就不再被消耗；方向可以一直转。 */
+__global__ void k_pin_rows(mem_fx *w, const float *n0, int rows, int dim)
+{
+    int r = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    mem_fx *p;
+    double s = 0.0, f;
+    int i;
+
+    if (r >= rows || w == NULL)
+        return;
+    p = w + (size_t)r * dim;
+    for (i = 0; i < dim; i++) {
+        double v = (double)p[i];
+        s += v * v;
+    }
+    s = sqrt(s);
+    if (s > 1e-9 && n0[r] > 1e-9) {
+        f = (double)n0[r] / s;
+        for (i = 0; i < dim; i++)
+            p[i] = (mem_fx)((double)p[i] * f);
+    }
+}
+
 static void split(unsigned char *blob, struct bp_dev_net *n)
 {
     unsigned char *p = blob + 8;
@@ -1461,10 +1700,9 @@ static int save_act(const char *path, unsigned char *blob, long sz,
         unsigned char *q = p + i * 4;
         unsigned char *qpos = q + SZ_M;
 
-        cudaMemcpy(q, n->me, (size_t)SZ_E, cudaMemcpyDeviceToHost);
-        cudaMemcpy(q + SZ_E, n->m1, (size_t)SZ_W1, cudaMemcpyDeviceToHost);
-        cudaMemcpy(q + SZ_E + SZ_W1, n->m2, (size_t)SZ_WP,
-                   cudaMemcpyDeviceToHost);
+        { mem_m32 *_t = (mem_m32 *)malloc((size_t)SZ_E * sizeof(mem_m32)); size_t _k; cudaMemcpy(_t, n->me, (size_t)SZ_E * sizeof(mem_m32), cudaMemcpyDeviceToHost); for (_k = 0; _k < (size_t)SZ_E; _k++) q[_k] = (unsigned char)(_t[_k] > 255 ? 255 : _t[_k]); free(_t); }
+        { mem_m32 *_t = (mem_m32 *)malloc((size_t)SZ_W1 * sizeof(mem_m32)); size_t _k; cudaMemcpy(_t, n->m1, (size_t)SZ_W1 * sizeof(mem_m32), cudaMemcpyDeviceToHost); for (_k = 0; _k < (size_t)SZ_W1; _k++) q[SZ_E + _k] = (unsigned char)(_t[_k] > 255 ? 255 : _t[_k]); free(_t); }
+        { mem_m32 *_t = (mem_m32 *)malloc((size_t)SZ_WP * sizeof(mem_m32)); size_t _k; cudaMemcpy(_t, n->m2, (size_t)SZ_WP * sizeof(mem_m32), cudaMemcpyDeviceToHost); for (_k = 0; _k < (size_t)SZ_WP; _k++) q[SZ_E + SZ_W1 + _k] = (unsigned char)(_t[_k] > 255 ? 255 : _t[_k]); free(_t); }
         cudaMemcpy(qpos, n->pos, (size_t)SZ_POS * 4, cudaMemcpyDeviceToHost);
     }
     /*
@@ -1696,6 +1934,129 @@ static int ct_read(const char *path, mem_fx *dl, double *am, double *av,
     return ok;
 }
 
+/* ---- 多片语料：一个进程按顺序吃掉整条语料 ----------------------------------
+ * argv[3] 可以是用 ',' 或 ';' 分隔的一串片路径。片按给出的顺序拼成一条连续的
+ * 词元流：第 i 片从全局位置 cs_base[i] 开始，长度 cs_words[i]。
+ * 一个窗口正好跨在片界上时，分两次读，拼进同一个 buf。
+ * 这样片界不再是进程界：换片在同一进程里发生。                                */
+#define CS_MAX 256
+static FILE *cs_f[CS_MAX];
+static long long cs_base[CS_MAX];
+static long long cs_words[CS_MAX];
+static int cs_n = 0;
+static int cs_cur = 0;
+
+static int cs_open(const char *list)
+{
+    char tmp[16384];
+    char *p, *q, *e;
+    long long acc = 0;
+
+    cs_n = 0;
+    cs_cur = 0;
+    if (strlen(list) >= sizeof(tmp))
+        return -1;
+    strcpy(tmp, list);
+    p = tmp;
+    while (*p && cs_n < CS_MAX) {
+        q = strchr(p, ',');
+        if (q == NULL)
+            q = strchr(p, ';');
+        if (q != NULL)
+            *q = 0;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        e = p + strlen(p);
+        while (e > p && (e[-1] == ' ' || e[-1] == '\t'))
+            *--e = 0;
+        if (*p) {
+            FILE *f = fopen(p, "rb");
+            long long bytes;
+            if (f == NULL) {
+                fprintf(stderr, "no ids %s\n", p);
+                return -1;
+            }
+            fseek(f, 0, SEEK_END);
+            bytes = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            cs_f[cs_n] = f;
+            cs_base[cs_n] = acc;
+            cs_words[cs_n] = bytes / 2;
+            acc += bytes / 2;
+            cs_n++;
+        }
+        if (q == NULL)
+            break;
+        p = q + 1;
+    }
+    return cs_n > 0 ? 0 : -1;
+}
+
+static void cs_close(void)
+{
+    int i;
+    for (i = 0; i < cs_n; i++) {
+        if (cs_f[i] != NULL)
+            fclose(cs_f[i]);
+        cs_f[i] = NULL;
+    }
+    cs_n = 0;
+}
+
+static long long cs_total(void)
+{
+    int i;
+    long long t = 0;
+    for (i = 0; i < cs_n; i++)
+        t += cs_words[i];
+    return t;
+}
+
+/* 读全局位置 pos 起的 nw 个词元；跨片界自动续读。越界返回 -1。 */
+static int cs_read(long long pos, unsigned short *buf, long long nw)
+{
+    long long have = 0;
+
+    if (cs_n <= 0)
+        return -1;
+    while (cs_cur + 1 < cs_n && pos >= cs_base[cs_cur] + cs_words[cs_cur])
+        cs_cur++;
+    while (cs_cur > 0 && pos < cs_base[cs_cur])
+        cs_cur--;
+    while (have < nw) {
+        long long at = pos + have;
+        long long loc, room;
+
+        if (cs_cur >= cs_n)
+            return -1;
+        if (at >= cs_base[cs_cur] + cs_words[cs_cur] ||
+            at < cs_base[cs_cur]) {
+            int i = cs_cur;
+
+            for (i = 0; i < cs_n; i++)
+                if (at >= cs_base[i] && at < cs_base[i] + cs_words[i]) {
+                    cs_cur = i;
+                    break;
+                }
+            if (i >= cs_n)
+                return -1;
+            continue;
+        }
+        loc = at - cs_base[cs_cur];
+        room = cs_base[cs_cur] + cs_words[cs_cur] - at;
+        if (room > nw - have)
+            room = nw - have;
+        if (fseek(cs_f[cs_cur], loc * 2, SEEK_SET) != 0)
+            return -1;
+        if (fread(buf + have, 2, (size_t)room, cs_f[cs_cur]) != (size_t)room)
+            return -1;
+        have += room;
+        if (have < nw)
+            cs_cur++;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode;
@@ -1715,6 +2076,8 @@ int main(int argc, char **argv)
     int is_learn;
     int shb = (BP_TILE * BP_IN + (BP_HID / 32 + 1) + BP_TILE * BP_SK) * (int)sizeof(int);   /* 每窗 BP_IN 份 px/din + 位图与并集表 */
     int is_eval;
+    side_mom sm;            /* 主件八张动量表的地址清单（旁路 mom.bin 用） */
+    void *ce_ptr = NULL;    /* 连接账设备地址（旁路 connce.bin 用） */
 
     if (shb > 48 * 1024) {
         /* BP_TILE 16 时每块要 64 KB 动态共享，超过静态 48 KB 上限，得显式放开。 */
@@ -1732,7 +2095,7 @@ int main(int argc, char **argv)
     mem_fx *dcs = NULL, *dw2 = NULL, *db1 = NULL, *dwp = NULL, *db2 = NULL;
     mem_fx *dpos = NULL;
     mem_fx *dlag = NULL;
-    unsigned char *dme = NULL, *dm1 = NULL, *dm2 = NULL;
+    mem_m32 *dme = NULL, *dm1 = NULL, *dm2 = NULL;
     double *dame = NULL, *dave = NULL, *dam1 = NULL, *dav1 = NULL;
     double *dam2 = NULL, *dav2 = NULL, *dam6 = NULL, *dav6 = NULL;
     double *dcfm = NULL, *dcfv = NULL, *dcsm = NULL, *dcsv = NULL;
@@ -1810,23 +2173,21 @@ int main(int argc, char **argv)
     htgt = (unsigned int *)calloc((size_t)batch, sizeof(unsigned int));
     hloss = (int *)calloc((size_t)batch, sizeof(int));
     if (!is_flow) {
-        g = fopen(ip, "rb");
-        if (!g) {
+        if (cs_open(ip) != 0) {
             fprintf(stderr, "no ids %s\n", ip);
             return 1;
         }
         for (int w = 0; w < nwin; w++) {
             unsigned short buf[BP_CTX + 1];
 
-            if (fseek(g, (off + (long)w * 8) * 2, SEEK_SET) != 0 ||
-                fread(buf, 2, BP_CTX + 1, g) != BP_CTX + 1) {
+            if (cs_read(off + (long)w * 8, buf, BP_CTX + 1) != 0) {
                 fprintf(stderr, "short read at window %d\n", w);
                 return 1;
             }
             memcpy(hctx + (size_t)w * BP_CTX, buf, BP_CTX * 2);
             htgt[w] = buf[BP_CTX];
         }
-        fclose(g);
+        cs_close();
         {
             long long s = 0;
             int q, j;
@@ -1897,9 +2258,9 @@ int main(int argc, char **argv)
     /* 成熟度和 Adam 的两份矩：成熟度从 .act 里跟着来，矩从零起步。 */
 #define ALLOCB(dstp, cnt) cudaMalloc((void **)&dstp, (size_t)(cnt))
 #define ALLOCD(dstp, cnt) cudaMalloc((void **)&dstp, (size_t)(cnt) * sizeof(double))
-    ALLOCB(dme, SZ_E);
-    ALLOCB(dm1, SZ_W1);
-    ALLOCB(dm2, SZ_WP);
+    ALLOCB(dme, (size_t)SZ_E * sizeof(mem_m32));
+    ALLOCB(dm1, (size_t)SZ_W1 * sizeof(mem_m32));
+    ALLOCB(dm2, (size_t)SZ_WP * sizeof(mem_m32));
     ALLOCD(dame, SZ_E);
     ALLOCD(dave, SZ_E);
     ALLOCD(dam1, SZ_W1);
@@ -1938,6 +2299,21 @@ int main(int argc, char **argv)
     cudaMemset(dckv, 0, (size_t)SZ_CVK * sizeof(double));
     cudaMemset(daml, 0, (size_t)BPSZ_LAG * sizeof(double));
     cudaMemset(davl, 0, (size_t)BPSZ_LAG * sizeof(double));
+    /* 动量接上：主件八张表的 m/√v 不再每段从零起（LAG 那两张由 .ct 带）。
+     * 文件不在就还是从零，行为和以前一样。 */
+    memset(&sm, 0, sizeof(sm));
+    sm.m[0] = dame; sm.v[0] = dave; sm.n[0] = SZ_E;
+    sm.m[1] = dam1; sm.v[1] = dav1; sm.n[1] = SZ_W1;
+    sm.m[2] = dam2; sm.v[2] = dav2; sm.n[2] = SZ_WP;
+    sm.m[3] = dam6; sm.v[3] = dav6; sm.n[3] = SZ_W2;
+    sm.m[4] = dcfm; sm.v[4] = dcfv; sm.n[4] = SZ_CF;
+    sm.m[5] = dcsm; sm.v[5] = dcsv; sm.n[5] = SZ_CS;
+    sm.m[6] = dcnm; sm.v[6] = dcnv; sm.n[6] = SZ_CN;
+    sm.m[7] = dckm; sm.v[7] = dckv; sm.n[7] = SZ_CVK;
+    if (is_train && mom_read(mp, &sm))
+        fprintf(stderr, "旁路：动量接上 mom.bin\n");
+        { const char *_kc = getenv("AECAP"); mem_i32 _kv = (_kc && *_kc) ? (mem_i32)atoi(_kc) : 0;
+      cudaMemcpyToSymbol(bp_meta_cap, &_kv, sizeof(_kv)); }
     net.me = dme;
     net.m1 = dm1;
     net.m2 = dm2;
@@ -1999,10 +2375,9 @@ int main(int argc, char **argv)
             unsigned char *q = p + i * 4;
             unsigned char *qpos = q + SZ_M;
 
-            cudaMemcpy(dme, q, (size_t)SZ_E, cudaMemcpyHostToDevice);
-            cudaMemcpy(dm1, q + SZ_E, (size_t)SZ_W1, cudaMemcpyHostToDevice);
-            cudaMemcpy(dm2, q + SZ_E + SZ_W1, (size_t)SZ_WP,
-                       cudaMemcpyHostToDevice);
+            cudaMemset(dme, 0, (size_t)SZ_E * sizeof(mem_m32));
+            cudaMemset(dm1, 0, (size_t)SZ_W1 * sizeof(mem_m32));
+            cudaMemset(dm2, 0, (size_t)SZ_WP * sizeof(mem_m32));
             cudaMemcpy(dpos, qpos, (size_t)SZ_POS * 4, cudaMemcpyHostToDevice);
         }
     }
@@ -2120,7 +2495,9 @@ int main(int argc, char **argv)
         const char *op = argc > 11 ? argv[11] : "build/out_gpu.act";
         long long done = 0;
         mem_i64 avgq = -5815125LL;  /* -5.545 的 Q20，与 bp.c 的 BP_AVQ0 同值 */
-        FILE *cf = fopen(ip, "rb");
+        /* 语料可以是一串片：argv[3] 用 ',' 分隔时按顺序拼成一条连续词元流，
+         * 一个进程从头吃到尾，换片不再需要重启。单片时行为与从前一样。 */
+        FILE *cf = (cs_open(ip) == 0) ? cs_f[0] : NULL;
         unsigned short buf[BP_CTX + 1];
         cudaEvent_t e0, e1;
         cudaEvent_t ev2, ev3, ev2b;
@@ -2133,6 +2510,12 @@ int main(int argc, char **argv)
         uint32_t hor = 40000u;     /* 段 5 的 lang_lr_horizon：退火除数 */
         double prev_win = 0.0;     /* 上一批的均损（平滑后），用来量这一批降了多少 */
         double ema_win = 0.0;      /* 均损的指数平滑：只平滑"读到的数"，不设 ler 的区间 */
+        /* 段内全批均损：给"训练"那一格用。以前那一格是段末抽样 256 个样本的
+         * 一次读数（复查 got=256），单批 256 样本的均损在 10.1～10.45 之间跳，
+         * 看着像训练在反弹，其实是抽样噪声。现在按段内每一批的均损累计平均，
+         * 出的是这一段真正的段均。 */
+        double acc_now = 0.0;
+        long long acc_n = 0;
         /* AESTAB 实验的跨段变量：批内先记损失，等 k_led 合完账再按梯度定步长。 */
         double stab_now = 0.0, stab_ema = 0.0, stab_prev = 0.0;
         int dbg = argc > 12 ? atoi(argv[12]) : 0;
@@ -2237,6 +2620,10 @@ int main(int argc, char **argv)
         if (conn > 0 && cth > 0) {
             k_clrconn<<<1, 256>>>();
             k_setcth<<<1, 1>>>(cth, cgap);
+            /* 连接信用接上：k_clrconn 已把 g_clast 回了哨兵，这里只把信用读回来。
+             * 只有"够格/不够格"这一列跨段带走，窗钟仍按本段重新数。 */
+            if (cc_read(mp))
+                fprintf(stderr, "旁路：连接信用接上 conn.bin\n");
         }
         if (conn > 0 && cfold > 0) {
             void *ce = NULL;
@@ -2247,7 +2634,13 @@ int main(int argc, char **argv)
                 fprintf(stderr, "连接账要不到显存\n");
                 return 2;
             }
-            cudaMemset(ce, 0, (size_t)BP_OUT * BP_EMB * sizeof(mem_i32));
+            ce_ptr = ce;
+            /* 连接账接上：快机制沉淀进慢机制的那本按段接着记，不再每段清零。
+             * 文件不在才清零，行为和以前一样。 */
+            if (ce_read(mp, ce))
+                fprintf(stderr, "旁路：连接账接上 connce.bin\n");
+            else
+                cudaMemset(ce, 0, (size_t)BP_OUT * BP_EMB * sizeof(mem_i32));
             cudaMemset(qi, 0, (size_t)BP_OUT * BP_EMB * sizeof(mem_i32));
             /* 读取接口：上一段落下的快记忆要读回来，否则快机制每段都从零起，
              * 慢吸收攒下的东西永远当不成下一轮的资本。 */
@@ -2301,6 +2694,9 @@ int main(int argc, char **argv)
             k_setcfold<<<1, 1>>>(cfold, ckeep);
         }
         int nbatch = 0;
+        /* 重放节奏接上：段内跑到第几批也跟着上一段走，段头不再空掉 5 批。 */
+        if (nb_read(mp, &nbatch))
+            fprintf(stderr, "旁路：重放节奏接上 nbatch=%d\n", nbatch);
         unsigned long long touch_sum = 0;   /* 本段被改动的突触格累计（稀疏写入实测） */
         long long touch_batches = 0;
         int bacc[BP_SETTLE_R];              /* 每块攒了多少样本，结算时当分母 */
@@ -2321,6 +2717,15 @@ int main(int argc, char **argv)
         cudaEventCreate(&ev2b);
         cudaEventRecord(e0);
         hp_load(mp);
+        /* AEHP=0 关回放。连续单进程跑的时候，槽是随进程新建的空表：回放批取不到
+         * 旧窗就退回读语料，可这一批又不进损失读数、不改势能——每 6 批白吃一批
+         * 样本，还和正常的 5 批抢同一段语料位置，等于跟训练打架。 */
+        {
+            const char *hp7 = getenv("AEHP");
+
+            if (hp7 != NULL && atoi(hp7) == 0)
+                g_hp_on = 0;
+        }
         while (done < total) {
             int bt = (int)(total - done) < batch ? (int)(total - done) : batch;
             mem_i64 advq = 0;
@@ -2344,8 +2749,7 @@ int main(int argc, char **argv)
                     htgt[k] = rtgt;
                     continue;
                 }
-                if (fseek(cf, (off + ix * stride) * 2, SEEK_SET) != 0 ||
-                    fread(buf, 2, BP_CTX + 1, cf) != BP_CTX + 1) {
+                if (cs_read(off + ix * stride, buf, BP_CTX + 1) != 0) {
                     fprintf(stderr, "short read at %lld\n", done + k);
                     return 1;
                 }
@@ -2369,8 +2773,12 @@ int main(int argc, char **argv)
             cudaMemsetAsync(dloss, 0, (size_t)bt * 4);
             k_run<<<grid, block, shb>>>( dctx, dtgt, bt, dloss, NULL, 0, dlp);
             cudaMemcpy(hloss, dloss, (size_t)bt * 4, cudaMemcpyDeviceToHost);
-            if (!hp_replay)
-                nbatch++;
+            /* 计数必须每批都加。以前写成 if (!hp_replay) nbatch++：nbatch 一到
+             * 5（每次 6 批里的那一批重放）就永远满足 nbatch % 6 == 5，重放批又不
+             * 加计数，于是 nbatch 永久停在 5，整段每一批都是重放批——新样本一个
+             * 不读、损失读数恒 0、ema/prev 永远是 0、自适应整块进不去，步长从
+             * 开盘到段末一动不动钉在地板。 */
+            nbatch++;
             {
                 double now = 0.0;
 
@@ -2384,6 +2792,8 @@ int main(int argc, char **argv)
                     for (q4 = 0; q4 < bt; q4++)
                         s4 += hloss[q4];
                     now = s4 / (double)bt / 1000.0;
+                    acc_now += now;
+                    acc_n++;
                 }
 
                 /* 一批一个窗口、逐批跟，但先把"读到的损失"过一层平滑：
@@ -2399,6 +2809,9 @@ int main(int argc, char **argv)
                     else
                         ema_win = now;
                 }
+                if (getenv("AEPULL_DBG"))
+                    fprintf(stderr, "DBG nbatch=%d hp=%d now=%.4f ema=%.4f prev=%.4f eta=%.6f\n",
+                            nbatch, (int)hp_replay, now, ema_win, prev_win, eta);
                 if (!hp_replay && prev_win > 0.0 && ema_win > 0.0) {
                     double rel = (prev_win - ema_win) / prev_win;
 
@@ -2445,9 +2858,25 @@ int main(int argc, char **argv)
 
                         /* 回拉只在"损失回头"那几批做：一直变好时不刹车（快），
                          * 一旦 ema_win 比上一批高，就把离中线的距离折一半（稳）。
-                         * 反向不拉：eta 低于中线时还硬抬，等于损失一坏就加速，正好反了。 */
-                        if (eta_pull && r0 > 0.0 && eta > mid && ema_win > prev_win)
+                         * 对称的另一半：eta 在中线以下、且这一批损失确实在降（ema_win
+                         * 不高于上一批）时，同样把离中线的距离折一半往上抬。两条都用
+                         * mid*sqrt(r0)，上下幅度一模一样，机会平等；差别只在触发条件
+                         * ——变坏才往下、变好才往上，不是"损失一坏就加速"。 */
+                        if (eta_pull && r0 > 0.0 && eta > mid && ema_win > prev_win) {
+                            double e0 = eta;
+
                             eta = mid * sqrt(r0);
+                            if (getenv("AEPULL_DBG"))
+                                fprintf(stderr, "PULL down %.6f -> %.6f mid=%.6f ema=%.4f prev=%.4f\n",
+                                        e0, eta, mid, ema_win, prev_win);
+                        } else if (eta_pull && r0 > 0.0 && eta < mid && !(ema_win > prev_win)) {
+                            double e0 = eta;
+
+                            eta = mid * sqrt(r0);
+                            if (getenv("AEPULL_DBG"))
+                                fprintf(stderr, "PULL up %.6f -> %.6f mid=%.6f ema=%.4f prev=%.4f\n",
+                                        e0, eta, mid, ema_win, prev_win);
+                        }
                     }
                     /* 基准步长的量程按"人的灵敏度 1 到 0.1"关，但带子的位置由实测定：
                      * 从零起跑那阵 3e-3（lock 908）稳得住；接着训一个已经收敛到 10.04 的
@@ -2670,6 +3099,8 @@ int main(int argc, char **argv)
                     static struct bp_dev_gr *scur = NULL;
                     static mem_i64 *sprev = NULL;
                     static double sg2p = 0.0, sgmed = 0.0, setap = 0.0;
+                    static double srraw = 0.0; /* 未归一化的 实测降幅/预测降幅：曲率增益原值 */
+                    static int graw = -1;      /* AEGRAW=1：γ 直接用原值，不再除自身滑动均值 */
                     static int shave = 0;
                     static int deg_run = 0; /* 连续恶化的批数：连退三次就再对折一档 */
                     /* gn 的缺省必须是"没有信号"，不能是好信号：以前缺省 1.0，正好命中
@@ -2682,6 +3113,11 @@ int main(int argc, char **argv)
                         const char *e = getenv("AESTAB");
 
                         stab_mode = e ? atoi(e) : 0;
+                        if (e) {
+                            const char *g = getenv("AEGRAW");
+
+                            graw = g ? atoi(g) : 0;
+                        }
                         if (stab_mode) {
                             scur = (struct bp_dev_gr *)malloc(sizeof(struct bp_dev_gr));
                             sprev = (mem_i64 *)malloc(sizeof(struct bp_dev_gr));
@@ -2717,19 +3153,25 @@ int main(int argc, char **argv)
                             if (p1 > 0.0) {
                                 double rr = fabs(adl) / p1;
 
+                                srraw = adl / p1;
                                 sgmed = sgmed > 0.0 ? sgmed * 0.9 + rr * 0.1 : rr;
-                                if (sgmed > 0.0)
+                                if (graw)
+                                    gn = adl / p1; /* 曲率增益原值：γ = 实测降幅 / 预测降幅 */
+                                else if (sgmed > 0.0)
                                     gn = (adl / p1) / sgmed;
                             }
                             gr = adl;
                         }
                         /* 没有信号（gn = NaN）就一律不动步长：宁可这一批不调，也不许把
                          * "算不出来"当成"梯度很稳"来加步长。 */
-                        if (!eta_fixed && gn == gn) {
+                        if (!eta_fixed && (stab_mode == 1 ? (shave && g2 > 0.0) : gn == gn)) {
                             if (stab_mode == 1) {
+                                /* 相邻批一致度法则：方向还指着同一处、幅度没暴涨才允许上调；
+                                 * 方向翻脸（cos<0）或幅度暴涨（>2 倍）直接一刀回中线；
+                                 * 方向变糊（cos<0.5）只朝中线折一档，不给上涨。 */
                                 if (cosv > 0.8 && ratio > 0.7 && ratio < 1.4)
                                     eta *= 1.15;
-                                else if (cosv < 0.0)
+                                else if (cosv < 0.0 || ratio > 2.0)
                                     eta = mid_eta;
                                 else if (cosv < 0.5)
                                     eta = mid_eta * sqrt(eta / mid_eta);
@@ -2761,8 +3203,8 @@ int main(int argc, char **argv)
                         shave = 1;
                         if (nbatch <= 8 || nbatch % 4 == 0)
                             fprintf(stderr,
-                                    "STAB n=%d m=%d cos=%.3f ratio=%.3f g2=%.3e ema=%.4f gam=%.3e gan=%.3f eta=%.6f\n",
-                                    nbatch, stab_mode, cosv, ratio, g2, stab_ema, gr, gn, eta);
+                                    "STAB n=%d m=%d cos=%.3f ratio=%.3f g2=%.3e ema=%.4f gam=%.3e gan=%.3f raw=%.3e eta=%.6f\n",
+                                    nbatch, stab_mode, cosv, ratio, g2, stab_ema, gr, gn, srraw, eta);
                     }
                 }
                 k_settle<<<sg, 256>>>(btx, lrb, advq, 0u, tot);
@@ -2817,6 +3259,173 @@ int main(int argc, char **argv)
             }
             /* 夹子的抬档/收档整块已拆：没有上限，就没有需要跟着长或收的天花板。 */
             done += bt;
+            /* 每 10,000 一段的结算：复用段末那三行的字符串与输出流（SENS 走 stdout、
+             * 稀疏 走 stderr、SEG 走 stdout），不另造格式。窗口量在这里清零，
+             * 所以这三行只算这 10,000 本身，与段末口径一致。 */
+            {
+                static long long nextSegD = 0;
+                const char *eSeg = getenv("AESEG");
+                long long segLen = (eSeg != NULL && atoll(eSeg) > 0) ? atoll(eSeg) : 10000;
+
+                if (nextSegD == 0)
+                    nextSegD = (done / segLen + 1) * segLen;
+                while (done >= nextSegD) {
+                    /* 每段末把 bpe 每行长度钉回启动时的范数（只改长度）。
+                     * 目的：分开“门是方向的天花板”还是“方向与长度互相挤占”。 */
+                    {
+                        static float *dn0 = NULL;
+                        /* 钉长开关：AEPIN（不传=不钉，传=钉）。默认关，
+                         * 免得钉长这套旧机制掺进“不封顶”的读数里。 */
+                        if (dn0 == NULL) {
+                            float *h0 = (float *)malloc((size_t)BP_OUT * sizeof(float));
+                            mem_i32 *wi = (mem_i32 *)(void *)(blob + 8);
+                            size_t r, i;
+                            int d;
+                            for (r = 0; r < (size_t)BP_OUT; r++) {
+                                double s = 0.0;
+                                for (i = 0; i < (size_t)BP_EMB; i++) {
+                                    double v = (double)wi[r * (size_t)BP_EMB + i];
+                                    s += v * v;
+                                }
+                                h0[r] = (float)sqrt(s);
+                            }
+                            d = cudaMalloc((void **)&dn0, (size_t)BP_OUT * sizeof(float));
+                            if (d != cudaSuccess) {
+                                dn0 = NULL;
+                                printf("PIN 显存分配失败：%s\n", cudaGetErrorString((cudaError_t)d));
+                            } else {
+                                cudaMemcpy(dn0, h0, (size_t)BP_OUT * sizeof(float),
+                                           cudaMemcpyHostToDevice);
+                                printf("PIN 基准行范数就位 n=%u dim=%u\n", (unsigned)BP_OUT,
+                                       (unsigned)BP_EMB);
+                            }
+                            free(h0);
+                            fflush(stdout);
+                        }
+                        if (dn0 != NULL && getenv("AEPIN") != NULL &&
+                            *getenv("AEPIN") != '\0') {
+                            int nb = (BP_OUT + 127) / 128;
+                            k_pin_rows<<<nb, 128>>>(de, dn0, BP_OUT, BP_EMB);
+                            cudaDeviceSynchronize();
+                            printf("PIN 行长度已钉回 err=%s\n", cudaGetErrorString(cudaGetLastError()));
+                            fflush(stdout);
+                        }
+                    }
+                    unsigned long long al4 = 0ULL, am4 = 0ULL, ah4 = 0ULL;
+                    unsigned long long tpm4 =
+                        touch_batches > 0 ? touch_sum / (unsigned long long)touch_batches : 0ULL;
+                    double tot4;
+
+                    cudaMemcpyFromSymbol(&al4, bp_a_lo, sizeof(al4), 0, cudaMemcpyDeviceToHost);
+                    cudaMemcpyFromSymbol(&am4, bp_a_mid, sizeof(am4), 0, cudaMemcpyDeviceToHost);
+                    cudaMemcpyFromSymbol(&ah4, bp_a_hi, sizeof(ah4), 0, cudaMemcpyDeviceToHost);
+                    tot4 = (double)(al4 + am4 + ah4);
+                    printf("SENS lo=%.2f mid=%.2f hi=%.2f n=%llu err=%s\n",
+                           tot4 > 0 ? 100.0 * (double)al4 / tot4 : 0.0,
+                           tot4 > 0 ? 100.0 * (double)am4 / tot4 : 0.0,
+                           tot4 > 0 ? 100.0 * (double)ah4 / tot4 : 0.0, al4 + am4 + ah4,
+                           cudaGetErrorString(cudaGetLastError()));
+                    fflush(stdout);
+                    printf("稀疏 批均触及 %llu 格 / 全表 %u = %.2f%%，每样本 %.1f 格\\n\n",
+                           tpm4, (unsigned)BPSZ_TOT,
+                           tpm4 > 0 ? 100.0 * (double)tpm4 / (double)BPSZ_TOT : 0.0,
+                           batch > 0 ? (double)tpm4 / (double)batch : 0.0);
+                    fflush(stdout);
+                    /* 留出：AEHOLD 指向留出片，每段末用刚更新完的权重对同一批窗做一次
+                     * 纯前向（固定窗、不回传），报平均 nats。同一把尺子，块间才可比。
+                     * 这套缓冲是留出专用的：绝不碰训练主循环的 buf/dctx/dtgt/dloss/
+                     * hctx/htgt/hloss，否则每块之后那一批的均损会被洗成 0（实测过，
+                     * 每 10 批就出现一次“均损 0.0000”，损失跟着一路反弹）。 */
+                    {
+                        static FILE *hf = NULL;
+                        static int hst = -1;
+                        static unsigned short *ebuf = NULL;
+                        static unsigned short *ehctx = NULL;
+                        static unsigned int *ehtgt = NULL;
+                        static int *ehloss = NULL;
+                        static unsigned short *edctx = NULL;
+                        static unsigned int *edtgt = NULL;
+                        static int *edloss = NULL;
+                        const char *hp = getenv("AEHOLD");
+                        int hn = 4096;
+
+                        if (getenv("AEHOLDN") != NULL && atoll(getenv("AEHOLDN")) > 0)
+                            hn = (int)atoll(getenv("AEHOLDN"));
+                        if (hst < 0) {
+                            hf = hp != NULL ? fopen(hp, "rb") : NULL;
+                            hst = (hf != NULL) ? 1 : 0;
+                            if (hst == 1) {
+                                ebuf = (unsigned short *)calloc(BP_CTX + 1,
+                                                                sizeof(unsigned short));
+                                ehctx = (unsigned short *)calloc((size_t)batch * BP_CTX,
+                                                                 sizeof(unsigned short));
+                                ehtgt = (unsigned int *)calloc((size_t)batch,
+                                                               sizeof(unsigned int));
+                                ehloss = (int *)calloc((size_t)batch, sizeof(int));
+                                if (cudaMalloc((void **)&edctx, (size_t)batch * BP_CTX * 2) !=
+                                        cudaSuccess ||
+                                    cudaMalloc((void **)&edtgt, (size_t)batch * 4) != cudaSuccess ||
+                                    cudaMalloc((void **)&edloss, (size_t)batch * 4) != cudaSuccess) {
+                                    hst = 0;
+                                }
+                            }
+                        }
+                        if (hst == 1 && ebuf != NULL && ehctx != NULL && edctx != NULL) {
+                            int got4 = 0;
+                            int q5;
+
+                            fseek(hf, 0, SEEK_SET);
+                            for (q5 = 0; q5 < hn && q5 < batch; q5++) {
+                                if (fread(ebuf, 2, BP_CTX + 1, hf) != (size_t)(BP_CTX + 1))
+                                    break;
+                                memcpy(ehctx + (size_t)q5 * BP_CTX, ebuf, BP_CTX * 2);
+                                ehtgt[q5] = ebuf[BP_CTX];
+                                got4++;
+                            }
+                            if (got4 > 0) {
+                                double en = 0.0;
+                                cudaError_t e8;
+
+                                cudaMemcpy(edctx, ehctx, (size_t)got4 * BP_CTX * 2,
+                                           cudaMemcpyHostToDevice);
+                                cudaMemcpy(edtgt, ehtgt, (size_t)got4 * 4,
+                                           cudaMemcpyHostToDevice);
+                                cudaMemset(edloss, 0, (size_t)got4 * 4);
+                                k_run<<<grid, block, shb>>>(edctx, edtgt, got4, edloss, NULL, 2,
+                                                            NULL);
+                                e8 = cudaDeviceSynchronize();
+                                cudaMemcpy(ehloss, edloss, (size_t)got4 * 4,
+                                           cudaMemcpyDeviceToHost);
+                                for (q5 = 0; q5 < got4; q5++)
+                                    en += ehloss[q5];
+                                printf("EVAL nats=%.4f n=%d err=%s\n", en / (double)got4 / 1000.0,
+                                       got4, cudaGetErrorString(e8));
+                                fflush(stdout);
+                            }
+                        }
+                    }
+                    printf("SEG done=%lld total=%lld ms=%.1f loss=%.4f fp=%llu lock=%d lr=%.4f%%\n",
+                           (long long)(done - (nextSegD - segLen)), base_step + done,
+                           (double)t_set, acc_n > 0 ? acc_now / (double)acc_n : 0.0, 0ULL,
+                           (int)lr_last, eta_eff * 100.0);
+                    fflush(stdout);
+                    {
+                        void *sa4 = NULL;
+
+                        if (cudaGetSymbolAddress(&sa4, bp_a_lo) == cudaSuccess && sa4)
+                            cudaMemset(sa4, 0, sizeof(al4));
+                        if (cudaGetSymbolAddress(&sa4, bp_a_mid) == cudaSuccess && sa4)
+                            cudaMemset(sa4, 0, sizeof(am4));
+                        if (cudaGetSymbolAddress(&sa4, bp_a_hi) == cudaSuccess && sa4)
+                            cudaMemset(sa4, 0, sizeof(ah4));
+                    }
+                    acc_now = 0.0;
+                    acc_n = 0;
+                    touch_sum = 0ULL;
+                    touch_batches = 0;
+                    nextSegD += segLen;
+                }
+            }
             /* 快速验证读数：PROG。它是探针，不是正式训练日志——正式日志只有
              * SENS/稀疏/[段号] 那三行一块。
              * AEPROBE = 连续打印到全局第多少样本为止（0/未设 = 完全不出）。
@@ -2839,17 +3448,95 @@ int main(int argc, char **argv)
                     for (q4 = 0; q4 < bt; q4++)
                         lp += hlp[q4];
                     lp /= (double)(bt > 0 ? bt : 1);
-                    fprintf(stderr, "PROG done=%lld ce=%.4f eta=%.6f lock=%d\n",
+                    /* 走 stdout 并与 EVAL 同一条流：两条管道各自缓冲，跨流合并的先后
+                     * 没有保证；一旦 PROG 抢在 EVAL 前面到驱动，块行的留出就会拿到
+                     * 上一块的数（实测滞后一块）。这里统一成 stdout + 立刻 flush。 */
+                    printf("PROG done=%lld ce=%.4f eta=%.6f lock=%d\n",
                             (long long)(base_step + done), -lp, eta_eff,
                             (int)lr_last);
+                    fflush(stdout);
                     nextg += 10000;
+                }
+            }
+            /* 中途检查点：进程不退出，按样本间隔滚动落盘。
+             * AEKEEP = 间隔（样本数，0/未设 = 只在整步跑完时落一次）。
+             * 权重先写 <输出>.ckpt 再改名成 <输出>，上一份留 <输出>.prev：
+             * 进程被硬杀也不会留半份文件，崩了最多丢一个间隔。 */
+            {
+                static long long keepN = -1;
+                static long long nextKeep = 0;
+
+                if (keepN < 0) {
+                    const char *kp = getenv("AEKEEP");
+
+                    keepN = kp != NULL ? atoll(kp) : 0;
+                    nextKeep = keepN;
+                }
+                if (keepN > 0 && done >= nextKeep) {
+                    char cp1[512], cp2[512];
+
+                    snprintf(cp1, sizeof(cp1), "%s.ckpt", op);
+                    snprintf(cp2, sizeof(cp2), "%s.prev", op);
+                    if (g_state != NULL) {
+                        uint32_t enc = 0u;
+                        double ep = eta;
+
+                        if (ep == ep && ep > 0.0) {
+                            if (ep > ae_hi())
+                                ep = ae_hi();
+                            if (ep < ae_lo())
+                                ep = ae_lo();
+                            enc = 0x80000000u |
+                                  (uint32_t)((int64_t)(log(ep) / log(2.0) * 1000.0) + 1048576LL);
+                            seg_set_lang_lr(g_state, (uint32_t)g_state_sz, enc);
+                        }
+                    }
+                    if (save_act(cp1, blob, sz, &net, (mem_u32)(base_step + done))) {
+                        remove(cp2);
+                        rename(op, cp2);
+                        remove(op);
+                        rename(cp1, op);
+                        /* 快表（.qi）跟着检查点一起走，否则回滚后量到的是冷模型。 */
+                        if (cfold > 0 && argc > 11) {
+                            void *qip = NULL;
+
+                            if (cudaMemcpyFromSymbol(&qip, bp_qi, sizeof(void *)) ==
+                                    cudaSuccess &&
+                                qip != NULL) {
+                                mem_i32 *hb = (mem_i32 *)malloc(
+                                    (size_t)BP_OUT * BP_EMB * sizeof(mem_i32));
+
+                                if (hb != NULL) {
+                                    char qn[512];
+
+                                    cudaMemcpy(hb, qip,
+                                               (size_t)BP_OUT * BP_EMB * sizeof(mem_i32),
+                                               cudaMemcpyDeviceToHost);
+                                    snprintf(qn, sizeof(qn), "%s.qi", op);
+                                    {
+                                        FILE *qf = fopen(qn, "wb");
+
+                                        if (qf != NULL) {
+                                            fwrite(hb, sizeof(mem_i32),
+                                                   (size_t)BP_OUT * BP_EMB, qf);
+                                            fclose(qf);
+                                        }
+                                    }
+                                    free(hb);
+                                }
+                            }
+                        }
+                        printf("CKPT step=%lld done=%lld 已落 %s\n",
+                                (long long)(base_step + done), (long long)done, op);
+                    }
+                    nextKeep += keepN;
                 }
             }
         }
         cudaEventRecord(e1);
         cudaEventSynchronize(e1);
         cudaEventElapsedTime(&ms, e0, e1);
-        fclose(cf);
+        cs_close();
         fprintf(stderr, "整步 %lld 样本，%.1f ms，%.0f 样本/秒\n", done, ms,
                 (double)done / (ms / 1000.0));
         fprintf(stderr, "批间：账本合并 %.1f ms，结算 %.1f ms，共 %.1f ms\n",
@@ -2922,6 +3609,9 @@ int main(int argc, char **argv)
                     fprintf(stderr, "续训：写 %s 失败\n", cp);
             }
         }
+        /* 势能归快机制自己：快表按频次攒（fold）、按保留率漏（ckeep），段末随
+         * <state>.qi 落盘、段初读回。慢机制只给判别积累（bpe 权重），不往外送势，
+         * 也不接受外边灌势——这里不再从慢机制那边搬东西进来。 */
         {
             unsigned long long fp = 0;
             double chk = 0.0;
@@ -2933,25 +3623,20 @@ int main(int argc, char **argv)
                 int q2;
                 int got = 0;
                 long long t2 = 0;
-                FILE *rf = fopen(ip, "rb");
 
                 if (cn > batch)
                     cn = batch;
-                if (rf != NULL)
-                    for (q2 = 0; q2 < cn; q2++) {
-                        long long ix = done - 1 - q2;
+                for (q2 = 0; q2 < cn; q2++) {
+                    long long ix = done - 1 - q2;
 
-                        if (ix < 0)
-                            break;
-                        if (fseek(rf, (off + ix * stride) * 2, SEEK_SET) != 0 ||
-                            fread(buf, 2, BP_CTX + 1, rf) != BP_CTX + 1)
-                            break;
-                        memcpy(hctx + (size_t)q2 * BP_CTX, buf, BP_CTX * 2);
-                        htgt[q2] = buf[BP_CTX];
-                        got++;
-                    }
-                if (rf != NULL)
-                    fclose(rf);
+                    if (ix < 0)
+                        break;
+                    if (cs_read(off + ix * stride, buf, BP_CTX + 1) != 0)
+                        break;
+                    memcpy(hctx + (size_t)q2 * BP_CTX, buf, BP_CTX * 2);
+                    htgt[q2] = buf[BP_CTX];
+                    got++;
+                }
                 if (got > 0) {
                     cudaMemcpy(dctx, hctx, (size_t)got * BP_CTX * 2,
                                cudaMemcpyHostToDevice);
@@ -2974,7 +3659,8 @@ int main(int argc, char **argv)
             printf("gpu fp %llu step %u lock %d\n", fp,
                    (mem_u32)(base_step + done), (int)lr_last);
             printf("SEG done=%lld total=%lld ms=%.1f loss=%.4f fp=%llu lock=%d lr=%.4f%%\n",
-                   done, base_step + done, ms, chk, fp,
+                   done, base_step + done, ms,
+                   acc_n > 0 ? acc_now / (double)acc_n : chk, fp,
                    (int)lr_last, eta_eff * 100.0);
             /* LAG 反向探针：这一段的实测幅度（Q20）。 */
             {
@@ -3082,16 +3768,15 @@ int main(int argc, char **argv)
                     }
                 }
             }
-            /* 稀疏写入的实测：一批平均碰多少格、占整张权重表的多少。 */
-            {
-                unsigned long long tpm =
-                    touch_batches > 0 ? touch_sum / (unsigned long long)touch_batches : 0ULL;
-                double pct = 100.0 * (double)tpm / (double)BPSZ_TOT;
-
-                fprintf(stderr, "稀疏 批均触及 %llu 格 / 全表 %u = %.2f%%，每样本 %.1f 格\n",
-                        tpm, (unsigned)BPSZ_TOT, pct,
-                        batch > 0 ? (double)tpm / (double)batch : 0.0);
-            }
+            /* 四样旁路：动量、连接账、连接信用、重放节奏。段末写、段初读。 */
+            if (mom_write(mp, &sm))
+                fprintf(stderr, "旁路：动量已落 mom.bin\n");
+            if (conn > 0 && cth > 0 && cc_write(mp))
+                fprintf(stderr, "旁路：连接信用已落 conn.bin\n");
+            if (conn > 0 && cfold > 0 && ce_ptr != NULL && ce_write(mp, ce_ptr))
+                fprintf(stderr, "旁路：连接账已落 connce.bin\n");
+            if (nb_write(mp, nbatch))
+                fprintf(stderr, "旁路：重放节奏已落 nbat.bin\n");
             /* 每个突触自定的步长 m/√v 分布：全局 lr 之外，每格自己的灵敏度。 */
             {
                 unsigned long long al = 0ULL, am = 0ULL, ah = 0ULL;
@@ -3119,6 +3804,17 @@ int main(int argc, char **argv)
                            cudaGetErrorString(cudaGetLastError()));
                     fflush(stdout);
                 }
+            }
+            /* 稀疏写入的实测：一批平均碰多少格、占整张权重表的多少。 */
+            {
+                unsigned long long tpm =
+                    touch_batches > 0 ? touch_sum / (unsigned long long)touch_batches : 0ULL;
+                double pct = 100.0 * (double)tpm / (double)BPSZ_TOT;
+
+                printf("稀疏 批均触及 %llu 格 / 全表 %u = %.2f%%，每样本 %.1f 格\\n\n",
+                       tpm, (unsigned)BPSZ_TOT, pct,
+                       batch > 0 ? (double)tpm / (double)batch : 0.0);
+                fflush(stdout);
             }
         }
         return 0;
