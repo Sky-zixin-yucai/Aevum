@@ -59,11 +59,13 @@ param(
     [switch]$KeepGoing,          # 连续训练：一个进程吃完整条语料，循环里不切段
     [int]$CkptEvery = 1000000,   # 连续训练的中途检查点间隔（样本），进程不退出
     [switch]$Fresh,
-    [switch]$Replay
+    [switch]$Replay,
+    [switch]$NoReplay          # 回放默认开；要关就显式 -NoReplay
 )
 
 $ErrorActionPreference = 'Stop'
 # 日志一律按 UTF-8 落盘：输出被重定向到文件时，不随系统代码页变成乱码。
+
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -297,7 +299,7 @@ $probeOne = {
         $s = Join-Path $OutDirPath $f
         if (Test-Path -LiteralPath $s) { Copy-Item -LiteralPath $s -Destination (Join-Path $pd $f) -Force }
     }
-    $env:AESTAB = '0'
+    $env:AESTAB = '1'
     $env:AELO = ('{0:F9}' -f $Eta)
     $env:AEHI = ('{0:F9}' -f $Eta)
     $env:AESIDE = (Join-Path $pd 'model.state.ct')
@@ -348,7 +350,9 @@ if ($KeepGoing) {
     # 回放（海马槽，每 6 批插 1 批）。单进程连续跑的时候槽是空表，回放批取不到旧窗
     # 退回读语料，却又不算损失、不改势能——等于每 6 批白吃一批样本和训练打架。
     # 默认关；要开就显式 -Replay。
-    $env:AEHP = if ($Replay) { '1' } else { '0' }
+    $env:AEHP = if ($NoReplay) { '0' } else { '1' }
+    # 钉长（每段末算一遍权重大小、按行钉住）：默认关过，现在默认开。
+    $env:AEPIN = if ($env:AEPIN) { $env:AEPIN } else { '1' }
     # 留出：每段末用同一批固定窗做一次纯前向。留出片路径与窗数交给程序。
     $env:AEHOLD = $EvalCorpusPath
     $env:AEHOLDN = "$EvalN"
@@ -634,7 +638,7 @@ for (; $seg -lt $Segments; $seg++) {
                     (Get-Date -Format 'HH:mm:ss'), $seg, $cursor, $etas[0], $pl[0], $etas[1], $pl[1], $etas[2], $pl[2],
                     $aa, $etaCur, ($etaCur * 302672.0), $whyProbe)
         }
-        $env:AESTAB = '0'
+        $env:AESTAB = '1'
         $env:AELO = ('{0:F9}' -f $etaCur)
         $env:AEHI = ('{0:F9}' -f $etaCur)
     }
