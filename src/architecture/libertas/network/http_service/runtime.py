@@ -50,6 +50,8 @@ class ServiceRuntime:
             terminal.info(f"许可证账户已同步到用户库：{synced} 个", "http_service")
         self.chat_lock = threading.Lock()
         self.local_codes: Dict[str, Dict[str, Any]] = {}
+        # 扫描取消标志：只影响输出推送，杀不掉已在跑的子进程（见 tools.py 注释）
+        self.scan_cancel_flag = False
         self.started_at = time.time()
 
     # ---------------- 会话 ----------------

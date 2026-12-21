@@ -1,0 +1,510 @@
+"""工具执行：唯一入口、意图回显、原样存档、扫描薄壳。
+
+这一层只做四件事，不改工具表的语义：
+
+1. **唯一入口** ``POST /api/tools/execute``：所有执行都从这里进
+   ``ToolLibrary.execute(..., caller_type="human")``，没有第二条路。
+2. **执行前自检**：模板占位符没填、派生 flag 被吞成孤零零的 ``-``、目标二进制
+   本机没装——一律拦下并说明原因。宁可不动，也不发一条自己都看不懂的命令。
+3. **原样存档**：命令、参数、退出码、耗时、以及**未截断**的原始输出，写进
+   扫描记忆（``record_scan_memory``，纯本地文件，不经过模型）。
+4. **意图回显** ``/api/tools/suggest`` 只给候选和拼好的命令，不执行；
+   ``/api/tools/execute_text`` 带 ``confirm`` 才走第 1 条。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import shutil
+import time
+from typing import Any, Dict, List, Tuple
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from ..runtime import SESSION_COOKIE
+
+router = APIRouter(prefix="/api", tags=["tools"])
+
+PLACEHOLDER_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
+DANGLING_FLAG_RE = re.compile(r"(?:^|\s)-(?=\s|$)")
+CONFIRM_RISKS = ("medium_risk", "high_risk", "destructive")
+
+
+# ---------------------------------------------------------------- 基础设施
+
+def _current_user(request: Request):
+    runtime = request.app.state.runtime
+    return runtime.user_by_token(request.cookies.get(SESSION_COOKIE, ""))
+
+
+def _unauthorized():
+    return JSONResponse(
+        {"success": False, "code": "UNAUTHORIZED", "error": "未登录：执行需要签字人"},
+        status_code=401,
+    )
+
+
+def _library(request: Request):
+    return getattr(request.app.state.runtime.components, "tools", None)
+
+
+def _memory(request: Request):
+    return getattr(request.app.state.runtime.components, "memory", None)
+
+
+def _target_of(params: Dict[str, Any]) -> str:
+    for key in ("target", "url", "domain", "host", "ip"):
+        value = params.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _merged_params(tool, params: Dict[str, Any]) -> Dict[str, Any]:
+    merged = dict(params or {})
+    for param in getattr(tool, "parameters", []) or []:
+        if param.name not in merged and param.default is not None:
+            merged[param.name] = param.default
+    return merged
+
+
+def _preflight(library, tool, params: Dict[str, Any]) -> Tuple[List[str], Dict[str, Any], str]:
+    """执行前自检：返回（问题清单，补齐默认值后的参数，拼出来的命令）。
+
+    这里**不修模板**。模板坏就报坏，让 C4 去补派生 flag，绝不猜。
+    """
+    problems: List[str] = []
+    merged = _merged_params(tool, params)
+
+    missing = [
+        p.name for p in (getattr(tool, "parameters", []) or [])
+        if getattr(p, "required", False) and merged.get(p.name) in (None, "")
+    ]
+    if missing:
+        problems.append("缺少必填参数: " + ", ".join(missing))
+
+    command = getattr(tool, "command", "") or ""
+    built = ""
+    if command:
+        try:
+            built = library.executor._build_command(command, merged).strip()
+        except Exception as exc:
+            problems.append(f"命令拼接失败: {exc}")
+        if built:
+            left = sorted(set(PLACEHOLDER_RE.findall(built)))
+            if left:
+                problems.append("命令模板占位符没有填充: " + ", ".join(left))
+            if DANGLING_FLAG_RE.search(built):
+                problems.append("命令里有空 flag（派生占位符被模板吞掉）: " + built)
+        binary = command.split()[0].strip('"')
+        if binary and shutil.which(binary) is None:
+            problems.append(f"本机没有安装 {binary}")
+    else:
+        problems.append("这个工具没有命令模板，也没有 handler")
+
+    return problems, merged, built
+
+
+def _public_tool(tool) -> Dict[str, Any]:
+    return {
+        "name": getattr(tool, "name", ""),
+        "description": getattr(tool, "description", ""),
+        "category": getattr(tool, "category", ""),
+        "risk_level": getattr(tool, "risk_level", ""),
+    }
+
+
+def _needs_confirm(tool) -> bool:
+    return (
+        bool(getattr(tool, "requires_confirmation", False))
+        or getattr(tool, "risk_level", "") in CONFIRM_RISKS
+    )
+
+
+def _archive(request: Request, user, tool_name: str, params: Dict[str, Any],
+             command: str, result) -> Dict[str, Any]:
+    """把这一次执行原样写进扫描记忆。失败不吞结果，只标记 archive_error。"""
+    memory = _memory(request)
+    raw = result.raw_output or ""
+    header = [
+        f"[{tool_name}] target={_target_of(params) or '-'}",
+        f"command: {command or '-'}",
+        f"exit_code: {result.return_code}  duration_ms: {round(result.duration_ms, 1)}"
+        f"  status: {result.status}",
+    ]
+    content = "\n".join(header) + "\n" + ("-" * 60) + "\n" + raw
+    info = {"archive_id": "", "archive_error": "", "archive_bytes": len(raw.encode("utf-8"))}
+    if memory is None:
+        info["archive_error"] = "记忆系统没装配，原文没有落盘"
+        return info
+    try:
+        memory_id = memory.record_scan_memory(
+            target=_target_of(params),
+            scan_type=tool_name,
+            content=content,
+            raw_output=raw,
+            extra={
+                "command": command,
+                "params": params,
+                "exit_code": result.return_code,
+                "duration_ms": round(result.duration_ms, 1),
+                "actor": getattr(user, "username", "") or "human",
+                "raw_bytes": len(raw.encode("utf-8")),
+                "note": "content 是全文；context.raw_output 由记忆系统截到 5000 字",
+            },
+        )
+        info["archive_id"] = memory_id or ""
+    except Exception as exc:
+        info["archive_error"] = f"写扫描记忆失败: {exc}"
+    return info
+
+
+def _execute_sync(request: Request, user, tool_name: str, params: Dict[str, Any],
+                  confirm: bool) -> Tuple[int, Dict[str, Any]]:
+    library = _library(request)
+    if library is None:
+        return 503, {"success": False, "error": "工具库没有装配"}
+
+    tool = library.get_tool(tool_name)
+    if tool is None:
+        return 404, {"success": False, "error": f"工具不存在: {tool_name}"}
+
+    problems, merged, built = _preflight(library, tool, params)
+    if problems:
+        return 409, {
+            "success": False,
+            "code": "PREFLIGHT_BLOCKED",
+            "tool": tool_name,
+            "command": built,
+            "params": merged,
+            "blocked": problems,
+            "error": "执行前自检没通过，未执行：" + "；".join(problems),
+        }
+
+    if _needs_confirm(tool) and not confirm:
+        return 409, {
+            "success": False,
+            "code": "NEED_CONFIRM",
+            "need_confirm": True,
+            "tool": tool_name,
+            "risk_level": getattr(tool, "risk_level", ""),
+            "command": built,
+            "params": merged,
+            "error": f"{tool_name} 属于 {getattr(tool, 'risk_level', '')}，需要 confirm:true 才执行",
+        }
+
+    result = library.execute(
+        tool_name, merged,
+        user=getattr(user, "username", "") or "human",
+        caller_type="human",
+    )
+    command = (result.metadata or {}).get("command", built)
+    archive = _archive(request, user, tool_name, merged, command, result)
+
+    payload = {
+        "success": result.status == "success",
+        "tool": tool_name,
+        "status": result.status,
+        "command": command,
+        "params": merged,
+        "exit_code": result.return_code,
+        "duration_ms": round(result.duration_ms, 1),
+        "stdout": result.raw_output or "",
+        "stderr": result.error or "",
+        "parsed": bool(result.parsed),
+        "data": result.data if isinstance(result.data, (dict, list, str, int, float, bool, type(None))) else str(result.data),
+        **archive,
+    }
+    return (200 if result.status == "success" else 500), payload
+
+
+async def run_execute(request: Request, user, tool_name: str, params: Dict[str, Any],
+                      confirm: bool) -> Tuple[int, Dict[str, Any]]:
+    """执行必须丢进线程：工具是同步子进程，直接 await 会把整个事件循环堵住，
+    连本机 curl 打自己的 /api/status 都会超时（实测 exit 28）。"""
+    return await asyncio.to_thread(_execute_sync, request, user, tool_name, params, confirm)
+
+
+# ---------------------------------------------------------------- 意图侧
+
+def _extract_params(text: str) -> Dict[str, str]:
+    try:
+        from libertas.tools.tool_assembler import ToolAssembler
+
+        return ToolAssembler({}).extract_params_from_text(text) or {}
+    except Exception:
+        return {}
+
+
+def _suggest(request: Request, text: str, limit: int = 5) -> List[Dict[str, Any]]:
+    """按注册表里的名字/描述/标签打分，纯词面匹配，不经过模型。"""
+    library = _library(request)
+    if library is None or not text.strip():
+        return []
+    lowered = text.lower()
+    tokens = [t for t in re.split(r"[\s,，。；;、/]+", lowered) if t]
+    scored = []
+    for tool in library.list_tools():
+        name = (getattr(tool, "name", "") or "").lower()
+        desc = (getattr(tool, "description", "") or "").lower()
+        tags = [str(t).lower() for t in (getattr(tool, "tags", []) or [])]
+        score = 0
+        if name and name in lowered:
+            score += 6
+        for token in tokens:
+            if len(token) < 2:
+                continue
+            if token in name:
+                score += 4
+            if token in desc:
+                score += 2
+            if any(token in tag for tag in tags):
+                score += 2
+        if score:
+            scored.append((score, tool))
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [tool for _, tool in scored[:limit]]
+
+
+@router.get("/tools/check")
+async def tools_check(request: Request):
+    library = _library(request)
+    if library is None:
+        return JSONResponse({"success": False, "error": "工具库没有装配"}, status_code=503)
+    tools = library.list_tools()
+    curated = [t for t in tools if "external" not in (getattr(t, "tags", []) or [])]
+    external = [t for t in tools if "external" in (getattr(t, "tags", []) or [])]
+
+    def _installed(batch):
+        count = 0
+        for tool in batch:
+            command = getattr(tool, "command", "") or ""
+            binary = command.split()[0].strip('"') if command else getattr(tool, "name", "")
+            try:
+                if binary and shutil.which(binary):
+                    count += 1
+            except Exception:
+                pass
+        return count
+
+    return {
+        "success": True,
+        "data": {
+            "native_total": len(curated),
+            "native_installed": _installed(curated),
+            "external_total": len(external),
+            "external_installed": _installed(external),
+            "total_available": _installed(curated) + _installed(external),
+            "total": len(tools),
+        },
+    }
+
+
+@router.post("/tools/suggest")
+async def tools_suggest(request: Request):
+    if _current_user(request) is None:
+        return _unauthorized()
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    text = str((payload or {}).get("text") or "").strip()
+    if not text:
+        return JSONResponse({"success": False, "error": "text 不能为空"}, status_code=400)
+
+    library = _library(request)
+    extracted = _extract_params(text)
+    suggestions = []
+    for tool in _suggest(request, text):
+        problems, merged, built = _preflight(library, tool, extracted)
+        suggestions.append({
+            **_public_tool(tool),
+            "params": merged,
+            "command": built,
+            "blocked": problems,
+            "ready": not problems,
+            "needs_confirm": _needs_confirm(tool),
+        })
+    top = suggestions[0] if suggestions else None
+    return {
+        "success": True,
+        "text": text,
+        "suggestions": suggestions,
+        "extracted_params": extracted,
+        "tool": (top or {}).get("name", ""),
+        "command": (top or {}).get("command", ""),
+        "ready": bool(top and top["ready"]),
+        "needs_confirm": bool(top and top["needs_confirm"]),
+    }
+
+
+@router.post("/tools/execute_text")
+async def tools_execute_text(request: Request):
+    user = _current_user(request)
+    if user is None:
+        return _unauthorized()
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    payload = payload or {}
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        return JSONResponse({"success": False, "error": "text 不能为空"}, status_code=400)
+
+    library = _library(request)
+    extracted = _extract_params(text)
+    tool_name = str(payload.get("tool") or "").strip()
+    if not tool_name:
+        candidates = _suggest(request, text)
+        if not candidates:
+            return JSONResponse(
+                {"success": False, "code": "NO_MATCH", "error": f"没有匹配的工具: {text}"},
+                status_code=404,
+            )
+        tool_name = candidates[0].name
+
+    tool = library.get_tool(tool_name)
+    if tool is None:
+        return JSONResponse({"success": False, "error": f"工具不存在: {tool_name}"}, status_code=404)
+
+    # 意图 -> 槽位：只认这个工具声明过的参数名，别的一律不进命令行
+    merged = _merged_params(tool, extracted)
+    declared = {p.name for p in (getattr(tool, "parameters", []) or [])}
+    merged = {k: v for k, v in merged.items() if k in declared}
+    for key, value in (payload.get("params") or {}).items():
+        if key in declared:
+            merged[key] = value
+
+    problems, merged, built = _preflight(library, tool, merged)
+    if not payload.get("confirm"):
+        # 回显：把要执行的 CallRequest 原样交回去，等签字
+        return {
+            "success": False,
+            "code": "ECHO",
+            "need_confirm": True,
+            "tool": tool_name,
+            "command": built,
+            "params": merged,
+            "blocked": problems,
+            "ready": not problems,
+            "risk_level": getattr(tool, "risk_level", ""),
+            "error": "未执行：确认命令无误后带 confirm:true 重发",
+        }
+
+    status, result = await run_execute(request, user, tool_name, merged, confirm=True)
+    result.setdefault("text", text)
+    return JSONResponse(result, status_code=status)
+
+
+@router.post("/tools/execute")
+async def tools_execute(request: Request):
+    user = _current_user(request)
+    if user is None:
+        return _unauthorized()
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    payload = payload or {}
+    tool_name = str(payload.get("tool") or payload.get("name") or "").strip()
+    if not tool_name:
+        return JSONResponse({"success": False, "error": "tool 不能为空"}, status_code=400)
+    params = payload.get("params")
+    if not isinstance(params, dict):
+        params = {k: v for k, v in payload.items()
+                  if k not in ("tool", "name", "params", "confirm")}
+    status, result = await run_execute(request, user, tool_name, params, bool(payload.get("confirm")))
+    return JSONResponse(result, status_code=status)
+
+
+# ---------------------------------------------------------------- 扫描薄壳
+
+@router.post("/scan")
+async def scan(request: Request):
+    """前端工具箱的「执行」走这里；语义与 /api/tools/execute 完全一致。"""
+    user = _current_user(request)
+    if user is None:
+        return _unauthorized()
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    payload = payload or {}
+    tool_name = str(payload.get("tool") or "").strip()
+    if not tool_name:
+        return JSONResponse({"success": False, "error": "tool 不能为空"}, status_code=400)
+    params = {k: v for k, v in payload.items() if k not in ("tool", "confirm")}
+    status, result = await run_execute(request, user, tool_name, params, bool(payload.get("confirm")))
+    # 前端读 data.result，形状保持它认得的那套
+    return JSONResponse({"success": result.get("success", False), "result": result},
+                        status_code=status)
+
+
+@router.post("/scan/cancel")
+async def scan_cancel(request: Request):
+    """只置一个标志。已经在跑的子进程不会被打断——真要中断得改 Popen + 进程组。"""
+    runtime = request.app.state.runtime
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    runtime.scan_cancel_flag = True
+    return {
+        "success": True,
+        "cancelled": False,
+        "tool": (payload or {}).get("tool", ""),
+        "note": "已置取消标志；当前执行是同步子进程，不能中途杀掉",
+    }
+
+
+@router.post("/scan/cancel_all")
+async def scan_cancel_all(request: Request):
+    runtime = request.app.state.runtime
+    runtime.scan_cancel_flag = True
+    return {"success": True, "cancelled": False,
+            "note": "已置取消标志；当前执行是同步子进程，不能中途杀掉"}
+
+
+@router.post("/scan/stream")
+async def scan_stream(request: Request):
+    user = _current_user(request)
+    if user is None:
+        return _unauthorized()
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    payload = payload or {}
+    tool_name = str(payload.get("tool") or "").strip()
+    if not tool_name:
+        return JSONResponse({"success": False, "error": "tool 不能为空"}, status_code=400)
+    params = {k: v for k, v in payload.items() if k not in ("tool", "confirm")}
+    runtime = request.app.state.runtime
+    runtime.scan_cancel_flag = False
+    status, result = await run_execute(request, user, tool_name, params, bool(payload.get("confirm")))
+
+    def generate():
+        runtime_ = request.app.state.runtime
+        stdout = (result or {}).get("stdout") or (result or {}).get("error") or ""
+        step = 400
+        for start in range(0, len(stdout), step):
+            if getattr(runtime_, "scan_cancel_flag", False):
+                yield "data: " + json.dumps({"type": "cancelled"}, ensure_ascii=False) + "\n\n"
+                return
+            yield "data: " + json.dumps({"type": "chunk", "content": stdout[start:start + step]},
+                                        ensure_ascii=False) + "\n\n"
+            time.sleep(0.004)
+        yield "data: " + json.dumps(
+            {"type": "done", "success": bool((result or {}).get("success")),
+             "archive_id": (result or {}).get("archive_id", "")},
+            ensure_ascii=False) + "\n\n"
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

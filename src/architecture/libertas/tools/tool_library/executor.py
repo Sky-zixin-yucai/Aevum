@@ -110,11 +110,17 @@ class ToolExecutor:
                         result.data = output
                     elif tool.command:
                         cmd = self._build_command(tool.command, parameters)
+                        # 命令原文留痕：扫描记忆要存的就是"到底发了什么"
+                        result.metadata["command"] = cmd
                         output, return_code, error = self._run_command(cmd, actual_timeout)
                         result.raw_output = output
                         result.return_code = return_code
-                        if return_code != 0 and error:
-                            raise Exception(f"命令执行失败 (返回码 {return_code}): {error}")
+                        if return_code != 0:
+                            # 返回码非 0 就是失败，不因为 stderr 恰好为空而报成功
+                            detail = (error or output or "").strip()
+                            raise Exception(
+                                f"命令返回码 {return_code}" + (f": {detail[:300]}" if detail else "")
+                            )
                     else:
                         raise Exception("工具没有定义handler或command")
                 result.status = "success"
@@ -220,9 +226,10 @@ class ToolExecutor:
         """运行命令行"""
         try:
             if os.name == 'nt':
+                # 不要 text=True：Windows 控制台输出是 OEM 代码页（cp936/cp437），
+                # 先按 utf-8 解一遍就成了乱码，下面的 safe_decode 再救也救不回来。
                 proc = subprocess.run(
-                    command, shell=True, capture_output=True, text=True,
-                    timeout=timeout, encoding='utf-8', errors='replace'
+                    command, shell=True, capture_output=True, timeout=timeout
                 )
             else:
                 proc = subprocess.run(
