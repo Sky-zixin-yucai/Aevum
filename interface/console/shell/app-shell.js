@@ -3421,6 +3421,168 @@ const win = document.getElementById('win-' + id);
                 }
             }
 
+            // ---------- 意图 → 工具：人签执行，AI 全程不参与 ----------
+            // 人在对话窗口写「扫描 127.0.0.1 的 33652 端口」，后端按注册表做词面匹配并拼出命令；
+            // 人点「执行」才真的跑，跑完把工具的原始输出原样贴回对话。
+            // 匹配不到（比如普通聊天）就返回 null，交回原来的对话流程。
+            function toolEsc(s) {
+                return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, function (c) {
+                    return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c];
+                });
+            }
+
+            function toolCardShell(titleText) {
+                const div = document.createElement('div');
+                div.className = 'history-item';
+                const meta = document.createElement('div');
+                meta.className = 'meta';
+                meta.textContent = titleText + ' · ' + new Date().toLocaleTimeString();
+                div.appendChild(meta);
+                const body = document.createElement('div');
+                body.className = 'content';
+                div.appendChild(body);
+                if (chatMessages) {
+                    chatMessages.appendChild(div);
+                    chatMessages.scrollTop = chatMessages.scrollHeight;
+                }
+                return body;
+            }
+
+            async function fetchToolIntent(text) {
+                try {
+                    const resp = await fetch(API_BASE + '/api/tools/suggest', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({text: text}),
+                        credentials: 'include'
+                    });
+                    if (!resp.ok) return null;
+                    const data = await resp.json();
+                    const list = (data && data.suggestions) || [];
+                    const ready = list.filter(function (s) { return s && s.ready && s.command; });
+                    if (!ready.length) return null;
+                    return {top: ready[0], others: ready.slice(1, 4), text: text};
+                } catch (e) {
+                    return null;
+                }
+            }
+
+            function renderToolResult(container, data) {
+                const ok = !!data.success;
+                let html = '';
+                html += '<div style="font-size:0.8rem;color:' + (ok ? '#2e7d32' : '#c0392b') + ';">'
+                     + (ok ? '✅ 执行完成' : '❌ 执行失败')
+                     + '　返回码 ' + toolEsc(data.exit_code)
+                     + '　' + toolEsc(data.duration_ms) + ' ms'
+                     + '　走法 ' + toolEsc(data.via || '-') + '</div>';
+                if (data.note) {
+                    html += '<div style="margin-top:6px;padding:6px 8px;background:#fff7e6;border-left:3px solid #faad14;'
+                         + 'font-size:0.78rem;color:#8a6d3b;">' + toolEsc(data.note) + '</div>';
+                }
+                const raw = data.stdout || '';
+                html += '<pre style="margin-top:8px;max-height:280px;overflow:auto;padding:8px 10px;background:#1e1e1e;'
+                     + 'color:#d4d4d4;border-radius:8px;font-size:0.75rem;white-space:pre-wrap;word-break:break-all;">'
+                     + toolEsc(raw) + '</pre>';
+                if (data.stderr) {
+                    html += '<div style="margin-top:4px;color:#c0392b;font-size:0.76rem;white-space:pre-wrap;">'
+                         + toolEsc(data.stderr) + '</div>';
+                }
+                if (data.archive_id) {
+                    html += '<div style="margin-top:6px;font-size:0.74rem;color:#888;">原文已存本地扫描记忆：'
+                         + toolEsc(data.archive_id) + '</div>';
+                }
+                container.innerHTML = html;
+            }
+
+            async function runToolIntent(body, toolName, params, confirm, text) {
+                const out = document.createElement('div');
+                out.style.cssText = 'margin-top:8px;';
+                out.textContent = '⏳ 执行中…';
+                body.appendChild(out);
+                try {
+                    const resp = await fetch(API_BASE + '/api/tools/execute', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        // 连原文一起交回去：像"MX 记录"这种只有句子里才有的槽位，
+                        // 后端在执行时还能补上，不靠前端猜。
+                        body: JSON.stringify({tool: toolName, params: params, confirm: !!confirm, text: text || ''}),
+                        credentials: 'include'
+                    });
+                    const data = await resp.json();
+                    if (resp.status === 409 && data.code === 'NEED_CONFIRM') {
+                        out.innerHTML = '<div style="color:#b26a00;font-size:0.82rem;">⚠️ ' + toolEsc(data.error) + '</div>';
+                        const okBtn = document.createElement('button');
+                        okBtn.textContent = '⚡ 确认执行（' + (data.risk_level || 'high_risk') + '）';
+                        okBtn.style.cssText = 'margin-top:6px;padding:6px 14px;border:none;border-radius:6px;'
+                            + 'background:#d4380d;color:#fff;cursor:pointer;font-size:0.8rem;';
+                        okBtn.onclick = function () {
+                            okBtn.disabled = true;
+                            out.textContent = '';
+                            runToolIntent(body, toolName, data.params || params, true, text);
+                        };
+                        out.appendChild(okBtn);
+                        return;
+                    }
+                    if (resp.status === 409) {
+                        const blocked = data.blocked || [data.error || '自检没通过'];
+                        out.innerHTML = '<div style="color:#c0392b;font-size:0.82rem;">⛔ 新增自检没通过，未执行（命令没有发出去）：</div>'
+                            + '<ul style="margin:6px 0 0 18px;color:#c0392b;font-size:0.78rem;">'
+                            + blocked.map(function (b) { return '<li>' + toolEsc(b) + '</li>'; }).join('')
+                            + '</ul>';
+                        return;
+                    }
+                    renderToolResult(out, data);
+                } catch (err) {
+                    out.innerHTML = '<div style="color:#c0392b;font-size:0.82rem;">❌ 请求失败：' + toolEsc(err.message) + '</div>';
+                }
+            }
+
+            function appendToolIntentCard(intent) {
+                const top = intent.top;
+                const said = intent.text || '';
+                const body = toolCardShell('🛠 工具卡');
+                let html = '';
+                html += '<div style="font-size:0.82rem;color:#6b5b95;margin-bottom:6px;">'
+                     + '按你的意图匹配到工具：命令由后端按注册表拼出，AI 没有参与。</div>';
+                html += '<div style="font-weight:600;">🛠 ' + toolEsc(top.name) + '</div>';
+                if (top.description) {
+                    html += '<div style="color:#666;font-size:0.78rem;margin-top:2px;">' + toolEsc(top.description) + '</div>';
+                }
+                html += '<pre style="margin:8px 0 0;padding:8px 10px;background:#fff;border:1px solid #e6e0f8;'
+                     + 'border-radius:8px;font-family:monospace;font-size:0.78rem;white-space:pre-wrap;word-break:break-all;">$ '
+                     + toolEsc(top.command) + '</pre>';
+                html += '<div style="margin-top:6px;font-size:0.74rem;color:#888;">走法 ' + toolEsc(top.via || '-')
+                     + (intent.others && intent.others.length
+                        ? '　｜　另 ' + intent.others.length + ' 个候选：'
+                          + intent.others.map(function (o) { return toolEsc(o.name); }).join('、')
+                        : '') + '</div>';
+                body.innerHTML = html;
+
+                const row = document.createElement('div');
+                row.style.cssText = 'margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;';
+                const runBtn = document.createElement('button');
+                runBtn.textContent = '▶ 执行';
+                runBtn.style.cssText = 'padding:6px 16px;border:none;border-radius:6px;background:#52c41a;'
+                    + 'color:#fff;cursor:pointer;font-size:0.8rem;';
+                runBtn.onclick = function () {
+                    runBtn.disabled = true;
+                    runBtn.textContent = '已发出';
+                    runToolIntent(body, top.name, top.params || {}, false, said);
+                };
+                row.appendChild(runBtn);
+                const skipBtn = document.createElement('button');
+                skipBtn.textContent = '不执行';
+                skipBtn.style.cssText = 'padding:6px 14px;border:1px solid #ccc;border-radius:6px;background:#fff;'
+                    + 'color:#666;cursor:pointer;font-size:0.8rem;';
+                skipBtn.onclick = function () {
+                    runBtn.disabled = true;
+                    skipBtn.disabled = true;
+                    skipBtn.textContent = '已跳过';
+                };
+                row.appendChild(skipBtn);
+                body.appendChild(row);
+            }
+
             async function sendChatStream(message) {
                 if (isWaiting) return;
                 if (!message || !message.trim()) return;
@@ -3444,6 +3606,15 @@ const win = document.getElementById('win-' + id);
 
                 appendChatMessage('user', trimmed);
                 if (chatInput) { chatInput.value = ''; chatInput.style.height = 'auto'; }
+
+                // 人写的是「要干什么」：先按工具意图走，出工具卡等人点执行；
+                // 匹配不到工具才交给对话模型，AI 不替人决定跑什么。
+                const toolIntent = await fetchToolIntent(trimmed);
+                if (toolIntent) {
+                    appendToolIntentCard(toolIntent);
+                    return;
+                }
+
                 isWaiting = true;
                 resetThinkingBox();
                 showLoading();
@@ -10011,8 +10182,8 @@ const results = asArray(data.results);
                 // MrHua 内部不设订阅入口：订阅只保留 3D 桌面的原生窗口，避免入口重复。
                 // governance 的统计/角色接口本轮已接上；它不进 /api/capabilities 的
                 // 三项 READY_TOOLS（部署脚本仍检查 count:3），所以前端单独保留。
-                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'wanshare', 'governance'];
-                const LOCAL_READY_TOOLS = ['governance'];
+                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'wanshare', 'governance', 'scan', 'memory'];
+                const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory'];
                 const ORB_TOOLS = ORB_TOOLS_ALL.filter(t => BACKEND_READY_FALLBACK.includes(t.id));
                 // 工具窗口的唯一来源：任务栏 / Exposé / 启动器都从这里取，避免多处登记漂移
                 window.MR_ORB_TOOLS = ORB_TOOLS;

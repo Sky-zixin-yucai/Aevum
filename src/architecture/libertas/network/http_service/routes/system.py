@@ -100,12 +100,18 @@ async def system_status(request: Request):
 
 @router.get("/capabilities")
 async def capabilities(request: Request):
-    """只报真的接上的窗口；没接的窗口让前端继续走静态兜底清单。"""
+    """只报真的接上的窗口；没接的窗口让前端继续走静态兜底清单。
+
+    scan（工具箱）与 memory（记忆）都是真接上的：前者读唯一注册表并能经
+    /api/tools/execute 落地执行，后者读本地 JSON（扫描记忆 / 记忆河流）。
+    """
     return {
         "tools": [
             {"id": "identity", "name": "身份认证"},
             {"id": "chat", "name": "对话"},
             {"id": "status", "name": "状态"},
+            {"id": "scan", "name": "工具箱"},
+            {"id": "memory", "name": "记忆"},
         ],
         "server": "libertas.http_service",
         "generated_at": int(time.time()),

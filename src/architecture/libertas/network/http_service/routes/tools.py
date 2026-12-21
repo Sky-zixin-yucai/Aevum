@@ -65,8 +65,71 @@ def _target_of(params: Dict[str, Any]) -> str:
     return ""
 
 
-def _merged_params(tool, params: Dict[str, Any]) -> Dict[str, Any]:
-    merged = dict(params or {})
+_DOMAIN_RE = re.compile(r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$")
+_IP_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+_URL_RE = re.compile(r"^https?://")
+
+# 抽取器只认 IP/域名/URL/端口这几个通用名（目标一律记成 "target"），
+# 而工具声明的是 "domain"/"host"/"ip"：按名字搬一次，但只在形状对得上时才搬，不猜。
+_ALIAS_DECLARED = {
+    "domain": ("target", "host"),
+    "host": ("target", "domain", "ip"),
+    "ip": ("target",),
+    "target": ("ip", "domain", "host"),
+    "url": ("target",),
+}
+
+
+def _looks_like(name: str, value: str) -> bool:
+    if name == "domain":
+        return bool(_DOMAIN_RE.match(value)) and not _IP_RE.match(value)
+    if name == "ip":
+        return bool(_IP_RE.match(value))
+    if name == "host":
+        return bool(_DOMAIN_RE.match(value) or _IP_RE.match(value))
+    if name == "url":
+        return bool(_URL_RE.match(value))
+    return True
+
+
+def _enum_hit(value: str, text: str) -> bool:
+    """句子里出现这个枚举值就算选中（"查 MX 记录" → record_type=MX）。
+
+    单字母值（A）只认后面跟"记录/record"的写法，免得把随便一个 a 当成记录类型。
+    """
+    if not value or not text:
+        return False
+    token = re.escape(str(value))
+    if len(str(value)) >= 2:
+        return bool(re.search(r"(?<![A-Za-z0-9])" + token + r"(?![A-Za-z0-9])", text, re.IGNORECASE))
+    return bool(re.search(r"(?<![A-Za-z0-9])" + token + r"(?![A-Za-z0-9])\s*(?:记录|record)", text, re.IGNORECASE))
+
+
+def _align(tool, params: Dict[str, Any], text: str = "") -> Dict[str, Any]:
+    """把意图里抽到的通用名，按这个工具声明过的名字对齐（形状不符就留在原地）。"""
+    declared = [p.name for p in (getattr(tool, "parameters", []) or [])]
+    aligned = {k: v for k, v in (params or {}).items() if k in declared}
+    for name in declared:
+        if name in aligned:
+            continue
+        for source in _ALIAS_DECLARED.get(name, ()):
+            value = (params or {}).get(source)
+            if isinstance(value, str) and value.strip() and _looks_like(name, value.strip()):
+                aligned[name] = value.strip()
+                break
+    # 枚举型槽位（记录类型、HTTP 方法…）：只在句子里明说了才落值，不猜
+    for param in getattr(tool, "parameters", []) or []:
+        if param.name in aligned:
+            continue
+        for value in (getattr(param, "enum", None) or []):
+            if _enum_hit(str(value), text):
+                aligned[param.name] = value
+                break
+    return aligned
+
+
+def _merged_params(tool, params: Dict[str, Any], text: str = "") -> Dict[str, Any]:
+    merged = _align(tool, params, text)
     for param in getattr(tool, "parameters", []) or []:
         if param.name not in merged and param.default is not None:
             merged[param.name] = param.default
@@ -90,14 +153,15 @@ def _via_note(via: str, params: Dict[str, Any]) -> str:
     return f"这次在 WSL({launcher.WSL_DISTRO}) 里执行。"
 
 
-def _preflight(library, tool, params: Dict[str, Any]) -> Tuple[List[str], Dict[str, Any], str, str]:
+def _preflight(library, tool, params: Dict[str, Any],
+               text: str = "") -> Tuple[List[str], Dict[str, Any], str, str]:
     """执行前自检：返回（问题清单，补齐默认值后的参数，拼出来的命令，走法）。
 
     这里**不修模板**：模板里的旗标由 flags 表翻译，表里没有的 token 原样留下，
     自检把它报出来，绝不猜。
     """
     problems: List[str] = []
-    merged = _merged_params(tool, params)
+    merged = _merged_params(tool, params, text)
 
     missing = [
         p.name for p in (getattr(tool, "parameters", []) or [])
@@ -189,7 +253,7 @@ def _archive(request: Request, user, tool_name: str, params: Dict[str, Any],
 
 
 def _execute_sync(request: Request, user, tool_name: str, params: Dict[str, Any],
-                  confirm: bool) -> Tuple[int, Dict[str, Any]]:
+                  confirm: bool, text: str = "") -> Tuple[int, Dict[str, Any]]:
     library = _library(request)
     if library is None:
         return 503, {"success": False, "error": "工具库没有装配"}
@@ -198,7 +262,7 @@ def _execute_sync(request: Request, user, tool_name: str, params: Dict[str, Any]
     if tool is None:
         return 404, {"success": False, "error": f"工具不存在: {tool_name}"}
 
-    problems, merged, built, via = _preflight(library, tool, params)
+    problems, merged, built, via = _preflight(library, tool, params, text)
     if problems:
         return 409, {
             "success": False,
@@ -253,21 +317,24 @@ def _execute_sync(request: Request, user, tool_name: str, params: Dict[str, Any]
 
 
 async def run_execute(request: Request, user, tool_name: str, params: Dict[str, Any],
-                      confirm: bool) -> Tuple[int, Dict[str, Any]]:
+                      confirm: bool, text: str = "") -> Tuple[int, Dict[str, Any]]:
     """执行必须丢进线程：工具是同步子进程，直接 await 会把整个事件循环堵住，
     连本机 curl 打自己的 /api/status 都会超时（实测 exit 28）。"""
-    return await asyncio.to_thread(_execute_sync, request, user, tool_name, params, confirm)
+    return await asyncio.to_thread(_execute_sync, request, user, tool_name, params, confirm, text)
 
 
 # ---------------------------------------------------------------- 意图侧
 
-def _extract_params(text: str) -> Dict[str, str]:
+def _extract_params(text: str) -> Tuple[Dict[str, str], str]:
+    """抽槽位。抽不出来时把原因带回去，不静默退回"没有参数"。"""
     try:
         from libertas.tools.tool_assembler import ToolAssembler
 
-        return ToolAssembler({}).extract_params_from_text(text) or {}
-    except Exception:
-        return {}
+        return ToolAssembler({}).extract_params_from_text(text) or {}, ""
+    except Exception as exc:
+        # 静默 return {} 会把"抽取器崩了"伪装成"你没有给参数"，
+        # 让人以为是工具表的问题——真正的原因就再也看不见了。
+        return {}, f"{type(exc).__name__}: {exc}"
 
 
 def _suggest(request: Request, text: str, limit: int = 5) -> List[Dict[str, Any]]:
@@ -295,6 +362,10 @@ def _suggest(request: Request, text: str, limit: int = 5) -> List[Dict[str, Any]
             if any(token in tag for tag in tags):
                 score += 2
         if score:
+            # 同名时封装工具优先：裸二进制骨架只有一句 "whois"，没有槽位、没有模板，
+            # 抢到一个域名查询意图也拼不出能跑的命令，只会让人以为后端坏了。
+            if "external" not in tags:
+                score += 3
             scored.append((score, tool))
     scored.sort(key=lambda pair: pair[0], reverse=True)
     return [tool for _, tool in scored[:limit]]
@@ -348,10 +419,10 @@ async def tools_suggest(request: Request):
         return JSONResponse({"success": False, "error": "text 不能为空"}, status_code=400)
 
     library = _library(request)
-    extracted = _extract_params(text)
+    extracted, extract_error = _extract_params(text)
     suggestions = []
     for tool in _suggest(request, text):
-        problems, merged, built, via = _preflight(library, tool, extracted)
+        problems, merged, built, via = _preflight(library, tool, extracted, text)
         suggestions.append({
             **_public_tool(tool),
             "params": merged,
@@ -367,6 +438,7 @@ async def tools_suggest(request: Request):
         "text": text,
         "suggestions": suggestions,
         "extracted_params": extracted,
+        "extract_error": extract_error,
         "tool": (top or {}).get("name", ""),
         "command": (top or {}).get("command", ""),
         "ready": bool(top and top["ready"]),
@@ -389,7 +461,7 @@ async def tools_execute_text(request: Request):
         return JSONResponse({"success": False, "error": "text 不能为空"}, status_code=400)
 
     library = _library(request)
-    extracted = _extract_params(text)
+    extracted, extract_error = _extract_params(text)
     tool_name = str(payload.get("tool") or "").strip()
     if not tool_name:
         candidates = _suggest(request, text)
@@ -405,14 +477,14 @@ async def tools_execute_text(request: Request):
         return JSONResponse({"success": False, "error": f"工具不存在: {tool_name}"}, status_code=404)
 
     # 意图 -> 槽位：只认这个工具声明过的参数名，别的一律不进命令行
-    merged = _merged_params(tool, extracted)
+    merged = _merged_params(tool, extracted, text)
     declared = {p.name for p in (getattr(tool, "parameters", []) or [])}
     merged = {k: v for k, v in merged.items() if k in declared}
     for key, value in (payload.get("params") or {}).items():
         if key in declared:
             merged[key] = value
 
-    problems, merged, built, via = _preflight(library, tool, merged)
+    problems, merged, built, via = _preflight(library, tool, merged, text)
     if not payload.get("confirm"):
         # 回显：把要执行的 CallRequest 原样交回去，等签字
         return {
@@ -449,8 +521,11 @@ async def tools_execute(request: Request):
     params = payload.get("params")
     if not isinstance(params, dict):
         params = {k: v for k, v in payload.items()
-                  if k not in ("tool", "name", "params", "confirm")}
-    status, result = await run_execute(request, user, tool_name, params, bool(payload.get("confirm")))
+                  if k not in ("tool", "name", "params", "confirm", "text")}
+    status, result = await run_execute(
+        request, user, tool_name, params, bool(payload.get("confirm")),
+        str(payload.get("text") or ""),
+    )
     return JSONResponse(result, status_code=status)
 
 
@@ -470,8 +545,11 @@ async def scan(request: Request):
     tool_name = str(payload.get("tool") or "").strip()
     if not tool_name:
         return JSONResponse({"success": False, "error": "tool 不能为空"}, status_code=400)
-    params = {k: v for k, v in payload.items() if k not in ("tool", "confirm")}
-    status, result = await run_execute(request, user, tool_name, params, bool(payload.get("confirm")))
+    params = {k: v for k, v in payload.items() if k not in ("tool", "confirm", "text")}
+    status, result = await run_execute(
+        request, user, tool_name, params, bool(payload.get("confirm")),
+        str(payload.get("text") or ""),
+    )
     # 前端读 data.result，形状保持它认得的那套
     return JSONResponse({"success": result.get("success", False), "result": result},
                         status_code=status)

@@ -293,9 +293,13 @@ class ToolAssemblerAssemblyMixin:
             if port_single:
                 params["ports"] = port_single.group(1)
             else:
-                cn_ports = re.findall(r"(\d{1,5})\s*(?:和|,|，|、)\s*", text)
+                # 中文习惯是「33652 端口」——数字在前。只认带 端口/port 字样的，
+                # 不靠"看起来像端口"猜，免得把年份、条数当成端口。
+                port_before = re.search(r"(\d{1,5})\s*(?:号)?\s*(?:端口|port)", text, re.IGNORECASE)
+                if port_before and 0 < int(port_before.group(1)) <= 65535:
+                    params["ports"] = port_before.group(1)
                 port_after = re.search(r"(\d{1,5})\s*(?:和|,|，|、)\s*(\d{1,5})", text)
-                if port_after:
+                if "ports" not in params and port_after:
                     p1 = port_after.group(1)
                     p2 = port_after.group(2)
                     if 0 < int(p1) <= 65535 and 0 < int(p2) <= 65535:
