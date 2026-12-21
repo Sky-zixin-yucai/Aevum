@@ -20,6 +20,9 @@ class ExternalToolLoader:
     def __init__(self, registry: ToolRegistry, config: Dict[str, Any] = None):
         self.registry = registry
         self.config = config if config is not None else get("external_tools", {})
+        # 名字撞车时被跳过的外部条目：config 里有、表里没有，必须留痕，
+        # 否则就是"清单写着一个工具，表里悄悄少一个"。
+        self.skipped: Dict[str, str] = {}
 
     def load(self) -> int:
         if not isinstance(self.config, dict):
@@ -34,7 +37,22 @@ class ExternalToolLoader:
 
     def _register(self, name: str, meta: Dict[str, Any]) -> bool:
         path = str(meta.get("path") or name).strip()
-        if not path or self.registry.get(name):
+        if not path:
+            return False
+
+        existing = self.registry.get(name)
+        if existing is not None:
+            # 同名封装工具（带参数和命令模板）已经在表里：保留它，只把外部
+            # 二进制路径挂上去，并记下这次合并；不新增第二张表。
+            try:
+                existing.binary_path = path
+                tags = list(getattr(existing, "tags", []) or [])
+                if "merged:external" not in tags:
+                    tags.append("merged:external")
+                existing.tags = tags
+            except Exception:
+                pass
+            self.skipped[name] = f"与同名封装工具合并（{path}）"
             return False
 
         args = meta.get("args")

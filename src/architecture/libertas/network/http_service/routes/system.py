@@ -269,44 +269,74 @@ def _public_tool(tool):
     except Exception:
         available = False
 
+    tags = list(_get("tags", []) or [])
+    # 来源只有两种：external = config.yaml 里登记的外部二进制；
+    # curated = 人工整理、带参数与命令模板的封装工具。工具箱据此区分。
+    source = "external" if "external" in tags else "curated"
+
     return {
         "name": _get("name"),
         "description": _get("description"),
         "category": _get("category", "其他"),
         "risk_level": _get("risk_level", ""),
         "command": command,
+        "binary_path": getattr(tool, "binary_path", "") or "",
         "output_parser": _get("output_parser", "text"),
         "requires_confirmation": bool(_get("requires_confirmation", False)),
         "enabled": bool(_get("enabled", True)),
         "available": available,
+        "source": source,
         "params": params,
         "parameters": params,
-        "tags": list(_get("tags", []) or []),
+        "tags": tags,
     }
+
+
+def _registry_tools(runtime) -> list:
+    """从唯一注册表取工具；取不到就返回空列表，不另建表。"""
+    library = getattr(runtime.components, "tools", None)
+    if library is None:
+        return []
+    for name in ("list_tools", "get_tools", "list"):
+        getter = getattr(library, name, None)
+        if callable(getter):
+            try:
+                raw = getter() or []
+            except Exception:
+                continue
+            return list(raw)
+    return []
 
 
 @router.get("/tools")
 async def list_tools(request: Request):
     runtime = _runtime(request)
-    library = runtime.components.tools
-    tools = []
-    if library is not None:
-        for name in ("list_tools", "get_tools", "list"):
-            getter = getattr(library, name, None)
-            if callable(getter):
-                try:
-                    raw = getter() or []
-                except Exception:
-                    raw = []
-                tools = raw if isinstance(raw, list) else list(raw)
-                break
-    tools = [_public_tool(t) for t in tools]
+    tools = [_public_tool(t) for t in _registry_tools(runtime)]
     return {"tools": tools, "count": len(tools)}
 
 
 @router.get("/native/tools")
 async def native_tools(request: Request):
-    return {"success": True, "tools": []}
+    """封装工具（人工整理、带参数）——与 /api/tools 同一张注册表，只是筛出 curated。
+
+    前端要的形状是 {name, description, category, params:{参数名:说明}, required:[必填名]}。
+    """
+    runtime = _runtime(request)
+    out = []
+    for tool in _registry_tools(runtime):
+        pub = _public_tool(tool)
+        if pub["source"] != "curated":
+            continue
+        out.append({
+            "name": pub["name"],
+            "description": pub["description"],
+            "category": pub["category"],
+            "params": {p["name"]: p["description"] for p in pub["params"]},
+            "required": [p["name"] for p in pub["params"] if p["required"]],
+            "command": pub["command"],
+            "available": pub["available"],
+        })
+    return {"success": True, "tools": out, "count": len(out)}
 
 
 @router.post("/errors/report")

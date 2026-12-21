@@ -95,8 +95,12 @@ class ApplicationBootstrap:
             "living_memory",
             lambda: LivingMemory(storage_dir=os.path.join(self.settings.data_dir, "living_memory")),
         )
+        # 工具表只有一张：ToolLibrary 的 registry 同时装"人工整理的封装工具"
+        # （security_tools.py，带参数与命令模板）和 config.yaml 的外部工具
+        # （只有二进制路径）。原来这里把封装工具关掉，于是 118 个外部工具
+        # 全是裸二进制名、参数为 0，工具箱看得到却没有任何能填的参数。
         components.tools = self._build(
             "tools",
-            lambda: ToolLibrary(auto_register_security_tools=False, default_max_risk="low_risk"),
+            lambda: ToolLibrary(auto_register_security_tools=True, default_max_risk="low_risk"),
         )
         return components

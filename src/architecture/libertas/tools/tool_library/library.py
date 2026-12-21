@@ -38,6 +38,14 @@ class ToolLibrary:
         if load_external_tools:
             self.external_tools = ExternalToolLoader(self.registry)
             self.external_tools.load()
+            skipped = getattr(self.external_tools, "skipped", {}) or {}
+            if skipped:
+                # 名字撞车不静默：写明哪条外部配置并进了哪个封装工具。
+                terminal.info(
+                    "外部工具与封装工具同名，已合并（未丢工具）: "
+                    + "; ".join(f"{k} -> {v}" for k, v in skipped.items()),
+                    "tool_library",
+                )
 
         terminal.info(f"工具库已初始化 ({len(self.registry.tools)} 个工具)", "tool_library")
 

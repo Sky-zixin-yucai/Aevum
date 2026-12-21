@@ -4803,7 +4803,13 @@ const args = asArray(currentTool.args);
                     } catch(e) { console.warn('原生工具加载失败:', e); }
 
                     if (toolsData.error) { console.error('加载工具失败:', toolsData.error); return; }
-                    const externalTools = asArray(toolsData.tools).map(t => ({...t, native: false}));
+                    // /api/tools 返回的是唯一注册表的全量（含封装工具），
+                    // /api/native/tools 是同一张表筛出的封装工具。两张都取到，
+                    // 外部列表里就要把已被封装工具占位的名字剔掉，否则一个工具两张卡。
+                    const nativeNames = new Set(nativeTools.map(t => t.name));
+                    const externalTools = asArray(toolsData.tools)
+                        .filter(t => !nativeNames.has(t.name))
+                        .map(t => ({...t, native: false}));
                     toolList = [...nativeTools, ...externalTools];
                     allTools = toolList;
 
