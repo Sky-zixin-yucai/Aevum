@@ -3499,7 +3499,12 @@ const win = document.getElementById('win-' + id);
             const TOOL_ACTION_WORDS = [
                 '执行', '运行', '跑一下', '跑个', '扫描', '扫一下', '扫下', '破解', '爆破',
                 '探测', '探测一下', '检测', '枚举', '抓包', '爬取', '攻击', '连接', '试试工具',
-                'nmap', 'sqlmap', 'hydra', 'hashcat', 'msfconsole', 'nikto', 'dirb', 'gobuster'
+                'nmap', 'sqlmap', 'hydra', 'hashcat', 'msfconsole', 'nikto', 'dirb', 'gobuster',
+                // 日常说法：问一句"我网站能不能打开""发个请求看看"也该命中工具，
+                // 不能只认安全圈的行话，否则人话全落到模型那边，模型又访问不了网络。
+                'curl', 'wget', 'dig', 'nslookup', 'whois', 'ping', 'tracert',
+                '请求', '访问一下', '访问网站', '抓一下', '抓个', '状态码', '响应头',
+                '能不能打开', '能打开', '打得开', '通不通', '能不能访问', '访问看看'
             ];
             function looksLikeToolCommand(text) {
                 const lowered = String(text || '').toLowerCase();
@@ -3557,6 +3562,10 @@ const win = document.getElementById('win-' + id);
                 html += '<pre style="margin-top:8px;max-height:280px;overflow:auto;padding:8px 10px;background:#1e1e1e;'
                      + 'color:#d4d4d4;border-radius:8px;font-size:0.75rem;white-space:pre-wrap;word-break:break-all;">'
                      + toolEsc(raw) + '</pre>';
+                if (data.hint) {
+                    html += '<div style="margin-top:6px;padding:6px 8px;background:#fff1f0;border-left:3px solid #ff4d4f;'
+                         + 'font-size:0.78rem;color:#a8071a;">' + toolEsc(data.hint) + '</div>';
+                }
                 if (data.stderr) {
                     html += '<div style="margin-top:4px;color:#c0392b;font-size:0.76rem;white-space:pre-wrap;">'
                          + toolEsc(data.stderr) + '</div>';
@@ -3738,7 +3747,9 @@ const win = document.getElementById('win-' + id);
                     skipBtn.style.cssText = 'padding:6px 14px;border:1px solid #ccc;border-radius:6px;background:#fff;'
                         + 'color:#666;cursor:pointer;font-size:0.8rem;';
                     skipBtn.onclick = function () {
+                        // 跳过就把执行按钮收起来：留着个灰的「▶ 执行」会让人以为还能点
                         runBtn.disabled = true;
+                        runBtn.style.display = 'none';
                         skipBtn.disabled = true;
                         skipBtn.textContent = '已跳过';
                     };

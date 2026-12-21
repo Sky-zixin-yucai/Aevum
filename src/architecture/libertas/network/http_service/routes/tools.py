@@ -279,6 +279,42 @@ def _archive(request: Request, user, tool_name: str, params: Dict[str, Any],
     return info
 
 
+def _exit_hint(tool_name: str, code: Any, stderr: str) -> str:
+    """给失败的返回码一句人话。
+
+    HTTP 工具模板带 -s（静默），失败时 curl 不往 stderr 写任何东西，
+    界面上就只剩一行「返回码 6」——用户看不出是域名没解析还是被墙了。
+    只在 stderr 为空时补，原文有什么就显示什么，不覆盖真实输出。
+    """
+    try:
+        exit_code = int(code)
+    except (TypeError, ValueError):
+        return ""
+    if not exit_code or exit_code == 0:
+        return ""
+    # result.error 里总是带着「命令返回码 6」这句包装，真正有没有原文要看剥掉它之后
+    detail = re.sub(r"^命令返回码\s*-?\d+:?\s*", "", (stderr or "").strip()).strip()
+    if detail:
+        return ""
+    lowered = (tool_name or "").lower()
+    if lowered in ("curl_request", "http_headers") or lowered.startswith("http"):
+        curl_codes = {
+            1: "curl 用法错误（参数不被支持）",
+            3: "URL 格式不对",
+            5: "代理地址解析不了",
+            6: "域名解析失败：本机 DNS 查不到这个域名，或域名没有 A 记录",
+            7: "连不上目标：端口未开放，或被防火墙/网络拦截",
+            28: "请求超时：目标在规定时间内没有响应",
+            35: "TLS 握手失败：协议版本或加密套件谈不拢",
+            47: "重定向次数太多",
+            52: "服务器返回了空响应",
+            56: "接收数据失败：连接被对端重置",
+            60: "证书校验失败：证书过期、域名不匹配或不受信任的 CA",
+        }
+        return curl_codes.get(exit_code, "")
+    return ""
+
+
 def _execute_sync(request: Request, user, tool_name: str, params: Dict[str, Any],
                   confirm: bool, text: str = "") -> Tuple[int, Dict[str, Any]]:
     library = _library(request)
@@ -336,6 +372,7 @@ def _execute_sync(request: Request, user, tool_name: str, params: Dict[str, Any]
         "duration_ms": round(result.duration_ms, 1),
         "stdout": result.raw_output or "",
         "stderr": result.error or "",
+        "hint": _exit_hint(tool_name, result.return_code, result.error or ""),
         "parsed": bool(result.parsed),
         "data": result.data if isinstance(result.data, (dict, list, str, int, float, bool, type(None))) else str(result.data),
         **archive,
@@ -351,6 +388,31 @@ async def run_execute(request: Request, user, tool_name: str, params: Dict[str, 
 
 
 # ---------------------------------------------------------------- 意图侧
+
+def _augment_url(extracted: Dict[str, Any], text: str) -> Dict[str, Any]:
+    """人只说域名时补出 url 槽位。
+
+    句子里写「看看 example.com 的响应头」，抽取器只给出 target=example.com，
+    而 HTTP 类工具要的是 url，于是每个候选都报「缺少必填参数: url」，卡片全灰。
+    只在文本明显是在说网页/HTTP 的时候补，且补出来的是可改的默认值——
+    协议猜错（只有 http 的站）人可以在卡片上直接改，不用重说一句。
+    """
+    if not extracted or extracted.get("url"):
+        return extracted
+    target = str(extracted.get("target") or "").strip()
+    if not target or "://" in target or "/" in target:
+        return extracted
+    lowered = (text or "").lower()
+    hints = ("请求", "响应", "状态码", "首页", "网页", "网站", "访问", "抓", "http",
+             "header", "curl", "wget")
+    if not any(hint in lowered for hint in hints):
+        return extracted
+    if not re.match(r"^[A-Za-z0-9.\-]+(:\d+)?$", target):
+        return extracted
+    merged = dict(extracted)
+    merged["url"] = "https://" + target
+    return merged
+
 
 def _extract_params(text: str) -> Tuple[Dict[str, str], str]:
     """抽槽位。抽不出来时把原因带回去，不静默退回"没有参数"。"""
@@ -377,6 +439,10 @@ def _token_hit(token: str, haystack: str) -> bool:
 
 
 _KEYWORD_TABLE = None
+
+# 只读的 HTTP 取数工具：只给网址、没说要扫的时候，允许它们靠"目标已抽到"进候选。
+# 扫描类工具不在此列——那类命令要有明确的扫的动作词才会出现。
+_HTTP_READ_TOOLS = {"http_headers", "curl_request"}
 
 
 def _keywords() -> Dict[str, List[str]]:
@@ -432,13 +498,20 @@ def _suggest(request: Request, text: str, limit: int = 5,
                 score += 2
             if any(_token_hit(token, tag) for tag in tags):
                 score += 2
+        aligned = _align(tool, extracted, text)
         if score:
             # "能不能把这句话变成参数"才是封装工具的价钱：句子里抽到的槽位能落进
             # 这个工具，就比只会原样跑一句 `whois` 的裸骨架更懂这句话。
             if "external" not in tags:
                 score += 3
-            if _align(tool, extracted, text):
+            if aligned:
                 score += 8
+        elif aligned and extracted.get("url") and name in _HTTP_READ_TOOLS:
+            # 只给网址时，只放行只读的 HTTP 取数工具。放宽到"任何能填参数的都进候选"
+            # 试过一次：人说"我的网站能不能打开"，前三条变成 nmap 全端口扫、masscan
+            # 全端口扫、nikto —— 一句话就手滑开火，还是对着自己的站。宁可候选少。
+            score += 10
+        if score:
             scored.append((score, tool))
     scored.sort(key=lambda pair: pair[0], reverse=True)
     return [tool for _, tool in scored[:limit]]
@@ -493,6 +566,7 @@ async def tools_suggest(request: Request):
 
     library = _library(request)
     extracted, extract_error = _extract_params(text)
+    extracted = _augment_url(extracted, text)
     suggestions = []
     for tool in _suggest(request, text, extracted=extracted):
         problems, merged, built, via = _preflight(library, tool, extracted, text)
