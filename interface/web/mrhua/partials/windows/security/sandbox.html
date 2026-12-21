@@ -2,7 +2,8 @@
         <div class="window-header"><span class="title">🔒 沙箱执行环境</span><div class="window-controls"><button class="btn-minimize">─</button><button class="btn-maximize">☐</button><button class="btn-close">✕</button></div></div>
         <div class="window-body" style="padding:16px;overflow-y:auto;">
             <div style="background:#ffebee;border:1px solid #ffcdd2;border-radius:10px;padding:10px 14px;margin-bottom:14px;font-size:0.82rem;color:#c62828;">
-                🔒 沙箱中的命令和脚本在受限环境中运行，无法访问敏感目录和网络。适用于测试不可信脚本。
+                🔒 代码跑在 WSL 的独立用户 <b>aevmbox</b> 里：看不到 Windows 盘、连不上外网（默认）、内存按下面的值限死、到点强杀。输出原样回显，也原样存进记录。<br>
+                <span style="color:#8d6e63;">未容器化：进程数没有单独限制，fork 炸弹只能靠超时兜住。</span>
             </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px;">
                 <div>
@@ -15,7 +16,7 @@
                 </div>
             </div>
             <div style="margin-bottom:14px;">
-                <label style="font-size:0.82rem;color:#666;">允许的网络访问</label>
+                <label style="font-size:0.82rem;color:#666;">允许的网络访问<span style="color:#999;">（local / 全部在本版都等于保留网络，暂无域名白名单）</span></label>
                 <div style="display:flex;gap:12px;margin-top:4px;">
                     <label style="font-size:0.82rem;"><input type="radio" name="sb-net" value="none" checked> 禁止网络</label>
                     <label style="font-size:0.82rem;"><input type="radio" name="sb-net" value="local"> 仅本地</label>
