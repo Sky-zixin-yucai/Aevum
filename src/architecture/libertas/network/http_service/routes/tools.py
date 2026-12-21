@@ -744,10 +744,13 @@ async def tools_aim(request: Request):
     except Exception:
         payload = {}
     payload = payload or {}
-    target = _clean_target(str(payload.get("target") or ""))
+    raw_target = str(payload.get("target") or "")
+    scheme_match = re.match(r"^(https?)://", raw_target.strip(), re.I)
+    scheme = scheme_match.group(1).lower() if scheme_match else "https"
+    target = _clean_target(raw_target)
     if not target:
         return JSONResponse({"success": False, "error": "target 不能为空"}, status_code=400)
-    data = await asyncio.to_thread(_aim_sync, request, user, target)
+    data = await asyncio.to_thread(_aim_sync, request, user, target, scheme)
     return data
 
 
@@ -778,6 +781,60 @@ _AIM_PORT_NOTES = {
 
 _LEVEL_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
+# 暴露面探针：只发一个 GET，不猜参数、不带 payload。
+# 判定必须靠"与基线页对比"，不能靠状态码——实测某站把任何未知路径都回落到首页并返回 200，
+# 按状态码判会把十个不存在的路径全报成"发现"。
+_AIM_PATHS = (
+    ("/.git/HEAD", "high", "Git 目录对外可读：仓库历史可能被整份取走"),
+    ("/.env", "high", "环境变量文件对外可读：数据库口令和密钥通常就在里面"),
+    ("/backup.zip", "high", "备份包对外可读：源码或数据库备份"),
+    ("/www.zip", "high", "站点压缩包对外可读"),
+    ("/db.sql", "high", "数据库导出文件对外可读"),
+    ("/phpinfo.php", "medium", "phpinfo 探针页对外可读：会暴露绝对路径、扩展与配置"),
+    ("/server-status", "medium", "服务状态页对外可读：暴露请求记录与客户端地址"),
+    ("/.DS_Store", "low", "目录索引文件对外可读：能推出目录结构"),
+    ("/admin/", "low", "后台入口对外可见：入口本身不算漏洞，但会被自动扫描盯上"),
+    ("/robots.txt", "info", "robots.txt 存在：确认里面有没有写出不该公开的路径"),
+)
+
+
+def _http_probe(url: str, timeout: float = 8.0) -> Dict[str, Any]:
+    """发一个 GET，只留判定需要的量：状态码、长度、响应体哈希、标题。"""
+    import hashlib
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={"User-Agent": "MrHua-Aim/1.0 (self-asset check)"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read(200000)
+            text = body.decode("utf-8", "ignore")
+            title = re.search(r"(?is)<title>(.*?)</title>", text)
+            return {
+                "status": int(resp.status),
+                "len": len(body),
+                "hash": hashlib.sha256(body).hexdigest()[:16],
+                "title": (title.group(1).strip() if title else ""),
+                "error": "",
+            }
+    except urllib.error.HTTPError as exc:
+        return {"status": int(exc.code), "len": 0, "hash": "", "title": "", "error": ""}
+    except Exception as exc:
+        return {"status": 0, "len": 0, "hash": "", "title": "", "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _same_as_baseline(probe: Dict[str, Any], base: Dict[str, Any]) -> bool:
+    """看起来像同一个页面就算没命中：软 404 会整站回落，不看长度就会把回落页当发现。"""
+    if not probe.get("status"):
+        return False
+    if probe.get("hash") and probe.get("hash") == base.get("hash"):
+        return True
+    base_len = base.get("len") or 0
+    if base_len and abs(probe.get("len", 0) - base_len) <= max(64, int(base_len * 0.05)):
+        if (probe.get("title") or "") == (base.get("title") or ""):
+            return True
+    return False
+
 
 def _clean_target(raw: str) -> str:
     text = (raw or "").strip().strip('"\'，。；;、')
@@ -788,9 +845,14 @@ def _clean_target(raw: str) -> str:
     return text
 
 
-def _aim_sync(request: Request, user, target: str) -> Dict[str, Any]:
+def _aim_sync(request: Request, user, target: str, scheme: str = "https") -> Dict[str, Any]:
     findings: List[Dict[str, str]] = []
     checks: List[Dict[str, Any]] = []
+    host, _, port_text = target.partition(":")
+    port = int(port_text) if port_text.isdigit() else None
+    # 目标可能只跑 http（本机靶场、内网面板都是这样）：先按声明/默认的协议试，
+    # 打不开再退到另一半，退回来了本身就是一条结论，不假装它是 https。
+    base_url = f"{scheme}://{target}"
 
     def run(tool: str, params: Dict[str, Any], text: str) -> Dict[str, Any]:
         try:
@@ -812,33 +874,59 @@ def _aim_sync(request: Request, user, target: str) -> Dict[str, Any]:
     # 1. 解析：目标到底落在哪个 IP 上
     ips: List[str] = []
     try:
-        ips = sorted({info[4][0] for info in socket.getaddrinfo(target, None)})
+        ips = sorted({info[4][0] for info in socket.getaddrinfo(host, None)})
     except Exception as exc:
         findings.append({
             "level": "high",
             "title": "域名解析不出来",
-            "evidence": f"{target} 在本机 DNS 查不到（{type(exc).__name__}）",
+            "evidence": f"{host} 在本机 DNS 查不到（{type(exc).__name__}）",
         })
     if ips:
         findings.append({
             "level": "info",
             "title": "解析结果",
-            "evidence": f"{target} → " + "、".join(ips[:6]),
+            "evidence": f"{host} → " + "、".join(ips[:6]),
         })
 
-    # 2. HTTPS 响应与安全头
-    head = run("http_headers", {"url": "https://" + target, "method": "GET", "follow_redirects": True},
+    # 2. 响应与安全头（先按目标协议试，连不上再退另一半）
+    head = run("http_headers", {"url": base_url, "method": "GET", "follow_redirects": True},
                f"{target} 的响应头")
     raw_head = head.get("stdout") or ""
     if not head.get("success") or not raw_head.strip():
-        findings.append({
-            "level": "high",
-            "title": "HTTPS 打不开",
-            "evidence": head.get("hint") or head.get("stderr") or head.get("error") or "没有拿到任何响应头",
-        })
-    else:
-        status_line = raw_head.strip().splitlines()[0] if raw_head.strip() else ""
-        findings.append({"level": "info", "title": "HTTPS 响应", "evidence": status_line or "有响应但没有状态行"})
+        other = "http" if scheme == "https" else "https"
+        alt = run("http_headers", {"url": f"{other}://{target}", "method": "GET", "follow_redirects": True},
+                  f"{target} 的响应头（{other}）")
+        if alt.get("success") and (alt.get("stdout") or "").strip():
+            findings.append({
+                "level": "high" if other == "http" else "info",
+                "title": f"{scheme.upper()} 打不开，只有 {other.upper()}",
+                "evidence": (f"{base_url} 连不上（{head.get('hint') or head.get('stderr') or '无响应'}）；"
+                             f"{other}:// 能通。对外提供服务却没有加密通道，这是要先补的一条"),
+            })
+            base_url = f"{other}://{target}"
+            scheme = other
+            head, raw_head = alt, (alt.get("stdout") or "")
+        else:
+            findings.append({
+                "level": "high",
+                "title": "站点打不开",
+                "evidence": head.get("hint") or head.get("stderr") or head.get("error") or "没有拿到任何响应头",
+            })
+    if raw_head.strip():
+        status_line = raw_head.strip().splitlines()[0]
+        findings.append({"level": "info", "title": "响应", "evidence": status_line})
+        if scheme == "http":
+            # 明确走的是 http，就再确认一次有没有 https：没有加密通道是要报的一条
+            tls_head = run("http_headers", {"url": f"https://{target}", "method": "GET",
+                                            "follow_redirects": True}, f"{target} 的 https 响应头")
+            if not (tls_head.get("success") and (tls_head.get("stdout") or "").strip()):
+                findings.append({
+                    "level": "medium",
+                    "title": "只在 HTTP 上提供服务",
+                    "evidence": f"http://{target} 能通，https:// 连不上"
+                                f"（{tls_head.get('hint') or tls_head.get('stderr') or '无响应'}）："
+                                "内容和口令都走明文",
+                })
         lowered_head = raw_head.lower()
         for header, level, note in _AIM_HEADERS:
             if (header + ":") not in lowered_head:
@@ -855,43 +943,104 @@ def _aim_sync(request: Request, user, target: str) -> Dict[str, Any]:
             else:
                 findings.append({"level": "info", "title": "Server 头只报了服务名",
                                  "evidence": value + "　没有版本号，这条不用处理"})
+        # 站点形态：静态站没有应用层攻击面，后面的判读要按这个分叉
+        if re.search(r"^etag:", raw_head, re.M | re.I) and not re.search(r"^set-cookie:", raw_head, re.M | re.I):
+            findings.append({"level": "info", "title": "看起来是静态站",
+                             "evidence": "响应带 ETag/Last-Modified、没有 Set-Cookie："
+                                         "没有后台和数据库入口，重点在配置与暴露面，不在应用漏洞"})
 
-    # 3. 证书：按浏览器的方式校验一次
-    tls = _tls_probe(target)
-    checks.append({
-        "tool": "tls_probe",
-        "command": f"TLS 握手校验 {target}:443",
-        "success": not tls.get("error"),
-        "exit_code": 0 if not tls.get("error") else 1,
-        "duration_ms": None,
-        "stdout": f"notAfter={tls.get('not_after') or '-'}　剩余 {tls.get('days_left')} 天",
-        "stderr": tls.get("error") or "",
-        "hint": "",
-    })
-    if tls.get("error"):
-        findings.append({"level": "high", "title": "TLS 校验没通过",
-                         "evidence": tls["error"] + ("（证书仍读到了，到期时间见下）" if tls.get("not_after") else "")})
-    days_left = tls.get("days_left")
-    if days_left is None:
-        if not tls.get("error"):
-            findings.append({"level": "low", "title": "证书到期时间没读到",
-                             "evidence": tls.get("not_after") or "握手成功但没有证书字段"})
-    elif days_left < 0:
-        findings.append({"level": "high", "title": "证书已经过期",
-                         "evidence": f"notAfter={tls['not_after']}，已过期 {-days_left} 天"})
-    elif days_left <= 14:
-        findings.append({"level": "high", "title": "证书即将过期",
-                         "evidence": f"notAfter={tls['not_after']}，只剩 {days_left} 天"})
-    elif days_left <= 30:
-        findings.append({"level": "medium", "title": "证书一个月内到期",
-                         "evidence": f"notAfter={tls['not_after']}，还剩 {days_left} 天"})
+    # 3. 证书：按浏览器的方式校验一次（只有真的走 https 才谈得上证书）
+    tls_port = port or 443
+    tls = _tls_probe(host, tls_port) if scheme == "https" else {"error": "", "not_after": "", "days_left": None,
+                                                                "skipped": True}
+    if not tls.get("skipped"):
+        checks.append({
+            "tool": "tls_probe",
+            "command": f"TLS 握手校验 {host}:{tls_port}",
+            "success": not tls.get("error"),
+            "exit_code": 0 if not tls.get("error") else 1,
+            "duration_ms": None,
+            "stdout": f"notAfter={tls.get('not_after') or '-'}　剩余 {tls.get('days_left')} 天",
+            "stderr": tls.get("error") or "",
+            "hint": "",
+        })
+        if tls.get("error"):
+            findings.append({"level": "high", "title": "TLS 校验没通过",
+                             "evidence": tls["error"] + ("（证书仍读到了，到期时间见下）" if tls.get("not_after") else "")})
+        days_left = tls.get("days_left")
+        if days_left is None:
+            if not tls.get("error"):
+                findings.append({"level": "low", "title": "证书到期时间没读到",
+                                 "evidence": tls.get("not_after") or "握手成功但没有证书字段"})
+        elif days_left < 0:
+            findings.append({"level": "high", "title": "证书已经过期",
+                             "evidence": f"notAfter={tls['not_after']}，已过期 {-days_left} 天"})
+        elif days_left <= 14:
+            findings.append({"level": "high", "title": "证书即将过期",
+                             "evidence": f"notAfter={tls['not_after']}，只剩 {days_left} 天"})
+        elif days_left <= 30:
+            findings.append({"level": "medium", "title": "证书一个月内到期",
+                             "evidence": f"notAfter={tls['not_after']}，还剩 {days_left} 天"})
+        else:
+            findings.append({"level": "info", "title": "证书有效期正常",
+                             "evidence": f"notAfter={tls['not_after']}，还剩 {days_left} 天"})
+
+    # 4. 暴露面：先取基线，再判命中。整站回落到首页的软 404 会让"看状态码"全变假阳性。
+    if raw_head.strip():
+        import secrets
+
+        baseline_path = f"/aim-baseline-{secrets.token_hex(4)}.txt"
+        baseline = _http_probe(base_url + baseline_path)
+        exposed = 0
+        excluded = 0
+        for path, level, note in _AIM_PATHS:
+            probe = _http_probe(base_url + path)
+            if probe.get("status") != 200:
+                continue
+            if _same_as_baseline(probe, baseline):
+                excluded += 1
+                continue
+            exposed += 1
+            findings.append({
+                "level": level,
+                "title": f"{path} 可访问",
+                "evidence": f"{note}（状态码 {probe['status']}，{probe['len']} 字节，"
+                            f"标题「{probe.get('title') or '-'}」，与基线页不同）",
+            })
+        checks.append({
+            "tool": "exposure_probe",
+            "command": f"GET 基线 {baseline_path} + {len(_AIM_PATHS)} 条常见路径（只读）",
+            "success": True,
+            "exit_code": 0,
+            "duration_ms": None,
+            "stdout": (f"基线：状态 {baseline.get('status')}　{baseline.get('len')} 字节　"
+                       f"hash {baseline.get('hash') or '-'}\n"
+                       f"命中 {exposed} 条，按基线排除 {excluded} 条（回落到基线页 = 不存在）"),
+            "stderr": baseline.get("error") or "",
+            "hint": "",
+        })
+        if not exposed:
+            findings.append({
+                "level": "info",
+                "title": "常见敏感路径没有真命中",
+                "evidence": f"探了 {len(_AIM_PATHS)} 条，其中 {excluded} 条与基线页一致（软 404 回落），"
+                            "其余状态码不是 200；没有拿到不该公开的文件",
+            })
+
+    # 5. 常见端口
+    # 目标写成 host:port 时，它是"一台机器上的一个服务"，不是整台主机：
+    # 这时去扫常见端口会打到宿主/本机别的口上，把别人的 3389 算成目标的暴露面。
+    if port:
+        findings.append({
+            "level": "info",
+            "title": f"只查了 {port} 这一个口",
+            "evidence": f"目标是 {target}，是某台机器上的一个服务，不是整台主机；"
+                        "端口扫描很容易落到宿主或本机别的服务上，所以这一步跳过。要看整机暴露面，单独对主机做一次",
+        })
+        ports = {"success": True, "stdout": ""}
     else:
-        findings.append({"level": "info", "title": "证书有效期正常",
-                         "evidence": f"notAfter={tls['not_after']}，还剩 {days_left} 天"})
-
-    # 4. 常见端口
-    ports = run("nmap_scan", {"target": target, "ports": _AIM_PORTS, "scan_type": "connect",
-                              "timing": "T4", "output_xml": True}, f"{target} 的常见端口")
+        ports = run("nmap_scan", {"target": host, "ports": _AIM_PORTS, "scan_type": "connect",
+                                  "timing": "T4", "output_xml": True}, f"{host} 的常见端口")
     port_raw = ports.get("stdout") or ""
     opened: List[str] = []
     for match in re.finditer(
@@ -902,7 +1051,7 @@ def _aim_sync(request: Request, user, target: str) -> Dict[str, Any]:
         for port in opened:
             level, note = _AIM_PORT_NOTES.get(port, ("medium", f"{port} 对外开着：确认这是不是业务需要的口"))
             findings.append({"level": level, "title": f"端口 {port} 对外开放", "evidence": note})
-    elif ports.get("success"):
+    elif ports.get("success") and not port:
         findings.append({"level": "info", "title": "常见端口没有对外开放",
                          "evidence": f"只查了 {_AIM_PORTS} 这几个，不代表全端口都关"})
     else:
