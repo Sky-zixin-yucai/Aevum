@@ -1,7 +1,7 @@
 [
   "./js/dialog.js",
   "/engine/legacy/orb/orb-core/orb-index.js?v=20261221",
-  "/interface/console/shell/app-shell.js?v=20261223a",
+  "/interface/console/shell/app-shell.js?v=20261223b",
   "/interface/console/orb/orb-ui.js",
   "/interface/console/skin/skin-app.js",
   "/interface/console/world/world-app.js",

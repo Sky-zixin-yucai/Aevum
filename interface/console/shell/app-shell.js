@@ -3780,6 +3780,104 @@ const win = document.getElementById('win-' + id);
                 render(intent.top, intent.others || []);
             }
 
+            // ---------------------------------------------------------------- 瞄准
+            // 一句话锁定一个目标，只读地查一遍，出「有依据的问题清单」。
+            // 这条路不放利用：每条结论后面都得跟着"凭什么这么说"。
+            const AIM_WORDS = ['瞄准', '体检', '检查一下', '检查下', '做个检查', '做个体检',
+                               '有什么问题', '查问题', '有没有问题', '验一下', '排查'];
+            function looksLikeAim(text) {
+                const lowered = String(text || '').toLowerCase();
+                if (!lowered) return false;
+                return AIM_WORDS.some(function (word) { return lowered.indexOf(word) !== -1; });
+            }
+            function extractAimTarget(text) {
+                const raw = String(text || '');
+                const url = raw.match(/https?:\/\/[^\s，。；、]+/i);
+                if (url) return url[0];
+                const ip = raw.match(/\b\d{1,3}(?:\.\d{1,3}){3}\b/);
+                if (ip) return ip[0];
+                const domain = raw.match(/\b(?:[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?\.)+[a-z]{2,}\b/i);
+                return domain ? domain[0] : '';
+            }
+            const AIM_LEVELS = {
+                high:   {label: '高',   color: '#ff4d4f', bg: '#fff1f0'},
+                medium: {label: '中',   color: '#d46b08', bg: '#fff7e6'},
+                low:    {label: '低',   color: '#1d39c4', bg: '#f0f5ff'},
+                info:   {label: '说明', color: '#595959', bg: '#fafafa'}
+            };
+
+            async function appendAimCard(target) {
+                const body = toolCardShell('🎯 瞄准');
+                const ui = document.createElement('div');
+                ui.textContent = '⏳ 正在查 ' + target + '（解析 / 响应头 / 证书 / 常见端口）…';
+                body.appendChild(ui);
+                let data = null;
+                try {
+                    const resp = await fetch(API_BASE + '/api/tools/aim', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({target: target}),
+                        credentials: 'include'
+                    });
+                    data = await resp.json();
+                } catch (err) {
+                    ui.innerHTML = '<div style="color:#c0392b;font-size:0.82rem;">❌ 瞄准失败：' + toolEsc(err.message) + '</div>';
+                    return;
+                }
+                if (!data || !data.success) {
+                    ui.innerHTML = '<div style="color:#c0392b;font-size:0.82rem;">❌ ' + toolEsc((data && data.error) || '没有结果') + '</div>';
+                    return;
+                }
+                const counts = data.counts || {};
+                let html = '<div style="font-size:0.82rem;color:#6b5b95;margin-bottom:6px;">'
+                     + '只读检查：命令由后端拼、由本机执行，AI 没有参与；每条结论都跟着依据。</div>';
+                html += '<div style="font-weight:600;">🎯 ' + toolEsc(data.target)
+                     + (data.ips && data.ips.length ? '　→　' + toolEsc(data.ips.join('、')) : '') + '</div>';
+                html += '<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">';
+                ['high', 'medium', 'low', 'info'].forEach(function (level) {
+                    const n = counts[level] || 0;
+                    if (!n) return;
+                    const meta = AIM_LEVELS[level];
+                    html += '<span style="padding:2px 8px;border-radius:10px;font-size:0.74rem;'
+                         + 'color:' + meta.color + ';background:' + meta.bg + ';">'
+                         + meta.label + ' ' + n + '</span>';
+                });
+                html += '</div>';
+                html += '<div style="margin-top:10px;display:flex;flex-direction:column;gap:6px;">';
+                (data.findings || []).forEach(function (item) {
+                    const meta = AIM_LEVELS[item.level] || AIM_LEVELS.info;
+                    html += '<div style="padding:6px 8px;background:' + meta.bg + ';border-left:3px solid ' + meta.color + ';border-radius:4px;">';
+                    html += '<div style="font-size:0.8rem;color:#262626;"><b style="color:' + meta.color + ';">'
+                         + meta.label + '</b>　' + toolEsc(item.title) + '</div>';
+                    if (item.evidence) {
+                        html += '<div style="font-size:0.74rem;color:#666;margin-top:2px;">依据：' + toolEsc(item.evidence) + '</div>';
+                    }
+                    html += '</div>';
+                });
+                html += '</div>';
+                if (data.scope_note) {
+                    html += '<div style="margin-top:8px;font-size:0.72rem;color:#999;">' + toolEsc(data.scope_note) + '</div>';
+                }
+                ui.innerHTML = html;
+
+                // 证据层：想看原始输出就展开，不看也不打扰
+                const details = document.createElement('details');
+                details.style.cssText = 'margin-top:8px;';
+                let inner = '<summary style="cursor:pointer;font-size:0.76rem;color:#6b5b95;">原始证据（'
+                          + (data.checks || []).length + ' 项）</summary>';
+                (data.checks || []).forEach(function (check) {
+                    inner += '<div style="margin-top:6px;font-size:0.72rem;color:#555;">'
+                          + toolEsc(check.tool) + '　退出码 ' + toolEsc(check.exit_code)
+                          + (check.duration_ms != null ? '　' + Math.round(check.duration_ms) + ' ms' : '') + '</div>';
+                    inner += '<pre style="margin:2px 0 0;padding:6px 8px;background:#1e1e1e;color:#d4d4d4;'
+                          + 'border-radius:6px;font-size:0.7rem;max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-all;">'
+                          + toolEsc(check.command || '') + '\n' + toolEsc((check.stdout || '').slice(0, 1200)) + '</pre>';
+                });
+                details.innerHTML = inner;
+                body.appendChild(details);
+                return data;
+            }
+
             async function sendChatStream(message) {
                 if (isWaiting) return;
                 if (!message || !message.trim()) return;
@@ -3803,6 +3901,15 @@ const win = document.getElementById('win-' + id);
 
                 appendChatMessage('user', trimmed);
                 if (chatInput) { chatInput.value = ''; chatInput.style.height = 'auto'; }
+
+                // 瞄准：一句话锁定一个目标，只读查一遍出问题清单，不等模型
+                if (looksLikeAim(trimmed)) {
+                    const aimTarget = extractAimTarget(trimmed);
+                    if (aimTarget) {
+                        await appendAimCard(aimTarget);
+                        return;
+                    }
+                }
 
                 // 人写的是「要干什么」：先按工具意图走，出工具卡等人点执行；
                 // 匹配不到工具才交给对话模型，AI 不替人决定跑什么。

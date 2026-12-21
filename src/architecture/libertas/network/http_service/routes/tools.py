@@ -18,7 +18,9 @@ import asyncio
 import json
 import re
 import shutil
+import socket
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Tuple
 
 from fastapi import APIRouter, Request
@@ -689,6 +691,228 @@ async def tools_preview(request: Request):
         "blocked": problems,
         "ready": not problems,
         "needs_confirm": _needs_confirm(tool),
+    }
+
+
+def _tls_probe(host: str, port: int = 443) -> Dict[str, Any]:
+    """按浏览器的方式握一次手，拿到证书的到期时间与颁发者。
+
+    不用 openssl 的文本输出：同一份 s_client 输出在不同构建里给的字段不一样，
+    实测某台机器上只有 subject/issuer、没有 notAfter，等于把"证书什么时候到期"
+    这件最常被问的事漏掉。这里直接读证书对象，顺手把校验结果也捞出来——
+    自签、过期、域名不匹配会在这里现形，正是瞄准镜要报的问题。
+    """
+    import ssl as _ssl
+
+    info: Dict[str, Any] = {"error": "", "not_after": "", "days_left": None, "issuer": ""}
+    context = _ssl.create_default_context()
+    try:
+        with socket.create_connection((host, port), timeout=8) as sock:
+            with context.wrap_socket(sock, server_hostname=host) as tls:
+                info["not_after"] = tls.getpeercert().get("notAfter", "")
+    except Exception as exc:
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        # 校验没过也要把证书读出来：不然只知道"坏了"，不知道"坏在哪、还剩几天"
+        try:
+            loose = _ssl._create_unverified_context()
+            with socket.create_connection((host, port), timeout=8) as sock:
+                with loose.wrap_socket(sock, server_hostname=host) as tls:
+                    info["not_after"] = tls.getpeercert().get("notAfter", "")
+        except Exception:
+            return info
+    if info["not_after"]:
+        try:
+            due = datetime.strptime(info["not_after"], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+            info["days_left"] = (due - datetime.now(timezone.utc)).days
+        except Exception:
+            info["days_left"] = None
+    return info
+
+
+@router.post("/tools/aim")
+async def tools_aim(request: Request):
+    """瞄准：对一个目标做一轮只读检查，产出「有依据的问题清单」。
+
+    这里不放利用，只回答"我这台机器/这个站有什么值得修的"。每条结论都必须带证据
+    （哪条响应头缺了、证书还剩几天、哪个端口开着），没有证据就不说。
+    """
+    user = _current_user(request)
+    if user is None:
+        return _unauthorized()
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    payload = payload or {}
+    target = _clean_target(str(payload.get("target") or ""))
+    if not target:
+        return JSONResponse({"success": False, "error": "target 不能为空"}, status_code=400)
+    data = await asyncio.to_thread(_aim_sync, request, user, target)
+    return data
+
+
+# 常见对外端口：只查这几个。全端口扫描是另一件事，瞄准镜不该一上手就轰。
+_AIM_PORTS = "22,80,443,3306,5432,6379,3389,8080,8443"
+
+# 缺哪条安全头意味着什么。只写"因此会发生什么"，不写怎么利用。
+_AIM_HEADERS = (
+    ("strict-transport-security", "medium", "缺 HSTS：第一次访问可能落在明文 http 上，之后才被强制到 https"),
+    ("content-security-policy", "low", "缺 CSP：页面一旦有注入点，浏览器不会拦外部脚本"),
+    ("x-frame-options", "low", "缺 X-Frame-Options：别的站可以把你的页面套进 iframe（点击劫持）"),
+    ("x-content-type-options", "low", "缺 X-Content-Type-Options：浏览器可能按内容猜类型"),
+    ("referrer-policy", "low", "缺 Referrer-Policy：跳到外部站会带出完整来源地址"),
+)
+
+_AIM_PORT_NOTES = {
+    "22": ("medium", "SSH 对公网开着：建议只放行固定源 IP，或关掉密码登录只留密钥"),
+    "3389": ("high", "远程桌面对公网开着：这是爆破和勒索最常走的口"),
+    "3306": ("high", "MySQL 对公网开着：数据库通常不该出现在公网上"),
+    "5432": ("high", "PostgreSQL 对公网开着：数据库通常不该出现在公网上"),
+    "6379": ("high", "Redis 对公网开着：默认无认证，暴露等于把数据交出去"),
+    "445": ("high", "SMB 对公网开着：这类老协议是横向移动的首选目标"),
+    "8080": ("low", "备用 HTTP 端口开着：确认上面跑的是什么，别把管理后台放在这里"),
+    "8443": ("low", "备用 HTTPS 端口开着：确认上面跑的是什么"),
+    "80": ("info", "HTTP 开着：确认 80 会跳到 https，而不是两个都对外提供内容"),
+    "443": ("info", "HTTPS 正常对外"),
+}
+
+_LEVEL_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
+
+
+def _clean_target(raw: str) -> str:
+    text = (raw or "").strip().strip('"\'，。；;、')
+    text = re.sub(r"^https?://", "", text, flags=re.I)
+    text = text.split("/")[0]
+    if not re.match(r"^[A-Za-z0-9.\-]+(:\d+)?$", text):
+        return ""
+    return text
+
+
+def _aim_sync(request: Request, user, target: str) -> Dict[str, Any]:
+    findings: List[Dict[str, str]] = []
+    checks: List[Dict[str, Any]] = []
+
+    def run(tool: str, params: Dict[str, Any], text: str) -> Dict[str, Any]:
+        try:
+            _code, payload = _execute_sync(request, user, tool, params, False, text)
+        except Exception as exc:
+            payload = {"success": False, "error": f"{type(exc).__name__}: {exc}", "stdout": ""}
+        checks.append({
+            "tool": tool,
+            "command": payload.get("command") or "",
+            "success": bool(payload.get("success")),
+            "exit_code": payload.get("exit_code"),
+            "duration_ms": payload.get("duration_ms"),
+            "stdout": (payload.get("stdout") or "")[:4000],
+            "stderr": payload.get("stderr") or "",
+            "hint": payload.get("hint") or "",
+        })
+        return payload
+
+    # 1. 解析：目标到底落在哪个 IP 上
+    ips: List[str] = []
+    try:
+        ips = sorted({info[4][0] for info in socket.getaddrinfo(target, None)})
+    except Exception as exc:
+        findings.append({
+            "level": "high",
+            "title": "域名解析不出来",
+            "evidence": f"{target} 在本机 DNS 查不到（{type(exc).__name__}）",
+        })
+    if ips:
+        findings.append({
+            "level": "info",
+            "title": "解析结果",
+            "evidence": f"{target} → " + "、".join(ips[:6]),
+        })
+
+    # 2. HTTPS 响应与安全头
+    head = run("http_headers", {"url": "https://" + target, "method": "GET", "follow_redirects": True},
+               f"{target} 的响应头")
+    raw_head = head.get("stdout") or ""
+    if not head.get("success") or not raw_head.strip():
+        findings.append({
+            "level": "high",
+            "title": "HTTPS 打不开",
+            "evidence": head.get("hint") or head.get("stderr") or head.get("error") or "没有拿到任何响应头",
+        })
+    else:
+        status_line = raw_head.strip().splitlines()[0] if raw_head.strip() else ""
+        findings.append({"level": "info", "title": "HTTPS 响应", "evidence": status_line or "有响应但没有状态行"})
+        lowered_head = raw_head.lower()
+        for header, level, note in _AIM_HEADERS:
+            if (header + ":") not in lowered_head:
+                findings.append({"level": level, "title": f"缺安全头 {header}",
+                                 "evidence": note + f"（响应里没有 {header}）"})
+        server = re.search(r"^server:\s*(.+)$", raw_head, re.M | re.I)
+        if server:
+            findings.append({"level": "low", "title": "Server 头暴露了服务信息",
+                             "evidence": server.group(0).strip() + "　发版号能被直接读到，建议只留通用值"})
+
+    # 3. 证书：按浏览器的方式校验一次
+    tls = _tls_probe(target)
+    checks.append({
+        "tool": "tls_probe",
+        "command": f"TLS 握手校验 {target}:443",
+        "success": not tls.get("error"),
+        "exit_code": 0 if not tls.get("error") else 1,
+        "duration_ms": None,
+        "stdout": f"notAfter={tls.get('not_after') or '-'}　剩余 {tls.get('days_left')} 天",
+        "stderr": tls.get("error") or "",
+        "hint": "",
+    })
+    if tls.get("error"):
+        findings.append({"level": "high", "title": "TLS 校验没通过",
+                         "evidence": tls["error"] + ("（证书仍读到了，到期时间见下）" if tls.get("not_after") else "")})
+    days_left = tls.get("days_left")
+    if days_left is None:
+        if not tls.get("error"):
+            findings.append({"level": "low", "title": "证书到期时间没读到",
+                             "evidence": tls.get("not_after") or "握手成功但没有证书字段"})
+    elif days_left < 0:
+        findings.append({"level": "high", "title": "证书已经过期",
+                         "evidence": f"notAfter={tls['not_after']}，已过期 {-days_left} 天"})
+    elif days_left <= 14:
+        findings.append({"level": "high", "title": "证书即将过期",
+                         "evidence": f"notAfter={tls['not_after']}，只剩 {days_left} 天"})
+    elif days_left <= 30:
+        findings.append({"level": "medium", "title": "证书一个月内到期",
+                         "evidence": f"notAfter={tls['not_after']}，还剩 {days_left} 天"})
+    else:
+        findings.append({"level": "info", "title": "证书有效期正常",
+                         "evidence": f"notAfter={tls['not_after']}，还剩 {days_left} 天"})
+
+    # 4. 常见端口
+    ports = run("nmap_scan", {"target": target, "ports": _AIM_PORTS, "scan_type": "connect",
+                              "timing": "T4", "output_xml": True}, f"{target} 的常见端口")
+    port_raw = ports.get("stdout") or ""
+    opened: List[str] = []
+    for match in re.finditer(
+        r'<port protocol="\w+" portid="(\d+)">\s*<state state="open"[^>]*/>'
+        r'(?:\s*<service name="([^"]*)")?', port_raw):
+        opened.append(match.group(1))
+    if opened:
+        for port in opened:
+            level, note = _AIM_PORT_NOTES.get(port, ("medium", f"{port} 对外开着：确认这是不是业务需要的口"))
+            findings.append({"level": level, "title": f"端口 {port} 对外开放", "evidence": note})
+    elif ports.get("success"):
+        findings.append({"level": "info", "title": "常见端口没有对外开放",
+                         "evidence": f"只查了 {_AIM_PORTS} 这几个，不代表全端口都关"})
+    else:
+        findings.append({"level": "low", "title": "端口检查没跑成",
+                         "evidence": ports.get("hint") or ports.get("stderr") or ports.get("error") or ""})
+
+    findings.sort(key=lambda item: _LEVEL_ORDER.get(item.get("level", "info"), 9))
+    counts = {level: sum(1 for f in findings if f.get("level") == level)
+              for level in ("high", "medium", "low", "info")}
+    return {
+        "success": True,
+        "target": target,
+        "ips": ips,
+        "findings": findings,
+        "counts": counts,
+        "checks": checks,
+        "scope_note": "只检查了这一个目标；确认它是你自己的资产再往下看结论。",
     }
 
 
