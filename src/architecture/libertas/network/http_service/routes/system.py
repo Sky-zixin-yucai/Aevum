@@ -111,6 +111,8 @@ async def capabilities(request: Request):
     的落盘 JSON；http（HTTP请求）由网关代发，避开浏览器跨域；
     tasks（任务中心）、notifications（通知中心）、alerts（事件告警）共用
     records 那份记录：任务改状态写一条记录，通知与告警读的是同一条。
+    plugins（插件）由 /api/plugins/* 支撑：内置插件只读、用户插件可编辑、
+    内容包装在数据目录的 content/ 下；市场只读本地待安装区，远端等广域网接线。
     """
     return {
         "tools": [
@@ -134,6 +136,7 @@ async def capabilities(request: Request):
             {"id": "snapshots", "name": "快照与回滚"},
             {"id": "pack", "name": "包身份"},
             {"id": "versionmgr", "name": "版本发布"},
+            {"id": "plugins", "name": "插件"},
         ],
         "server": "libertas.http_service",
         "generated_at": int(time.time()),

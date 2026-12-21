@@ -1182,7 +1182,15 @@
 const win = document.getElementById('win-' + id);
                     if (!win) return;
                     if (win.classList.contains('minimized')) win.classList.remove('minimized');
-                    const hasSaved = this.windows[id] && this.windows[id].left && this.windows[id].top;
+                    let hasSaved = this.windows[id] && this.windows[id].left && this.windows[id].top;
+                    // 历史遗留的「贴在左上角」坐标当成没存过：旧版把隐藏窗口的 0×0
+                    // rect 夹成了 8px 并写进 localStorage，用户看到的就是「窗口从左上角
+                    // 冒出来」。只在打开时纠一次，之后用户自己放的位置照常记住。
+                    if (hasSaved && this.isStuckInCorner(this.windows[id].left, this.windows[id].top)) {
+                        delete this.windows[id].left;
+                        delete this.windows[id].top;
+                        hasSaved = false;
+                    }
                     if (!hasSaved) {
                         this.centerWindow(id);
                     }
@@ -1372,6 +1380,10 @@ const win = document.getElementById('win-' + id);
                 fitWindowToViewport(win) {
                     if (!win) return;
                     if (win.dataset.maximized === 'true') return;
+                    // 隐藏窗口的 rect 是 0×0，拿它去夹位置会把 left/top 写成 8px，
+                    // 再被 saveState 存下来 —— 下次打开就「从左上角冒出来」。
+                    // 只在窗口真的显示时才夹。
+                    if (window.getComputedStyle(win).display === 'none') return;
                     const vw = window.innerWidth;
                     const vh = window.innerHeight;
                     const TASKBAR_H = 44;
@@ -1423,6 +1435,21 @@ const win = document.getElementById('win-' + id);
                     win.style.left = left + 'px';
                     win.style.top = top + 'px';
                     win.style.transform = 'none';
+                },
+
+                // 「贴在左上角」的坐标：两个轴都在 12px 以内。正常摆放不会这么巧，
+                // 而旧版把隐藏窗口的 0×0 rect 夹到边距值，写出来正好是这个样子。
+                isStuckInCorner(left, top) {
+                    const px = (v) => {
+                        if (typeof v === 'number') return v;
+                        if (typeof v !== 'string' || !v.trim().endsWith('px')) return null;
+                        const n = parseFloat(v);
+                        return isNaN(n) ? null : n;
+                    };
+                    const l = px(left);
+                    const t = px(top);
+                    if (l === null || t === null) return false;
+                    return l <= 12 && t <= 12;
                 },
 
                 centerWindow(id) {
@@ -10316,7 +10343,7 @@ const results = asArray(data.results);
                 // MrHua 内部不设订阅入口：订阅只保留 3D 桌面的原生窗口，避免入口重复。
                 // governance 的统计/角色接口本轮已接上；它不进 /api/capabilities 的
                 // 三项 READY_TOOLS（部署脚本仍检查 count:3），所以前端单独保留。
-                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr'];
+                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'plugins'];
                 const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr'];
                 const ORB_TOOLS = ORB_TOOLS_ALL.filter(t => BACKEND_READY_FALLBACK.includes(t.id));
                 // 工具窗口的唯一来源：任务栏 / Exposé / 启动器都从这里取，避免多处登记漂移

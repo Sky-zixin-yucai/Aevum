@@ -1,4 +1,6 @@
-    <div class="window" id="win-plugins" data-window="plugins" style="width:760px;height:620px;top:8%;left:15%;">
+    <!-- 只给尺寸、不给坐标：首次打开由 WindowManager.centerWindow() 居中，
+         硬写 top/left 会让它固定贴在左上角（和「窗口居中」的期望相反）。 -->
+    <div class="window" id="win-plugins" data-window="plugins" style="width:760px;height:620px;">
         <div class="window-header"><span class="title">🧩 插件系统</span><div class="window-controls"><button class="btn-minimize">─</button><button class="btn-maximize">☐</button><button class="btn-close">✕</button></div></div>
         <div class="window-body" style="padding:0;display:flex;flex-direction:column;overflow:hidden;">
             <div style="display:flex;border-bottom:1px solid #eee;background:#fafafa;">
