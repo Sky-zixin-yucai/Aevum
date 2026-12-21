@@ -108,17 +108,27 @@ class Config:
         1. 当前工作目录
         2. 用户数据目录
         3. PyInstaller 打包目录（冻结应用）
-        4. 项目根目录
+        4. 从本文件向上逐级（最近的配置优先）
         """
         candidates = []
+        # 仓库布局：<repo>/src/architecture/libertas/foundation/config/core.py，
+        # 配置在 <repo>/config.yaml —— 距本文件整五层。原来只上溯固定三层，
+        # 结果永远落在 src/architecture 上，从子目录启动服务时找不到仓库根配置，
+        # 而且不是报错，是静默退回内置默认值（端口 8080、工具清单 0 个）。
+        # 这里改成逐级上溯，谁先找到用谁；层级上限只是防目录根死循环。
+        here = os.path.dirname(os.path.abspath(__file__))
         for filename in ['config.yaml', 'config.yml', 'config.json']:
             candidates.append(os.path.join(os.getcwd(), filename))
             candidates.append(os.path.join(get_data_dir(), filename))
             if getattr(sys, 'frozen', False):
                 candidates.append(os.path.join(sys._MEIPASS, filename))
-            root = os.path.dirname(os.path.dirname(os.path.dirname(
-                os.path.abspath(__file__))))
-            candidates.append(os.path.join(root, filename))
+            probe = here
+            for _ in range(6):
+                parent = os.path.dirname(probe)
+                if not parent or parent == probe:
+                    break
+                probe = parent
+                candidates.append(os.path.join(probe, filename))
 
         loaded = False
         for path in candidates:
