@@ -16,6 +16,14 @@
                 <input type="text" id="task-search" placeholder="搜索任务..." style="padding:8px 12px;border:1px solid #ddd;border-radius:8px;font-size:0.85rem;width:140px;outline:none;">
                 <button id="task-publish-btn" style="padding:8px 16px;border:none;border-radius:8px;background:#43a047;color:#fff;cursor:pointer;font-weight:600;">+ 发布任务</button>
             </div>
+            <div id="task-new-form" style="display:none;gap:8px;margin-bottom:12px;flex-wrap:wrap;padding:10px;border:1px dashed #c8e6c9;border-radius:10px;background:#f6fbf6;">
+                <input id="task-new-title" placeholder="任务标题（一句话）" style="flex:1;min-width:220px;padding:8px 12px;border:1px solid #ddd;border-radius:8px;font-size:0.85rem;">
+                <input id="task-new-detail" placeholder="补充说明（可留空）" style="flex:1;min-width:220px;padding:8px 12px;border:1px solid #ddd;border-radius:8px;font-size:0.85rem;">
+                <input id="task-new-assignee" placeholder="指派给（可留空）" style="width:150px;padding:8px 12px;border:1px solid #ddd;border-radius:8px;font-size:0.85rem;">
+                <button id="task-new-submit" style="padding:8px 16px;border:none;border-radius:8px;background:#2e7d32;color:#fff;cursor:pointer;font-size:0.82rem;">创建</button>
+                <button id="task-new-cancel" style="padding:8px 16px;border:1px solid #ddd;border-radius:8px;background:#fff;color:#666;cursor:pointer;font-size:0.82rem;">取消</button>
+            </div>
+            <div id="task-hint" style="font-size:0.75rem;color:#999;margin-bottom:8px;"></div>
             <div id="task-list"></div>
         </div>
         <div class="window-resize-handle"></div>

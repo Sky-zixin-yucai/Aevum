@@ -17,6 +17,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from ..runtime import SESSION_COOKIE
+from . import records
 
 router = APIRouter(prefix="/api", tags=["netprobe"])
 
@@ -68,7 +69,13 @@ async def http_request(request: Request):
                 content=None if method in ("GET", "HEAD") else str(body).encode("utf-8"),
             )
     except httpx.HTTPError as exc:
-        return _bad(f"请求失败: {exc}", 502, elapsed_ms=round((time.perf_counter() - started) * 1000))
+        elapsed = round((time.perf_counter() - started) * 1000)
+        records.append_record(
+            source="HTTP请求", kind="http", title=f"{method} {url}", status="error",
+            command=f"{method} {url}", target=url, tags=["http", "error"],
+            raw=f"请求失败: {exc}",
+        )
+        return _bad(f"请求失败: {exc}", 502, elapsed_ms=elapsed)
 
     elapsed_ms = round((time.perf_counter() - started) * 1000)
     raw = response.content or b""
@@ -79,6 +86,17 @@ async def http_request(request: Request):
     # 原样交出去，页面上看到的头就和正文对不上了。去掉这两个，另标 decoded。
     decoded = headers.pop("content-encoding", None)
     headers.pop("content-length", None)
+    ok = 200 <= response.status_code < 400
+    # 每一次代发都留一条记录：这是 L1 的地基，上面几层（通知/告警/知识/报告）
+    # 都靠它，不靠窗口自己各记一份。
+    records.append_record(
+        source="HTTP请求", kind="http",
+        title=f"{method} {url} → {response.status_code}",
+        status="ok" if ok else "error",
+        command=f"{method} {url}", target=str(response.url),
+        tags=["http", str(response.status_code)],
+        raw=text,
+    )
     return {
         "success": True,
         "url": str(response.url),

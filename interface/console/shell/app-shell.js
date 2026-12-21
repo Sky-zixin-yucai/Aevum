@@ -10319,8 +10319,8 @@ const results = asArray(data.results);
                 // MrHua 内部不设订阅入口：订阅只保留 3D 桌面的原生窗口，避免入口重复。
                 // governance 的统计/角色接口本轮已接上；它不进 /api/capabilities 的
                 // 三项 READY_TOOLS（部署脚本仍检查 count:3），所以前端单独保留。
-                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor'];
-                const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor'];
+                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts'];
+                const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts'];
                 const ORB_TOOLS = ORB_TOOLS_ALL.filter(t => BACKEND_READY_FALLBACK.includes(t.id));
                 // 工具窗口的唯一来源：任务栏 / Exposé / 启动器都从这里取，避免多处登记漂移
                 window.MR_ORB_TOOLS = ORB_TOOLS;
@@ -15490,6 +15490,92 @@ const slow = asArray(d.slow_events);
                 let _notesLoaded = false;
                 document.addEventListener('click', (e) => { if (e.target.closest('[data-window="notes"]') && !_notesLoaded) { _notesLoaded = true; loadNotes(); } });
                 document.addEventListener('window-opened', (ev) => { if (ev.detail.id === 'notes') { _notesLoaded = false; setTimeout(loadNotes, 100); } });
+            })();
+
+            // 任务中心：状态一变就落一条记录，通知与告警都读同一条
+            (function() {
+                let curStatus = 'open';
+                const el = (id) => document.getElementById(id);
+                const STATUS_LABEL = { open: '🟢 可接受', assigned: '🟡 进行中', completed: '✅ 已完成' };
+
+                async function loadTasks() {
+                    const listEl = el('task-list');
+                    if (!listEl) return;
+                    const q = el('task-search') ? el('task-search').value : '';
+                    const url = '/api/tasks?status=' + encodeURIComponent(curStatus) + '&q=' + encodeURIComponent(q);
+                    try {
+                        const r = await fetch(url);
+                        const d = await r.json();
+                        if (!d.success) { listEl.innerHTML = '<div style="color:#e53935;padding:12px;">' + escHtml(d.error || '加载失败') + '</div>'; return; }
+                        const hint = el('task-hint');
+                        if (hint) hint.textContent = '当前 ' + d.count + ' 条 · 每次改状态都会落一条记录，通知中心和事件告警读的是同一条';
+                        if (!d.count) { listEl.innerHTML = '<div style="text-align:center;color:#aaa;padding:40px;">这个状态还没有任务</div>'; return; }
+                        listEl.innerHTML = d.tasks.map(t => {
+                            const when = new Date((t.updated_at || t.created_at) * 1000).toLocaleString('zh-CN');
+                            const acts = [];
+                            if (t.status === 'open') acts.push('<button data-task-act="assigned" data-id="' + t.id + '" style="padding:3px 10px;border:1px solid #fff59d;border-radius:10px;background:#fffde7;color:#f9a825;cursor:pointer;font-size:0.72rem;">接这个</button>');
+                            if (t.status !== 'completed') acts.push('<button data-task-act="completed" data-id="' + t.id + '" style="padding:3px 10px;border:1px solid #c8e6c9;border-radius:10px;background:#f1f8e9;color:#2e7d32;cursor:pointer;font-size:0.72rem;">✓ 完成</button>');
+                            acts.push('<button data-task-act="delete" data-id="' + t.id + '" style="padding:3px 10px;border:1px solid #ffcdd2;border-radius:10px;background:#fff;color:#e53935;cursor:pointer;font-size:0.72rem;">删除</button>');
+                            return '<div style="padding:10px 12px;border:1px solid #eee;border-radius:10px;margin-bottom:6px;background:#fff;">'
+                                + '<div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;">'
+                                + '<div style="flex:1;"><div style="font-weight:600;font-size:0.86rem;color:#333;">' + escHtml(t.title) + '</div>'
+                                + (t.detail ? '<div style="font-size:0.78rem;color:#777;margin-top:3px;line-height:1.5;">' + escHtml(t.detail) + '</div>' : '')
+                                + '<div style="font-size:0.7rem;color:#aaa;margin-top:5px;">' + STATUS_LABEL[t.status] + (t.assignee ? ' · 指派给 ' + escHtml(t.assignee) : '') + ' · ' + when + '</div></div>'
+                                + '<div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;">' + acts.join('') + '</div>'
+                                + '</div></div>';
+                        }).join('');
+                        listEl.querySelectorAll('[data-task-act]').forEach(btn => {
+                            btn.onclick = async () => {
+                                const id = btn.dataset.id;
+                                if (btn.dataset.taskAct === 'delete') {
+                                    if (!confirm('删除这个任务？')) return;
+                                    await fetch('/api/tasks/' + id, { method: 'DELETE' });
+                                } else {
+                                    await fetch('/api/tasks/' + id + '/' + btn.dataset.taskAct, { method: 'POST' });
+                                }
+                                loadTasks();
+                            };
+                        });
+                    } catch (e) {
+                        listEl.innerHTML = '<div style="color:#e53935;padding:12px;">加载失败：' + escHtml(e.message) + '</div>';
+                    }
+                }
+
+                document.querySelectorAll('.task-tab-btn').forEach(btn => {
+                    btn.onclick = () => {
+                        curStatus = btn.dataset.status;
+                        document.querySelectorAll('.task-tab-btn').forEach(b => {
+                            const on = b === btn;
+                            b.classList.toggle('active', on);
+                            b.style.background = on ? 'var(--theme-primary)' : '#fff';
+                            b.style.color = on ? '#fff' : '#666';
+                            b.style.borderColor = on ? 'var(--theme-primary)' : '#ddd';
+                        });
+                        loadTasks();
+                    };
+                });
+                if (el('task-search')) el('task-search').oninput = () => loadTasks();
+                if (el('task-publish-btn')) el('task-publish-btn').onclick = () => {
+                    const form = el('task-new-form');
+                    if (form) { form.style.display = 'flex'; el('task-new-title').focus(); }
+                };
+                if (el('task-new-cancel')) el('task-new-cancel').onclick = () => {
+                    el('task-new-form').style.display = 'none';
+                    el('task-new-title').value = ''; el('task-new-detail').value = ''; el('task-new-assignee').value = '';
+                };
+                if (el('task-new-submit')) el('task-new-submit').onclick = async () => {
+                    const title = (el('task-new-title').value || '').trim();
+                    if (!title) { alert('先给任务起个标题'); return; }
+                    await fetch('/api/tasks', {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ title: title, detail: el('task-new-detail').value || '', assignee: el('task-new-assignee').value || '' })
+                    });
+                    el('task-new-cancel').onclick();
+                    loadTasks();
+                };
+                let _tasksLoaded = false;
+                document.addEventListener('click', (e) => { if (e.target.closest('[data-window="tasks"]') && !_tasksLoaded) { _tasksLoaded = true; loadTasks(); } });
+                document.addEventListener('window-opened', (ev) => { if (ev.detail.id === 'tasks') { _tasksLoaded = false; setTimeout(loadTasks, 100); } });
             })();
 
             // 通知中心模块

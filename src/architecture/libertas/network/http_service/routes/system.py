@@ -108,7 +108,9 @@ async def capabilities(request: Request):
     notes（便签）落数据目录里的 notes.json；terminal（终端·运行记录）与
     devtools（开发者工具）都在前端自己完成计算，后端只需要 /api/media/local
     把结果里带的本机图片/视频喂给浏览器；search（搜索）读扫描记忆与记忆河流
-    的落盘 JSON；http（HTTP请求）由网关代发，避开浏览器跨域。
+    的落盘 JSON；http（HTTP请求）由网关代发，避开浏览器跨域；
+    tasks（任务中心）、notifications（通知中心）、alerts（事件告警）共用
+    records 那份记录：任务改状态写一条记录，通知与告警读的是同一条。
     """
     return {
         "tools": [
@@ -124,6 +126,9 @@ async def capabilities(request: Request):
             {"id": "search", "name": "搜索"},
             {"id": "http", "name": "HTTP请求"},
             {"id": "codeeditor", "name": "代码编辑器"},
+            {"id": "tasks", "name": "任务中心"},
+            {"id": "notifications", "name": "通知中心"},
+            {"id": "alerts", "name": "事件告警"},
         ],
         "server": "libertas.http_service",
         "generated_at": int(time.time()),
