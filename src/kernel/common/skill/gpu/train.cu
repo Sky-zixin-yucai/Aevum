@@ -224,7 +224,7 @@ static __device__ void st_move(struct bp_dev_st *d, const struct bp_dev_st *s)
  * 全部样本跑完后，块尾把账本各自求一个和，原子加进 chk——用来和 CPU 对拍。
  * fwd_only 为真时只跑前向，那是量吞吐的路径。
  */
-__global__ void __launch_bounds__(256, 4)
+__global__ void __launch_bounds__(256, 2)
 k_run(const unsigned short *ctxs, const unsigned int *tgts,
       int n, int *loss, mem_i64 *chk, int fwd_only, double *lps)
 {
@@ -390,7 +390,7 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
  */
 __device__ unsigned int g_cnt[BP_OUT];
 
-__global__ void __launch_bounds__(256, 4)
+__global__ void __launch_bounds__(256, 2)
 k_hebb(const unsigned short *ctxs, const unsigned int *tgts, int n,
        int *loss, mem_i32 lr)
 {
@@ -454,7 +454,7 @@ k_hebb(const unsigned short *ctxs, const unsigned int *tgts, int n,
  */
 #define BP_SK 32
 
-__global__ void __launch_bounds__(256, 4)
+__global__ void __launch_bounds__(256, 2)
 k_deep(const unsigned short *ctxs, const unsigned int *tgts, int n,
        int *loss, mem_i32 lr, mem_i32 lw, int nk)
 {
@@ -572,7 +572,7 @@ k_deep(const unsigned short *ctxs, const unsigned int *tgts, int n,
  * 每窗约 nk*400 + 1024 次，nk=8 时 4 千次，比全量反向的 145 万参数少三个量级。
  * 跳过 cf/cvk 支路（近似），实测轨迹见 docs/learn-step.md。
  */
-__global__ void __launch_bounds__(256, 4)
+__global__ void __launch_bounds__(256, 2)
 k_emb(const unsigned short *ctxs, const unsigned int *tgts, int n,
       int *loss, mem_i32 lr, int nk, mem_i32 le)
 {
@@ -2640,6 +2640,9 @@ int main(int argc, char **argv)
  * 由初始化和 BSHIFT 决定，不是可调的旋钮。学习率以它为分母换算成"改多少比例"。
  */
 #define BP_WSCALE 302672.0
+/* 段内学习率限幅（格）：一段之内偏离段中点不超过这么多格，加油门和倒车同一条。
+ * 段间学到的中点只管方向，段内不许自己再往外踩。 */
+#define SEA_BAND 10.0
 /* 结算分块数：一次只结算全表的 1/R，梯度在未轮到的块里继续攒。
  * R 越大，"一步"碰的权重越少，但同一格等更新等得越久。 */
 #define BP_SETTLE_R 8u
@@ -3019,8 +3022,11 @@ int main(int argc, char **argv)
                     for (q4 = 0; q4 < bt; q4++)
                         s4 += hloss[q4];
                     now = s4 / (double)bt / 1000.0;
-                    acc_now += now;
-                    acc_n++;
+                    /* 整批为 0 的批不进块平均：否则 SEG 被这种批稀释，读数比真值低。 */
+                    if (now > 0.0) {
+                        acc_now += now;
+                        acc_n++;
+                    }
                 }
 
                 /* 一批一个窗口、逐批跟，但先把"读到的损失"过一层平滑：
@@ -3030,7 +3036,11 @@ int main(int argc, char **argv)
                  * 回放批（hp_replay）不参与：它的 now 恒为 0（上面只在读新样本时算损失），
                  * 一进平滑就等于"损失一下掉了 10 nats"，exp 一乘就把步长按到上限——
                  * 这正是 lock 一直钉在 908 的来源。回放批既不算读数，也不改步长。 */
-                if (!hp_replay) {
+                /* now 为 0 的批：hloss 整批没写进来（日志里那个"均损 0.0000"，
+                 * 实测每十来批出现一次）。它把 ema_win 按 0.9 拉低、rel 变正，
+                 * eta 就被 exp(10·rel) 无脑抬到 1.5 倍上限——自适应所有"过山车"
+                 * 的起点就在这一行，定值模式下不读 rel 才一直没暴露。整批丢掉。 */
+                if (!hp_replay && now > 0.0) {
                     if (ema_win > 0.0)
                         ema_win = ema_win * 0.9 + now * 0.1;
                     else
@@ -3212,6 +3222,22 @@ int main(int argc, char **argv)
                     eta_eff = ae_hi();
             }
             lr = eta_eff * BP_WSCALE;
+            /* 把退火接回来：原基类 lang.c 是 lr/(1+step/H)。
+             * 这一版摘掉了退火，只剩"定值/自适应"这条正反馈，步长一旦抬上去
+             * 就没有东西往下压，权重按恒定的 lr 一路漂：读数先降到词频平台、
+             * 之后每批固定走 lr 个 Q20 单位、logit 越推越大，最后一次全批下溢。
+             * AEHORIZON 给"半衰样本数"，done=H 时 lr 减半。缺省 0 = 不退火。 */
+            {
+                static double lr_h = -1.0;
+
+                if (lr_h < 0) {
+                    const char *eh = getenv("AEHORIZON");
+
+                    lr_h = (eh != NULL) ? atof(eh) : 0.0;
+                }
+                if (lr_h > 1.0)
+                    lr = lr * (lr_h / (lr_h + (double)done));
+            }
             lr_last = (mem_i32)lr;
             if (dbg && done == 0) {
                 struct bp_dev_gr *hg = (struct bp_dev_gr *)malloc(sizeof(struct bp_dev_gr));
@@ -3424,6 +3450,11 @@ int main(int argc, char **argv)
                                 eta = ae_lo();
                             if (eta > ae_hi())
                                 eta = ae_hi();
+                            /* 段内带宽交给 ae_lo()/ae_hi()：脚本按"中点 ÷ W .. 中点 × W"
+                             * 下发（W 默认 √3），这里不再另加一道 ±SEA_BAND 的硬夹。
+                             * 原来那道夹把带子锁成中点 ±10 格（lock 500 上只有 ±2%），
+                             * 一进 10 以下曲率变陡，学习率被夹在原地降不下来，只能硬顶着
+                             * 走，一撞就飞——v11（带宽 289..866）从不这样。 */
                             lrb = eta * BP_WSCALE;
                         }
                         memcpy(sprev, scur, sizeof(struct bp_dev_gr));
@@ -3488,6 +3519,56 @@ int main(int argc, char **argv)
             }
             /* 夹子的抬档/收档整块已拆：没有上限，就没有需要跟着长或收的天花板。 */
             done += bt;
+            /* 成熟度回收（AEQRESET）。
+             *
+             * 上传权重那一段（本文件 2506 行附近）每次都把 me/m1/m2 清零，所以
+             * 逐段模式每 25,000 样本重启一次，这张表就等于每段从 0 起算。单进程
+             * 没有这个动作：表只涨不回落，越过阈值之后同一批样本给出的更新方向和
+             * 幅度都变了，读数就一路往上漂，和 eta 大小、回放、钉长都无关。
+             * 这里把它显式做出来：每 AEQRESET 个样本清一次，做的是重启本来就在
+             * 做的那件事，只是不退出进程。AEQRESET 不设（0）时这段不执行。 */
+            {
+                static long long qRst = -1;
+                static long long qNext = 0;
+
+                if (qRst < 0) {
+                    const char *eq = getenv("AEQRESET");
+
+                    qRst = (eq != NULL) ? atoll(eq) : 0;
+                    qNext = (qRst > 0) ? qRst : 0;
+                }
+                if (qRst > 0 && done >= qNext) {
+                    /* 成熟度和 Adam 的两份矩都要清。重启时这两样本来就是从零起步
+                     * （见权重上传段"成熟度从 .act 里跟着来，矩从零起步"），只清
+                     * 成熟度等于只做了一半，v 表一直累积同样会把更新拖偏。 */
+                    cudaMemset(dme, 0, (size_t)SZ_E * sizeof(mem_m32));
+                    cudaMemset(dm1, 0, (size_t)SZ_W1 * sizeof(mem_m32));
+                    cudaMemset(dm2, 0, (size_t)SZ_WP * sizeof(mem_m32));
+                    cudaMemset(dame, 0, (size_t)SZ_E * sizeof(bp_opt));
+                    cudaMemset(dave, 0, (size_t)SZ_E * sizeof(bp_opt));
+                    cudaMemset(dam1, 0, (size_t)SZ_W1 * sizeof(bp_opt));
+                    cudaMemset(dav1, 0, (size_t)SZ_W1 * sizeof(bp_opt));
+                    cudaMemset(dam2, 0, (size_t)SZ_WP * sizeof(bp_opt));
+                    cudaMemset(dav2, 0, (size_t)SZ_WP * sizeof(bp_opt));
+                    cudaMemset(dam6, 0, (size_t)SZ_W2 * sizeof(bp_opt));
+                    cudaMemset(dav6, 0, (size_t)SZ_W2 * sizeof(bp_opt));
+                    cudaMemset(dcfm, 0, (size_t)SZ_CF * sizeof(bp_opt));
+                    cudaMemset(dcfv, 0, (size_t)SZ_CF * sizeof(bp_opt));
+                    cudaMemset(dcsm, 0, (size_t)SZ_CS * sizeof(bp_opt));
+                    cudaMemset(dcsv, 0, (size_t)SZ_CS * sizeof(bp_opt));
+                    cudaMemset(dcnm, 0, (size_t)SZ_CN * sizeof(bp_opt));
+                    cudaMemset(dcnv, 0, (size_t)SZ_CN * sizeof(bp_opt));
+                    cudaMemset(dckm, 0, (size_t)SZ_CVK * sizeof(bp_opt));
+                    cudaMemset(dckv, 0, (size_t)SZ_CVK * sizeof(bp_opt));
+                    cudaMemset(daml, 0, (size_t)BPSZ_LAG * sizeof(bp_opt));
+                    cudaMemset(davl, 0, (size_t)BPSZ_LAG * sizeof(bp_opt));
+                    cudaMemset(dled, 0, sizeof(struct bp_dev_gr));
+                    qNext = (done / qRst + 1) * qRst;
+                    printf("QRST done=%lld 成熟度与矩清零（AEQRESET=%lld）\n",
+                           (long long)done, qRst);
+                    fflush(stdout);
+                }
+            }
             /* 每 10,000 一段的结算：复用段末那三行的字符串与输出流（SENS 走 stdout、
              * 稀疏 走 stderr、SEG 走 stdout），不另造格式。窗口量在这里清零，
              * 所以这三行只算这 10,000 本身，与段末口径一致。 */
@@ -3542,6 +3623,56 @@ int main(int argc, char **argv)
                             cudaDeviceSynchronize();
                             printf("PIN 行长度已钉回 err=%s\n", cudaGetErrorString(cudaGetLastError()));
                             fflush(stdout);
+                        }
+                        /* 输出层 wp 也要钉：logit = Σ_u wp[u][k]·h[u]。嵌入被钉住，
+                         * h 就有界；但 wp 自己无界，每批按 bp_adam 走固定位移 lr，
+                         * 几百批后 logit 被顶过 softmax 的 ~27，整批下溢成 27631。
+                         * 基准同样取启动（未训练）那一份的行范数。 */
+                        {
+                            static float *dwn0 = NULL;
+
+                            if (dwn0 == NULL) {
+                                size_t wpoff = SZ_E + SZ_W1 + SZ_CF + SZ_CVK +
+                                               SZ_CN + SZ_CS + SZ_W2 + SZ_B1;
+                                mem_i32 *wi = (mem_i32 *)(void *)(blob + 8 + wpoff * 4);
+                                float *h0 = (float *)malloc((size_t)BP_HID * sizeof(float));
+                                size_t r, ii;
+                                int dd;
+
+                                for (r = 0; r < (size_t)BP_HID; r++) {
+                                    double s = 0.0;
+
+                                    for (ii = 0; ii < (size_t)BP_EMB; ii++) {
+                                        double v = (double)wi[r * (size_t)BP_EMB + ii];
+                                        s += v * v;
+                                    }
+                                    h0[r] = (float)sqrt(s);
+                                }
+                                dd = cudaMalloc((void **)&dwn0,
+                                                (size_t)BP_HID * sizeof(float));
+                                if (dd != cudaSuccess) {
+                                    dwn0 = NULL;
+                                    printf("PIN wp 显存分配失败：%s\n",
+                                           cudaGetErrorString((cudaError_t)dd));
+                                } else {
+                                    cudaMemcpy(dwn0, h0, (size_t)BP_HID * sizeof(float),
+                                               cudaMemcpyHostToDevice);
+                                    printf("PIN 输出层基准就位 n=%u dim=%u\n",
+                                           (unsigned)BP_HID, (unsigned)BP_EMB);
+                                }
+                                free(h0);
+                                fflush(stdout);
+                            }
+                            if (dwn0 != NULL && getenv("AEPIN") != NULL &&
+                                strcmp(getenv("AEPIN"), "0") != 0 &&
+                                *getenv("AEPIN") != '\0') {
+                                int nbw = (BP_HID + 127) / 128;
+                                k_pin_rows<<<nbw, 128>>>(dwp, dwn0, BP_HID, BP_EMB);
+                                cudaDeviceSynchronize();
+                                printf("PIN 输出层已钉回 err=%s\n",
+                                       cudaGetErrorString(cudaGetLastError()));
+                                fflush(stdout);
+                            }
                         }
                     }
                     unsigned long long al4 = 0ULL, am4 = 0ULL, ah4 = 0ULL;
@@ -3633,6 +3764,13 @@ int main(int argc, char **argv)
                                     en += ehloss[q5];
                                 printf("EVAL nats=%.4f n=%d err=%s\n", en / (double)got4 / 1000.0,
                                        got4, cudaGetErrorString(e8));
+                                /* 探针：每窗原始损失（千分位整数），看均值是不是几真值平均 */
+                                printf("EVRAW grid=%u bt=%d n=%d :",
+                                        (unsigned)grid.x, bt, got4);
+                                for (q5 = 0; q5 < got4; q5++)
+                                    printf(" %d", ehloss[q5]);
+                                printf("\n");
+                                fflush(stdout);
                                 fflush(stdout);
                             }
                         }
@@ -3788,6 +3926,13 @@ int main(int argc, char **argv)
         cs_close();
         fprintf(stderr, "整步 %lld 样本，%.1f ms，%.0f 样本/秒\n", done, ms,
                 (double)done / (ms / 1000.0));
+        {
+            int nb = 0;
+
+            if (cudaMemcpyFromSymbol(&nb, g_nuc_max, sizeof(nb), 0,
+                                     cudaMemcpyDeviceToHost) == cudaSuccess)
+                fprintf(stderr, "NUC 块内活跃并集最大 %d 行（每窗选 %d 行）\n", nb, spk);
+        }
         fprintf(stderr, "批间：账本合并 %.1f ms，结算 %.1f ms，共 %.1f ms\n",
                 t_led, t_set, t_led + t_set);
         if (getenv("BP_TM")) {

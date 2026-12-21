@@ -168,8 +168,30 @@ BP_PPF mem_i64 bp_adam(double *m, double *v, mem_i64 grad, double lr)
 #endif
 #define BP_META_VCAP (BP_META_CAP * BP_VP)
 #define BP_META_FLOOR 32
-#define BP_REL_DEN 2048  /* 相对步长：一步最多走自身幅度的 1/2048 */
-#define BP_META_EVENTQ 104858LL /* 0.10 的 Q20 上取整，判"有进展"用整数比 */
+/* 相对步长：一步最多走自身幅度的 1/BP_REL_DEN。
+ * 别设太大：权重初值 ±32767，取 256 时 lim≈64，而 lr 是 700 量级，
+ * 于是 bp_rel 把每一步都削到 64 —— 名义 lr 只兑现了 9%，曲线爬得慢。
+ * 取 8：lim≈2048，lr 到两千以内都原样生效；小权重（|w|=100 → lim=12）照样有保护。 */
+#define BP_REL_DEN 8
+#define BP_META_EVENTQ 104858LL
+
+/* 相对步长限幅：Adam 把 m/√v 归一到 ±1，所以 bp_adam 给出的位移永远是
+ * lr 个 Q20 单位，与这个权重本身多大毫无关系。小权重会被一步改掉整截，
+ * 于是权重复位、输出全错、损失顶到天花板——eta 只决定多少步走到那一步。
+ * 这里按权重自身幅度把位移夹住（BP_REL_DEN 分之一），权重小时步子自然小。 */
+BP_PPF mem_i64 bp_rel(mem_i64 d, mem_i64 w)
+{
+    mem_i64 lim = (w < 0 ? -w : w) / BP_REL_DEN;
+
+    if (lim < 1)
+        lim = 1;
+    if (d > lim)
+        return lim;
+    if (d < -lim)
+        return -lim;
+    return d;
+}
+ /* 0.10 的 Q20 上取整，判"有进展"用整数比 */
 
 /*
  * 成熟度只缩放步长、不封顶：零时原样，满格 2 倍，永不归零。
@@ -1454,7 +1476,13 @@ static void bp_back_head(int base, mem_fx *dlog)
         }
         for (ii = 0; ii < (unsigned int)BP_IN; ii++) {
             mem_i64 a = bpcfn[ii] < 0 ? -(mem_i64)bpcfn[ii] : (mem_i64)bpcfn[ii];
-            mem_i64 g = ((mem_i64)cg[ii] * BONE) / ((BONE + a) * (BONE + a));
+            /* softsign 的导数在存储尺度下是 BONE²/(BONE+a)²：正向存的是
+             * BONE·softsign(v)，求导得 BONE³/(BONE+a)²，再除一次 BONE 换回
+             * 存储梯度，净两个 BONE。这里少一个就和 bpw1(1420)、bpcn(1508)
+             * 相差一百万倍，整条对比通路的梯度等于被抹平。分两步除，避免
+             * cg*BONE*BONE 在 int64 里溢出。 */
+            mem_i64 q = BONE + a;
+            mem_i64 g = (((mem_i64)cg[ii] * BONE) / q * BONE) / q;
             mem_i64 de = g * 4;
             unsigned int kk = ii / (unsigned int)BP_EMB;
             unsigned int dd = ii % (unsigned int)BP_EMB;
@@ -1693,7 +1721,7 @@ BP_PPF void bp_settle_one(unsigned int k, int n, double lr, mem_i64 advq)
             return;
         grad = bpge[i] / n;
         bpge[i] = 0;
-        d = bp_adam(&bpame[i], &bpave[i], grad, lr);
+        d = bp_rel(bp_adam(&bpame[i], &bpave[i], grad, lr), (mem_i64)bpe[i]);
         v = (mem_i64)bpe[i] + bp_msg(&bpme[i], d);
         v = bp_ecv(v);
         bpe[i] = (mem_fx)v;
@@ -1706,7 +1734,7 @@ BP_PPF void bp_settle_one(unsigned int k, int n, double lr, mem_i64 advq)
             return;
         grad = bpg1[i] / n;
         bpg1[i] = 0;
-        d = bp_adam(&bpam1[i], &bpav1[i], grad, lr);
+        d = bp_rel(bp_adam(&bpam1[i], &bpav1[i], grad, lr), (mem_i64)bpw1[i]);
         v = (mem_i64)bpw1[i] + bp_msg(&bpm1[i], d);
         bpw1[i] = (mem_fx)bp_wcv(v);
         bp_touch(&bpm1[i], d, advq);
@@ -1718,7 +1746,7 @@ BP_PPF void bp_settle_one(unsigned int k, int n, double lr, mem_i64 advq)
             return;
         grad = bcgw2[i] / n;
         bcgw2[i] = 0;
-        d = bp_adam(&bpam6[i], &bpav6[i], grad, lr);
+        d = bp_rel(bp_adam(&bpam6[i], &bpav6[i], grad, lr), (mem_i64)bpw2[i]);
         bpw2[i] = (mem_fx)bp_wcv((mem_i64)bpw2[i] + d);
         return;
     }
@@ -1726,7 +1754,7 @@ BP_PPF void bp_settle_one(unsigned int k, int n, double lr, mem_i64 advq)
     if (i < BPSZ_CF) {
         if (!bcfgcf[i])
             return;
-        d = bp_adam(&bcfmw[i], &bcfvw[i], bcfgcf[i] / n, lr);
+        d = bp_rel(bp_adam(&bcfmw[i], &bcfvw[i], bcfgcf[i] / n, lr), (mem_i64)bpcfw[i]);
         bcfgcf[i] = 0;
         bpcfw[i] = (mem_fx)bp_wcv((mem_i64)bpcfw[i] + d);
         return;
@@ -1735,7 +1763,7 @@ BP_PPF void bp_settle_one(unsigned int k, int n, double lr, mem_i64 advq)
     if (i < BPSZ_CS) {
         if (!bcgcs[i])
             return;
-        d = bp_adam(&bcvms[i], &bcvvs[i], bcgcs[i] / n, lr);
+        d = bp_rel(bp_adam(&bcvms[i], &bcvvs[i], bcgcs[i] / n, lr), (mem_i64)bpcs[i]);
         bcgcs[i] = 0;
         bpcs[i] = (mem_fx)bp_wcv((mem_i64)bpcs[i] + d);
         return;
@@ -1744,7 +1772,7 @@ BP_PPF void bp_settle_one(unsigned int k, int n, double lr, mem_i64 advq)
     if (i < BPSZ_CN) {
         if (!bcgcn[i])
             return;
-        d = bp_adam(&bcvmn[i], &bcvvn[i], bcgcn[i] / n, lr);
+        d = bp_rel(bp_adam(&bcvmn[i], &bcvvn[i], bcgcn[i] / n, lr), (mem_i64)bpcn[i]);
         bcgcn[i] = 0;
         bpcn[i] = (mem_fx)bp_wcv((mem_i64)bpcn[i] + d);
         return;
@@ -1753,7 +1781,7 @@ BP_PPF void bp_settle_one(unsigned int k, int n, double lr, mem_i64 advq)
     if (i < BPSZ_CK) {
         if (!bcgck[i])
             return;
-        d = bp_adam(&bcvmk[i], &bcvvk[i], bcgck[i] / n, lr);
+        d = bp_rel(bp_adam(&bcvmk[i], &bcvvk[i], bcgck[i] / n, lr), (mem_i64)bpcvk[i]);
         bcgck[i] = 0;
         bpcvk[i] = (mem_fx)bp_wcv((mem_i64)bpcvk[i] + d);
         return;
@@ -1764,7 +1792,7 @@ BP_PPF void bp_settle_one(unsigned int k, int n, double lr, mem_i64 advq)
             return;
         grad = bpgp[i] / n;
         bpgp[i] = 0;
-        d = bp_adam(&bpam2[i], &bpav2[i], grad, lr);
+        d = bp_rel(bp_adam(&bpam2[i], &bpav2[i], grad, lr), (mem_i64)bpwp[i]);
         v = (mem_i64)bpwp[i] + bp_msg(&bpm2[i], d);
         bpwp[i] = (mem_fx)bp_wcv(v);
         bp_touch(&bpm2[i], d, advq);
@@ -1805,7 +1833,8 @@ BP_PPF void bp_settle_one(unsigned int k, int n, double lr, mem_i64 advq)
 
         if (!bcglag[i])
             return;
-        d = bp_adam(&bpaml[i], &bpavl[i], bcglag[i] / n, lr);
+        d = bp_rel(bp_adam(&bpaml[i], &bpavl[i], bcglag[i] / n, lr),
+                   (mem_i64)bplagw[off]);
         bcglag[i] = 0;
         bplagw[off] = (mem_fx)bp_wcv((mem_i64)bplagw[off] + d);
         return;
@@ -2055,6 +2084,9 @@ __device__ mem_fx g_lag_g = BONE;
 __device__ int g_lag_dbg = 0;       /* |v| 的最大值，Q20，给主机读 */
 __device__ int g_lag_dbg2 = 0;      /* |cv_c| 的最大值，Q20，给主机读 */
 __device__ int g_lag_dbg3 = 0;      /* |dvp| 的最大值，Q20，给主机读 */
+__device__ int g_nuc_max = 0;       /* 一块内「活跃集并集」的最大行数，给主机读：
+                                     * 记账是按并集记的（见 pp_back_sp），
+                                     * 并集越大，每窗多记的账越多。 */
 
 void lag_dev_open(void)
 {
@@ -2988,7 +3020,12 @@ static __device__ void pp_back_batch(int off)
             for (t = 0; t < NT; t++) {
                 mem_i64 a = bs[t].cf_n[ii] < 0 ? -(mem_i64)bs[t].cf_n[ii]
                                                : (mem_i64)bs[t].cf_n[ii];
-                mem_i64 g = (cg[t] * BONE) / ((BONE + a) * (BONE + a));
+                /* 与 bpcn(2854)、bpw1(2936) 同一个量纲：softsign 存的是
+                 * BONE·softsign(v)，导数 BONE³/(BONE+a)²，再除一次换回存储
+                 * 梯度，净两个 BONE。原来这里只有一个，整条差分通路的梯度
+                 * 小了 1048576 倍。分两步除，防 cg*BONE*BONE 溢出。 */
+                mem_i64 q = BONE + a;
+                mem_i64 g = (((cg[t] * BONE) / q) * BONE) / q;
 
                 bs[t].de[ii] = (mem_fx)(g * 4);
             }
@@ -3157,6 +3194,7 @@ static __device__ void pp_back_sp(int off, const unsigned int *tgts)
     nuc = bm[BP_HID / 32];
     if (nuc > BP_TILE * BP_SK)
         nuc = BP_TILE * BP_SK;
+    atomicMax(&g_nuc_max, nuc);
     /* 把这一轮碰到的通道并进本块的账本位图，合并时只搬这些行。 */
     for (idx = threadIdx.x; idx < (unsigned)nuc; idx += blockDim.x) {
         unsigned u3 = (unsigned)tb[idx];
@@ -3227,15 +3265,26 @@ static __device__ void pp_back_sp(int off, const unsigned int *tgts)
         for (idx = (unsigned)w; idx < (unsigned)(nuc * NT); idx += (unsigned)nw) {
             int t2 = (int)(idx / (unsigned)nuc);
             mem_i64 s = 0;
+            int mem = 0;
+            int q;
 
             u = (unsigned)tb[idx % (unsigned)nuc];
-            for (k = (unsigned)l; k < (unsigned)BP_EMB; k += 32)
-                if (k < (unsigned)BP_EMB)
+            /* 前向只对这个窗自己选中的 g_spk 行求和，所以 wp 那一行对它的梯度
+             * 也只在这些行上非零。旧写法按「8 窗并集」给每个窗都记满 nuc 行，
+             * k 一宽并集就大，多记的虚账随风长——k=14 并集 47、k=24 并集 75。 */
+            for (q = 0; q < (int)g_spk; q++)
+                if ((unsigned)g_spi[((size_t)(bp_slot() * BP_TILE + t2)) * BP_SK +
+                                    (unsigned)q] == u) {
+                    mem = 1;
+                    break;
+                }
+            if (mem)
+                for (k = (unsigned)l; k < (unsigned)BP_EMB; k += 32)
                     s += (mem_i64)bpwp[(size_t)u * BP_EMB + k] * bs[t2].dz[k];
             for (int o = 16; o > 0; o >>= 1)
                 s += __shfl_down_sync(0xffffffffu, s, o);
             if (l == 0)
-                bs[t2].dh[u] = (mem_fx)bp_acv(s >> BSHIFT);
+                bs[t2].dh[u] = mem ? (mem_fx)bp_acv(s >> BSHIFT) : (mem_fx)0;
         }
     }
     __syncthreads();

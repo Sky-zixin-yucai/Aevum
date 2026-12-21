@@ -111,11 +111,41 @@ param(
     [int]$EtaPlateau = 3,
     # "本档还有效"的门槛：留出比刚进这一档时低出这么多，就算这一档还在起作用，平台期重新计。
     [double]$EtaPlateauGain = 0.001,
+    # 全局：上一段往下压了、这一段留出反而上升超过这个量（压了没用、还退步），
+    # 不等平台期满，立刻往上拉一格——防止"越压越差还一直压"。
+    [double]$EtaRiseUp = 0.002,
+    # 油表死区：训练损失这一段比上一段变化小于这个数就当噪声，档位不动。
+    [double]$EtaOilTol = 0.05,
+    # 留出死区：留出比上段差不超过这个数，就只当噪声波动，不算"升了没效果"。
+    [double]$EvalTol = 0.01,
+    # 对最近 $EvalWin 段最低点的容差：累计漂移超过它就减油门。
+    [double]$EvalDriftTol = 0.02,
+    # 往前看几段的最低点：连续小涨靠这一个拦住，1 段不够。
+    [int]$EvalWin = 5,
+    # 噪声自适应：死区 = NoiseK×σ（最近 EvalWin 段留出的标准差），
+    # 一次动多少 = StepK×(超出量/σ)，夹在 PctMin..StepCap 之间；动完冷却 EtaCoolSeg 段。
+    [double]$NoiseK = 1.5,
+    [double]$GasK = 1.33,
+    [double]$StepK = 0.25,
+    [double]$StepCap = 0.02,
+    [double]$PctMin = 0.01,
+    [int]$EtaCoolSeg = 4,
+    [double]$SigFloor = 0.002,
+    # 至少攒够几段历史，σ 才算得出来；不够就老实不动。
+    [int]$SigMinN = 3,
+    # 起步区门槛：留出还高于这个数，说明车刚起步、损失大是正常的，只准匀速，不准收油。
+    [double]$GateHigh = 10.0,
+    # 回油：连着 EtaQuietSeg 段没动、留出又创了窗口新低，说明还有余量，给一点油往上探。
+    [double]$PctUp = 0.005,
+    [int]$EtaQuietSeg = 2,
+    # 一段之内，学习率（lock 尺度）最多动这么多格。手一次不能打太大。
+    [double]$EtaMaxStep = 6.0,
     # 负区深探配额：连着深探这么多格都没效果，就上爬一格试一回（看模型自己爬不爬得上来）。
     [int]$EtaProbeMax = 3,
     [switch]$WriteBack,          # 每段把语言块换回 -State（浏览器读的那一份），否则只留 ckpt
     [switch]$KeepGoing,          # 连续训练：一个进程吃完整条语料，循环里不切段
     [int]$CkptEvery = 1000000,   # 连续训练的中途检查点间隔（样本），进程不退出
+    [int]$SegChunk = 0,          # 连跑的段结算间隔（样本）：0 = 用 -Batch。必须是 -Batch 的整数倍
     [switch]$Fresh,
     [switch]$Replay,
     [switch]$NoReplay          # 回放默认开；要关就显式 -NoReplay
@@ -327,6 +357,8 @@ $cursor = $StartSample
 $stepBase = 0
 $seg = 0
 $bestNats = [double]::PositiveInfinity
+# 块行排队区：训练损失要等段末纯前向量完才落账，行先押在这里（脚本作用域）。
+$script:pendRows = @()
 $bestStep = $null
 $bestFile = ''
 $etaCur = 0.0   # 探针定下来的当前步长（eta，不是 lock）；0 = 还没定过
@@ -357,10 +389,20 @@ $pullN = 0
 # 负区逐格试探用：lock = 步长 × 这个常数；上一步是压还是拉；同档已经蹲了几段无新低。
 $BPW = 302672.0
 $lastAct = 'none'
+# 惯性方向：上一段动档是往下减速（down）、往上加油（up），还是没动（hold）。
+$etaOilDir = 'hold'
+# 上一次真正动档的方向（down/up）。动过才更新，匀速不重置——用来挡住连续同向。
+$etaLastDir = 'none'
+$etaCool = 0
+$quietCnt = 0
+$midBeforeGas = $null
 $platN = 0
 # 刚换到这一档、还没拿到这一档自己的第一个读数；以及那一档的起点读数。
 $platFresh = $false
 $platBase = 0.0
+# 正区"这一段比上一段低"（真有效果）之后进的驻留平台期：有效果就先守住这一档，
+# 满 EtaPlateau 段没再往下拽才动一格，不再一有新低就立刻再压一格。
+$platZone = $false
 # 负区已经连着深探了几格（到 EtaProbeMax 就上爬一格试一回）。
 $probeN = 0
 # 已经爬了几格：决定下一次爬升要"蹲"多少段（3、6、12、24…），越往上越费劲。
@@ -581,10 +623,12 @@ if ($KeepGoing) {
     if ($Eta -gt 0) { $ak += "$Eta" }
     $env:AEPROBE = '999999999'
     $env:AEKEEP = "$CkptEvery"
-    # SENS / 稀疏这两行由 cu 按"每 segLen 个样本"吐一次，segLen 缺省 1 万。
-    # 批一大，1 万和一步(批)对不齐：不在结算边界上取样就会吐出"批均触及 0 格"的空账。
-    # 把它钉成批，正好一次结算一行，不再出现空行。
-    $env:AESEG = "$Batch"
+    # SENS / 稀疏 / EVAL 三样挂在同一个结算点上，由 cu 按 AEKEEP 之外的 AESEG 间隔吐。
+    # 不能钉死一批：EVAL 是 4096 窗的纯前向，跟一批训练等量——每 4096 样本就做一次，
+    # 等于白扔一半算力。块长放成 -SegChunk（默认退回一批），取批的整数倍，结算就
+    # 正好落在批边界上，不会吐出"批均触及 0 格"的空账行。
+    $Chunk = if ($SegChunk -gt 0) { [int]$SegChunk } else { [int]$Batch }
+    $env:AESEG = "$Chunk"
     # 旁路势能（LAG 权重 + 它那组矩）：这一趟只起一个进程，出进程时只剩
     # .ct 这一条出口，不给路径就整趟训出来的 LAG 直接丢。钉在这一趟自己的
     # 检查点旁边，下次拿这份 ckpt 起跑时读的还是同一份。
@@ -633,7 +677,8 @@ if ($KeepGoing) {
     $holdN = [long]0
     $holdEl = [double]0
     $rows = [long]0   # 真正落账的行数（段号只按它走，不按 PROG 条数）
-    $Chunk = [int]$Batch   # 报表块长 = 一步的样本数（批），不再写死 1 万
+    # $Chunk 已经在上面按 -SegChunk 定好，和下发下去的 AESEG 是同一个数——
+    # 两处不一致会让 dnBase 算错块界，多出"没结算"的重复行。
     $lastStep = [long]0
     $lastPtr = [long]0
     $lastLoss = [double]::NaN
@@ -642,9 +687,22 @@ if ($KeepGoing) {
     $lastBlockAt = Get-Date
     $bestLoss = [double]::MaxValue
     $bestSeg = 0
+    # SENS / 稀疏 是密度探针，每十几秒一条。整片灌进 train.log 会把读数淹掉，
+    # 所以一段只放行头一对，其余压进 detail.log。
+    $sensN = 0
     & $ExePath @ak 2>&1 | ForEach-Object { "$_" -split '\\n' } | ForEach-Object {
         $ln = "$_"
         $now = Get-Date -Format 'HH:mm:ss'
+        # 连跑这条路上 cu 自己不看 -Minutes（deadline 只在逐段那条路里判），
+        # 所以这里补一道看门：到点就把训练进程停掉。停之前最后一份落盘是
+        # AEKEEP 那一份，模型最多落后一个落盘间隔，state.json 的 step 会超前一格。
+        if (-not $script:watchStop -and $deadline -and (Get-Date) -gt $deadline) {
+            $script:watchStop = $true
+            Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
+                "{0} 看门：已到 -Minutes {1} 上限，停训练进程；模型停在最近一次 AEKEEP 落盘那一份" -f $now, $Minutes)
+            $exeName = [System.IO.Path]::GetFileNameWithoutExtension($ExePath)
+            Get-Process -Name $exeName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
         if ($ln -match '^SEG done=(\d+) total=(\d+) ms=([\d.]+) loss=([\d.]+) fp=(\d+) lock=(-?\d+)') {
             # 段长 1 万：块长按 1 万整，不从 cu 的 done 取余数。
             # 样本 / step / off 三格都按块数整加 10,000，段号从 state 的段号连号往下数。
@@ -697,7 +755,9 @@ if ($KeepGoing) {
             $lastStep = $stp
             $lastPtr = $ptr
             $lastLoss = $ce
-            if ($pendEval -eq $pendEval) { $evalNats = $pendEval }
+            # $pendEval 只用于块行显示，绝不进判据：它是训练进程内部量的，
+            # k>14（稀疏通道数一宽）时那个数会失真（k=24 实测报 12.57，
+            # 而同一份落盘权重的独立 eval 是 9.96）。判据只用段末独立 eval。
             $pendEval = [double]::NaN
             # 最好那一块必须留得住：检查点文件名固定，每 1 万覆盖一次，
             # 这里在块行落账之后按训练损失记最优，一有更好的就把当前
@@ -718,14 +778,18 @@ if ($KeepGoing) {
             $lastEval = [double]$Matches[1]
             Add-Content -LiteralPath $detailPath -Encoding utf8 -Value ("{0} {1}" -f $now, $ln)
         } elseif ($ln -match '^SENS |^稀疏 ') {
-            # cu 每 segLen 个样本吐这两行（原字符串、原输出流），照参照进 train.log。
+            # cu 每 segLen 个样本吐这两行（原字符串、原输出流）。
             # 空账行（n=0 / 0 格）不落 train.log：那是段末没结算那一批的空读数，
             # 只留 detail.log 存档，免得 train.log 里凭空多出几行、也免得这两行
             # 末尾的字面 \n 把后面的 SEG 粘成同一行。
+            # 非空行也只放行头一对：这是密度探针，不是损失，刷屏没意义。
+            $sensN++
             if ($ln -match '^SENS .* n=0 ' -or $ln -match '^稀疏 批均触及 0 格') {
                 Add-Content -LiteralPath $detailPath -Encoding utf8 -Value ("{0} EMPTY {1}" -f $now, $ln)
-            } else {
+            } elseif ($sensN -le 2) {
                 Add-Content -LiteralPath $logPath -Encoding utf8 -Value ("[正式 {0}] {1}" -f $now, $ln)
+            } else {
+                Add-Content -LiteralPath $detailPath -Encoding utf8 -Value ("{0} QUIET {1}" -f $now, $ln)
             }
         } else {
             Add-Content -LiteralPath $detailPath -Encoding utf8 -Value ("{0} {1}" -f $now, $ln)
@@ -751,6 +815,11 @@ if ($KeepGoing) {
         Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
             "[收工 {0}] 进程退出码 {1}，最后一段 step {2}，本进程已吃 {3:N0} 样本，训练 {4:F4}，{5:F1} 分钟" -f `
                 (Get-Date -Format 'HH:mm:ss'), $code, $lastStep, $lastPtr, $lastLoss, ($ms / 60000.0))
+        if ($script:watchStop) {
+            # 看门停的：权重文件停在最近一次 AEKEEP，比这里记的 step 落后一格。
+            Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
+                "[收工 {0}] 注意：本次是看门到点停机，权重是最近一次 AEKEEP 落盘那份（最多落后一个落盘间隔），state.json 的 step 比它超前一格" -f (Get-Date -Format 'HH:mm:ss'))
+        }
         $bi2 = 0
         while ($bi2 -lt $cumEnd.Count - 1 -and $lastPtr -gt $cumEnd[$bi2]) { $bi2++ }
         $prevCum = if ($bi2 -gt 0) { [long]$cumEnd[$bi2 - 1] } else { [long]0 }
@@ -777,6 +846,16 @@ $stopReason = '完成预设段数'# 段长自适应：起步用 -SegSamples，�
 $segWant = [long]$SegSamples
 $prevTrain = [double]::NaN
 $prevEval = [double]::NaN
+# 最近几段的留出：给"对前几段最低点"这条尺子用。
+$evalHist = @()
+# 段间留出史落盘：续训是新进程，不读回来，"最近几段"就永远是空的。
+$evalHistFile = Join-Path $OutDirPath 'evalhist.txt'
+if (Test-Path -LiteralPath $evalHistFile) {
+    $evalHist = @(Get-Content -LiteralPath $evalHistFile -Encoding utf8 |
+        Where-Object { $_ -match '^-?\d+(\.\d+)?$' } |
+        ForEach-Object { [double]$_ } | Select-Object -Last $EvalWin)
+}
+
 # 许诺层（分片机 + 虚拟内存）：exe 里这几格缺省是关（ag=0 / vm=0），
 # 所以"脚本驱动"跑出来的可能是一台没点亮的机器。这里在主循环之前钉住，
 # 两条路径（-KeepGoing 与逐段重启）都吃同一份：
@@ -936,6 +1015,12 @@ for (; $seg -lt $Segments; $seg++) {
                 ($midNow / [Math]::Sqrt(3.0)), ($midNow * [Math]::Sqrt(3.0)))
     }
 
+    # 段开始时的训练片位置：段末用它做一次纯前向，给"干净训练损失"用。
+    # 训练损失那一列是进程内的数，走的是带旁路势能（.ct）的那条路，量出来偏高；
+    # 这里另量一次、不带 .ct 的纯前向，才是模型自己的水平。
+    $segOffTok = $cursor * $Stride
+    $segCorpusNow = $corpusNow
+
     $args = @('train', $ModelPath, $corpusNow, "$($cursor * $Stride)", "$n",
         "$Block", "$Nblk", "$Stride", "$Nsh", "$Batch", $segOut, '0', '0', "$Spk", "$stepBase",
         "$Lst")
@@ -981,6 +1066,7 @@ for (; $seg -lt $Segments; $seg++) {
         # cu 里含中文的格式串，串尾的 \n 会被 cudafe 转义成字面两个字符（二进制里 92 110），
         # 于是"稀疏 …格\nSEG done=…"在管道里是一整个字符串：SEG 计数被吞、日志看着多行粘连。
         # 这里按字面的 \n 拆开，当两行分别处理——脚本侧一处修，不必逐条改 printf。
+        $lnDense = 0
         & $ExePath @args 2>&1 | ForEach-Object { "$_" -split '\\n' } | ForEach-Object {
             [void]$lines.Add($_)
             $ln = "$_"
@@ -1010,9 +1096,16 @@ for (; $seg -lt $Segments; $seg++) {
                     Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
                         "{0} EMPTY seg{1} {2}" -f $now, $seg, $ln)
                 } else {
-                    $dest = if ($formal) { $logPath } else { $detailPath }
-                    Add-Content -LiteralPath $dest -Encoding utf8 -Value (
-                        "[{0} {1}] {2}" -f $(if ($formal) { '正式' } else { '预热' }), $now, $ln)
+                    # 密度探针每 1 万样本一对，段一长就刷屏：一段只放行头一对，其余进 detail。
+                    $lnDense++
+                    if ($formal -and $lnDense -gt 2) {
+                        Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
+                            "{0} QUIET seg{1} {2}" -f $now, $seg, $ln)
+                    } else {
+                        $dest = if ($formal) { $logPath } else { $detailPath }
+                        Add-Content -LiteralPath $dest -Encoding utf8 -Value (
+                            "[{0} {1}] {2}" -f $(if ($formal) { '正式' } else { '预热' }), $now, $ln)
+                    }
                 }
             } elseif ($ln.Trim().Length -gt 0) {
                 Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
@@ -1056,12 +1149,19 @@ for (; $seg -lt $Segments; $seg++) {
         $segWant = [long]$SegSamples
     } elseif ($prevTrain -eq $prevTrain) {
         $dropS = $prevTrain - $trainNats
-        if ($dropS -lt $SlowDrop) {
+        if ($dropS -le $SlowDrop) {
             $segWant = [long]$FastSegSamples
-            $whySeg = "降幅 {0:f3} < {1:f2} → 快步" -f $dropS, $SlowDrop
+            $whySeg = "降幅 {0:f3} ≤ {1:f2} → 本应快步" -f $dropS, $SlowDrop
         } else {
             $segWant = [long]$SegSamples
-            $whySeg = "降幅 {0:f3} ≥ {1:f2} → 长段" -f $dropS, $SlowDrop
+            $whySeg = "降幅 {0:f3} ≥ {1:f2} → 本应长段" -f $dropS, $SlowDrop
+        }
+        # 已经下过 10 的精细区，再用 25k 大步子一走就冲出去（实测同一进程里长段比短段差 0.5）。
+        # 这条压过上面的降幅判断：只要已进 10 以下，不论降幅是正（本应长段）还是负
+        # （本应快步），一律锁短段。文案先写"本应"，再写"锁短段"，不留自相矛盾的话。
+        if ($bestNats -le $GateHigh -and $FastSegSamples -gt 0) {
+            $segWant = [long]$FastSegSamples
+            $whySeg = $whySeg + '；已进 10 以下，锁短段'
         }
         Add-Content -LiteralPath $logPath -Encoding utf8 -Value (
             "[策略 {0}] 上段训练降幅 {1:f3} nats → 下段 {2:N0} 样本（{3}）" -f `
@@ -1090,6 +1190,8 @@ for (; $seg -lt $Segments; $seg++) {
                     (Get-Date -Format 'HH:mm:ss'), $seg, $relS, $mulS, $MidCur, ($MidCur * 302672.0))
         }
     }
+    # 上一段的训练损失留一份：规则要看油表的斜率，而 $prevTrain 马上就被本段覆盖。
+    $prevTrainOld = $prevTrain
     $prevTrain = $trainNats
     $fp = $mSeg.Groups[5].Value
     $lock = $mSeg.Groups[6].Value
@@ -1111,6 +1213,8 @@ for (; $seg -lt $Segments; $seg++) {
     $ModelPath = $latest
 
     $evalNats = [double]::NaN
+    # 排掉旁路势能的训练损失：段末同偏移纯前向量出来，取不到就一直是 NaN。
+    $trainClean = [double]::NaN
     # eval 是训练进程退出之后才起的独立进程，它不打断那一段的连续性，
     # 所以 -KeepGoing 也照测；只有"回退 / 拷 best"（要求重启训练）才关掉。
     if ($EvalN -gt 0) {
@@ -1118,11 +1222,68 @@ for (; $seg -lt $Segments; $seg++) {
         $ErrorActionPreference = 'Continue'
         # 块数必须跟训练同规格：这里写死 64，训练用 -Nblk 24，eval 就会按 64 块
         # × 8 窗去申请显存，紧一点就"批前向状态分配失败"，没有 EVAL 行，留出被记成 NaN。
-        $eout = & $ExePath eval $latest $EvalCorpusPath "$($EvalSample * 8)" "$EvalN" 256 $Nblk "$Stride" 0 0 0 0 0 "$Spk" 2>&1
+        # 训练进程刚退、显存还没放干净时也会这样。取不到就等一会儿再试，
+        # 绝不能把上一次（或进程内）的读数留下当判据——那样一步就把 24 通道判死。
+        # 关键：eval 必须是一次干净的纯前向。训练进程的环境里有 AESIDE（旁路势能 .ct）、
+        # AEHOLD/AEHOLDN/AEPROBE，继承过去 eval 就会把 .ct 一起加载，量出来虚高
+        # （实测同一份权重：不带 AESIDE = 9.9723，带 AESIDE = 12.2202，差 2.25 nat）。
+        # 这就是"k=24 一开跑就被判更差"的全部来源。量之前摘掉，量完还回去。
+        $savedEnv = @{}
+        foreach ($ev in 'AESIDE', 'AEHOLD', 'AEHOLDN', 'AEPROBE') {
+            $savedEnv[$ev] = [Environment]::GetEnvironmentVariable($ev)
+            Remove-Item "Env:$ev" -ErrorAction SilentlyContinue
+        }
+        # 训练进程刚退、显卡还没放干净时立刻 eval，前向也会量出虚高的数。先等它消失。
+        for ($gw = 0; $gw -lt 30; $gw++) {
+            $busy = (& nvidia-smi --query-compute-apps=process_name --format=csv,noheader 2>$null) -join ' '
+            if ($busy -notmatch 'train12m') { break }
+            Start-Sleep -Seconds 1
+        }
+        Start-Sleep -Seconds 2
+        $evalPrev = [double]::NaN
+        for ($et = 1; $et -le 4; $et++) {
+            $eout = & $ExePath eval $latest $EvalCorpusPath "$($EvalSample * 8)" "$EvalN" 256 $Nblk "$Stride" 0 0 0 0 0 "$Spk" 2>&1
+            $eLine = ($eout | Where-Object { $_ -match '^EVAL ' } | Select-Object -Last 1)
+            if ($eLine) {
+                $v = [double]([regex]::Match($eLine, 'nats=([\d.]+)').Groups[1].Value)
+                Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
+                    "{0} EVAL 第 {1} 次 {2}  (cmd: eval {3} {4} 256 {5} {6} … spk {7})" -f `
+                        (Get-Date -Format 'HH:mm:ss'), $et, $v, $latest, ($EvalSample * 8), $Nblk, $Stride, $Spk)
+                # 第一次只作参照，第二次起两次一致才算稳（显卡刚放开时第一口常常偏高）
+                if ($evalPrev -eq $evalPrev -and [math]::Abs($v - $evalPrev) -le 0.02) {
+                    $evalNats = $v
+                    break
+                }
+                $evalPrev = $v
+                $evalNats = $v
+                Start-Sleep -Seconds 4
+            } else {
+                Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
+                    "{0} EVAL 第 {1} 次没取到读数，等 5 秒重试" -f (Get-Date -Format 'HH:mm:ss'), $et)
+                Start-Sleep -Seconds 5
+            }
+        }
+        # 训练片同偏移的纯前向：训练损失那一列是进程内量的、带着 .ct 旁路势能，
+        # 偏高（实测 +2.4 nat）。这一列不带 .ct，才是模型自己的水平。
+        $trainClean = [double]::NaN
+        $tn = 0
+        if ($segCorpusNow -and (Test-Path -LiteralPath $segCorpusNow)) {
+            $tn = [int][Math]::Min([int]$EvalN, [Math]::Max(64, [int]$n))
+            $tout = & $ExePath eval $latest $segCorpusNow "$segOffTok" "$tn" 256 $Nblk "$Stride" 0 0 0 0 0 "$Spk" 2>&1
+            $tLine = ($tout | Where-Object { $_ -match '^EVAL ' } | Select-Object -Last 1)
+            if ($tLine) {
+                $trainClean = [double]([regex]::Match($tLine, 'nats=([\d.]+)').Groups[1].Value)
+            }
+        }
         $ErrorActionPreference = $prevEap2
-        $eLine = ($eout | Where-Object { $_ -match '^EVAL ' } | Select-Object -Last 1)
-        if ($eLine) {
-            $evalNats = [double]([regex]::Match($eLine, 'nats=([\d.]+)').Groups[1].Value)
+        foreach ($ev in 'AESIDE', 'AEHOLD', 'AEHOLDN', 'AEPROBE') {
+            if ($null -ne $savedEnv[$ev]) { Set-Item "Env:$ev" $savedEnv[$ev] }
+        }
+        if ($trainClean -eq $trainClean) {
+            Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
+                "{0} CLEAN 段{1} 训练片纯前向 {2:F4}（同偏移 {3} 窗）  留出 {4}" -f `
+                    (Get-Date -Format 'HH:mm:ss'), $seg, $trainClean, $tn,
+                    $(if ($evalNats -eq $evalNats) { "{0:F4}" -f $evalNats } else { 'NaN' }))
         }
     }
 
@@ -1177,6 +1338,7 @@ for (; $seg -lt $Segments; $seg++) {
         }
         Write-Host ("[{0}] 留出 {1:f4} 比上段 {2:f4} 差，退回最好那份" -f $seg, $evalNats, $prevEval) -ForegroundColor Yellow
     }
+    $prevEvalOld = $prevEval
     $prevEval = $evalNats
 
     # 「只往谷底走」：这一段训完、留出测完，只按留出决定下一段的中点怎么挪。
@@ -1188,36 +1350,18 @@ for (; $seg -lt $Segments; $seg++) {
         $whyWalk = ''
         $midUsed = $MidCur
         if ($baseBest -eq 0 -and $bestNats -gt 0) { $baseBest = $bestNats }
-        # 这一段用的档和上一段一样、又没新低 → 记一次"卡档"。卡满 EtaStuckSeg 段就是爬坡失败。
-        if ($midUsed -eq $lastMid) { $midStayN = $midStayN + 1 } else { $midStayN = 1 }
-        if ($improved) {
-            # 刷新最好：把"这一段用的那一档"记成谷底坐标，再往下压一格去试探。
+        # 成绩册：留出只用来记最好、判撞车，不再参与"下一步往哪走"的决策。
+        if ($evalNats -lt $bestNats) {
+            $bestNats = $evalNats
+            $bestStep = $stepBase
             $bestMid = $midUsed
-            $pressDone = $false
-            $pressUsed = 0
-            $climbN = 0
-            $climbTryN = 0
-            $pullN = 0
-            $stallN = 0
-            $platN = 0
-            if ($midUsed -lt 0) {
-                # 负区：出了新低说明这一档还有余量，留在这一档上继续观察平台期，
-                # 不自动再往下压——负区越压越深，一格一格走才看得住。
-                $whyWalk = '新低 → 这一档 {0:F9}（lock {1:F0}）还有余量，留在负区平台期（满 {2} 段再判）' -f `
-                    $midUsed, ($midUsed * $BPW), $EtaPlateau
-            } else {
-                $st = Step-Eta -v $bestMid -dir -1
-                $MidCur = $st.Value
-                $whyWalk = '新低 → 记住谷底档 {0:F9}，再压一格（下坡免费，无下限）→ {1:F9}{2}' -f `
-                    $bestMid, $MidCur, $(if ($st.Crossed) { '（已过零：负步长＝反方向）' } else { '' })
-            }
-        } elseif ($evalNats -gt ($bestNats + $EtaBadDrop)) {
-            # 认崩：坏档只记第一次撞到的那个高位；然后一步回到"刷新最好那一段用的档"，
-            # 不是从当前这个已经被训坏的值再退两格（那样会一格比一格低，最后退到近 0）。
-            if ($midUsed -lt $badHi) { $badHi = $midUsed }
-            if ($bestMid -gt 0) { $MidCur = $bestMid } else { $MidCur = $midUsed * $EtaDown }
-            # 只回步长是不够的：爬到那一档时权重已经被带着走坏了，下一段还在坏路上走。
-            # 认崩必须把权重也退回"最好那一份"（连同 .qi 快记忆和 .ct 动量）。
+        }
+        # 油表：这一段训练损失对上一段的变化。正=在升，负=在降。
+        $dOil = if ($prevTrainOld -eq $prevTrainOld) { $trainNats - $prevTrainOld } else { 0.0 }
+
+        $crashTol = [Math]::Max(0.05, 3.0 * $sig)
+        if ($evalNats -gt ($bestNats + $crashTol)) {
+            # 撞车复位：回退到最好那份权重（连 .qi/.ct），档位收回一格。
             $bs = Join-Path $OutDirPath 'best.state'
             if (Test-Path -LiteralPath $bs) {
                 Copy-Item -LiteralPath $bs -Destination $latest -Force
@@ -1227,165 +1371,106 @@ for (; $seg -lt $Segments; $seg++) {
                 }
                 if ($null -ne $bestStep) { $stepBase = $bestStep }
             }
-            $pressDone = $true
-            $climbN = $climbN + 1      # 撞坏一次，下一格爬得更费劲
-            $stallN = 0
-            $platN = 0
-            # 负区里撞崩＝这一档反学习率过头，下一步该往上爬，不再往下深探。
-            if ($midUsed -lt 0) { $lastAct = 'climb' }
-            $whyWalk = '留出比最好差 {0:f3} ≥ {1:f2} → 这一档 {2:F7} 认崩，回到谷底档 {3:F7}，不越 {4:F7}' -f `
-                ($evalNats - $bestNats), $EtaBadDrop, $midUsed, $MidCur, $badHi
-        } elseif (($midUsed -lt 0) -or ($bestMid -lt 0)) {
-            # 过了零以后一格一格试，按"平台期"判：这一档蹲满 EtaPlateau 段、段段都没新低，
-            # 才动一格——上一步是往下压的，就往上拉一格（压力过头，模型自己学不动了）；
-            # 上一步是往上拉的，就再往上拉一格（这一档自己爬不上来，余量不够）；
-            # 上拉配额用完还爬不上来，就改为往下压一格，重新给下坡的力气。
-            # 全程只走整数档，绝不乘性狂压——-1 → -2 → -1 → 0 → +1 这样一次一格。
-            $lk = [Math]::Round($MidCur * $BPW, 0)
-            # 刚换到这一档：拿这一档自己的第一个读数当起点，平台期从 0 计。
-            if ($platFresh -or $platBase -eq 0) { $platBase = $evalNats; $platN = 0; $platFresh = $false }
-            if ($evalNats -lt ($platBase - $EtaPlateauGain)) {
-                # 这一档还在把留出往下拽：正面效果还在，就继续留在这档，平台期重新计。
-                $whyWalk = '负区这一档 lock {0:F0} 还有效果：留出 {1:f4} 比进档时低 {2:f4} → 留在平台期（平台期归零）' -f `
-                    $lk, $evalNats, ($platBase - $evalNats)
-                $platBase = $evalNats
-                $platN = 0
-            } else {
-                $platN = $platN + 1
-                if ($platN -ge $EtaPlateau) {
-                # 阶段：'probe' 过零后先往下深探一格（-1 → -2），
-                #       'climb' 深探没效果就一路上爬（-2 → -1 → 0 → +1），一格一格往上试，
-                #               爬到正区还不行就改回下压，别在正区用大步长乱撞。
-                $goUp = ($lastAct -eq 'climb')
-                if ($goUp -and $lk -gt 0) { $goUp = $false }
-                if ($goUp -and $pullN -ge $EtaPullMax) { $goUp = $false }
-                # 深探配额：连着深探 EtaProbeMax 格都没效果，就上爬一格试一回
-                # （模型自己爬不爬得上来）；上爬这一格也没效果，下一格立刻回去深探，
-                # 不在浅档上干耗——浅档反复试就是"一直无效"的那个循环。
-                if (-not $goUp) {
-                    $probeN = $probeN + 1
-                    if ($probeN -ge $EtaProbeMax -and $pullN -lt $EtaPullMax) { $goUp = $true; $probeN = 0 }
-                }
-                # 一格就用 Step-Eta 那一格（乘性 0.707，近零走整数档）：
-                # 一格的分量要大于窄带宽度，否则 -724 到 -725 这种"一格"
-                # 会被 ±20% 的自适应完全淹没，读数分不出是哪一档的功劳。
-                $st = Step-Eta -v $MidCur -dir $(if ($goUp) { 1 } else { -1 })
-                $MidCur = $st.Value
-                $nlk = [Math]::Round($MidCur * $BPW, 0)
-                $platN = 0
-                $stallN = 0
-                $pressDone = $true
-                if ($goUp) {
-                    $lastAct = 'climb'
-                    $pullN = $pullN + 1
-                    $platFresh = $true
-                    $whyWalk = '负区平台期满 {0} 段没有效 → 这一档（lock {1:F0}）爬不上来 ⇒ 往上拉第 {2}/{3} 格 → lock {4:F0}{5}' -f `
-                        $EtaPlateau, $lk, $pullN, $EtaPullMax, $nlk, $(if ($st.Crossed -or $nlk -gt 0) { '（拉回正区）' } else { '' })
-                } else {
-                    $lastAct = 'probe'
-                    $platFresh = $true
-                    $whyWalk = '负区平台期满 {0} 段没有效 → 这一档（lock {1:F0}）还压得住 ⇒ 往下压一格 → lock {2:F0}' -f `
-                        $EtaPlateau, $lk, $nlk
-                }
-            } else {
-                $whyWalk = '负区平台期第 {0}/{1} 段没有效（lock {2:F0}）→ 先守着看下一段' -f `
-                    $platN, $EtaPlateau, $lk
-                }
-            }
+            $MidCur = if ($null -ne $midBeforeGas -and [Math]::Abs($MidCur) -gt [Math]::Abs($midBeforeGas)) { $midBeforeGas } else { $MidCur * 0.92 }
+            $etaOilDir = 'down'
+            $lastAct = 'probe'
+            $etaLastDir = 'down'
+            $whyWalk = '撞车（留出比最好差 {0:f3} ≥ {1:f2}）→ 权重退回最好那份，档位减一格 → lock {2:F0}' -f `
+                ($evalNats - $bestNats), $EtaBadDrop, ($MidCur * $BPW)
         } else {
-            # 压过头就上拉：上一段是往下压/下拉、这一段又没新低 → 记一次"压无效"。
-            # 连着 EtaPressFail 次压无效，就当压力过头，往上拉一格回谷底档。
-            # 方向不用另记：这一段用的档比谷底档更浅＝上次是往上爬，更深＝上次是往下压。
-            # 这条只在负区（反学习率区）生效：正区往下压本来就没有一档能创新低，那里
-            # 要的是"一路压到负区"，不能一压无效就往回拉——否则永远钉在起点档。
-            $deeper = ($bestMid -ne 0 -and [Math]::Abs($midUsed) -lt [Math]::Abs($bestMid) -and $midUsed -lt 0)
-            if ($deeper) { $pressFailN = $pressFailN + 1 } else { $pressFailN = 0 }
-            # 损失率越低越难压：门槛按"比起点低了多少"放大，低得越多，允许连压的次数越多。
-            $lowDepth = [Math]::Max(0.0, ($baseBest - $bestNats))
-            $pressFailGate = [int][Math]::Ceiling($EtaPressFail * (1.0 + $EtaLowGain * ($lowDepth / 0.01)))
-            if ($pressFailN -ge $pressFailGate -and $bestMid -ne 0 -and $pullN -lt $EtaPullMax) {
-                # "往上拉一格"是相对当前位置上一格（不是一路跳回谷底档）——谷底档
-                # 可能离得很远，一步跳回去等于把这几十段的读数全丢掉。
-                $st = Step-Eta -v $MidCur -dir 1
-                $MidCur = $st.Value
-                $pressUsed = 0
-                $pressDone = $true
-                $stallN = 0
-                $pressFailN = 0
-                $pullN = $pullN + 1
-                $whyWalk = '连着 {0} 段往下压没效果（压力过头）→ 往上拉第 {1}/{2} 格 → {3:F9}{4}' -f `
-                    $pressFailGate, $pullN, $EtaPullMax, $MidCur, $(if ($st.Crossed) { '（拉回正区）' } else { '' })
-            } elseif ($midStayN -ge $EtaStuckSeg) {
-                # 卡档判据：中点连着 EtaStuckSeg 段没动过、一段新低都没有——这就是
-                # 爬坡失败（卡在同一个 lock 上干耗），不管蹲了多少段，直接把学习率下拉一格。
-                $st = Step-Eta -v $MidCur -dir -1
-                $MidCur = $st.Value
-                $pressUsed = 0
-                $pressDone = $true
-                $climbN = 0
-                $climbTryN = 0
-                $stallN = 0
-                $midStayN = 0
-                $whyWalk = '同一档卡满 {0} 段零新低（爬坡失败）→ 直接下拉一格 → {1:F9}{2}' -f `
-                    $EtaStuckSeg, $MidCur, $(if ($st.Crossed) { '（已过零：负步长＝反学习率）' } else { '' })
-            } else {
-            $stallN++
-            # 惯性向谷底：只要停滞、而且这一档还没压满格数，就免费再压一格——
-            # 不用攒、不用等，默认方向就是低。压得越深，往上爬的代价越大。
-            if ($pressUsed -lt $EtaPress) {
-                $st = Step-Eta -v $(if ($MidCur -ne 0) { $MidCur } else { $bestMid }) -dir -1
-                $MidCur = $st.Value
-                $pressUsed = $pressUsed + 1
-                $pressDone = $true
-                $stallN = 0
-                $whyWalk = '停滞 → 惯性向谷底压第 {0}/{1} 格（深度 {2}）→ {3:F9}{4}' -f `
-                    $pressUsed, $EtaPress, $pressUsed, $MidCur, $(if ($st.Crossed) { '（已过零：负步长＝反学习率）' } else { '' })
-            } else {
-                # 上坡费劲：第 k 次爬升要蹲 EtaStall×2^k 段，再乘"深度因子"
-                # (1 + EtaDepthGain×已压格数)，再乘"爬升次数因子"(1 + EtaClimbGain×k)
-                # ——越低谷越难爬，越往上爬越吃力。
-                $gate = [int][Math]::Max(1.0, $EtaStall * [Math]::Pow(2.0, [Math]::Min($climbN, 6)) * (1.0 + $EtaDepthGain * $pressUsed) * (1.0 + $EtaClimbGain * $climbN))
-                if ($stallN -ge $gate) {
-                if ($EtaClimb -and ($climbTryN -ge $EtaClimbTry)) {
-                    # 体力耗尽：连着爬了 EtaClimbTry 回合都没爬上去（一次新低都没有），
-                    # 不再往上，直接往下拉一格——从谷底档再压一格，重新给下坡的力气。
-                    $st = Step-Eta -v $bestMid -dir -1
-                    $MidCur = $st.Value
-                    $pressUsed = 0
-                    $pressDone = $true
-                    $climbN = 0
-                    $climbTryN = 0
-                    $whyWalk = '连爬 {0} 回合无新低，体力耗尽 → 下拉一格回谷底侧 {1:F9}{2}' -f `
-                        $EtaClimbTry, $MidCur, $(if ($st.Crossed) { '（已过零：负步长＝反学习率）' } else { '' })
-                } elseif ($EtaClimb) {
-                    # 上爬从"当前站的高度"再上一格，这样一次一次累积往上；
-                    # 从谷底档重算的话，每次都只跳回同一个上中段，永远升不上去。
-                    $base = $(if ($MidCur -gt $bestMid) { $MidCur } else { $bestMid })
-                    $st = Step-Eta -v $base -dir 1
-                    $tgt = $st.Value
-                    if ($tgt -ge ($badHi * 0.95)) { $tgt = $badHi * 0.95 }
-                    if ([Math]::Abs($tgt) -gt [Math]::Abs($MidCur)) { $MidCur = $tgt }
-                    $whyWalk = '连续 {0} 段没创新低（第 {1} 次上爬要蹲 {0} 段）→ 上爬一格 → {2:F9}{3}' -f `
-                        $gate, ($climbN + 1), $MidCur, $(if ($st.Crossed) { '（爬回正区）' } else { '' })
-                    $climbN = $climbN + 1
-                    $climbTryN = $climbTryN + 1
-                } elseif (-not $pressDone) {
-                    # 只往下压一条：再压一格试一次（谷底一侧）。
-                    $st = Step-Eta -v $(if ($bestMid -ne 0) { $bestMid } else { $midUsed }) -dir -1
-                    $MidCur = $st.Value
-                    $pressDone = $true
-                    $whyWalk = '连续 {0} 段没创新低 → 再压一格（最后一次试探）→ {1:F9}{2}' -f `
-                        $EtaStall, $MidCur, $(if ($st.Crossed) { '（已过零：负步长＝反方向）' } else { '' })
+            # 尺子全部跟着噪声走，没有写死的容差：
+            #   先按最近 $EvalWin 段留出算出这一段自己的 σ（波动幅度），
+            #   死区 = $NoiseK × σ，超过才算"真变差"；
+            #   单次幅度 = $StepK ×（超出量 / σ），夹在 $PctMin..$StepCap 之间。
+            # 噪声大，死区自动放宽；噪声小，死区自动收窄。换片换档都不用重调阈值。
+            $evalDelta = if ($prevEvalOld -eq $prevEvalOld) { $evalNats - $prevEvalOld } else { 0.0 }
+            # σ 用 MAD 推：标准差会被一个离群段拉大几十倍，死区随之失效；
+            # 中位数绝对偏差只看中间那几个，离群点几乎不影响。1.4826 是 MAD 折算成 σ 的常数。
+            $sig = 0.0
+            $sigOk = ($evalHist.Count -ge $SigMinN)
+            if ($sigOk) {
+                $hs = @($evalHist | Sort-Object)
+                $mid = [int][Math]::Floor($hs.Count / 2)
+                $med = if ($hs.Count % 2 -eq 1) { $hs[$mid] } else { ($hs[$mid - 1] + $hs[$mid]) / 2.0 }
+                $dv = @($evalHist | ForEach-Object { [Math]::Abs($_ - $med) } | Sort-Object)
+                $dmid = [int][Math]::Floor($dv.Count / 2)
+                $mad = if ($dv.Count % 2 -eq 1) { $dv[$dmid] } else { ($dv[$dmid - 1] + $dv[$dmid]) / 2.0 }
+                $sig = 1.4826 * $mad
+            }
+            if ($sig -lt $SigFloor) { $sig = $SigFloor }
+            $evalFloor = if ($evalHist.Count -gt 0) { ($evalHist | Measure-Object -Minimum).Minimum } else { [double]::NaN }
+            $evalDrift = if ($evalFloor -eq $evalFloor) { $evalNats - $evalFloor } else { 0.0 }
+            $deadBrake = $NoiseK * $sig
+            $deadGas = $NoiseK * $GasK * $sig
+            if (-not $sigOk) {
+                $etaOilDir = 'hold'
+                $whyWalk = '历史只有 {0} 段，σ 还算不出来（至少 {1} 段）→ 先不动（lock {2:F0}）' -f $evalHist.Count, $SigMinN, ($MidCur * $BPW)
+            } elseif ($bestNats -gt $GateHigh) {
+                $etaOilDir = 'hold'
+                $whyWalk = '最好还停在 {0:f4}（起步区 >{1:f1}，还没进过 10 以下）：损失大是正常的，不收油，稳着跑（lock {2:F0}）' -f $bestNats, $GateHigh, ($MidCur * $BPW)
+            } elseif ($etaCool -gt 0) {
+                $etaCool--
+                $etaOilDir = 'hold'
+                $whyWalk = '冷却中（还停 {0} 段）：刚动过，先看效果 —— 留出偏离 {1:f3}、σ {2:f3}（lock {3:F0}）' -f `
+                    $etaCool, $evalDrift, $sig, ($MidCur * $BPW)
+            } elseif ($dOil -lt (-$EtaOilTol)) {
+                $etaOilDir = 'hold'
+                $whyWalk = '油表降 {0:f3} → 匀速，档位不动（lock {1:F0}）' -f $dOil, ($MidCur * $BPW)
+            } elseif ($evalDrift -gt $deadBrake) {
+                if ($etaLastDir -eq 'down' -and $evalDrift -le $deadGas) {
+                    $etaOilDir = 'hold'
+                    $whyWalk = '留出偏离 {0:f3} 已过死区 {1:f3}，但上一动是减速、还没到加油门槛 {2:f3} → 让刹车再走一段（lock {3:F0}）' -f `
+                        $evalDrift, $deadBrake, $deadGas, ($MidCur * $BPW)
+                } elseif ($etaLastDir -eq 'down') {
+                    $p = $StepK * ($evalDrift - $deadGas) / $sig
+                    if ($p -gt $StepCap) { $p = $StepCap }
+                    if ($p -lt $PctMin) { $p = $PctMin }
+                    $MidCur = if ($MidCur -gt 0) { $MidCur * (1.0 + $p) } else { $MidCur * (1.0 - $p) }
+                    $etaOilDir = 'up'
+                    $etaLastDir = 'up'
+                    $lastAct = 'climb'
+                    $etaCool = $EtaCoolSeg
+                    $whyWalk = '减过速还在偏，偏离 {0:f3} 已过加油门槛 {1:f3} → 判倒车，加油 {2:P1} → lock {3:F0}' -f `
+                        $evalDrift, $deadGas, $p, ($MidCur * $BPW)
                 } else {
-                    # 压过也没新低：这里就是平台，钉住不再动，等数据把它推下去。
-                    $whyWalk = '连续 {0} 段没创新低，压过也无效 → 平台，中点钉在 {1:F7} 不动' -f $EtaStall, $MidCur
+                    $p = $StepK * ($evalDrift - $deadBrake) / $sig
+                    if ($p -gt $StepCap) { $p = $StepCap }
+                    if ($p -lt $PctMin) { $p = $PctMin }
+                    $MidCur = if ($MidCur -gt 0) { $MidCur * (1.0 - $p) } else { $MidCur * (1.0 + $p) }
+                    $etaOilDir = 'down'
+                    $etaLastDir = 'down'
+                    $lastAct = 'probe'
+                    $etaCool = $EtaCoolSeg
+                    $whyWalk = '留出偏离 {0:f3} 超过死区 {1:f3}（σ {2:f3}）→ 收油门 {3:P1} → lock {4:F0}' -f `
+                        $evalDrift, $deadBrake, $sig, $p, ($MidCur * $BPW)
                 }
-                $stallN = 0
-                }
+            } elseif ($quietCnt -ge $EtaQuietSeg -and $evalDelta -le 0.0) {
+                # 连着几段没动，留出又创了窗口新低：说明前面还有路，给一点油往上探。
+                $midBeforeGas = $MidCur
+                $MidCur = if ($MidCur -gt 0) { $MidCur * (1.0 + $PctUp) } else { $MidCur * (1.0 - $PctUp) }
+                $etaOilDir = 'up'
+                $etaLastDir = 'up'
+                $lastAct = 'climb'
+                $etaCool = $EtaCoolSeg
+                $whyWalk = '静了 {0} 段、且这一段 {1:f4} 比上一段 {2:f4} 仍在变好 → 回油 {3:P1} → lock {4:F0}' -f `
+                    $quietCnt, $evalNats, $prevEvalOld, $PctUp, ($MidCur * $BPW)
+            } else {
+                $etaOilDir = 'hold'
+                $whyWalk = '留出偏离 {0:f3} 在死区 {1:f3} 之内（σ {2:f3}）→ 不动（lock {3:F0}）' -f `
+                    $evalDrift, $deadBrake, $sig, ($MidCur * $BPW)
             }
-            }
-            $lastMid = $MidCur
         }
+        # 限幅：一段之内学习率变动不超过 EtaMaxStep 格（lock 尺度），回油和减速都受这一条约束。
+        $dLock = ($MidCur - $lastMid) * $BPW
+        if ([Math]::Abs($dLock) -gt $EtaMaxStep) {
+            $MidCur = $lastMid + [Math]::Sign($dLock) * $EtaMaxStep / $BPW
+            if ($whyWalk) { $whyWalk = $whyWalk + (' ｜手太大，限到 {0:F0} 格' -f $EtaMaxStep) }
+        }
+        $evalHist += $evalNats
+        if ($evalHist.Count -gt $EvalWin) { $evalHist = @($evalHist | Select-Object -Last $EvalWin) }
+        Set-Content -LiteralPath $evalHistFile -Encoding utf8 -Value ($evalHist | ForEach-Object { '{0:F6}' -f $_ })
+        if ($MidCur -ne $lastMid) { $quietCnt = 0 } else { $quietCnt++ }
+        $lastMid = $MidCur
         if ($whyWalk) {
             Add-Content -LiteralPath $detailPath -Encoding utf8 -Value (
                 "{0} seg{1} ETAWALK 留出 {2:f4}（最好 {3:f4}）{4} → 中点 {5:F7}（lock {6:F0}）" -f `
@@ -1410,8 +1495,13 @@ for (; $seg -lt $Segments; $seg++) {
     # off 这一列写的是真正传给训练程序的词元偏移，不是光标本身，
     # 免得再把「样本计数」当成「词元位置」看错。
     $tag = if ($formal) { '正式' } else { '预热' }
-    $line = "[{0}] 片{1} {2}  {3:N0} 样本  {4:N0} 样本/秒  训练 {5:f4}  留出 {6:f4}  step {7:N0}  lock {8}  off {9:N0}" -f `
-        $seg, $pi, [System.IO.Path]::GetFileName($corpusNow), $n, $perSec, $trainNats, $evalNats, $stepBase, $lock, $offTotal
+    # 训练损失这一列必须是排掉旁路势能（.ct）的读数：SEG 里的 loss 是训练进程内量的，
+    # 带着旁路前向那一路，k 一宽就虚高（k=24 实测 11~12，纯前向 9.9~10.0）。
+    # 有净读数就用净的，取不到才退回进程内那个数并标明，绝不混着当干净数看。
+    $trainShown = if ($trainClean -eq $trainClean) { $trainClean } else { $trainNats }
+    $trainMark = if ($trainClean -eq $trainClean) { '' } else { '·含势能' }
+    $line = "[{0}] 片{1} {2}  {3:N0} 样本  {4:N0} 样本/秒  训练 {5:f4}{10}  留出 {6:f4}  step {7:N0}  lock {8}  off {9:N0}" -f `
+        $seg, $pi, [System.IO.Path]::GetFileName($corpusNow), $n, $perSec, $trainShown, $evalNats, $stepBase, $lock, $offTotal, $trainMark
     $dest = if ($formal) { $logPath } else { $detailPath }
     Add-Content -LiteralPath $dest -Encoding utf8 -Value (
         "[{0} {1}] {2}" -f $tag, (Get-Date -Format 'HH:mm:ss'), $line)
@@ -1422,15 +1512,29 @@ for (; $seg -lt $Segments; $seg++) {
     & $savedState $ModelPath
 
     # 只留最近 KeepCkpt 份段检查点，best 不动。
+    # 删权重必须连它的 .qi/.ct/.prev 一起删：.qi 是跟着权重文件名走的段索引，
+    # 单独留下就是孤儿文件（24 MB/段，跑一千段能积出 24 GB，把盘吃干）。
     $ckeys = Get-ChildItem -LiteralPath $OutDirPath -Filter 'ckpt_*.state' |
         Sort-Object LastWriteTime -Descending
     if ($ckeys.Count -gt $KeepCkpt) {
-        $ckeys | Select-Object -Skip $KeepCkpt | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+        $ckeys | Select-Object -Skip $KeepCkpt | ForEach-Object {
+            $w = $_.FullName
+            Remove-Item -LiteralPath $w -Force
+            foreach ($sx in @('.qi', '.ct', '.prev', '.ckpt')) {
+                if (Test-Path -LiteralPath ($w + $sx)) { Remove-Item -LiteralPath ($w + $sx) -Force }
+            }
+        }
     }
     $bkeys = Get-ChildItem -LiteralPath $OutDirPath -Filter 'best_*.state' |
         Sort-Object LastWriteTime -Descending
     if ($bkeys.Count -gt 3) {
-        $bkeys | Select-Object -Skip 3 | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+        $bkeys | Select-Object -Skip 3 | ForEach-Object {
+            $w = $_.FullName
+            Remove-Item -LiteralPath $w -Force
+            foreach ($sx in @('.qi', '.ct', '.prev', '.ckpt')) {
+                if (Test-Path -LiteralPath ($w + $sx)) { Remove-Item -LiteralPath ($w + $sx) -Force }
+            }
+        }
     }
 }
 
