@@ -96,3 +96,9 @@ _scratch/
 
 # 包实例自己的运行数据（分发出去的包会用它）
 pack-data/
+
+# 旧安全引擎（120 个文件 / 1030 KB）：本地留着，不入库、不进包
+# 它已不在任何运行路径上（唯一入口 native_tools/http.py 的 detect_waf 已拆除），
+# 但整套攻击链（利用链、后渗透、爆破、载荷库）属于"武器库"，开源包里不该有。
+# 要用的时候以"逻辑留、内容走内容包"的方式重写，不整包搬回来。
+/src/architecture/libertas/security/legacy_security/
