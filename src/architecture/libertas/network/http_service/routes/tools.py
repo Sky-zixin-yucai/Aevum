@@ -24,12 +24,14 @@ from typing import Any, Dict, List, Tuple
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from libertas.tools.tool_library import flags, launcher
+
 from ..runtime import SESSION_COOKIE
 
 router = APIRouter(prefix="/api", tags=["tools"])
 
 PLACEHOLDER_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
-DANGLING_FLAG_RE = re.compile(r"(?:^|\s)-(?=\s|$)")
+
 CONFIRM_RISKS = ("medium_risk", "high_risk", "destructive")
 
 
@@ -71,10 +73,28 @@ def _merged_params(tool, params: Dict[str, Any]) -> Dict[str, Any]:
     return merged
 
 
-def _preflight(library, tool, params: Dict[str, Any]) -> Tuple[List[str], Dict[str, Any], str]:
-    """执行前自检：返回（问题清单，补齐默认值后的参数，拼出来的命令）。
+LOOPBACK_TARGETS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
 
-    这里**不修模板**。模板坏就报坏，让 C4 去补派生 flag，绝不猜。
+
+def _via_note(via: str, params: Dict[str, Any]) -> str:
+    """如实说明这次到底在哪台机器上跑的。
+
+    WSL 里的 127.0.0.1 是 WSL 自己，不是 Windows：不说清楚，"本机端口 closed"
+    会被读成"Windows 上的服务没起"，这就是在骗人。
+    """
+    if via != f"wsl:{launcher.WSL_DISTRO}":
+        return ""
+    if _target_of(params).strip().lower() in LOOPBACK_TARGETS:
+        return (f"这次在 WSL({launcher.WSL_DISTRO}) 里执行：目标 127.0.0.1/localhost 指 WSL 自己，"
+                "不是 Windows 上的服务；要打 Windows 上的端口得填宿主 IP。")
+    return f"这次在 WSL({launcher.WSL_DISTRO}) 里执行。"
+
+
+def _preflight(library, tool, params: Dict[str, Any]) -> Tuple[List[str], Dict[str, Any], str, str]:
+    """执行前自检：返回（问题清单，补齐默认值后的参数，拼出来的命令，走法）。
+
+    这里**不修模板**：模板里的旗标由 flags 表翻译，表里没有的 token 原样留下，
+    自检把它报出来，绝不猜。
     """
     problems: List[str] = []
     merged = _merged_params(tool, params)
@@ -88,6 +108,7 @@ def _preflight(library, tool, params: Dict[str, Any]) -> Tuple[List[str], Dict[s
 
     command = getattr(tool, "command", "") or ""
     built = ""
+    via = ""
     if command:
         try:
             built = library.executor._build_command(command, merged).strip()
@@ -97,15 +118,17 @@ def _preflight(library, tool, params: Dict[str, Any]) -> Tuple[List[str], Dict[s
             left = sorted(set(PLACEHOLDER_RE.findall(built)))
             if left:
                 problems.append("命令模板占位符没有填充: " + ", ".join(left))
-            if DANGLING_FLAG_RE.search(built):
+            dangling = flags.dangling_flags(built)
+            if dangling:
                 problems.append("命令里有空 flag（派生占位符被模板吞掉）: " + built)
-        binary = command.split()[0].strip('"')
-        if binary and shutil.which(binary) is None:
-            problems.append(f"本机没有安装 {binary}")
+        # 本机有二进制就在本机跑；本机没有但 WSL 里有，就走 WSL 跑同一行命令
+        via, binary = launcher.resolve_via(built or command)
+        if binary and not via:
+            problems.append(f"本机和 WSL({launcher.WSL_DISTRO}) 都没有安装 {binary}")
     else:
         problems.append("这个工具没有命令模板，也没有 handler")
 
-    return problems, merged, built
+    return problems, merged, built, via
 
 
 def _public_tool(tool) -> Dict[str, Any]:
@@ -129,9 +152,11 @@ def _archive(request: Request, user, tool_name: str, params: Dict[str, Any],
     """把这一次执行原样写进扫描记忆。失败不吞结果，只标记 archive_error。"""
     memory = _memory(request)
     raw = result.raw_output or ""
+    via = (result.metadata or {}).get("via", "")
     header = [
         f"[{tool_name}] target={_target_of(params) or '-'}",
         f"command: {command or '-'}",
+        f"via: {via or 'local'}",
         f"exit_code: {result.return_code}  duration_ms: {round(result.duration_ms, 1)}"
         f"  status: {result.status}",
     ]
@@ -152,6 +177,7 @@ def _archive(request: Request, user, tool_name: str, params: Dict[str, Any],
                 "exit_code": result.return_code,
                 "duration_ms": round(result.duration_ms, 1),
                 "actor": getattr(user, "username", "") or "human",
+                "via": (result.metadata or {}).get("via", ""),
                 "raw_bytes": len(raw.encode("utf-8")),
                 "note": "content 是全文；context.raw_output 由记忆系统截到 5000 字",
             },
@@ -172,7 +198,7 @@ def _execute_sync(request: Request, user, tool_name: str, params: Dict[str, Any]
     if tool is None:
         return 404, {"success": False, "error": f"工具不存在: {tool_name}"}
 
-    problems, merged, built = _preflight(library, tool, params)
+    problems, merged, built, via = _preflight(library, tool, params)
     if problems:
         return 409, {
             "success": False,
@@ -180,6 +206,7 @@ def _execute_sync(request: Request, user, tool_name: str, params: Dict[str, Any]
             "tool": tool_name,
             "command": built,
             "params": merged,
+            "via": via,
             "blocked": problems,
             "error": "执行前自检没通过，未执行：" + "；".join(problems),
         }
@@ -193,6 +220,7 @@ def _execute_sync(request: Request, user, tool_name: str, params: Dict[str, Any]
             "risk_level": getattr(tool, "risk_level", ""),
             "command": built,
             "params": merged,
+            "via": via,
             "error": f"{tool_name} 属于 {getattr(tool, 'risk_level', '')}，需要 confirm:true 才执行",
         }
 
@@ -202,6 +230,7 @@ def _execute_sync(request: Request, user, tool_name: str, params: Dict[str, Any]
         caller_type="human",
     )
     command = (result.metadata or {}).get("command", built)
+    via = (result.metadata or {}).get("via", via)
     archive = _archive(request, user, tool_name, merged, command, result)
 
     payload = {
@@ -210,6 +239,8 @@ def _execute_sync(request: Request, user, tool_name: str, params: Dict[str, Any]
         "status": result.status,
         "command": command,
         "params": merged,
+        "via": via,
+        "note": _via_note(via, merged),
         "exit_code": result.return_code,
         "duration_ms": round(result.duration_ms, 1),
         "stdout": result.raw_output or "",
@@ -284,7 +315,8 @@ async def tools_check(request: Request):
             command = getattr(tool, "command", "") or ""
             binary = command.split()[0].strip('"') if command else getattr(tool, "name", "")
             try:
-                if binary and shutil.which(binary):
+                # 本机没有但 WSL 里有，也算能跑：不把可用的工具报成"没装"
+                if binary and launcher.resolve_via(binary)[0]:
                     count += 1
             except Exception:
                 pass
@@ -319,11 +351,12 @@ async def tools_suggest(request: Request):
     extracted = _extract_params(text)
     suggestions = []
     for tool in _suggest(request, text):
-        problems, merged, built = _preflight(library, tool, extracted)
+        problems, merged, built, via = _preflight(library, tool, extracted)
         suggestions.append({
             **_public_tool(tool),
             "params": merged,
             "command": built,
+            "via": via,
             "blocked": problems,
             "ready": not problems,
             "needs_confirm": _needs_confirm(tool),
@@ -379,7 +412,7 @@ async def tools_execute_text(request: Request):
         if key in declared:
             merged[key] = value
 
-    problems, merged, built = _preflight(library, tool, merged)
+    problems, merged, built, via = _preflight(library, tool, merged)
     if not payload.get("confirm"):
         # 回显：把要执行的 CallRequest 原样交回去，等签字
         return {

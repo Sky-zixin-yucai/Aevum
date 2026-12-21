@@ -45,7 +45,7 @@ class NetworkSecurityTools:
             examples=[{"input": {"target": "192.168.1.1", "ports": "1-1000", "scan_type": "syn"}}],
             tags=["端口扫描", "nmap", "信息收集"],
             timeout=120.0,
-            command="nmap -{scan_type_flag} -p {ports} -{timing} {xml_flag} {target}",
+            command="nmap {scan_type_flag} -p {ports} {timing_flag} {xml_flag} {target}",
             output_parser="nmap_xml",
         ))
 
@@ -102,7 +102,7 @@ class NetworkSecurityTools:
             returns="目录扫描结果",
             tags=["目录扫描", "dirb", "web扫描"],
             timeout=600.0,
-            command="dirb {url} {wordlist} -X {extensions}",
+            command="dirb {url} {wordlist} {extensions_flag}",
             output_parser="text",
         ))
 
@@ -142,7 +142,7 @@ class NetworkSecurityTools:
             returns="DNS查询结果",
             tags=["dns", "信息收集", "域名"],
             timeout=30.0,
-            command="dig {record_type} {domain} {server}",
+            command="dig {domain} {record_type} {dns_server_flag}",
             output_parser="text",
         ))
 
@@ -161,7 +161,7 @@ class NetworkSecurityTools:
             returns="HTTP响应头信息",
             tags=["http", "信息收集", "安全头"],
             timeout=30.0,
-            command="curl -sI -{method} {url} {redirect_flag}",
+            command="curl -sI -X {method} {url} {redirect_flag}",
             output_parser="key_value",
         ))
 
@@ -180,7 +180,7 @@ class NetworkSecurityTools:
             returns="DNS查询详细结果",
             tags=["dns", "dig", "信息收集"],
             timeout=30.0,
-            command="dig {domain} {record_type} {dns_server}",
+            command="dig {domain} {record_type} {dns_server_flag}",
             output_parser="text",
         ))
 
@@ -220,7 +220,7 @@ class NetworkSecurityTools:
             returns="Ping结果，包含延迟和丢包率",
             tags=["ping", "网络", "连通性"],
             timeout=30.0,
-            command="ping -c {count} -W {timeout} {target}",
+            command="ping {ping_count_flag} {ping_wait_flag} {target}",
             output_parser="text",
         ))
 
@@ -279,7 +279,7 @@ class NetworkSecurityTools:
             returns="网络连接列表",
             tags=["netstat", "网络", "连接"],
             timeout=10.0,
-            command="netstat -tulnp",
+            command="netstat {netstat_flag}",
             output_parser="table",
         ))
 
@@ -306,7 +306,7 @@ class NetworkSecurityTools:
             tags=["暴力破解", "hydra", "密码"],
             timeout=600.0,
             requires_confirmation=True,
-            command="hydra -l {username} -P {wordlist} {target} {service} -t {threads}",
+            command="hydra -l {username} {password_flag} {wordlist_flag} {target} {service} -t {threads}",
             output_parser="text",
         ))
 

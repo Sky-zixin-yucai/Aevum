@@ -13,6 +13,7 @@ import uuid
 
 from .registry import ToolRegistry
 from .models import ToolResult
+from . import flags, launcher
 
 class ToolExecutor:
     """工具执行器 - 同步/异步执行、超时控制、重试、沙箱"""
@@ -112,7 +113,8 @@ class ToolExecutor:
                         cmd = self._build_command(tool.command, parameters)
                         # 命令原文留痕：扫描记忆要存的就是"到底发了什么"
                         result.metadata["command"] = cmd
-                        output, return_code, error = self._run_command(cmd, actual_timeout)
+                        output, return_code, error, via = self._run_command(cmd, actual_timeout)
+                        result.metadata["via"] = via
                         result.raw_output = output
                         result.return_code = return_code
                         if return_code != 0:
@@ -207,25 +209,24 @@ class ToolExecutor:
         return results
 
     def _build_command(self, template: str, parameters: Dict) -> str:
-        """构建命令行"""
-        cmd = template
-        for key, value in parameters.items():
-            placeholder = "{" + key + "}"
-            if placeholder in cmd:
-                if isinstance(value, bool):
-                    cmd = cmd.replace(placeholder, "" if value else "")
-                elif isinstance(value, list):
-                    cmd = cmd.replace(placeholder, " ".join(str(v) for v in value))
-                else:
-                    cmd = cmd.replace(placeholder, str(value))
-        # 移除未填充的可选参数占位符
-        cmd = re.sub(r'\{[^}]+\}', '', cmd)
-        return cmd.strip()
+        """构建命令行：派生 flag 与平台分叉都交给 flags.render。
 
-    def _run_command(self, command: str, timeout: Optional[float]) -> Tuple[str, int, str]:
-        """运行命令行"""
+        原实现把不认识的可选占位符一律删空，于是 `-{scan_type_flag}` 变成孤零零的 `-`，
+        `{headers_flag}` 连片段一起消失。现在只删"值"，旗标由表翻译。
+        """
+        return flags.render(template, parameters)
+
+    def _run_command(self, command: str, timeout: Optional[float]) -> Tuple[str, int, str, str]:
+        """运行命令行。返回（输出, 返回码, 错误, 走法）。
+
+        走法由 launcher 决定：本机有二进制就在本机跑，本机没有但 kali-linux WSL 里有，
+        就用 `wsl -d kali-linux bash -lc` 跑同一行命令 —— 模板是 POSIX 写法，不需要改。
+        """
+        argv, via = launcher.argv_for(command)
         try:
-            if os.name == 'nt':
+            if argv is not None:
+                proc = subprocess.run(argv, capture_output=True, timeout=timeout)
+            elif os.name == 'nt':
                 # 不要 text=True：Windows 控制台输出是 OEM 代码页（cp936/cp437），
                 # 先按 utf-8 解一遍就成了乱码，下面的 safe_decode 再救也救不回来。
                 proc = subprocess.run(
@@ -237,11 +238,11 @@ class ToolExecutor:
                     timeout=timeout, executable='/bin/bash'
                 )
             # 不请求 text=True：由 safe_decode 级联解码，避免 Windows 中文环境按 cp936 解码 UTF-8 输出
-            return safe_decode(proc.stdout), proc.returncode, safe_decode(proc.stderr)
+            return safe_decode(proc.stdout), proc.returncode, safe_decode(proc.stderr), via
         except subprocess.TimeoutExpired:
             raise
         except Exception as e:
-            return "", -1, str(e)
+            return "", -1, str(e), via
 
     def get_stats(self) -> Dict[str, Any]:
         return {
