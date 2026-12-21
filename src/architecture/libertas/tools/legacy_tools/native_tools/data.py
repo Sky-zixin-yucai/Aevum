@@ -48,7 +48,9 @@ from .http_crawl import *
 from .misc import *
 from .scan import *
 from .scan_advanced import *
-from .security_payloads import *
+# 这里原来还有 `from .security_payloads import *`——那个文件是载荷库
+# （武器原著），已经不随包分发，模块本身不存在了。留着这行会让整个
+# native_tools 包导入失败（下面 NATIVE_TOOLS 一个都跑不了），所以删掉。
 from .web_vuln import *
 from .web_vuln_checks import *
 
@@ -452,23 +454,15 @@ NATIVE_TOOLS = {
         "params": {"url": "目标URL", "timeout": "超时时间(默认8秒)"},
         "category": "Web安全",
     },
-    "reverse_shell": {
-        "fn": native_reverse_shell,
-        "description": "反向Shell生成器（Bash/Python/Perl/PHP/Ruby/NetCat/PowerShell等8种语言，15+Payload）",
-        "params": {"ip": "攻击机IP", "port": "攻击机端口(默认4444)", "language": "语言(all/bash/python/php/nc/powershell/perl/ruby)"},
-        "category": "利用工具",
-    },
-    "webshell_generator": {
-        "fn": native_webshell_generator,
-        "description": "WebShell生成器（PHP/ASP/ASPX/JSP，一句话木马+加密变形，15+模板）",
-        "params": {"language": "语言(all/php/asp/aspx/jsp)", "password": "连接密码(默认cmd)"},
-        "category": "利用工具",
-    },
-    "payload_obfuscator": {
-        "fn": native_payload_obfuscator,
-        "description": "Payload混淆器（Base64/Hex/Unicode/ROT13/URL/字符拼接/反转/ASCII数组/双重编码，9种混淆方式）",
-        "params": {"payload": "要混淆的Payload", "method": "混淆方式(all/base64/hex/unicode/rot13/url/char/reverse/ascii/double)"},
-        "category": "利用工具",
+    # 这里原来有三个条目：reverse_shell / webshell_generator / payload_obfuscator。
+    # 它们的实现在 security_payloads（载荷库）里，那个库不随包分发、函数已不存在。
+    # 按「包里不带武器」的原则，这三个工具不注册：能力留给用户自己装的内容包，
+    # 不由我们发一份"一键生成反弹 shell"。
+    "cors_exploit": {
+        "fn": native_cors_exploit,
+        "description": "CORS漏洞利用POC生成（自动窃取数据，含漏洞原理/检测/修复建议）",
+        "params": {"target_url": "目标URL", "victim_cookie": "受害者Cookie(可选)"},
+        "category": "漏洞利用",
     },
     "cors_exploit": {
         "fn": native_cors_exploit,

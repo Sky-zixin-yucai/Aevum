@@ -234,13 +234,17 @@ def native_http_fingerprint(url: str, timeout: float = 10) -> Dict[str, Any]:
 
         tech_detail = [{"name": t, "confidence": tech_scores[t]} for t in techs]
 
-        # WAF指纹检测
+        # WAF指纹检测：表不在包里，用户没导入就诚实地说「没判定」，
+        # 不能拿空列表冒充「判定过、没有 WAF」。
         wafs = []
+        waf_state = "no-table"
         try:
-            from libertas.security.legacy_security.waf_fingerprint import detect_waf
-            wafs = detect_waf(resp.status, headers, body=body)
+            from libertas.security import waf_table
+            if waf_table.available():
+                wafs = waf_table.detect(resp.status, headers, body=body)
+                waf_state = "checked"
         except Exception:
-            pass
+            waf_state = "error"
 
         # 版本识别：从Server头、X-Powered-By头、meta generator提取版本号
         versions = {}
@@ -263,8 +267,9 @@ def native_http_fingerprint(url: str, timeout: float = 10) -> Dict[str, Any]:
                              "tech_detail": tech_detail,
                              "versions": versions,
                              "wafs": wafs,
+                             "waf_state": waf_state,
                              "response_time": round(elapsed, 3)},
-                       raw=f"HTTP {resp.status}\nServer: {server}\nTitle: {title}\nTech: {', '.join(techs) if techs else '未检测到'}\nVersions: {', '.join(f'{k} {v}' for k, v in versions.items()) if versions else '未检测到'}\nWAF: {', '.join(w['name'] for w in wafs) if wafs else '未检测到'}")
+                       raw=f"HTTP {resp.status}\nServer: {server}\nTitle: {title}\nTech: {', '.join(techs) if techs else '未检测到'}\nVersions: {', '.join(f'{k} {v}' for k, v in versions.items()) if versions else '未检测到'}\nWAF: {', '.join(w['name'] for w in wafs) if wafs else ('未检测到' if waf_state == 'checked' else '未导入指纹表，未判定')}")
     except urllib.error.HTTPError as e:
         return _result("native_http_fingerprint", url, True,
                        data={"url": url, "status_code": e.code, "headers": dict(e.headers)},

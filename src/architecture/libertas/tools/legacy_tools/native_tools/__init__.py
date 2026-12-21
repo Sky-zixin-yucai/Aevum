@@ -16,7 +16,8 @@ from .web_vuln import *
 from .web_vuln_checks import *
 from .creds import *
 from .misc import *
-from .security_payloads import *
+# `security_payloads`（载荷库）已不随包分发，模块不存在；这行会让整个
+# native_tools 导入失败，故删除。
 from .exploit_builders import *
 from .exploit_helpers import *
 from .args import *
