@@ -7,12 +7,19 @@
 ## 启动
 
 ```powershell
+python mrhua.py serve          # 仓库根，Windows 与 macOS 同一条命令
+python mrhua.py check          # 起不来时先跑这个：解释器、依赖、数据目录、配置路径、端口
+```
+
+`mrhua.py` 只是把 `src/architecture` 放进 import 路径再调本包，参数
+`--host` / `--port` / `--data-dir` / `--open` / `--reload` 见 `python mrhua.py serve -h`。
+等价的底层写法（需要在 `src/architecture` 下执行）：
+
+```powershell
 D:\venv\Scripts\python.exe -m libertas.network.http_service
 ```
 
-需要在 `src/architecture` 下执行（`libertas` 是包名），或直接用
-`ops/scripts/serve-mrhua.ps1`。默认监听 `config.yaml` 的 `server.host` /
-`server.port`（`0.0.0.0:33652`），可用 `--host` / `--port` 覆盖。
+默认监听 `config.yaml` 的 `server.host` / `server.port`（`0.0.0.0:33652`），可用 `--host` / `--port` 覆盖。
 
 页面入口：`http://127.0.0.1:33652/interface/web/mrhua/`
 接口文档：`http://127.0.0.1:33652/api/docs`
