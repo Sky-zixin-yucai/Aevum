@@ -202,6 +202,16 @@ BP_PPF mem_i64 bp_rel(mem_i64 d, mem_i64 w)
 #ifndef BP_MEM_M32_DEFINED
 #define BP_MEM_M32_DEFINED
 typedef mem_i32 mem_m32;
+/*
+ * 动量账（m/v）的类型。设备侧由 lang_dev.h 定义同一个名字，这里给主机侧
+ * 补上：BP_DEVICE 分支才 include 那份头，主机侧只编这一份文件时原本没有
+ * 这条 typedef，301 行往后所有 bp_opt 声明都报"未定义标识符"。
+ * 两边必须是同一条 typedef，否则同一步在主机与卡上的矩精度不一致。
+ */
+#ifndef BP_OPT_DEFINED
+#define BP_OPT_DEFINED
+typedef double bp_opt;
+#endif
 #endif
 #ifdef BP_DEVICE
 __device__ mem_i32 bp_meta_cap = 0;
