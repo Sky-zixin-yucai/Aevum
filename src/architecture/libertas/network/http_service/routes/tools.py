@@ -845,6 +845,51 @@ def _clean_target(raw: str) -> str:
     return text
 
 
+def _sniff_service(host: str, port: int, timeout: float = 4.0) -> Dict[str, Any]:
+    """连上去打个招呼，判断这个口上到底是什么服务。
+
+    只做两件安全的事：先等一会儿看对方愿不愿意先说话（SSH/MySQL 会先报门），
+    对方不说就发一句最普通的 HTTP 请求。整个过程没有认证、没有写操作，
+    拿到什么算什么；对方不理就老实返回 unknown，不猜。
+    """
+    kind, banner = "unknown", ""
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            first = b""
+            try:
+                first = sock.recv(256)
+            except OSError:
+                first = b""
+            if not first:
+                # 对端不说话：多半是等客户端先开口（HTTP / Redis 都这样）
+                sock.sendall(f"GET / HTTP/1.0\r\nHost: {host}\r\n\r\n".encode("ascii", "ignore"))
+                try:
+                    first = sock.recv(512)
+                except OSError:
+                    first = b""
+            banner = first.decode("utf-8", "replace").strip()
+    except Exception as exc:
+        return {"kind": "unreachable", "banner": "", "note": f"{type(exc).__name__}: {exc}"}
+
+    low = banner.lower()
+    if banner.startswith("HTTP/"):
+        kind = "http"
+    elif low.startswith("ssh-"):
+        kind = "ssh"
+    elif banner.startswith("-ERR") or banner.startswith("+PONG") or banner.startswith("+OK"):
+        kind = "redis"
+    elif banner.startswith("$") or "redis_version" in low:
+        kind = "redis"
+    elif "mysql_native_password" in low or "caching_sha2_password" in low:
+        kind = "mysql"
+    elif low.startswith("220 ") or low.startswith("220-"):
+        kind = "ftp"
+    elif banner.startswith("RFB"):
+        kind = "vnc"
+    return {"kind": kind, "banner": banner[:160], "note": ""}
+
+
 def _aim_sync(request: Request, user, target: str, scheme: str = "https") -> Dict[str, Any]:
     findings: List[Dict[str, str]] = []
     checks: List[Dict[str, Any]] = []
@@ -871,6 +916,20 @@ def _aim_sync(request: Request, user, target: str, scheme: str = "https") -> Dic
         })
         return payload
 
+    def finish() -> Dict[str, Any]:
+        findings.sort(key=lambda item: _LEVEL_ORDER.get(item.get("level", "info"), 9))
+        counts = {level: sum(1 for f in findings if f.get("level") == level)
+                  for level in ("high", "medium", "low", "info")}
+        return {
+            "success": True,
+            "target": target,
+            "ips": ips,
+            "findings": findings,
+            "counts": counts,
+            "checks": checks,
+            "scope_note": "只检查了这一个目标；确认它是你自己的资产再往下看结论。",
+        }
+
     # 1. 解析：目标到底落在哪个 IP 上
     ips: List[str] = []
     try:
@@ -887,6 +946,52 @@ def _aim_sync(request: Request, user, target: str, scheme: str = "https") -> Dic
             "title": "解析结果",
             "evidence": f"{host} → " + "、".join(ips[:6]),
         })
+
+    # 1.5 指定了端口时，先问一句这个口上是什么。不是网站就别按网站去查：
+    # 用 curl 去敲一个 Redis 口，对方不回 HTTP，只会一直等，最后什么结论都没有。
+    if port:
+        sniff = _sniff_service(host, port)
+        checks.append({
+            "tool": "service_sniff",
+            "command": f"TCP 连接 {host}:{port} + 一句只读问候",
+            "success": sniff.get("kind") != "unreachable",
+            "exit_code": 0 if sniff.get("kind") != "unreachable" else 1,
+            "duration_ms": None,
+            "stdout": f"kind={sniff.get('kind')} banner={sniff.get('banner') or ''}",
+            "stderr": sniff.get("note") or "",
+            "hint": "",
+        })
+        kind = sniff.get("kind") or "unknown"
+        if kind not in ("http", "unknown"):
+            names = {"redis": "Redis", "mysql": "MySQL", "ssh": "SSH",
+                     "ftp": "FTP", "vnc": "VNC"}
+            label = names.get(kind, kind)
+            findings.append({
+                "level": "info",
+                "title": f"{port} 口上是 {label}，不是网站",
+                "evidence": f"问候得到：{sniff.get('banner') or '（无内容）'}",
+            })
+            if kind == "redis":
+                findings.append({
+                    "level": "medium",
+                    "title": "Redis 没设密码就能发命令",
+                    "evidence": f"{port} 口上不用认证就回了 {sniff.get('banner')}："
+                                "任何人连上去都能读走全部数据，也能拿去写计划任务",
+                })
+            elif kind == "mysql":
+                findings.append({
+                    "level": "medium",
+                    "title": "MySQL 直接对公网报门",
+                    "evidence": "连上去就能拿到握手包和版本：数据库不该由外面直接摸到，"
+                                "建议只走内网或跳板",
+                })
+            findings.append({
+                "level": "info",
+                "title": "所以没做网站检查",
+                "evidence": "这个口不是 HTTP，安全头、敏感路径这些查了也没有意义，"
+                            "要查网站请给域名或 http:// 地址",
+            })
+            return finish()
 
     # 2. 响应与安全头（先按目标协议试，连不上再退另一半）
     head = run("http_headers", {"url": base_url, "method": "GET", "follow_redirects": True},
@@ -1051,25 +1156,16 @@ def _aim_sync(request: Request, user, target: str, scheme: str = "https") -> Dic
         for port in opened:
             level, note = _AIM_PORT_NOTES.get(port, ("medium", f"{port} 对外开着：确认这是不是业务需要的口"))
             findings.append({"level": level, "title": f"端口 {port} 对外开放", "evidence": note})
-    elif ports.get("success") and not port:
-        findings.append({"level": "info", "title": "常见端口没有对外开放",
-                         "evidence": f"只查了 {_AIM_PORTS} 这几个，不代表全端口都关"})
-    else:
-        findings.append({"level": "low", "title": "端口检查没跑成",
-                         "evidence": ports.get("hint") or ports.get("stderr") or ports.get("error") or ""})
+    elif not port:
+        if ports.get("success"):
+            findings.append({"level": "info", "title": "常见端口没有对外开放",
+                             "evidence": f"只查了 {_AIM_PORTS} 这几个，不代表全端口都关"})
+        else:
+            findings.append({"level": "low", "title": "端口检查没跑成",
+                             "evidence": ports.get("hint") or ports.get("stderr")
+                                         or ports.get("error") or "没有返回内容"})
 
-    findings.sort(key=lambda item: _LEVEL_ORDER.get(item.get("level", "info"), 9))
-    counts = {level: sum(1 for f in findings if f.get("level") == level)
-              for level in ("high", "medium", "low", "info")}
-    return {
-        "success": True,
-        "target": target,
-        "ips": ips,
-        "findings": findings,
-        "counts": counts,
-        "checks": checks,
-        "scope_note": "只检查了这一个目标；确认它是你自己的资产再往下看结论。",
-    }
+    return finish()
 
 
 @router.post("/tools/execute_text")
