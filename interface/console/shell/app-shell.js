@@ -387,12 +387,16 @@
                     const st = ($('term-filter-status') || {}).value || 'all';
                     const kw = (($('term-search') || {}).value || '').trim().toLowerCase();
                     const onlyTools = $('term-only-tools') && $('term-only-tools').dataset.on === '1';
-                    return { src, st, kw, onlyTools };
+                    // 还没接后端的窗口会一直轮询，回一堆 501。默认藏起来，
+                    // 否则真正的运行记录会被这些空跑淹掉，找不到。
+                    const hideMissing = !($('term-hide-501') && $('term-hide-501').dataset.off === '1');
+                    return { src, st, kw, onlyTools, hideMissing };
                 }
 
                 function filtered() {
                     const f = currentFilter();
                     return log.filter(e => {
+                        if (f.hideMissing && (e.status === 501 || e.status === 404)) return false;
                         if (f.onlyTools && !e.isTool) return false;
                         if (f.src !== 'all' && e.source !== f.src) return false;
                         if (f.st === 'ok' && !(e.ok === true)) return false;
@@ -431,6 +435,9 @@
                 function render() {
                     const listEl = $('term-list');
                     if (!listEl) return;
+                    // 列表每秒都在长新记录；重绘时把滚动位置带回来，
+                    // 不然正看着一条，下一拍就被顶回去，点也点不中。
+                    const keepScroll = listEl.scrollTop;
                     const cnt = $('term-count');
                     if (cnt) cnt.textContent = filtered().length + ' / ' + log.length + ' 条';
                     const rows = filtered();
@@ -464,6 +471,7 @@
                         html += '</div></div>';
                     });
                     setH('term-list', html);
+                    listEl.scrollTop = keepScroll;
                     $('term-list').querySelectorAll('[data-term-id]').forEach(el => {
                         el.onclick = () => { selectedId = parseInt(el.getAttribute('data-term-id'), 10); render(); showDetail(); };
                     });
@@ -536,6 +544,13 @@
                         el.dataset.on = el.dataset.on === '1' ? '0' : '1';
                         el.style.background = el.dataset.on === '1' ? '#6a4c93' : '#f3e5f5';
                         el.style.color = el.dataset.on === '1' ? '#fff' : '#6a4c93';
+                        render();
+                    });
+                    btn('term-hide-501', () => {
+                        const el = $('term-hide-501');
+                        el.dataset.off = el.dataset.off === '1' ? '0' : '1';
+                        el.style.background = el.dataset.off === '1' ? '#fff' : '#6a4c93';
+                        el.style.color = el.dataset.off === '1' ? '#6a4c93' : '#fff';
                         render();
                     });
                     btn('term-copy', () => {
@@ -8328,7 +8343,10 @@ const entries = asArray(data.items || data.entries);
                             hashOutput.textContent = md5(text);
                         } else {
                             const buf = new TextEncoder().encode(text);
-                            const hashBuf = await crypto.subtle.digest(algo.replace('-', ''), buf);
+                            // WebCrypto 只认带连字符的名字（SHA-256 / SHA-1 / SHA-512），
+                            // 以前这里是 algo.replace('-','')，浏览器直接抛
+                            // 「Algorithm: Unrecognized name」，三个 SHA 全都不出结果。
+                            const hashBuf = await crypto.subtle.digest(algo, buf);
                             hashOutput.textContent = Array.from(new Uint8Array(hashBuf)).map(b => b.toString(16).padStart(2,'0')).join('');
                         }
                     });
@@ -10301,8 +10319,8 @@ const results = asArray(data.results);
                 // MrHua 内部不设订阅入口：订阅只保留 3D 桌面的原生窗口，避免入口重复。
                 // governance 的统计/角色接口本轮已接上；它不进 /api/capabilities 的
                 // 三项 READY_TOOLS（部署脚本仍检查 count:3），所以前端单独保留。
-                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'wanshare', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes'];
-                const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes'];
+                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools'];
+                const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools'];
                 const ORB_TOOLS = ORB_TOOLS_ALL.filter(t => BACKEND_READY_FALLBACK.includes(t.id));
                 // 工具窗口的唯一来源：任务栏 / Exposé / 启动器都从这里取，避免多处登记漂移
                 window.MR_ORB_TOOLS = ORB_TOOLS;
