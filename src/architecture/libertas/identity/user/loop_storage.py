@@ -473,6 +473,9 @@ class LoopStorageMixin:
                 now,
                 now,
             )
+            # INSERT 需要 13 列（含 created_at=values[-2]）；UPDATE 只写 12 列，
+            # created_at 不在更新列里，直接拼整条 values 会多绑一个参数。
+            update_values = values[:11] + values[12:]
             if row:
                 conn.execute(
                     """UPDATE loop_subscriptions SET
@@ -481,7 +484,7 @@ class LoopStorageMixin:
                        unsubscribe_token_hash=?, unsubscribe_token_enc=?, status=?,
                        confirmed_at=0, unsubscribed_at=0, updated_at=?
                        WHERE subscription_id=?""",
-                    values + (subscription_id,),
+                    update_values + (subscription_id,),
                 )
             else:
                 conn.execute(

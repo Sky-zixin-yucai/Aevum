@@ -12,14 +12,16 @@
     var SCRIPTS_URL = './js/scripts.json';
 
     function fetchJSON(url) {
-        return fetch(url).then(function (response) {
+        // 清单本身也要绕缓存：manifest/scripts 被浏览器缓存后，
+        // 改了 partials 或脚本顺序页面还是按旧清单装载，问题极难定位。
+        return fetch(url, { cache: 'no-store' }).then(function (response) {
             if (!response.ok) throw new Error(url + ' 读取失败：HTTP ' + response.status);
             return response.json();
         });
     }
 
     function fetchText(url) {
-        return fetch(url).then(function (response) {
+        return fetch(url, { cache: 'no-store' }).then(function (response) {
             if (!response.ok) throw new Error(url + ' 读取失败：HTTP ' + response.status);
             return response.text();
         });

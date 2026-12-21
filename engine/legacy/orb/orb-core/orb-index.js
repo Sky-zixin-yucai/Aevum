@@ -16,17 +16,21 @@
 'use strict';
 
 (function () {
-  // 本文件位于 engine/legacy/orb/orb-core/，模块分布在同级上级目录。
-  // 旧加载器可能从不同页面路径引入，这里按脚本自身 URL 推导 orb 根目录，
-  // 不再依赖页面地址。
+  // 本文件位于 engine/legacy/orb/orb-core/，模块分布在**上一级** orb/ 里。
+  // 目录名由 core 改成 orb-core 后，写死 /core/ 匹配不上，BASE 会退化成整条 src，
+  // 拼出 orb-index.jsorb-math/orb-math.js 这种坏地址。按脚本自身 URL 推导后，
+  // 必须再剥掉末尾的 orb-core/，否则会拼成 orb-core/orb-math/...（同样 404）。
   const BASE = (function () {
     const script = document.currentScript || Array.prototype.slice
       .call(document.getElementsByTagName('script'))
       .filter(function (s) { return /orb-index\.js(?:\?|$)/.test(s.src); })[0];
     if (script && script.src) {
-      return script.src.replace(/\/core\/orb-index\.js(?:\?.*)?$/, '/');
+      const dir = script.src.replace(/[^/]*$/, '');       // .../orb/orb-core/
+      return /\/orb-core\/$/.test(dir)
+        ? dir.replace(/orb-core\/$/, '')                   // .../orb/
+        : dir;
     }
-    return '../';
+    return '/engine/legacy/orb/';
   })();
 
   // 严格按依赖顺序排列。
