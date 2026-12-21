@@ -4,11 +4,12 @@
 
 - 通知中心：记录里出现失败（status=error）或任务完成，就在这里弹一条；
   人读过的会留在盘上，未读数走 /api/notifications/stats。
-- 事件告警：规则自己对记录判定。目前**真有数据源**的只有四种：
+- 事件告警：规则自己对记录判定。真有数据源的现在是五种：
   scan_failed（记录失败）、task_completed（任务完成）、
+  brute_force（身份认证记下的登录失败，见 routes/auth.py）、
   disk_full / high_cpu（现取 psutil，不编数）。
-  另外几种（端口扫描、新设备、暴力破解、广域网消息）本机拿不到入向流量，
-  存规则时会在通知里明说「已保存但没有数据源」，不会假装会响。
+  端口扫描、新设备、广域网消息本机拿不到入向流量，存规则时会在通知里
+  明说「已保存但没有数据源」，不会假装会响。
 """
 
 from __future__ import annotations
@@ -36,13 +37,14 @@ router = APIRouter(prefix="/api", tags=["inbox"])
 _lock = threading.Lock()
 _rate: Dict[str, List[float]] = {}
 
-_SUPPORTED_EVENTS = {"scan_failed", "disk_full", "high_cpu", "task_completed"}
+_SUPPORTED_EVENTS = {"scan_failed", "disk_full", "high_cpu", "task_completed", "brute_force"}
 _NO_SOURCE_EVENTS = {
     "port_scan_detected": "端口扫描检测（需要入向流量，本机没有采集）",
     "new_device": "新设备上线（需要局域网发现，尚未实现）",
-    "brute_force": "暴力破解尝试（需要登录日志采集，尚未实现）",
     "wan_message": "广域网新消息（/api/wan 未实现）",
 }
+# 没写阈值的事件给个默认节奏，否则「暴力破解」会每错一次弹一条，人就不看了。
+_DEFAULT_THRESHOLD = {"brute_force": "3次/分钟"}
 _SOURCE_CATEGORY = {
     "工具箱": "tool", "HTTP请求": "scan", "任务中心": "task",
     "系统监控": "system", "终端": "system", "代码编辑器": "system",
@@ -177,18 +179,22 @@ def _threshold(value: str, default: float) -> float:
 
 
 def _rate_allow(rule: Dict[str, Any]) -> bool:
-    """阈值写成「3次/分钟」就限流，留空则每次都放。"""
+    """阈值含「次」时，意思是「累计满 N 次才响一条」，不是「每分钟最多 N 条」。
+
+    写反过一次：原先是「窗口里还没满 N 条就放行」，于是第一次失败就弹，
+    真正被爆破的时候反而被限住。现在是每满 N 次响一次（N、2N、3N…）。
+    """
     text = str(rule.get("threshold") or "")
+    if "次" not in text:
+        text = _DEFAULT_THRESHOLD.get(str(rule.get("event") or ""), "")
     if "次" not in text:
         return True
     limit = int(_threshold(text, 1)) or 1
     now = time.time()
     window = _rate.setdefault(rule["id"], [])
     window[:] = [ts for ts in window if now - ts <= 60]
-    if len(window) >= limit:
-        return False
     window.append(now)
-    return True
+    return len(window) % limit == 0
 
 
 def _fire(rule: Dict[str, Any], event: str, details: str, record_id: str = "") -> None:
@@ -228,6 +234,8 @@ def evaluate_record(record: Dict[str, Any]) -> None:
             _fire(rule, event, f"{title or kind} 失败：{target or record.get('command', '')}".strip(), record.get("id", ""))
         elif event == "task_completed" and kind == "task" and status == "done":
             _fire(rule, event, f"任务完成：{title}", record.get("id", ""))
+        elif event == "brute_force" and kind == "auth_failed":
+            _fire(rule, event, f"{title}（来源 {target or '未知'}）", record.get("id", ""))
 
 
 def evaluate_monitor() -> None:
@@ -315,5 +323,6 @@ record_store.add_listener(lambda record: (
     notify(f"{record.get('title') or record.get('kind')} 失败",
            f"{record.get('source')} · {record.get('target') or record.get('command', '')}",
            "warning", _SOURCE_CATEGORY.get(record.get("source", ""), "system"))
-    if record.get("status") == "error" else None
+    # 登录失败只走 alert 规则（默认 3 次/分钟），否则每错一次密码就弹一条通知。
+    if record.get("status") == "error" and record.get("kind") != "auth_failed" else None
 ))

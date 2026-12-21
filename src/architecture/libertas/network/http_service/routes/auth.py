@@ -18,6 +18,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from ..runtime import SESSION_COOKIE
+from . import records as record_store
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -145,13 +146,21 @@ async def login(request: Request):
     payload = await _json(request)
     username = str(payload.get("username") or "").strip()
     password = str(payload.get("password") or "")
+    ip = request.client.host if request.client else ""
     session, message = runtime.users.login(
         username,
         password,
-        ip=request.client.host if request.client else "",
+        ip=ip,
         user_agent=request.headers.get("user-agent", ""),
     )
     if session is None:
+        # 失败也留痕：这是「暴力破解」告警唯一的数据源，界面上不写这条，
+        # 那条规则就永远是「已保存但不会响」。
+        record_store.append_record(
+            source="身份认证", kind="auth_failed", title=f"登录失败：{username or '(空用户名)'}",
+            status="error", command="POST /api/auth/login", target=ip,
+            tags=["auth", "login_failed"], raw=message,
+        )
         return JSONResponse({"success": False, "error": message}, status_code=401)
     response = JSONResponse({"success": True, "username": username})
     _attach_session(response, session.token)

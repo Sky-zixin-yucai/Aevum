@@ -1174,6 +1174,9 @@
                         _preloginOK = !!window.MR_PUBLIC_PAGE || !!window.MR_EMBED_WANSHARE || !!_st.isLoggedIn || _st.checked !== true;
                     } catch (e) { _preloginOK = true; }
                     if (!_preloginOK && MR_PRELOGIN_WINDOWS.indexOf(id) === -1) {
+                        // 记住「本来想开哪个窗口」，登录成功后自动补开。
+                        // 否则重启服务后点任何窗口都跳到认证页，看着像窗口坏了。
+                        window.__mrPendingWindow = id;
                         id = 'identity';
                     }
 const win = document.getElementById('win-' + id);
@@ -13835,6 +13838,13 @@ const transfers = asArray(data.transfers);
                             if (typeof updateUserInfo === 'function') updateUserInfo(d.username);
                             if (typeof window.__mrRefreshCapabilities === 'function') window.__mrRefreshCapabilities();
                             setTimeout(loadIdentity, 800);
+                            // 刚才被登录门禁挡下的那个窗口，登录完补开回来。
+                            setTimeout(() => {
+                                const pending = window.__mrPendingWindow;
+                                if (!pending) return;
+                                window.__mrPendingWindow = '';
+                                try { WindowManager.openWindow(pending); } catch (e) {}
+                            }, 900);
                         } else { result.innerHTML = '<span style="color:#e53935;">❌ ' + escapeHtml(d.error || '失败') + '</span>'; }
                     } catch(e) { result.innerHTML = '<span style="color:#e53935;">❌ 网络错误</span>'; }
                     btn.disabled = false; btn.textContent = '登录';
@@ -13903,6 +13913,12 @@ const transfers = asArray(data.transfers);
                                 if (typeof updateUserInfo === 'function') updateUserInfo(d.username);
                                 if (typeof window.__mrRefreshCapabilities === 'function') window.__mrRefreshCapabilities();
                                 setTimeout(loadIdentity, 800);
+                                setTimeout(() => {
+                                    const pending = window.__mrPendingWindow;
+                                    if (!pending) return;
+                                    window.__mrPendingWindow = '';
+                                    try { WindowManager.openWindow(pending); } catch (e) {}
+                                }, 900);
                             } else if (result) {
                                 result.innerHTML = '<span style="color:#e53935;">' + escapeHtml(d.error || '登录失败') + '</span>';
                             }
@@ -15615,7 +15631,7 @@ const slow = asArray(d.slow_events);
                                         </div>
                                         ${n.message ? `<div style="font-size:0.8rem;color:#666;margin-top:3px;line-height:1.5;">${escHtml(n.message)}</div>` : ''}
                                         <div style="margin-top:5px;display:flex;gap:8px;">
-                                            ${!n.read ? `<button class="notif-read-btn" data-id="${n.id}" style="padding:2px 10px;border:1px solid #c8e6c9;border-radius:10px;background:#fff;color:#43a047;cursor:pointer;font-size:0.72rem;">✓ 已读</button>` : ''}
+                                            ${!n.read ? `<button class="notif-read-btn" data-id="${n.id}" style="padding:2px 10px;border:1px solid #c8e6c9;border-radius:10px;background:#fff;color:#43a047;cursor:pointer;font-size:0.72rem;">标为已读</button>` : ''}
                                             <button class="notif-del-btn" data-id="${n.id}" style="padding:2px 10px;border:1px solid #ffcdd2;border-radius:10px;background:#fff;color:#e53935;cursor:pointer;font-size:0.72rem;">删除</button>
                                         </div>
                                     </div>
