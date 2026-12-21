@@ -86,9 +86,25 @@ def hash_file(path: str) -> Tuple[str, int]:
     return h.hexdigest(), size
 
 
-def build_dist_manifest(pack: Dict, zip_name: str) -> Tuple[Dict, str, int]:
-    """包文档：数据落包内，附上这次的构建信息。"""
+def head_commit() -> str:
+    """血缘取当前 HEAD，不取 pack.json 里可能已经过期的那个。"""
+    try:
+        out = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if out.returncode == 0:
+            return out.stdout.decode("utf-8", "replace").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def build_dist_manifest(pack: Dict, zip_name: str, version: str) -> Tuple[Dict, str, int]:
+    """包文档：数据落包内，版本以本次构建为准，附上这次的构建信息。"""
     doc = json.loads(json.dumps(pack))  # 深拷贝
+    doc["version"] = version            # 文件名、MANIFEST、包身份三者必须是同一个版本
+    commit = head_commit() or str(pack.get("source_commit") or "")
+    if commit:
+        doc["source_commit"] = commit
     old_data = doc.get("data") or {}
     doc["data"] = {
         "mode": "inner",
@@ -100,7 +116,7 @@ def build_dist_manifest(pack: Dict, zip_name: str) -> Tuple[Dict, str, int]:
         "at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "from_root": ROOT,
         "zip": zip_name,
-        "wheelhouse": zip_name.endswith(".zip"),
+        "source_commit": commit,
     }
     text = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
     return doc, text, len(text.encode("utf-8"))
@@ -138,7 +154,7 @@ def main() -> int:
         + (f"（{wheel_dir}）" if wheels else "（没有，跳过）"))
 
     progress(12, "写包文档与清单")
-    pack_doc, pack_text, pack_len = build_dist_manifest(pack, zip_name)
+    pack_doc, pack_text, pack_len = build_dist_manifest(pack, zip_name, version)
 
     if args.dry_run:
         total = sum(os.path.getsize(os.path.join(ROOT, f)) for f in files) + wheel_bytes + pack_len
@@ -193,7 +209,7 @@ def main() -> int:
         doc = {
             "pack_id": pack_id,
             "version": version,
-            "source_commit": str(pack.get("source_commit") or ""),
+            "source_commit": str(pack_doc.get("source_commit") or ""),
             "built_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "file_count": len(manifest),
             "total_bytes": total_bytes,

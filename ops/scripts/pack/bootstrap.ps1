@@ -37,8 +37,18 @@ if ($DryRun) { $pipArgs += '--dry-run' }
 Write-Host ("执行：{0} {1}" -f $Python, ($pipArgs -join ' '))
 
 & $Python @pipArgs
+if ($LASTEXITCODE -ne 0 -and -not $DryRun) {
+    # 干净的 Windows 上第一次装 impacket 常会死在 Scripts\GetNPUsers.py：
+    # 实时防护正扫这个文件名（Kerberoasting 工具样板），写进去的瞬间被拦，
+    # 报 OSError [Errno 22]。同一份 wheel 再装一次就过。所以只重试一次，
+    # 并且把原因打出来，不假装第一次就成功。
+    Write-Host "第一次安装失败（退出码 $LASTEXITCODE）。若是 Errno 22 卡在 Scripts\*.py，那是杀毒软件在扫；3 秒后重试一次。"
+    Start-Sleep -Seconds 3
+    & $Python @pipArgs
+}
+
 if ($LASTEXITCODE -ne 0) {
-    throw "离线安装失败（退出码 $LASTEXITCODE）。多半是 wheelhouse 里缺某个包，回到打包机重跑 build-wheelhouse.ps1。"
+    throw "离线安装失败（退出码 $LASTEXITCODE）。重试后仍失败：先看上面是不是卡在某个 Scripts\*.py（杀毒拦截，把项目目录加白名单），否则多半是 wheelhouse 里缺包，回打包机重跑 build-wheelhouse.ps1。"
 }
 
 Write-Host "完成。启动：& $Python -X utf8 -m libertas.network.http_service --port 33652（工作目录 src\architecture）"

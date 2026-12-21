@@ -13460,7 +13460,9 @@ const transfers = asArray(data.transfers);
                                 const form = document.getElementById('vm-publish-form');
                                 if (form) form.style.display = 'block';
                             }
-                            html += `<br><span style="color:#888;font-size:0.75rem;">${en ? 'Platform' : '平台'}: ${pd.platform_id} | ${en ? 'Version' : '版本'}: ${pd.version}</span>`;
+                            if (pd && pd.success !== false && pd.platform_id && pd.version) {
+                                html += `<br><span style="color:#888;font-size:0.75rem;">${en ? 'Platform' : '平台'}: ${pd.platform_id} | ${en ? 'Version' : '版本'}: ${pd.version}</span>`;
+                            }
                         } catch(e) {}
                         roleEl.innerHTML = html;
                     } catch(e) {}

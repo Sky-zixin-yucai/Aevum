@@ -47,6 +47,18 @@ def _bad(message: str, status: int = 400):
     return JSONResponse({"success": False, "error": message}, status_code=status)
 
 
+def _role_for(request: Request) -> str:
+    """这份包的所有者就是本机登录的人。
+
+    现在是"应用跑在自己电脑上"的模型：谁登录，谁就拥有这份包，也就有这个窗口里
+    的全部权限。多角色治理（维护者/审核员/仲裁者的投票与撤回）要等发布服务器那一层
+    （P5）才有意义——在那之前假装按角色分级，只会把维护者挡在自己机器的门外。
+    """
+    runtime = request.app.state.runtime
+    user = runtime.user_by_token(request.cookies.get(SESSION_COOKIE, ""))
+    return "owner" if user is not None else "guest"
+
+
 def _not_wired(what: str, batch: str):
     return JSONResponse(
         {"success": False, "code": "NOT_WIRED",
@@ -84,9 +96,12 @@ async def release_current(request: Request):
     if not _current_user(request):
         return _bad("未登录", 401)
     installed = _installed_info()
+    role = _role_for(request)
     return {
         "success": True,
         "installed": installed,
+        "role": role,
+        "permissions": _manager().get_role_permissions(role),
         "latest": None,
         "update": {
             "has_update": False,
