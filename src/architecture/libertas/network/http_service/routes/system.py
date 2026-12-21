@@ -384,3 +384,192 @@ async def report_error(request: Request):
     if message:
         terminal.warn(f"[前端] {message}", "mrhua")
     return {"success": True}
+
+
+# ── 开发者工具 · 系统自检 ─────────────────────────────────────────
+# 「自检」只回答两件事：这台机器跑这个包缺什么、缺的怎么补。
+# 依赖清单只留这份包真的会用到的那几个，不从 pyproject 全量搬运 ——
+# 把一堆可选重包列成红叉，只会让人误以为不装就跑不起来。
+_CHECK_PY = (
+    ("fastapi", "FastAPI", "fastapi", "HTTP 服务框架（网关本体）", True),
+    ("uvicorn", "Uvicorn", "uvicorn", "ASGI 服务器", True),
+    ("pydantic", "Pydantic", "pydantic", "请求与配置模型", True),
+    ("requests", "Requests", "requests", "HTTP 客户端（对外探测）", True),
+    ("psutil", "psutil", "psutil", "进程与资源数据", True),
+    ("jieba", "jieba", "jieba", "中文分词（记忆与检索）", True),
+    ("httpx", "httpx", "httpx", "异步 HTTP（部分工具）", False),
+    ("bs4", "BeautifulSoup", "beautifulsoup4", "HTML 解析（抓取类）", False),
+    ("jwt", "PyJWT", "pyjwt", "JWT 解码", False),
+    ("numpy", "NumPy", "numpy", "数值计算（分析类）", False),
+    ("PIL", "Pillow", "pillow", "图片处理", False),
+    ("networkx", "NetworkX", "networkx", "图算法（知识图谱）", False),
+    ("pypinyin", "pypinyin", "pypinyin", "拼音检索", False),
+    ("snownlp", "SnowNLP", "snownlp", "中文情感（可选分析）", False),
+)
+
+# 系统命令只查「有没有」，以及在不在 PATH 里；装不装是用户自己的事。
+_CHECK_CMD = (
+    ("git", "版本控制", "https://git-scm.com/downloads"),
+    ("curl", "HTTP 调试", "系统自带；Windows 10+ 已内置 curl.exe"),
+    ("node", "前端脚本调试", "https://nodejs.org/"),
+    ("openssl", "证书与加密调试", "Git 自带 openssl；或装 OpenSSL"),
+    ("ssh", "远程登录", "Windows 可选功能里的 OpenSSH 客户端"),
+)
+
+
+def _dep_version(pip_name: str) -> str:
+    try:
+        from importlib import metadata
+
+        return metadata.version(pip_name)
+    except Exception:  # noqa: BLE001 - 拿不到版本不影响「装没装」的判断
+        return ""
+
+
+def _find_with_pydeps(module: str, extra: str) -> bool:
+    """在「系统环境 + 包的 pydeps」里找模块，找不到也把 sys.path 还原。"""
+    import importlib.util
+    import sys
+
+    saved = list(sys.path)
+    try:
+        if extra and extra not in sys.path:
+            sys.path.insert(0, extra)
+        return importlib.util.find_spec(module) is not None
+    except Exception:  # noqa: BLE001 - 坏掉的半装模块不该把自检整个带崩
+        return False
+    finally:
+        sys.path[:] = saved
+
+
+def _pydeps_dir() -> str:
+    try:
+        from libertas.tools.legacy_tools.tool_installer import pydeps as store
+
+        return str(store.directory())
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+@router.get("/system/check")
+async def system_check(request: Request):
+    """开发者工具「🩺 自检」：Python 依赖、系统命令、包完整性，一次报清。"""
+    import platform
+
+    runtime = _runtime(request)
+    if runtime.user_by_token(request.cookies.get("libertas_session", "")) is None:
+        return JSONResponse({"success": False, "error": "未登录"}, status_code=401)
+
+    extra = _pydeps_dir()
+    python_deps = []
+    for module, name, pip_name, desc, required in _CHECK_PY:
+        installed = _find_with_pydeps(module, extra)
+        python_deps.append({
+            "name": name,
+            "pip_name": pip_name,
+            "import_name": module,
+            "desc": desc,
+            "installed": installed,
+            "version": _dep_version(pip_name) if installed else "",
+            "required": required,
+        })
+
+    system_commands = []
+    for cmd, desc, hint in _CHECK_CMD:
+        path = shutil.which(cmd) or ""
+        version = ""
+        if path:
+            try:
+                import subprocess
+
+                done = subprocess.run([path, "--version"], capture_output=True, timeout=5)
+                raw = (done.stdout or done.stderr or b"").decode("utf-8", "replace").strip()
+                version = raw.splitlines()[0][:80] if raw else "已安装"
+            except Exception:  # noqa: BLE001
+                version = "已安装"
+        system_commands.append({
+            "name": cmd,
+            "desc": desc,
+            "installed": bool(path),
+            "path": path,
+            "version": version,
+            "install_hint": "" if path else hint,
+        })
+
+    missing_required = [d for d in python_deps if d["required"] and not d["installed"]]
+    missing_optional = [d for d in python_deps if not d["required"] and not d["installed"]]
+    missing_cmds = [c for c in system_commands if not c["installed"]]
+
+    return {
+        "success": True,
+        "deps": {
+            "python_version": platform.python_version(),
+            "os": platform.system() + " " + platform.release(),
+            "platform": platform.platform(),
+            "python_deps": python_deps,
+            "system_commands": system_commands,
+            "missing_required": len(missing_required),
+            "missing_optional": len(missing_optional),
+            "missing_commands": len(missing_cmds),
+            "all_required_ok": not missing_required,
+            "pydeps_dir": extra,
+        },
+        "integrity": _pack_integrity(),
+        "generated_at": int(time.time()),
+    }
+
+
+def _pack_integrity() -> Dict[str, Any]:
+    """包完整性：只看「少了就跑不起来」的那几个文件，用包内相对路径报。"""
+    required = (
+        "pack.json",
+        "src/architecture/libertas/network/http_service/app.py",
+        "interface/web/mrhua/index.html",
+        "interface/console/shell/app-shell.js",
+    )
+    try:
+        from libertas.workspace import pack
+
+        root = pack.root()
+    except Exception:  # noqa: BLE001
+        return {"intact": False, "missing_files": list(required), "root": ""}
+    missing = [rel for rel in required if not (root / rel).is_file()]
+    return {"intact": not missing, "missing_files": missing, "root": str(root)}
+
+
+@router.post("/system/install_dep")
+async def system_install_dep(request: Request):
+    """补一个 Python 依赖：装进包自己的 pydeps，不碰系统 Python。
+
+    只允许自检清单里的包 —— 这个接口不该变成「远程传什么就装什么」的通道。
+    """
+    runtime = _runtime(request)
+    if runtime.user_by_token(request.cookies.get("libertas_session", "")) is None:
+        return JSONResponse({"success": False, "error": "未登录"}, status_code=401)
+    try:
+        payload = await request.json()
+    except Exception:  # noqa: BLE001
+        payload = {}
+    pip_name = str(payload.get("pip_name") or "").strip()
+    hit = next((row for row in _CHECK_PY if row[2].lower() == pip_name.lower()), None)
+    if hit is None:
+        return JSONResponse({"success": False, "error": "不在自检清单里，拒绝安装"}, status_code=400)
+    module, _name, spec, _desc, _required = hit
+
+    from libertas.tools.legacy_tools.tool_installer import pydeps as store
+
+    done = store.install(spec)
+    state = store.status(module)
+    ok = bool(done.get("ok")) and bool(state.get("installed"))
+    if ok:
+        return {
+            "success": True,
+            "message": "%s 已装进 %s" % (spec, store.directory()),
+            "version": state.get("version", ""),
+        }
+    raw = str(done.get("output", "")) or str(state.get("error", "")) or "未拿到输出"
+    suggestion = "可以手动执行：pip install --target <pack-data>/pydeps %s" % spec
+    if store.looks_blocked(raw):
+        suggestion = ("本机安全软件拦下了这个包的文件。要用就把 %s 加进排除项，"
+                      "或换台机器装；包本身不受影响。" % store.directory())
+    return {"success": False, "error": raw, "suggestion": suggestion}

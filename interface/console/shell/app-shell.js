@@ -8413,16 +8413,24 @@ const entries = asArray(data.items || data.entries);
                 const regexText = document.getElementById('dt-regex-text');
                 const regexOutput = document.getElementById('dt-regex-output');
                 function runRegex() {
+                    const pattern = regexPattern.value;
+                    if (!pattern) { regexOutput.textContent = '输入正则表达式后自动匹配'; return; }
                     try {
-                        const flags = Array.from(document.querySelectorAll('.dt-regex-flag:checked')).map(c => c.value).join('');
-                        const re = new RegExp(regexPattern.value, flags);
+                        // matchAll 要求带 g，否则直接抛 TypeError —— 界面只给了 i/m/s
+                        // 三个开关，所以 g 在这里统一补上，别让每次输入都变成一条错误。
+                        let flags = Array.from(document.querySelectorAll('.dt-regex-flag:checked')).map(c => c.value).join('');
+                        if (flags.indexOf('g') === -1) flags += 'g';
+                        const re = new RegExp(pattern, flags);
                         const matches = [...regexText.value.matchAll(re)];
                         if (!matches.length) { regexOutput.textContent = '无匹配'; return; }
                         let out = '匹配 ' + matches.length + ' 处:\n';
                         matches.slice(0, 20).forEach((m, i) => {
-                            out += '#' + (i+1) + ' [' + m.index + ':' + (m.index + m[0].length) + '] ' + m[0].substring(0, 80) + '\n';
+                            out += '#' + (i+1) + ' [' + m.index + ':' + (m.index + m[0].length) + '] '
+                                + JSON.stringify(m[0].substring(0, 80)) + '\n';
+                            if (m.length > 1) out += '  分组: ' + JSON.stringify(m.slice(1)) + '\n';
                             if (m.groups) out += '  命名分组: ' + JSON.stringify(m.groups) + '\n';
                         });
+                        if (matches.length > 20) out += '… 只显示前 20 处\n';
                         regexOutput.textContent = out;
                     } catch(e) { regexOutput.textContent = '正则错误: ' + e.message; }
                 }
