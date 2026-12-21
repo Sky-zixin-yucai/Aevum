@@ -10322,8 +10322,8 @@ const results = asArray(data.results);
                 // MrHua 内部不设订阅入口：订阅只保留 3D 桌面的原生窗口，避免入口重复。
                 // governance 的统计/角色接口本轮已接上；它不进 /api/capabilities 的
                 // 三项 READY_TOOLS（部署脚本仍检查 count:3），所以前端单独保留。
-                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox'];
-                const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox'];
+                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots'];
+                const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots'];
                 const ORB_TOOLS = ORB_TOOLS_ALL.filter(t => BACKEND_READY_FALLBACK.includes(t.id));
                 // 工具窗口的唯一来源：任务栏 / Exposé / 启动器都从这里取，避免多处登记漂移
                 window.MR_ORB_TOOLS = ORB_TOOLS;
@@ -16685,50 +16685,72 @@ const snaps = asArray(d.snapshots);
                         loadSnaps();
                     });
                 };
-                document.getElementById('snap-create')?.addEventListener('click', async ()=>{
+                async function onCreateClick() {
                     const label = document.getElementById('snap-label').value;
                     await fetch('/api/snapshots/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label})});
                     document.getElementById('snap-label').value=''; loadSnaps();
-                });
-                document.getElementById('snap-check')?.addEventListener('click', async ()=>{
+                }
+                async function onCheckClick() {
                     const r = await fetch('/api/snapshots/check'); const d = await r.json();
                     const el = document.getElementById('snap-changes');
-                    if (d.added||d.modified||d.deleted) {
+                    if (!el) return;
+                    const line = (icon, name, list) => (list && list.length)
+                        ? `<div style="margin-top:4px;">${icon} ${name} ${list.length} 个：<span style="color:#555;">${list.slice(0,4).map(escHtml).join('、')}${list.length>4?' …':''}</span></div>` : '';
+                    const body = line('🆕','新增',d.added) + line('✏️','修改',d.modified) + line('🗑️','删除',d.deleted);
+                    if (body) {
                         el.innerHTML = `<div style="padding:10px;background:#fff3e0;border-radius:8px;font-size:0.8rem;">
-                            🆕 新增 ${d.added?.length||0} | ✏️ 修改 ${d.modified?.length||0} | 🗑️ 删除 ${d.deleted?.length||0}
+                            ${body}
+                            ${d.base ? `<div style="margin-top:6px;color:#999;font-size:0.72rem;">对比基准：${escHtml(d.base.label)}（${escHtml(d.base.time)}）</div>` : ''}
                         </div>`;
                     } else el.innerHTML = '<div style="padding:10px;background:#e8f5e9;border-radius:8px;font-size:0.8rem;">✅ 无变更</div>';
-                });
-                // 自动快照开关
-                const autoBtn = document.getElementById('snap-auto-toggle');
+                }
                 async function refreshAutoBtn() {
+                    const btn = document.getElementById('snap-auto-toggle');
+                    if (!btn) return;
                     try {
                         const r = await fetch('/api/snapshots/auto');
                         const d = await r.json();
                         if (d.success) {
                             const on = d.enabled;
-                            autoBtn.textContent = on ? '⚙️ 自动快照: 开启' : '⚙️ 自动快照: 关闭';
-                            autoBtn.style.borderColor = on ? '#43a047' : '#ddd';
-                            autoBtn.style.color = on ? '#43a047' : '#666';
-                            autoBtn.style.background = on ? '#e8f5e9' : '#fff';
-                            autoBtn.dataset.on = on ? '1' : '0';
+                            btn.textContent = on ? '⚙️ 自动快照: 开启' : '⚙️ 自动快照: 关闭';
+                            btn.style.borderColor = on ? '#43a047' : '#ddd';
+                            btn.style.color = on ? '#43a047' : '#666';
+                            btn.style.background = on ? '#e8f5e9' : '#fff';
+                            btn.dataset.on = on ? '1' : '0';
                         }
                     } catch(e) {}
                 }
-                autoBtn?.addEventListener('click', async ()=>{
-                    const cur = autoBtn.dataset.on === '1';
-                    const next = !cur;
-                    autoBtn.disabled = true;
+                async function onAutoClick() {
+                    const btn = document.getElementById('snap-auto-toggle');
+                    if (!btn) return;
+                    const next = btn.dataset.on !== '1';
+                    btn.disabled = true;
                     try {
                         await fetch('/api/snapshots/auto', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:next})});
                     } catch(e) {}
-                    autoBtn.disabled = false;
+                    btn.disabled = false;
                     refreshAutoBtn();
-                });
+                }
+                // 窗口是按需注入的：绑定放在 window-opened 之后再做一次，
+                // 否则 IIFE 跑的时候元素还不存在，按钮就永远是死的（onclick 重复赋值是安全的）。
+                function bindSnapWindow() {
+                    const c = document.getElementById('snap-create');
+                    const k = document.getElementById('snap-check');
+                    const a = document.getElementById('snap-auto-toggle');
+                    if (c) c.onclick = onCreateClick;
+                    if (k) k.onclick = onCheckClick;
+                    if (a) a.onclick = onAutoClick;
+                    return Boolean(c || k || a);
+                }
+                bindSnapWindow();
                 refreshAutoBtn();
                 let _snapsLoaded = false;
                 document.addEventListener('click', (e) => { if (e.target.closest('[data-window="snapshots"]') && !_snapsLoaded) { _snapsLoaded = true; loadSnaps(); } });
-                document.addEventListener('window-opened', (ev) => { if (ev.detail.id === 'snapshots') { _snapsLoaded = false; setTimeout(loadSnaps, 100); } });
+                document.addEventListener('window-opened', (ev) => {
+                    if (ev.detail.id !== 'snapshots') return;
+                    _snapsLoaded = false;
+                    setTimeout(() => { bindSnapWindow(); refreshAutoBtn(); loadSnaps(); }, 100);
+                });
             })();
 
             // ========== AI规则编写器 ==========

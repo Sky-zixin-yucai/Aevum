@@ -2,7 +2,8 @@
         <div class="window-header"><span class="title">📸 快照与回滚</span><div class="window-controls"><button class="btn-minimize">─</button><button class="btn-maximize">☐</button><button class="btn-close">✕</button></div></div>
         <div class="window-body" style="padding:16px;overflow-y:auto;">
             <div style="background:#e8f5e9;border:1px solid #a5d6a7;border-radius:10px;padding:10px 14px;margin-bottom:14px;font-size:0.82rem;color:#2e7d32;">
-                修改配置、更新工具或调整权限前创建快照，出错时一键回滚。快照包含代码和配置文件。
+                修改配置、更新工具或调整权限前创建快照，出错时一键回滚。快照存的是仓库里<b>被 git 跟踪的代码与配置</b>（含未提交的改动）；<br>
+                <span style="color:#7b6a4a;">不进快照的：.gitignore 里的运行数据（记录、日志、WSL 里的东西）。回滚前会自动再拍一份备份，回滚本身也能退回来；只改工作区，不动暂存区。</span>
             </div>
             <div style="display:flex;gap:8px;margin-bottom:14px;">
                 <input type="text" id="snap-label" placeholder="快照说明（如：更新工具前）" style="flex:1;padding:8px 12px;border:1px solid #ddd;border-radius:8px;font-size:0.85rem;">

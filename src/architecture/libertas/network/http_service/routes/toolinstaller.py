@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse
 
 from ..runtime import SESSION_COOKIE
 from . import records as record_store
+from . import snapshots as snapshot_store
 
 router = APIRouter(prefix="/api", tags=["toolinstaller"])
 
@@ -169,6 +170,17 @@ async def toolinstaller_install(request: Request, name: str):
     if not _wsl_available():
         return JSONResponse({"success": False, "error": "本机没有 wsl，无法安装"}, status_code=503)
 
+    # 装了快照功能之后，「更新工具前自动拍一份」才真的有东西可拍；
+    # 开关在快照窗口里，默认关，没开就什么都不做。
+    snapshot_note = ""
+    if snapshot_store._auto_enabled():
+        snap = snapshot_store.create_snapshot(
+            "自动：安装 %s 前" % item["display_name"],
+            owner=getattr(user, "username", "") or "", kind="auto",
+        )
+        snapshot_note = snap["snapshot"]["id"] if snap.get("success") else \
+            "自动快照失败：" + str(snap.get("error", ""))
+
     started = time.time()
     try:
         done = subprocess.run(
@@ -199,6 +211,7 @@ async def toolinstaller_install(request: Request, name: str):
         "output": "\n".join(tail),
         "elapsed_ms": int((time.time() - started) * 1000),
         "website": item["website"],
+        "snapshot": snapshot_note,
     }
 
 
