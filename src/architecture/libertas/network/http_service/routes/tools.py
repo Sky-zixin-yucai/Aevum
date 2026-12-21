@@ -128,12 +128,39 @@ def _align(tool, params: Dict[str, Any], text: str = "") -> Dict[str, Any]:
     return aligned
 
 
+_NUMERIC_TYPES = {"integer", "int", "number", "float"}
+
+
+def _coerce(tool, params: Dict[str, Any]) -> Dict[str, Any]:
+    """按工具声明的类型把字符串改回真类型。
+
+    卡片上的参数框永远是字符串（"443"），而工具声明的 port 是 integer：
+    不在这里收一次，校验就会判"参数不合法"，工具根本没跑，看着像工具坏了。
+    """
+    out = dict(params or {})
+    for param in getattr(tool, "parameters", []) or []:
+        name = getattr(param, "name", "")
+        value = out.get(name)
+        if not isinstance(value, str):
+            continue
+        ptype = str(getattr(param, "type", "") or "").lower()
+        text = value.strip()
+        if ptype in _NUMERIC_TYPES and text:
+            try:
+                out[name] = int(text) if ptype in ("integer", "int") else float(text)
+            except ValueError:
+                pass
+        elif ptype == "boolean" and text.lower() in ("true", "false"):
+            out[name] = text.lower() == "true"
+    return out
+
+
 def _merged_params(tool, params: Dict[str, Any], text: str = "") -> Dict[str, Any]:
     merged = _align(tool, params, text)
     for param in getattr(tool, "parameters", []) or []:
         if param.name not in merged and param.default is not None:
             merged[param.name] = param.default
-    return merged
+    return _coerce(tool, merged)
 
 
 LOOPBACK_TARGETS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
@@ -337,13 +364,53 @@ def _extract_params(text: str) -> Tuple[Dict[str, str], str]:
         return {}, f"{type(exc).__name__}: {exc}"
 
 
-def _suggest(request: Request, text: str, limit: int = 5) -> List[Dict[str, Any]]:
+def _token_hit(token: str, haystack: str) -> bool:
+    """词面命中。中文不靠空格断句：「的响应头」整串匹配不上「HTTP响应头信息」，
+    所以中文词再拆成两字滑窗各试一次——只算一次分，不按命中次数累加。"""
+    if not token or not haystack:
+        return False
+    if token in haystack:
+        return True
+    if re.search(r"[\u4e00-\u9fff]", token) and len(token) > 2:
+        return any(token[i:i + 2] in haystack for i in range(len(token) - 1))
+    return False
+
+
+_KEYWORD_TABLE = None
+
+
+def _keywords() -> Dict[str, List[str]]:
+    """装配器里那张手写同义词表（"证书"→openssl/testssl/sslyze），此前一直没被用上。
+
+    只靠名字/描述的字面包含，人的说法一换就漏："证书什么时候到期"里的
+    两字滑窗命中的是代理工具的闲话，真正干这事的工具反而不在候选里。
+    表里写好的同义词按表算重分，不另造结构。
+    """
+    global _KEYWORD_TABLE
+    if _KEYWORD_TABLE is None:
+        try:
+            from libertas.tools.tool_assembler import ToolAssembler
+
+            _KEYWORD_TABLE = {
+                str(k).lower(): [str(x).lower() for x in (v or [])]
+                for k, v in (getattr(ToolAssembler, "SUGGEST_KEYWORDS", {}) or {}).items()
+            }
+        except Exception:
+            _KEYWORD_TABLE = {}
+    return _KEYWORD_TABLE
+
+
+def _suggest(request: Request, text: str, limit: int = 5,
+             extracted: Dict[str, Any] = None) -> List[Dict[str, Any]]:
     """按注册表里的名字/描述/标签打分，纯词面匹配，不经过模型。"""
     library = _library(request)
     if library is None or not text.strip():
         return []
+    if extracted is None:
+        extracted = _extract_params(text)[0]
     lowered = text.lower()
     tokens = [t for t in re.split(r"[\s,，。；;、/]+", lowered) if t]
+    keywords = _keywords()
     scored = []
     for tool in library.list_tools():
         name = (getattr(tool, "name", "") or "").lower()
@@ -352,20 +419,26 @@ def _suggest(request: Request, text: str, limit: int = 5) -> List[Dict[str, Any]
         score = 0
         if name and name in lowered:
             score += 6
+        # 同义词表比"描述里恰好出现过这两个字"可信：直接说"证书"，就该先想到
+        # 干证书这件事的工具，而不是描述里捎带一句证书的代理工具。
+        if any(kw and kw in lowered for kw in keywords.get(name, ())):
+            score += 5
         for token in tokens:
             if len(token) < 2:
                 continue
-            if token in name:
+            if _token_hit(token, name):
                 score += 4
-            if token in desc:
+            if _token_hit(token, desc):
                 score += 2
-            if any(token in tag for tag in tags):
+            if any(_token_hit(token, tag) for tag in tags):
                 score += 2
         if score:
-            # 同名时封装工具优先：裸二进制骨架只有一句 "whois"，没有槽位、没有模板，
-            # 抢到一个域名查询意图也拼不出能跑的命令，只会让人以为后端坏了。
+            # "能不能把这句话变成参数"才是封装工具的价钱：句子里抽到的槽位能落进
+            # 这个工具，就比只会原样跑一句 `whois` 的裸骨架更懂这句话。
             if "external" not in tags:
                 score += 3
+            if _align(tool, extracted, text):
+                score += 8
             scored.append((score, tool))
     scored.sort(key=lambda pair: pair[0], reverse=True)
     return [tool for _, tool in scored[:limit]]
@@ -421,7 +494,7 @@ async def tools_suggest(request: Request):
     library = _library(request)
     extracted, extract_error = _extract_params(text)
     suggestions = []
-    for tool in _suggest(request, text):
+    for tool in _suggest(request, text, extracted=extracted):
         problems, merged, built, via = _preflight(library, tool, extracted, text)
         suggestions.append({
             **_public_tool(tool),
@@ -446,6 +519,42 @@ async def tools_suggest(request: Request):
     }
 
 
+@router.post("/tools/preview")
+async def tools_preview(request: Request):
+    """改参数后重新拼命令：只回显，不执行。
+
+    卡片上的参数是给人改的：想换个记录类型、换根域名，不该逼人重说一句话。
+    拼装只发生在后端，前端不重算模板（否则两处逻辑迟早对不上）。
+    """
+    if _current_user(request) is None:
+        return _unauthorized()
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    payload = payload or {}
+    tool_name = str(payload.get("tool") or "").strip()
+    library = _library(request)
+    tool = library.get_tool(tool_name) if library is not None else None
+    if tool is None:
+        return JSONResponse({"success": False, "error": f"工具不存在: {tool_name}"}, status_code=404)
+    text = str(payload.get("text") or "")
+    params = payload.get("params")
+    if not isinstance(params, dict):
+        params = {}
+    problems, merged, built, via = _preflight(library, tool, params, text)
+    return {
+        "success": True,
+        "tool": tool_name,
+        "params": merged,
+        "command": built,
+        "via": via,
+        "blocked": problems,
+        "ready": not problems,
+        "needs_confirm": _needs_confirm(tool),
+    }
+
+
 @router.post("/tools/execute_text")
 async def tools_execute_text(request: Request):
     user = _current_user(request)
@@ -464,7 +573,7 @@ async def tools_execute_text(request: Request):
     extracted, extract_error = _extract_params(text)
     tool_name = str(payload.get("tool") or "").strip()
     if not tool_name:
-        candidates = _suggest(request, text)
+        candidates = _suggest(request, text, extracted=extracted)
         if not candidates:
             return JSONResponse(
                 {"success": False, "code": "NO_MATCH", "error": f"没有匹配的工具: {text}"},

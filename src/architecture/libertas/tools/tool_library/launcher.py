@@ -55,6 +55,8 @@ def argv_for(command: str) -> Tuple[Optional[list], str]:
     via, _binary = resolve_via(command)
     if via.startswith("wsl:"):
         distro = via.split(":", 1)[1]
-        # 用 bash -lc：模板里有引号、`-oX -`、通配这类只有 shell 才认的东西
-        return ["wsl", "-d", distro, "bash", "-lc", command], via
+        # 用 `-- /bin/sh -c` 而不是 `bash -lc`：模板里确实需要 shell（引号、`-oX -`、
+        # 通配），但 `-l` 要读登录 profile，实测一条 dig 从 2026 ms 掉到 90 ms。
+        # PATH 照旧能找到 /usr/sbin/traceroute、/usr/local/bin/subfinder。
+        return ["wsl", "-d", distro, "--", "/bin/sh", "-c", command], via
     return None, via

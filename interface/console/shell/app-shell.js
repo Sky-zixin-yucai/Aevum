@@ -3467,6 +3467,21 @@ const win = document.getElementById('win-' + id);
                 }
             }
 
+            async function previewToolIntent(toolName, params, text) {
+                try {
+                    const resp = await fetch(API_BASE + '/api/tools/preview', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({tool: toolName, params: params, text: text || ''}),
+                        credentials: 'include'
+                    });
+                    if (!resp.ok) return null;
+                    return await resp.json();
+                } catch (e) {
+                    return null;
+                }
+            }
+
             function renderToolResult(container, data) {
                 const ok = !!data.success;
                 let html = '';
@@ -3492,9 +3507,30 @@ const win = document.getElementById('win-' + id);
                          + toolEsc(data.archive_id) + '</div>';
                 }
                 container.innerHTML = html;
+                // 实战里下一步往往是把原文贴到别处：给个复制按钮，不逼人去划选拖拽
+                if (raw) {
+                    const copyBtn = document.createElement('button');
+                    copyBtn.textContent = '📋 复制原文';
+                    copyBtn.style.cssText = 'margin-top:6px;padding:4px 12px;border:1px solid #d9d9d9;border-radius:6px;'
+                        + 'background:#fff;color:#555;cursor:pointer;font-size:0.76rem;';
+                    copyBtn.onclick = function () {
+                        const done = function () { copyBtn.textContent = '已复制'; };
+                        if (navigator.clipboard && navigator.clipboard.writeText) {
+                            navigator.clipboard.writeText(raw).then(done, function () { copyBtn.textContent = '复制失败'; });
+                        } else {
+                            const ta = document.createElement('textarea');
+                            ta.value = raw;
+                            document.body.appendChild(ta);
+                            ta.select();
+                            try { document.execCommand('copy'); done(); } catch (e) { copyBtn.textContent = '复制失败'; }
+                            document.body.removeChild(ta);
+                        }
+                    };
+                    container.appendChild(copyBtn);
+                }
             }
 
-            async function runToolIntent(body, toolName, params, confirm, text) {
+            async function runToolIntent(body, toolName, params, confirm, text, onDone) {
                 const out = document.createElement('div');
                 out.style.cssText = 'margin-top:8px;';
                 out.textContent = '⏳ 执行中…';
@@ -3518,7 +3554,7 @@ const win = document.getElementById('win-' + id);
                         okBtn.onclick = function () {
                             okBtn.disabled = true;
                             out.textContent = '';
-                            runToolIntent(body, toolName, data.params || params, true, text);
+                            runToolIntent(body, toolName, data.params || params, true, text, onDone);
                         };
                         out.appendChild(okBtn);
                         return;
@@ -3529,58 +3565,141 @@ const win = document.getElementById('win-' + id);
                             + '<ul style="margin:6px 0 0 18px;color:#c0392b;font-size:0.78rem;">'
                             + blocked.map(function (b) { return '<li>' + toolEsc(b) + '</li>'; }).join('')
                             + '</ul>';
+                        if (typeof onDone === 'function') onDone();
                         return;
                     }
                     renderToolResult(out, data);
                 } catch (err) {
                     out.innerHTML = '<div style="color:#c0392b;font-size:0.82rem;">❌ 请求失败：' + toolEsc(err.message) + '</div>';
                 }
+                // 不管成没成，都把按钮交还给人：参数还在，可以改个值再跑
+                if (typeof onDone === 'function') onDone();
             }
 
             function appendToolIntentCard(intent) {
-                const top = intent.top;
                 const said = intent.text || '';
                 const body = toolCardShell('🛠 工具卡');
-                let html = '';
-                html += '<div style="font-size:0.82rem;color:#6b5b95;margin-bottom:6px;">'
-                     + '按你的意图匹配到工具：命令由后端按注册表拼出，AI 没有参与。</div>';
-                html += '<div style="font-weight:600;">🛠 ' + toolEsc(top.name) + '</div>';
-                if (top.description) {
-                    html += '<div style="color:#666;font-size:0.78rem;margin-top:2px;">' + toolEsc(top.description) + '</div>';
-                }
-                html += '<pre style="margin:8px 0 0;padding:8px 10px;background:#fff;border:1px solid #e6e0f8;'
-                     + 'border-radius:8px;font-family:monospace;font-size:0.78rem;white-space:pre-wrap;word-break:break-all;">$ '
-                     + toolEsc(top.command) + '</pre>';
-                html += '<div style="margin-top:6px;font-size:0.74rem;color:#888;">走法 ' + toolEsc(top.via || '-')
-                     + (intent.others && intent.others.length
-                        ? '　｜　另 ' + intent.others.length + ' 个候选：'
-                          + intent.others.map(function (o) { return toolEsc(o.name); }).join('、')
-                        : '') + '</div>';
-                body.innerHTML = html;
+                // 卡片 UI 单独一层：换工具只重画这一层，已经跑出来的结果留在下面
+                const ui = document.createElement('div');
+                body.appendChild(ui);
+                let seq = 0;
 
-                const row = document.createElement('div');
-                row.style.cssText = 'margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;';
-                const runBtn = document.createElement('button');
-                runBtn.textContent = '▶ 执行';
-                runBtn.style.cssText = 'padding:6px 16px;border:none;border-radius:6px;background:#52c41a;'
-                    + 'color:#fff;cursor:pointer;font-size:0.8rem;';
-                runBtn.onclick = function () {
-                    runBtn.disabled = true;
-                    runBtn.textContent = '已发出';
-                    runToolIntent(body, top.name, top.params || {}, false, said);
-                };
-                row.appendChild(runBtn);
-                const skipBtn = document.createElement('button');
-                skipBtn.textContent = '不执行';
-                skipBtn.style.cssText = 'padding:6px 14px;border:1px solid #ccc;border-radius:6px;background:#fff;'
-                    + 'color:#666;cursor:pointer;font-size:0.8rem;';
-                skipBtn.onclick = function () {
-                    runBtn.disabled = true;
-                    skipBtn.disabled = true;
-                    skipBtn.textContent = '已跳过';
-                };
-                row.appendChild(skipBtn);
-                body.appendChild(row);
+                function render(current, others) {
+                    seq += 1;
+                    const uniq = 'tc' + Date.now() + '-' + seq;
+                    const cmdId = uniq + '-cmd';
+                    const noteId = uniq + '-note';
+                    let html = '';
+                    html += '<div style="font-size:0.82rem;color:#6b5b95;margin-bottom:6px;">'
+                         + '按你的意图匹配到工具：命令由后端按注册表拼出，AI 没有参与。</div>';
+                    html += '<div style="font-weight:600;">🛠 ' + toolEsc(current.name) + '</div>';
+                    if (current.description) {
+                        html += '<div style="color:#666;font-size:0.78rem;margin-top:2px;">' + toolEsc(current.description) + '</div>';
+                    }
+                    html += '<pre id="' + cmdId + '" style="margin:8px 0 0;padding:8px 10px;background:#fff;border:1px solid #e6e0f8;'
+                         + 'border-radius:8px;font-family:monospace;font-size:0.78rem;white-space:pre-wrap;word-break:break-all;">$ '
+                         + toolEsc(current.command) + '</pre>';
+                    const names = Object.keys(current.params || {});
+                    if (names.length) {
+                        // 参数直接能改：想换个域名、换个记录类型，不该逼人重说一整句
+                        html += '<div style="margin-top:8px;font-size:0.74rem;color:#888;">参数（可改，改完点执行，命令按新值重拼）</div>';
+                        html += '<div style="display:grid;grid-template-columns:auto 1fr;gap:4px 8px;margin-top:4px;align-items:center;">';
+                        names.forEach(function (k) {
+                            html += '<label style="font-family:monospace;font-size:0.76rem;color:#555;">' + toolEsc(k) + '</label>'
+                                 + '<input data-param="' + toolEsc(k) + '" value="' + toolEsc(current.params[k]) + '"'
+                                 + ' style="padding:4px 8px;border:1px solid #e0d9f5;border-radius:6px;'
+                                 + 'font-family:monospace;font-size:0.76rem;width:100%;box-sizing:border-box;" />';
+                        });
+                        html += '</div>';
+                    }
+                    html += '<div id="' + noteId + '" style="margin-top:6px;font-size:0.74rem;color:#c0392b;"></div>';
+                    html += '<div style="margin-top:6px;font-size:0.74rem;color:#888;">走法 ' + toolEsc(current.via || '-');
+                    if (others && others.length) {
+                        html += '　｜　换个工具：';
+                        html += others.map(function (o, i) {
+                            return '<a href="#" data-alt="' + i + '" style="color:#6b5b95;margin-right:8px;'
+                                 + 'text-decoration:underline;">' + toolEsc(o.name) + '</a>';
+                        }).join('');
+                    }
+                    html += '</div>';
+                    ui.innerHTML = html;
+
+                    const cmdEl = ui.querySelector('#' + cmdId);
+                    const noteEl = ui.querySelector('#' + noteId);
+                    const inputs = ui.querySelectorAll('input[data-param]');
+
+                    function collectParams() {
+                        if (!inputs.length) return current.params || {};
+                        const out = {};
+                        Array.prototype.forEach.call(inputs, function (inp) {
+                            const k = inp.getAttribute('data-param');
+                            let v = inp.value;
+                            if (v === 'true') v = true;
+                            else if (v === 'false') v = false;
+                            out[k] = v;
+                        });
+                        return out;
+                    }
+
+                    let previewTimer = null;
+                    function schedulePreview() {
+                        if (previewTimer) clearTimeout(previewTimer);
+                        previewTimer = setTimeout(async function () {
+                            const data = await previewToolIntent(current.name, collectParams(), said);
+                            if (!data) return;
+                            if (cmdEl) cmdEl.textContent = '$ ' + (data.command || '（这个参数组合拼不出命令）');
+                            if (noteEl) {
+                                noteEl.textContent = (data.blocked && data.blocked.length)
+                                    ? '⛔ ' + data.blocked.join('；') : '';
+                            }
+                        }, 250);
+                    }
+                    Array.prototype.forEach.call(inputs, function (inp) {
+                        inp.addEventListener('change', schedulePreview);
+                    });
+
+                    const row = document.createElement('div');
+                    row.style.cssText = 'margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;';
+                    const runBtn = document.createElement('button');
+                    runBtn.textContent = '▶ 执行';
+                    runBtn.style.cssText = 'padding:6px 16px;border:none;border-radius:6px;background:#52c41a;'
+                        + 'color:#fff;cursor:pointer;font-size:0.8rem;';
+                    runBtn.onclick = function () {
+                        runBtn.disabled = true;
+                        runBtn.textContent = '执行中…';
+                        // 跑完把按钮放回来：参数还在，想换个值再跑一次不用重说一句
+                        runToolIntent(body, current.name, collectParams(), false, said, function () {
+                            runBtn.disabled = false;
+                            runBtn.textContent = '▶ 再执行';
+                        });
+                    };
+                    row.appendChild(runBtn);
+                    const skipBtn = document.createElement('button');
+                    skipBtn.textContent = '不执行';
+                    skipBtn.style.cssText = 'padding:6px 14px;border:1px solid #ccc;border-radius:6px;background:#fff;'
+                        + 'color:#666;cursor:pointer;font-size:0.8rem;';
+                    skipBtn.onclick = function () {
+                        runBtn.disabled = true;
+                        skipBtn.disabled = true;
+                        skipBtn.textContent = '已跳过';
+                    };
+                    row.appendChild(skipBtn);
+                    ui.appendChild(row);
+
+                    // 换工具：把被点的那张提到当前，其余留作候选
+                    Array.prototype.forEach.call(ui.querySelectorAll('a[data-alt]'), function (a) {
+                        a.onclick = function (ev) {
+                            ev.preventDefault();
+                            const idx = Number(a.getAttribute('data-alt'));
+                            const chosen = others[idx];
+                            if (!chosen) return;
+                            const rest = [current].concat(others.filter(function (_, j) { return j !== idx; }));
+                            render(chosen, rest);
+                        };
+                    });
+                }
+
+                render(intent.top, intent.others || []);
             }
 
             async function sendChatStream(message) {

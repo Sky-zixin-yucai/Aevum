@@ -203,6 +203,26 @@ class NetworkSecurityTools:
             output_parser="text",
         ))
 
+        # 6. ssl_cert
+        # 6. SSL证书检查（实战里最常问的一句是"证书什么时候到期"，
+        #    注册表里只有裸 openssl 骨架，拼出来是一条没有任何参数的 `openssl`，
+        #    等于没查。这里补一个真能出证书的工具，模板只做一件事。）
+        self.registry.register(ToolDefinition(
+            name="ssl_cert",
+            description="SSL证书检查，查看HTTPS证书有效期、颁发者、证书链、TLS协议与加密套件",
+            category="recon",
+            risk_level="read_only",
+            parameters=[
+                ToolParameter("host", "string", "目标域名或IP", required=True),
+                ToolParameter("port", "integer", "HTTPS端口", default=443),
+            ],
+            returns="证书信息与TLS握手输出",
+            tags=["ssl", "tls", "证书", "https", "信息收集"],
+            timeout=30.0,
+            command="openssl s_client -connect {host}:{port} -servername {host}",
+            output_parser="text",
+        ))
+
     def _register_network_tools(self):
         """注册网络类工具（ping/traceroute/curl/netstat）"""
         # 1. ping_host

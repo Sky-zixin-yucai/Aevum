@@ -224,18 +224,23 @@ class ToolExecutor:
         """
         argv, via = launcher.argv_for(command)
         try:
+            # stdin 一律关掉：像 `openssl s_client` 这种工具会一直等标准输入，
+            # 继承服务的控制台就等于永远不返回，只能等超时——那不是工具错，是我们没关她的门。
             if argv is not None:
-                proc = subprocess.run(argv, capture_output=True, timeout=timeout)
+                proc = subprocess.run(argv, capture_output=True, timeout=timeout,
+                                      stdin=subprocess.DEVNULL)
             elif os.name == 'nt':
                 # 不要 text=True：Windows 控制台输出是 OEM 代码页（cp936/cp437），
                 # 先按 utf-8 解一遍就成了乱码，下面的 safe_decode 再救也救不回来。
                 proc = subprocess.run(
-                    command, shell=True, capture_output=True, timeout=timeout
+                    command, shell=True, capture_output=True, timeout=timeout,
+                    stdin=subprocess.DEVNULL
                 )
             else:
                 proc = subprocess.run(
                     command, shell=True, capture_output=True,
-                    timeout=timeout, executable='/bin/bash'
+                    timeout=timeout, executable='/bin/bash',
+                    stdin=subprocess.DEVNULL
                 )
             # 不请求 text=True：由 safe_decode 级联解码，避免 Windows 中文环境按 cp936 解码 UTF-8 输出
             return safe_decode(proc.stdout), proc.returncode, safe_decode(proc.stderr), via
