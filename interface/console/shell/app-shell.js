@@ -10322,8 +10322,8 @@ const results = asArray(data.results);
                 // MrHua 内部不设订阅入口：订阅只保留 3D 桌面的原生窗口，避免入口重复。
                 // governance 的统计/角色接口本轮已接上；它不进 /api/capabilities 的
                 // 三项 READY_TOOLS（部署脚本仍检查 count:3），所以前端单独保留。
-                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts'];
-                const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts'];
+                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller'];
+                const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller'];
                 const ORB_TOOLS = ORB_TOOLS_ALL.filter(t => BACKEND_READY_FALLBACK.includes(t.id));
                 // 工具窗口的唯一来源：任务栏 / Exposé / 启动器都从这里取，避免多处登记漂移
                 window.MR_ORB_TOOLS = ORB_TOOLS;
@@ -13624,7 +13624,9 @@ const transfers = asArray(data.transfers);
                                         <div style="font-size:0.75rem;color:#888;">${escapeHtml(w.desc)}</div>
                                         <div style="font-size:0.7rem;color:#aaa;font-family:monospace;">${escapeHtml(w.target_dir)}</div>
                                     </div>
-                                    ${w.installed ? '' : `<button class="wl-download-btn" data-id="${w.id}" style="padding:6px 14px;border:none;border-radius:6px;background:#2196f3;color:#fff;cursor:pointer;font-size:0.8rem;">下载</button>`}
+                                    ${w.installed ? '' : (w.source_ready === false
+                                        ? `<span style="font-size:0.72rem;color:#e53935;">WSL 里没有这个文件</span>`
+                                        : `<button class="wl-download-btn" data-id="${w.id}" style="padding:6px 14px;border:none;border-radius:6px;background:#2196f3;color:#fff;cursor:pointer;font-size:0.8rem;">取到本机</button>`)}
                                 </div>`).join('');
                             listEl.querySelectorAll('.wl-download-btn').forEach(btn => {
                                 btn.onclick = async () => {

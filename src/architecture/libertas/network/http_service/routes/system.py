@@ -129,6 +129,7 @@ async def capabilities(request: Request):
             {"id": "tasks", "name": "任务中心"},
             {"id": "notifications", "name": "通知中心"},
             {"id": "alerts", "name": "事件告警"},
+            {"id": "toolinstaller", "name": "安全工具安装"},
         ],
         "server": "libertas.http_service",
         "generated_at": int(time.time()),
