@@ -202,6 +202,14 @@ async def get_settings(request: Request):
     from libertas.foundation.config import config as global_config
 
     live = _mask_key(str(global_config.get("cloud_api_key", "") or ""))
+    # 上一次云端调用到底发生了没有：时间 / HTTP / 耗时 / 字数，界面上直接显示，
+    # 免得用户只能凭回复像不像模型来判断。
+    try:
+        from libertas.application import cloud_chat
+
+        last_call = cloud_chat.last_call()
+    except Exception:
+        last_call = {}
     settings.update(
         {
             "model_runtime_mode": runtime.settings.model_runtime_mode,
@@ -212,6 +220,7 @@ async def get_settings(request: Request):
             "cloud_api_key_source": secret["source"],
             "cloud_api_key_configured": secret["configured"],
             "cloud_api_key_live": live,
+            "cloud_last_call": last_call,
             "log_dir": runtime.settings.log_dir,
             "memory_private_dir": runtime.settings.memory_dir,
             "memory_global_dir": runtime.settings.memory_global_dir,

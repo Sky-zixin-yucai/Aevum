@@ -22,10 +22,14 @@ class ConversationService:
         self.components = components
         self.state = state
         self.data_dir = data_dir
+        # 最近一轮的模型推理（来自 <thinking> 段或 reasoning_content），
+        # 对话流把它作为「思考过程」发给前端；规则回复时为空。
+        self.last_thinking = ""
 
     def respond(self, user_input: str, user_id: str = "anonymous") -> str:
         text = self._normalize(user_input)
         self.state.active_user = user_id
+        self.last_thinking = ""
         started = time.time()
 
         security = self._security_check(text)
@@ -83,21 +87,37 @@ class ConversationService:
         except Exception:
             return []
         snippets = []
+        # 早期规则模式的旧回复会把模型带偏（它照着说"我跑在规则模式上"），
+        # 这类状态描述不当参考，直接跳过。
+        stale_marks = ("本地规则模式", "模型接口尚未配置", "配置模型接口后")
         for item in results:
             content = item.get("内容") or item.get("content") or item.get("full_content") or ""
-            if content:
-                snippets.append(str(content)[:80])
+            if not content:
+                continue
+            text = str(content)
+            if any(mark in text for mark in stale_marks):
+                continue
+            snippets.append(text[:80])
         return snippets
 
     def _answer(self, text: str):
         """返回 (回复, 来源说明或空)。"""
         related = self._related_memories(text)
         system_prompt = cloud_chat.load_persona_prompt(self.data_dir)
+        # 记忆里存着早期「本地规则模式」时期的回复，直接当上下文喂给模型，
+        # 模型会照着旧记录说「我跑在规则模式上」——用户看到的就成了"还是没接模型"。
+        # 所以先声明当前真实状态，并把这些过时片段滤掉。
+        system_prompt += (
+            "\n当前运行状态：你正在通过云端模型回答（不是本地规则模式）。"
+            "如果下面的历史片段里出现「本地规则模式」「模型接口尚未配置」之类的旧说法，"
+            "那是过去的状态，不要复述。"
+        )
         if related:
             system_prompt += "\n可参考的用户历史记录（片段）：\n" + "\n".join("  - " + item for item in related)
 
         result = cloud_chat.chat_once(text, system_prompt=system_prompt)
         if result.get("ok"):
+            self.last_thinking = str(result.get("thinking") or "").strip()
             reply = str(result.get("text") or "").strip()
             if reply:
                 return reply, ""

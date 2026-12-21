@@ -6842,7 +6842,17 @@ const results = asArray(data.results || data.memories);
                         const sourceLabel = st.cloud_api_key_source === 'settings' ? '本机保存' : 'config.yaml';
                         input.value = '';
                         input.placeholder = masked || '已配置';
-                        status.innerHTML = '✅ 已配置: <code>' + masked + '</code>（来源: ' + sourceLabel + '）';
+                        let line = '✅ 已配置: <code>' + masked + '</code>（来源: ' + sourceLabel + '）';
+                        const last = st.cloud_last_call || {};
+                        if (last.at) {
+                            line += '<br><span style="color:' + (last.ok ? '#2e7d32' : '#c62828') + '">上次调用 ' + last.at
+                                + ' · ' + (last.model || '') + ' · HTTP ' + last.status
+                                + ' · ' + last.elapsed_ms + 'ms' + (last.ok ? '' : ' · ' + (last.error || '').slice(0, 80))
+                                + '</span>';
+                        } else {
+                            line += '<br><span style="color:#666">还没有发起过云端调用</span>';
+                        }
+                        status.innerHTML = line;
                         status.style.color = '#2e7d32';
                     } else {
                         input.value = '';

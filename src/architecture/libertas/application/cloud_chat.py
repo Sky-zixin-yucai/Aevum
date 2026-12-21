@@ -13,10 +13,42 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import time
 from typing import Any, Dict, List, Optional
 
 DEFAULT_ENDPOINT = "https://api.deepseek.com/v1/chat/completions"
 DEFAULT_MODEL = "deepseek-chat"
+
+# 最近一次云端调用的记录，给设置窗口显示。用户不必信任何说法，
+# 点开设置就能看到「上次调用：时间 / 端点 / 模型 / HTTP / 耗时 / 字数」。
+_LAST_CALL: Dict[str, Any] = {}
+
+
+def _log(message: str) -> None:
+    try:
+        from libertas.foundation.terminal import terminal
+
+        terminal.info(message, "cloud_chat")
+    except Exception:
+        pass
+
+
+def _record(ok: bool, status: str, endpoint: str, model: str, started: float, error: str = "") -> None:
+    _LAST_CALL.clear()
+    _LAST_CALL.update({
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "ok": bool(ok),
+        "status": str(status),
+        "endpoint": endpoint,
+        "model": model,
+        "elapsed_ms": int((time.time() - started) * 1000),
+        "error": error[:200],
+    })
+
+
+def last_call() -> Dict[str, Any]:
+    return dict(_LAST_CALL)
 
 PERSONA_TEXT = {
     "hua": "花先生：温和、直接，先把话听完再答，不堆术语。",
@@ -111,11 +143,30 @@ def load_persona_prompt(data_dir: str = "") -> str:
     return "\n".join(lines)
 
 
-def chat_once(user_text: str, system_prompt: str = "", timeout: int = 90) -> Dict[str, Any]:
+THINKING_INSTRUCTION = (
+    "\n\n回答前，先在一个 <thinking>...</thinking> 块里写下你的判断过程"
+    "（3-5 句，说明你打算怎么答、依据是什么），然后另起一段给正式回答。"
+    "正式回答里不要再出现 <thinking> 标签。"
+)
+
+
+def _split_thinking(raw: str):
+    """把回复里的 <thinking> 段拆出来：返回 (思考, 正文)。"""
+    text = str(raw or "")
+    match = re.search(r"<thinking>(.*?)</thinking>", text, re.S | re.I)
+    if not match:
+        return "", text.strip()
+    thinking = match.group(1).strip()
+    body = (text[: match.start()] + text[match.end():]).strip()
+    return thinking, body
+
+
+def chat_once(user_text: str, system_prompt: str = "", timeout: int = 90,
+              want_thinking: bool = True) -> Dict[str, Any]:
     """发一次云端对话。
 
     返回 dict：
-      ok=True  → {"ok": True, "text": 回复, "endpoint", "model"}
+      ok=True  → {"ok": True, "text": 回复正文, "thinking": 模型写下的推理, "endpoint", "model", "elapsed_ms"}
       ok=False → {"ok": False, "error": 人话原因, "kind": no_key|auth|http|network|bad_response}
     永不抛异常：调用方直接按 ok 分支。
     """
@@ -131,6 +182,9 @@ def chat_once(user_text: str, system_prompt: str = "", timeout: int = 90) -> Dic
             "model": model,
         }
 
+    if want_thinking and system_prompt:
+        system_prompt = system_prompt + THINKING_INSTRUCTION
+
     messages: List[Dict[str, str]] = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
@@ -144,11 +198,15 @@ def chat_once(user_text: str, system_prompt: str = "", timeout: int = 90) -> Dic
     }
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + key}
 
+    started = time.time()
+    _log("云端对话 ——> %s model=%s key=%s" % (endpoint, model, _is_placeholder(key) and "(无)" or (key[:6] + "..." + key[-4:])))
     try:
         import requests
 
         response = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
     except Exception as exc:  # 网络层什么都可能抛
+        _record(False, "network", endpoint, model, started, str(exc))
+        _log("云端对话 <—— 网络错误 %.0fms %s" % ((time.time() - started) * 1000, exc))
         return {
             "ok": False,
             "kind": "network",
@@ -157,7 +215,12 @@ def chat_once(user_text: str, system_prompt: str = "", timeout: int = 90) -> Dic
             "model": model,
         }
 
+    elapsed_ms = (time.time() - started) * 1000
+    _record(response.status_code < 400, str(response.status_code), endpoint, model, started,
+            "" if response.status_code < 400 else (response.text or "")[:200])
+
     if response.status_code in (401, 403):
+        _log("云端对话 <—— HTTP %s %.0fms（密钥被拒）" % (response.status_code, elapsed_ms))
         return {
             "ok": False,
             "kind": "auth",
@@ -168,6 +231,7 @@ def chat_once(user_text: str, system_prompt: str = "", timeout: int = 90) -> Dic
         }
     if response.status_code >= 400:
         snippet = (response.text or "")[:300].replace("\n", " ")
+        _log("云端对话 <—— HTTP %s %.0fms %s" % (response.status_code, elapsed_ms, snippet[:120]))
         return {
             "ok": False,
             "kind": "http",
@@ -178,9 +242,14 @@ def chat_once(user_text: str, system_prompt: str = "", timeout: int = 90) -> Dic
 
     try:
         data = response.json()
-        text = data["choices"][0]["message"]["content"]
+        message = data["choices"][0]["message"]
+        raw_text = message.get("content") or ""
+        # deepseek-reasoner 这类模型把推理放在 reasoning_content；其余模型按
+        # 提示词自己在正文里写 <thinking>。两条路都收。
+        reasoning = str(message.get("reasoning_content") or "").strip()
     except Exception:
         snippet = (response.text or "")[:300].replace("\n", " ")
+        _log("云端对话 <—— HTTP %s %.0fms 但解析失败 %s" % (response.status_code, elapsed_ms, snippet[:120]))
         return {
             "ok": False,
             "kind": "bad_response",
@@ -189,9 +258,18 @@ def chat_once(user_text: str, system_prompt: str = "", timeout: int = 90) -> Dic
             "model": model,
         }
 
+    thinking, body = _split_thinking(raw_text)
+    if not thinking and reasoning:
+        thinking = reasoning
+    if not body:
+        body = str(raw_text or "").strip()
+
+    _log("云端对话 <—— HTTP %s %.0fms 正文%d字 思考%d字" % (response.status_code, elapsed_ms, len(body), len(thinking)))
     return {
         "ok": True,
-        "text": str(text or "").strip(),
+        "text": body,
+        "thinking": thinking,
         "endpoint": endpoint,
         "model": model,
+        "elapsed_ms": int(elapsed_ms),
     }
