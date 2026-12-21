@@ -41,9 +41,29 @@ ops\scripts\pack\bootstrap.ps1      # 断网也能装：只用 vendor\wheelhouse
 python -X utf8 -m libertas.network.http_service --port 33652   # 在 src\architecture 下
 ```
 
-依赖清单由 `ops/scripts/pack/gen_requirements.py` 从真实 import 扫出来，分三份：
-`requirements-lock.txt`（核心）、`requirements-optional.txt`、`requirements-heavy.txt`。
+依赖清单由 `ops/scripts/pack/gen_requirements.py` 从真实 import 扫出来，分四份：
+`requirements-lock.txt`（核心）、`requirements-optional.txt`、`requirements-heavy.txt`、
+`requirements-ondemand.txt`（按需，**不进包也不进 wheelhouse**）。
 少了 `python-multipart` 会在注册路由阶段就崩，所以它在核心清单里是硬要求。
+
+### 按需依赖：包不带，用的人自己装
+
+安全工具（目前是 `impacket`）不进包。原因实测过：它的 wheel 把 70 个
+`GetNPUsers.py`、`secretsdump.py` 这类脚本摊进 `Scripts`，Windows 实时防护
+在文件落盘瞬间就锁住，pip 改 shebang 时拿到 `OSError: [Errno 22]`，装不上；
+即便装上，整份包也会被拖进可疑名单。
+
+要用的人在界面里装：
+
+- 入口：`Ctrl+K` → 📦 工具安装 → 🧩 按需依赖 → 安装。
+- 位置：`<pack-data>/pydeps`（`pip install --target`），不碰 venv、不碰系统 Python。
+- 卸载：`🧹 全部卸载（清空 pydeps）`，删目录即卸载；装失败时脚本也会把这次
+  落下的半成品清掉，pydeps 里不留残渣。
+- 检测口径：用 `python -I -S` 子进程真去 `import` 一次，**只有 pydeps 里的**才算装上，
+  开发机 venv 里恰好装着不会被误报。
+- 没装时功能照常降级（`impacket_wrapper.py` 返回"未安装"回执并指回这个窗口），
+  不影响包启动与其它功能。
+
 
 ## 提交前
 

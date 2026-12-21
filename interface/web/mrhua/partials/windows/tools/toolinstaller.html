@@ -11,6 +11,7 @@
             <div style="display:flex;border-bottom:1px solid #ddd;background:#f8f8fa;">
                 <button class="ti-tab active" data-tab="tools" style="flex:1;padding:10px;border:none;background:none;cursor:pointer;font-size:0.85rem;color:var(--theme-primary);border-bottom:2px solid var(--theme-primary);font-weight:600;">🔧 安全工具</button>
                 <button class="ti-tab" data-tab="wordlists" style="flex:1;padding:10px;border:none;background:none;cursor:pointer;font-size:0.85rem;color:#888;border-bottom:2px solid transparent;">📚 字典下载</button>
+                <button class="ti-tab" data-tab="pydeps" style="flex:1;padding:10px;border:none;background:none;cursor:pointer;font-size:0.85rem;color:#888;border-bottom:2px solid transparent;">🧩 按需依赖</button>
             </div>
             <div class="ti-panel" data-panel="tools" style="flex:1;padding:16px;overflow-y:auto;">
                 <div style="display:flex;gap:8px;margin-bottom:12px;">
@@ -18,6 +19,16 @@
                     <span id="ti-summary" style="align-self:center;font-size:0.85rem;color:#666;"></span>
                 </div>
                 <div id="ti-list"></div>
+            </div>
+            <div class="ti-panel" data-panel="pydeps" style="flex:1;display:none;padding:16px;overflow-y:auto;">
+                <div style="font-size:0.82rem;color:#666;margin-bottom:10px;line-height:1.5;">
+                    这些东西<b>不随包分发</b>：包保持干净，谁要用谁自己装。装进的是包自己的 <code style="background:#f2f2f4;padding:1px 4px;border-radius:4px;">pack-data/pydeps</code>，删目录就是卸载，不碰系统 Python。
+                </div>
+                <div id="ti-pydeps-dir" style="font-size:0.72rem;color:#999;font-family:monospace;margin-bottom:10px;word-break:break-all;"></div>
+                <div id="ti-pydeps-list"></div>
+                <div style="margin-top:12px;">
+                    <button id="ti-pydeps-clear" style="padding:6px 14px;border:1px solid #e0e0e0;border-radius:6px;background:#fff;color:#e53935;cursor:pointer;font-size:0.8rem;">🧹 全部卸载（清空 pydeps）</button>
+                </div>
             </div>
             <div class="ti-panel" data-panel="wordlists" style="flex:1;display:none;padding:16px;overflow-y:auto;">
                 <div style="font-size:0.82rem;color:#666;margin-bottom:10px;">字典来自 WSL 里已装的 SecLists / DIRB，点「取到本机」会复制到本机工作目录，不联网下载。</div>

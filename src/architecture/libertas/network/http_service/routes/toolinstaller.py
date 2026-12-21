@@ -75,6 +75,18 @@ _CATALOG: List[Dict[str, str]] = [
      "desc": "漏洞利用框架", "pkg": "metasploit-framework", "website": "https://www.metasploit.com/"},
 ]
 
+# 按需 Python 依赖：既不进分发包、也不进 vendor/wheelhouse。
+# 分发包里带 impacket 的后果实测过：wheel 会把 70 个 GetNPUsers.py 这类脚本
+# 摊进 Scripts\，杀毒当场锁文件，pip 改 shebang 拿到 EINVAL；就算装上了，
+# 整份应用也会被拖进可疑名单。所以包永远不带，谁要用谁在这里装。
+# 装的位置是 <pack-data>/pydeps（见 tool_installer/pydeps.py），删目录即卸载。
+_PY_ONDEMAND: List[Dict[str, str]] = [
+    {"name": "impacket", "module": "impacket", "spec": "impacket==0.13.1",
+     "display_name": "Impacket", "category": "按需依赖",
+     "desc": "SMB / WMI / LDAP 协议工具包（Python 库）。包内默认不带，用到 SMB 枚举这类功能时按需安装。",
+     "website": "https://github.com/fortra/impacket"},
+]
+
 _cache: Dict[str, Any] = {"at": 0.0, "rows": []}
 
 
@@ -144,6 +156,33 @@ def _rows(force: bool = False) -> List[Dict[str, Any]]:
     return rows
 
 
+def _py_store():
+    from libertas.tools.legacy_tools.tool_installer import pydeps as store
+
+    return store
+
+
+def _py_rows() -> List[Dict[str, Any]]:
+    """按需依赖的真实状态：只有真的 import 得动才算「已安装」。"""
+    store = _py_store()
+    rows = []
+    for item in _PY_ONDEMAND:
+        state = store.status(item["module"])
+        rows.append({
+            "name": item["name"],
+            "display_name": item["display_name"],
+            "category": item["category"],
+            "desc": item["desc"],
+            "installed": bool(state.get("installed")),
+            "version": state.get("version", ""),
+            "path": state.get("path", ""),
+            "error": state.get("error", ""),
+            "install_cmd": "pip install --target <pack-data>/pydeps " + item["spec"],
+            "website": item["website"],
+        })
+    return rows
+
+
 @router.get("/toolinstaller/list")
 async def toolinstaller_list(request: Request, refresh: int = 0):
     if not _current_user(request):
@@ -156,7 +195,76 @@ async def toolinstaller_list(request: Request, refresh: int = 0):
         "installed": installed,
         "scope": f"检测范围：WSL {_WSL_DISTRO}（Windows 侧工具不在检测内）",
         "wsl": _wsl_available(),
+        "py_tools": _py_rows(),
+        "py_dir": str(_py_store().directory()),
     }
+
+
+@router.post("/toolinstaller/pyinstall/{name}")
+async def toolinstaller_pyinstall(request: Request, name: str):
+    """把按需依赖装进包自己的 pydeps 目录，装完当场验证 import。"""
+    user = _current_user(request)
+    if not user:
+        return JSONResponse({"success": False, "error": "未登录"}, status_code=401)
+    item = next((row for row in _PY_ONDEMAND if row["name"] == name), None)
+    if item is None:
+        return JSONResponse({"success": False, "error": "不在按需安装清单里"}, status_code=400)
+
+    store = _py_store()
+    started = time.time()
+    done = store.install(item["spec"])
+    state = store.status(item["module"])
+    ok = bool(done.get("ok")) and bool(state.get("installed"))
+    output = str(done.get("output", ""))
+    error = ""
+    if not ok:
+        raw = output or str(state.get("error", "")) or "未拿到输出"
+        if store.looks_blocked(raw):
+            error = ("本机安全软件把这个包的文件拦住了（它的 wheel 里就是 GetNPUsers.py、"
+                     "secretsdump.py 这类文件名），pip 连读都读不了。\n"
+                     "要在这台机器上用：自己把 pydeps 目录加进杀毒软件的排除项，"
+                     "或者改用 WSL 里的同名工具。\n"
+                     "包本身不受影响，用不到它的功能就照常跑。\n\n---- pip 原话 ----\n" + raw)
+        else:
+            error = raw
+        cleaned = done.get("cleaned") or []
+        if cleaned:
+            error += "\n\n这次落下的半成品已经清掉了（%d 项），pydeps 里没有残渣。" % len(cleaned)
+    record_store.append_record(
+        source="工具安装", kind="py_install",
+        title=("安装成功：" if ok else "安装失败：") + item["display_name"],
+        status="ok" if ok else "error",
+        command="pip install --target pydeps " + item["spec"], target=str(store.directory()),
+        tags=["tool", "pydeps", item["category"]], raw=error or output,
+    )
+    return {
+        "success": ok,
+        "name": name,
+        "version": state.get("version", ""),
+        "output": output,
+        "error": "" if ok else error,
+        "elapsed_ms": int((time.time() - started) * 1000),
+        "website": item["website"],
+    }
+
+
+@router.post("/toolinstaller/pyuninstall")
+async def toolinstaller_pyuninstall(request: Request):
+    """清空 pydeps——那里只放按需依赖，清掉就是全卸。"""
+    user = _current_user(request)
+    if not user:
+        return JSONResponse({"success": False, "error": "未登录"}, status_code=401)
+    store = _py_store()
+    done = store.uninstall_all()
+    record_store.append_record(
+        source="工具安装", kind="py_uninstall",
+        title="清空按需依赖：%s" % ("成功" if done.get("ok") else "失败"),
+        status="ok" if done.get("ok") else "error",
+        command="rmtree pydeps", target=str(store.directory()),
+        tags=["tool", "pydeps"], raw=str(done.get("output", "")),
+    )
+    return {"success": bool(done.get("ok")), "output": done.get("output", ""),
+            "error": "" if done.get("ok") else done.get("output", "")}
 
 
 @router.post("/toolinstaller/install/{name}")

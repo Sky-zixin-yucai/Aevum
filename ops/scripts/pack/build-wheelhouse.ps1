@@ -5,7 +5,9 @@
 #
 # 默认跳过 torch / transformers / bitsandbytes 这类几个 GB 的东西——它们是
 # 「扩展依赖」，由开发者工具自己下载到自己的环境里，不占分发体积。
-# 真要把它们也塞进 wheelhouse，加 -IncludeHeavy。
+# 安全工具（impacket 等）同样不打包：它们的 wheel 会往 Scripts\ 摊一堆名字
+# 本身就是攻击工具的脚本，既会招杀毒拦截，也会把整份包拖进可疑名单；
+# 由「工具安装」窗口按需装。真要把它们也塞进 wheelhouse，加 -IncludeHeavy。
 #
 # 为什么不是 pip freeze：freeze 会把 venv 里 240 个包全打包，其中大半是
 # 构建工具链和别的项目的残留。清单只认 requirements-lock.txt（扫描生成）。
@@ -15,7 +17,7 @@ param(
     [string]$Python = 'D:\venv\Scripts\python.exe',
     [string]$OutDir = '',
     [string]$LockFile = '',
-    [string]$Skip = 'torch,transformers,bitsandbytes,llama_cpp_python',
+    [string]$Skip = 'torch,transformers,bitsandbytes,llama_cpp_python,impacket',
     [switch]$IncludeHeavy,
     [switch]$AllowSdist
 )

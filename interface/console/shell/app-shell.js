@@ -13566,6 +13566,7 @@ const transfers = asArray(data.transfers);
                         const panel = document.querySelector(`.ti-panel[data-panel="${tab.dataset.tab}"]`);
                         if (panel) panel.style.display = 'block';
                         if (tab.dataset.tab === 'wordlists') wlLoad();
+                        if (tab.dataset.tab === 'pydeps') tiPyLoad();
                     });
                 });
 
@@ -13605,6 +13606,62 @@ const transfers = asArray(data.transfers);
                 }
                 const refreshBtn = document.getElementById('ti-refresh');
                 if (refreshBtn) refreshBtn.onclick = tiLoad;
+
+                // 按需依赖：包不带这些东西，谁要用谁自己装到 pack-data/pydeps。
+                // 装不上就如实把 pip 的话摆出来，尤其要让人看清「是本机安全软件拦的」。
+                async function tiPyLoad() {
+                    const listEl = document.getElementById('ti-pydeps-list');
+                    const dirEl = document.getElementById('ti-pydeps-dir');
+                    const clearBtn = document.getElementById('ti-pydeps-clear');
+                    if (!listEl) return;
+                    listEl.innerHTML = '<div style="padding:20px;text-align:center;color:#888;">检测中...</div>';
+                    try {
+                        const r = await fetch('/api/toolinstaller/list');
+                        const d = await r.json();
+                        if (!d.success) { listEl.innerHTML = '<div style="color:#e53935;">' + escapeHtml(d.error || '未登录') + '</div>'; return; }
+                        if (dirEl) dirEl.textContent = d.py_dir ? ('安装位置: ' + d.py_dir) : '';
+                        const rows = d.py_tools || [];
+                        if (!rows.length) { listEl.innerHTML = '<div style="color:#888;">没有按需依赖</div>'; return; }
+                        listEl.innerHTML = rows.map(t => `
+                            <div style="padding:10px;border:1px solid #eee;border-radius:8px;margin-bottom:6px;">
+                                <div style="display:flex;align-items:center;gap:8px;">
+                                    <span style="font-size:1.2rem;">${t.installed ? '✅' : '🧩'}</span>
+                                    <div style="flex:1;">
+                                        <div style="font-weight:600;font-size:0.85rem;">${escapeHtml(t.display_name)} <span style="font-size:0.72rem;color:#999;background:#f0f0f0;padding:1px 6px;border-radius:4px;">${escapeHtml(t.category)}</span></div>
+                                        <div style="font-size:0.75rem;color:#888;line-height:1.5;">${escapeHtml(t.desc)}</div>
+                                    </div>
+                                    ${t.installed
+                                        ? `<span style="font-size:0.78rem;color:#43a047;">已装 ${escapeHtml(t.version || '')}</span>`
+                                        : `<button class="ti-py-btn" data-name="${escapeHtml(t.name)}" style="padding:6px 14px;border:none;border-radius:6px;background:#2196f3;color:#fff;cursor:pointer;font-size:0.8rem;">安装</button>`}
+                                </div>
+                                <div class="ti-py-msg" data-msg="${escapeHtml(t.name)}" style="display:${t.error && !t.installed ? 'block' : 'none'};margin-top:8px;font-size:0.72rem;color:#e53935;white-space:pre-wrap;word-break:break-word;background:#fff5f5;border-radius:6px;padding:8px;font-family:monospace;">${escapeHtml(t.error || '')}</div>
+                            </div>`).join('');
+                        listEl.querySelectorAll('.ti-py-btn').forEach(btn => {
+                            btn.onclick = async () => {
+                                const name = btn.dataset.name;
+                                const msg = listEl.querySelector('.ti-py-msg[data-msg="' + name + '"]');
+                                btn.disabled = true; btn.textContent = '安装中...';
+                                if (msg) { msg.style.display = 'none'; msg.textContent = ''; }
+                                const r2 = await fetch('/api/toolinstaller/pyinstall/' + name, {method:'POST'});
+                                const d2 = await r2.json();
+                                if (d2.success) { btn.textContent = '✅ 已装 ' + (d2.version || ''); btn.style.background = '#43a047'; }
+                                else {
+                                    btn.textContent = '❌ 失败'; btn.style.background = '#e53935';
+                                    if (msg) { msg.style.display = 'block'; msg.textContent = d2.error || d2.output || '未拿到输出'; }
+                                }
+                            };
+                        });
+                    } catch (e) { listEl.innerHTML = '<div style="color:#e53935;">加载失败</div>'; }
+                    if (clearBtn) {
+                        clearBtn.onclick = async () => {
+                            if (!confirm('清空 pydeps，等于把按需依赖全部卸载。继续？')) return;
+                            const r3 = await fetch('/api/toolinstaller/pyuninstall', {method:'POST'});
+                            const d3 = await r3.json();
+                            if (!d3.success) alert('卸载失败: ' + (d3.error || ''));
+                            tiPyLoad();
+                        };
+                    }
+                }
 
                 async function wlLoad() {
                     const listEl = document.getElementById('wl-list');

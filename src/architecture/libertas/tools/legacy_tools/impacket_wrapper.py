@@ -15,26 +15,37 @@ import argparse
 import traceback
 import socket
 
+# impacket 不进分发包：要用的人自己在「📦 安全工具安装 → 按需依赖」里装，
+# 装在 <pack-data>/pydeps。这里先把这个目录挂到 sys.path 上，再尝试导入。
+try:
+    from libertas.tools.legacy_tools.tool_installer import pydeps as _pydeps
+
+    _pydeps.ensure_on_path()
+except Exception:
+    pass
+
 # 尝试导入 impacket 模块
 try:
     from impacket.smbconnection import SMBConnection
     from impacket.smb import SMB_DIALECT
     from impacket.nmb import NetBIOSTimeout
     HAS_IMPACKET = True
-except ImportError:
+except Exception:
+    # 除了 ImportError，还有一种：文件在、但被本机安全软件锁住读不了（OSError）。
+    # 两种都按规定降级，不在这里抛。
     HAS_IMPACKET = False
     SMBConnection = None
 
 try:
     from impacket.examples.secretsdump import RemoteOperations, SAMHashes, LSASecrets
     HAS_SECRETSDUMP = True
-except ImportError:
+except Exception:
     HAS_SECRETSDUMP = False
 
 try:
     from impacket.smbconnection import SessionError
     HAS_SESSION_ERROR = True
-except ImportError:
+except Exception:
     HAS_SESSION_ERROR = False
     SessionError = Exception
 
@@ -47,7 +58,8 @@ def _smb_connect(target, port=445, username='', password='', domain='',
     :return: SMBConnection 对象
     """
     if not HAS_IMPACKET:
-        raise RuntimeError("impacket 未安装，请运行: pip install impacket")
+        raise RuntimeError("impacket 未安装：请在「📦 安全工具安装 → 按需依赖」里装，"
+                           "或自己执行 pip install --target <pack-data>/pydeps impacket")
 
     # 解析目标
     try:

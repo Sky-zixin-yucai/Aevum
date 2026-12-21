@@ -30,6 +30,15 @@ HEAVY = {
 # 少了它，服务在注册路由阶段就直接崩——干净环境实测过。
 REQUIRED_EXTRA = {"python-multipart"}
 
+# 安全工具：默认不进包、不进 wheelhouse。它们的 wheel 会往 Scripts\ 摊一堆
+# 名字本身就是攻击工具的脚本（impacket 一口气摊 70 个：GetNPUsers.py、
+# secretsdump.py、psexec.py、ntlmrelayx.py …）。后果有两个：
+#   1. 目标机上 pip 会因为这些文件被杀毒实时扫描而 EINVAL（P2.5 实测）；
+#   2. 分发包里塞着渗透工具，本身就会把整份包拖进安全软件的可疑名单。
+# 用的时候由「工具安装」窗口在用户自己的环境里装（tool_installer 里已经有
+# impacket 的 pip install 条目），用完再卸，包本身始终干净。
+ONDEMAND = {"impacket"}
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -41,14 +50,16 @@ def main() -> int:
     deps = mgr.detect_dependencies(depth=args.depth)
     entries = deps["hidden_imports"] + deps["collect_all"]
 
-    core, optional, heavy, unknown = [], [], [], []
+    core, optional, heavy, ondemand, unknown = [], [], [], [], []
     for e in sorted(entries, key=lambda x: x["package"].lower()):
         pkg, ver = e["package"], e.get("version") or ""
         if not e.get("installed"):
             unknown.append(pkg)
             continue
         line = f"{pkg}=={ver}"
-        if pkg.lower() in HEAVY:
+        if pkg.lower() in ONDEMAND:
+            ondemand.append(line)
+        elif pkg.lower() in HEAVY:
             heavy.append(line)
         elif e.get("optional"):
             optional.append(line)
@@ -56,7 +67,7 @@ def main() -> int:
             core.append(line)
 
     installed_map = mgr._get_installed_packages()
-    known = {x.split("==")[0].lower() for x in core + optional + heavy}
+    known = {x.split("==")[0].lower() for x in core + optional + heavy + ondemand}
     for pkg in sorted(REQUIRED_EXTRA):
         if pkg.lower() in known:
             continue
@@ -67,17 +78,21 @@ def main() -> int:
             unknown.append(pkg)
     core.sort(key=str.lower)
 
-    print(f"# 核心 {len(core)} 个 / 扩展 {len(optional)} 个 / 重件 {len(heavy)} 个 / 未装 {len(unknown)} 个")
+    print(f"# 核心 {len(core)} 个 / 扩展 {len(optional)} 个 / 重件 {len(heavy)} 个 / "
+          f"按需（安全工具） {len(ondemand)} 个 / 未装 {len(unknown)} 个")
     for name, lines in (("requirements-lock.txt", core),
                         ("requirements-optional.txt", optional),
-                        ("requirements-heavy.txt", heavy)):
+                        ("requirements-heavy.txt", heavy),
+                        ("requirements-ondemand.txt", ondemand)):
         print(f"\n## {name}")
         print("\n".join(lines))
         if args.write:
             path = os.path.join(ROOT, name)
             with open(path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(f"# 由 ops/scripts/pack/gen_requirements.py 扫描生成，别手改。\n")
+                f.write("# 由 ops/scripts/pack/gen_requirements.py 扫描生成，别手改。\n")
                 f.write(f"# 扫描深度 {args.depth}；版本取本机实装版本。\n")
+                if name == "requirements-ondemand.txt":
+                    f.write("# 不进包、不进 wheelhouse。用的时候由「工具安装」窗口装到用户自己的环境。\n")
                 f.write("\n".join(lines) + "\n")
             print(f"已写入 {path}")
     if unknown:

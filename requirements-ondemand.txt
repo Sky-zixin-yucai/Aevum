@@ -1,0 +1,4 @@
+# 由 ops/scripts/pack/gen_requirements.py 扫描生成，别手改。
+# 扫描深度 standard；版本取本机实装版本。
+# 不进包、不进 wheelhouse。用的时候由「工具安装」窗口装到用户自己的环境。
+impacket==0.13.1
