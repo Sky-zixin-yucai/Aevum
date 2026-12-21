@@ -31,6 +31,8 @@ from typing import Any, Dict
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from libertas.foundation.config.paths import data_path
+
 from ..runtime import SESSION_COOKIE
 from . import records as record_store
 from .toolinstaller import _to_wsl_path, _wsl_available
@@ -38,7 +40,8 @@ from .toolinstaller import _to_wsl_path, _wsl_available
 router = APIRouter(prefix="/api", tags=["sandbox"])
 
 _WSL_DISTRO = "kali-linux"
-_SANDBOX_HOME = Path(r"D:\LibertasData\AevumData\Sandbox")
+# 数据根走 get_data_dir()（认 LIBERTAS_DATA_DIR），不再写死盘符下的某一层
+_SANDBOX_HOME = Path(data_path("Sandbox"))
 _JOBS = _SANDBOX_HOME / "jobs"
 # 执行器跟着代码走：仓库里这份是唯一来源，每次运行前同步进 WSL
 _HARNESS = Path(__file__).with_name("sandbox_harness.sh")

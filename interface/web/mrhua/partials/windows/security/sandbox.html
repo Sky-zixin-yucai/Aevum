@@ -3,6 +3,7 @@
         <div class="window-body" style="padding:16px;overflow-y:auto;">
             <div style="background:#ffebee;border:1px solid #ffcdd2;border-radius:10px;padding:10px 14px;margin-bottom:14px;font-size:0.82rem;color:#c62828;">
                 🔒 代码跑在 WSL 的独立用户 <b>aevmbox</b> 里：看不到 Windows 盘、连不上外网（默认）、内存按下面的值限死、到点强杀。输出原样回显，也原样存进记录。<br>
+                <span style="color:#8d6e63;">准确说法：<code>/mnt/c</code>、<code>/mnt/d</code> 这些目录名还在（卸载后留下的空壳），但里面读出来是空的——实测 <code>listdir('/mnt/d')</code> 为 <code>[]</code>、<code>/mnt/d/Aevum</code> 不存在。所以看到 <code>ls /mnt</code> 列出字母，不代表能读到主机文件。</span><br>
                 <span style="color:#8d6e63;">未容器化：进程数没有单独限制，fork 炸弹只能靠超时兜住。</span>
             </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px;">

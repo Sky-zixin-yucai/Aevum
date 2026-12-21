@@ -231,7 +231,9 @@ class PhotoSaver(QObject):
         try:
             payload = data_url.split(",", 1)[1]
             raw = base64.b64decode(payload)
-            root = os.environ.get("LIBERTAS_DATA_DIR", r"D:\LibertasData\AevumData")
+            root = os.environ.get("LIBERTAS_DATA_DIR") or os.path.join(
+                os.path.expanduser("~"), "LibertasData"
+            )
             directory = os.path.join(root, "photos")
             os.makedirs(directory, exist_ok=True)
             name = "aevum_" + time.strftime("%Y%m%d_%H%M%S") + ".png"

@@ -16670,6 +16670,7 @@ const slow = asArray(d.slow_events);
                     const r = await fetch('/api/snapshots/list'); const d = await r.json();
                     const el = document.getElementById('snap-list');
                     if (!el) return;
+                    if (r.status === 401) { el.innerHTML = '<div style="text-align:center;color:#c62828;padding:20px;">未登录：重启服务会丢掉会话，请先在「身份认证」登录</div>'; return; }
 const snaps = asArray(d.snapshots);
                     if (!snaps.length) { el.innerHTML = '<div style="text-align:center;color:#aaa;padding:20px;">暂无快照</div>'; return; }
                     el.innerHTML = snaps.map(s => `<div style="display:flex;align-items:center;gap:8px;padding:10px;border:1px solid #eee;border-radius:8px;margin-bottom:6px;">
@@ -16694,6 +16695,7 @@ const snaps = asArray(d.snapshots);
                     const r = await fetch('/api/snapshots/check'); const d = await r.json();
                     const el = document.getElementById('snap-changes');
                     if (!el) return;
+                    if (r.status === 401) { el.innerHTML = '<div style="padding:10px;background:#ffebee;border-radius:8px;font-size:0.8rem;color:#c62828;">未登录，不能检查变更。重启服务会丢掉会话，请先登录。</div>'; return; }
                     const line = (icon, name, list) => (list && list.length)
                         ? `<div style="margin-top:4px;">${icon} ${name} ${list.length} 个：<span style="color:#555;">${list.slice(0,4).map(escHtml).join('、')}${list.length>4?' …':''}</span></div>` : '';
                     const body = line('🆕','新增',d.added) + line('✏️','修改',d.modified) + line('🗑️','删除',d.deleted);

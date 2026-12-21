@@ -33,6 +33,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from libertas.foundation.config.paths import data_path
+
 from ..runtime import SESSION_COOKIE
 from . import records as record_store
 
@@ -40,7 +42,7 @@ router = APIRouter(prefix="/api", tags=["snapshots"])
 
 # routes → http_service → network → libertas → architecture → src → 仓库根
 _REPO = Path(__file__).resolve().parents[6]
-_STORE = Path(r"D:\LibertasData\AevumData\Snapshots")
+_STORE = Path(data_path("Snapshots"))
 _INDEX = _STORE / "snapshots.json"
 _AUTO = _STORE / "auto.json"
 _REF_PREFIX = "refs/aevm/snapshots/"

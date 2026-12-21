@@ -12,7 +12,7 @@ MEM_MB=${MEM_MB:-256}
 NET=${NET:-none}
 BOX=aevmbox
 ROOT=/srv/aevm-sandbox
-SRC=/mnt/d/LibertasData/AevumData/Sandbox/jobs/$JOB
+SRC=/mnt/d/LibertasData/Sandbox/jobs/$JOB
 WORK=$ROOT/work/$JOB
 
 # 沙箱用户：无家目录、无 sudo、shell 只给 sh
