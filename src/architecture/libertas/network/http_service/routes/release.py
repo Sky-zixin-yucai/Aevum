@@ -18,6 +18,9 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -165,17 +168,153 @@ async def release_upload_toml(request: Request, toml: UploadFile = File(...)):
 
 @router.post("/release/build")
 async def release_build(request: Request):
-    return _not_wired("构建", "P2")
+    """只构建：产出一个可分发的包 ZIP（源码 + wheelhouse），不发布。
+
+    真正干活的是 `ops/scripts/pack/build_pack.py`——放到子进程里跑，因为写几万个
+    文件、算 sha256 会把这一个事件循环卡死；路由只负责把子进程的
+    `::PROGRESS` / `::RESULT` 行翻成进度。
+    """
+    if not _current_user(request):
+        return _bad("未登录", 401)
+    try:
+        payload: Dict[str, Any] = await request.json()
+    except Exception:
+        payload = {}
+    version = str(payload.get("version") or "").strip()
+    if not version:
+        return _bad("请填版本号（它会成为 ZIP 的名字：dist/pack-<版本>.zip）")
+
+    mgr = _manager()
+    if mgr.get_build_progress().get("running"):
+        return _bad("已有构建在跑，等它结束或先取消")
+
+    with_wheelhouse = payload.get("with_wheelhouse", True) is not False
+    thread = threading.Thread(
+        target=_run_pack_build, args=(mgr, version, bool(with_wheelhouse)),
+        name="pack-build", daemon=True)
+    thread.start()
+    return {"success": True, "message": "已开始构建", "version": version,
+            "with_wheelhouse": bool(with_wheelhouse)}
 
 
 @router.get("/release/build-progress")
 async def release_build_progress(request: Request):
-    return _not_wired("构建进度", "P2")
+    if not _current_user(request):
+        return _bad("未登录", 401)
+    prog = _manager().get_build_progress()
+    out = dict(prog)
+    out.setdefault("success", True)
+    return out
 
 
 @router.post("/release/cancel-build")
 async def release_cancel_build(request: Request):
-    return _not_wired("取消构建", "P2")
+    if not _current_user(request):
+        return _bad("未登录", 401)
+    return _manager().cancel_build()
+
+
+def _run_pack_build(mgr, version: str, with_wheelhouse: bool) -> None:
+    """后台线程：跑 build_pack.py，逐行翻译进度。"""
+    root = str(pack_store.root())
+    script = os.path.join(root, "ops", "scripts", "pack", "build_pack.py")
+    mgr._cancel_build = False
+    mgr._build_subprocess = None
+    mgr._build_progress = {
+        "running": True, "percent": 0, "step": "启动构建", "platform": "pack",
+        "logs": [], "result": None, "started_at": time.time(), "finished_at": 0,
+    }
+
+    def log(line: str, pct: Optional[int] = None) -> None:
+        mgr._build_progress["logs"].append(line)
+        if len(mgr._build_progress["logs"]) > 200:
+            mgr._build_progress["logs"] = mgr._build_progress["logs"][-200:]
+        if pct is not None:
+            mgr._build_progress["percent"] = max(0, min(100, pct))
+
+    if not os.path.isfile(script):
+        mgr._build_progress.update(running=False, step="失败", finished_at=time.time(),
+                                   result={"success": False,
+                                           "error": f"找不到打包脚本：{script}"})
+        return
+
+    # 版本号和 __init__.py / pyproject.toml 不一致时不拦——测试构建本来就常这么干，
+    # 但要把这句话留在日志里，别让人以为版本号被谁改了。
+    try:
+        vc = mgr.check_version_consistency(version)
+        if not vc.get("consistent", True):
+            log("提醒：" + "；".join(vc.get("errors") or []) + "（只影响 ZIP 命名，继续）")
+    except Exception:
+        pass
+
+    cmd = [sys.executable, "-X", "utf8", script, "--version", version]
+    if not with_wheelhouse:
+        cmd.append("--no-wheelhouse")
+    log("执行：" + " ".join(cmd))
+
+    try:
+        proc = subprocess.Popen(cmd, cwd=root, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True,
+                                encoding="utf-8", errors="replace", bufsize=1)
+    except Exception as exc:
+        mgr._build_progress.update(running=False, step="失败", finished_at=time.time(),
+                                   result={"success": False, "error": f"起不了子进程: {exc}"})
+        return
+    mgr._build_subprocess = proc
+
+    result: Optional[Dict[str, Any]] = None
+    try:
+        for raw in proc.stdout:            # type: ignore[union-attr]
+            line = (raw or "").rstrip()
+            if not line:
+                continue
+            if line.startswith("::PROGRESS "):
+                parts = line.split(" ", 2)
+                try:
+                    pct = int(parts[1])
+                except (IndexError, ValueError):
+                    continue
+                step = parts[2] if len(parts) > 2 else ""
+                mgr._build_progress["step"] = step
+                log(f"[{pct}%] {step}", pct)
+            elif line.startswith("::RESULT "):
+                try:
+                    result = json.loads(line[len("::RESULT "):])
+                except Exception:
+                    result = None
+            else:
+                log(line)
+    finally:
+        try:
+            proc.wait(timeout=30)
+        except Exception:
+            pass
+
+    if mgr._cancel_build:
+        mgr._build_progress.update(running=False, cancelled=True, step="已取消",
+                                   finished_at=time.time(),
+                                   result={"success": False, "cancelled": True,
+                                           "error": "构建已被用户取消"})
+        return
+
+    if result and result.get("success"):
+        size = int(result.get("zip_bytes") or 0)
+        wrapped = {
+            "success": True,
+            "packages": {"pack": {"filename": result.get("zip_name", ""), "size": size,
+                                  "build_type": "pack_zip"}},
+            "results": [{"platform": "pack", "success": True, "build_type": "pack_zip",
+                         "size": size, "filename": result.get("zip_name", ""),
+                         "file_count": result.get("file_count"),
+                         "seconds": result.get("seconds")}],
+            "zip": result.get("zip", ""),
+        }
+        mgr._build_progress.update(running=False, percent=100, step="构建完成",
+                                   finished_at=time.time(), result=wrapped)
+    else:
+        err = (result or {}).get("error") or "构建子进程非零退出（看日志）"
+        mgr._build_progress.update(running=False, step="失败", finished_at=time.time(),
+                                   result={"success": False, "error": err})
 
 
 @router.post("/release/publish")
