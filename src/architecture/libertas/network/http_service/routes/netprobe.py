@@ -1,0 +1,93 @@
+"""HTTP 请求窗口的后端：/api/http_request。
+
+浏览器自己发不了跨域请求（CORS），也看不到对方真实的状态头和响应体。
+所以请求走本机网关发出去，再把 **原始响应** 原样交回来：
+状态码、响应头、响应体全文（超长截断会明确标出来）。
+
+只放行 http/https；不代发 cookie，也不跟随到非 http 协议。
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Dict
+
+import httpx
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+
+from ..runtime import SESSION_COOKIE
+
+router = APIRouter(prefix="/api", tags=["netprobe"])
+
+_MAX_BODY = 512 * 1024          # 单次回给页面的正文上限
+_TIMEOUT = 20.0                  # 秒
+
+
+def _current_user(request: Request):
+    runtime = request.app.state.runtime
+    return runtime.user_by_token(request.cookies.get(SESSION_COOKIE, ""))
+
+
+def _bad(message: str, status: int = 400, **extra: Any):
+    payload: Dict[str, Any] = {"success": False, "error": message}
+    payload.update(extra)
+    return JSONResponse(payload, status_code=status)
+
+
+@router.post("/http_request")
+async def http_request(request: Request):
+    if not _current_user(request):
+        return _bad("未登录", 401)
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return _bad("请求体不是合法 JSON")
+
+    url = str(payload.get("url") or "").strip()
+    if not url:
+        return _bad("缺少 url")
+    if not url.lower().startswith(("http://", "https://")):
+        return _bad("只支持 http/https")
+
+    method = str(payload.get("method") or "GET").upper()
+    headers = payload.get("headers") or {}
+    if not isinstance(headers, dict):
+        return _bad("headers 必须是 JSON 对象")
+    body = payload.get("body") or ""
+    follow = bool(payload.get("follow_redirects", True))
+
+    started = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(follow_redirects=follow, timeout=_TIMEOUT) as client:
+            response = await client.request(
+                method,
+                url,
+                headers={str(k): str(v) for k, v in headers.items()},
+                content=None if method in ("GET", "HEAD") else str(body).encode("utf-8"),
+            )
+    except httpx.HTTPError as exc:
+        return _bad(f"请求失败: {exc}", 502, elapsed_ms=round((time.perf_counter() - started) * 1000))
+
+    elapsed_ms = round((time.perf_counter() - started) * 1000)
+    raw = response.content or b""
+    text = raw.decode(response.encoding or "utf-8", errors="replace")
+    truncated = len(text) > _MAX_BODY
+    headers = dict(response.headers)
+    # httpx 已经把 gzip/br 解压过了，正文是明文：再把 content-encoding、content-length
+    # 原样交出去，页面上看到的头就和正文对不上了。去掉这两个，另标 decoded。
+    decoded = headers.pop("content-encoding", None)
+    headers.pop("content-length", None)
+    return {
+        "success": True,
+        "url": str(response.url),
+        "method": method,
+        "status_code": response.status_code,
+        "headers": headers,
+        "body": text[:_MAX_BODY],
+        "size": len(raw),
+        "truncated": truncated,
+        "decoded_from": decoded,
+        "elapsed_ms": elapsed_ms,
+    }

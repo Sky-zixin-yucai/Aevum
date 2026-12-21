@@ -10319,8 +10319,8 @@ const results = asArray(data.results);
                 // MrHua 内部不设订阅入口：订阅只保留 3D 桌面的原生窗口，避免入口重复。
                 // governance 的统计/角色接口本轮已接上；它不进 /api/capabilities 的
                 // 三项 READY_TOOLS（部署脚本仍检查 count:3），所以前端单独保留。
-                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools'];
-                const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools'];
+                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http'];
+                const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http'];
                 const ORB_TOOLS = ORB_TOOLS_ALL.filter(t => BACKEND_READY_FALLBACK.includes(t.id));
                 // 工具窗口的唯一来源：任务栏 / Exposé / 启动器都从这里取，避免多处登记漂移
                 window.MR_ORB_TOOLS = ORB_TOOLS;

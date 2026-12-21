@@ -107,7 +107,8 @@ async def capabilities(request: Request):
     status（状态）读 /api/status；monitor（系统监控）读 psutil 真数据；
     notes（便签）落数据目录里的 notes.json；terminal（终端·运行记录）与
     devtools（开发者工具）都在前端自己完成计算，后端只需要 /api/media/local
-    把结果里带的本机图片/视频喂给浏览器。
+    把结果里带的本机图片/视频喂给浏览器；search（搜索）读扫描记忆与记忆河流
+    的落盘 JSON；http（HTTP请求）由网关代发，避开浏览器跨域。
     """
     return {
         "tools": [
@@ -120,6 +121,8 @@ async def capabilities(request: Request):
             {"id": "notes", "name": "便签"},
             {"id": "terminal", "name": "终端"},
             {"id": "devtools", "name": "开发者工具"},
+            {"id": "search", "name": "搜索"},
+            {"id": "http", "name": "HTTP请求"},
         ],
         "server": "libertas.http_service",
         "generated_at": int(time.time()),
