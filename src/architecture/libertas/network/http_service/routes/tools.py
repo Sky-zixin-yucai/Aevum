@@ -846,8 +846,15 @@ def _aim_sync(request: Request, user, target: str) -> Dict[str, Any]:
                                  "evidence": note + f"（响应里没有 {header}）"})
         server = re.search(r"^server:\s*(.+)$", raw_head, re.M | re.I)
         if server:
-            findings.append({"level": "low", "title": "Server 头暴露了服务信息",
-                             "evidence": server.group(0).strip() + "　发版号能被直接读到，建议只留通用值"})
+            value = server.group(0).strip()
+            # 只有真带了版本号才算问题：`Server: nginx` 本身没泄露发版，
+            # 拿它当结论就是把"看起来像"当成"确实有问题"。
+            if re.search(r"\d+\.\d+", value):
+                findings.append({"level": "low", "title": "Server 头带了版本号",
+                                 "evidence": value + "　版本号能被直接读到，建议只留服务名"})
+            else:
+                findings.append({"level": "info", "title": "Server 头只报了服务名",
+                                 "evidence": value + "　没有版本号，这条不用处理"})
 
     # 3. 证书：按浏览器的方式校验一次
     tls = _tls_probe(target)
