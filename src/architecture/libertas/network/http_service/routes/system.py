@@ -104,6 +104,8 @@ async def capabilities(request: Request):
 
     scan（工具箱）与 memory（记忆）都是真接上的：前者读唯一注册表并能经
     /api/tools/execute 落地执行，后者读本地 JSON（扫描记忆 / 记忆河流）。
+    status（状态）读 /api/status；monitor（系统监控）读 psutil 真数据；
+    notes（便签）落数据目录里的 notes.json。窗口一个一个接，接一个报一个。
     """
     return {
         "tools": [
@@ -112,6 +114,8 @@ async def capabilities(request: Request):
             {"id": "status", "name": "状态"},
             {"id": "scan", "name": "工具箱"},
             {"id": "memory", "name": "记忆"},
+            {"id": "monitor", "name": "系统监控"},
+            {"id": "notes", "name": "便签"},
         ],
         "server": "libertas.http_service",
         "generated_at": int(time.time()),

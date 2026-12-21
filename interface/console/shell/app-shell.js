@@ -10301,25 +10301,32 @@ const results = asArray(data.results);
                 // MrHua 内部不设订阅入口：订阅只保留 3D 桌面的原生窗口，避免入口重复。
                 // governance 的统计/角色接口本轮已接上；它不进 /api/capabilities 的
                 // 三项 READY_TOOLS（部署脚本仍检查 count:3），所以前端单独保留。
-                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'wanshare', 'governance', 'scan', 'memory'];
-                const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory'];
+                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'wanshare', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes'];
+                const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes'];
                 const ORB_TOOLS = ORB_TOOLS_ALL.filter(t => BACKEND_READY_FALLBACK.includes(t.id));
                 // 工具窗口的唯一来源：任务栏 / Exposé / 启动器都从这里取，避免多处登记漂移
                 window.MR_ORB_TOOLS = ORB_TOOLS;
 
-                fetch('/api/capabilities', { credentials: 'include' })
-                    .then(function (response) { return response.json(); })
-                    .then(function (data) {
-                        const ready = (data && Array.isArray(data.tools)) ? data.tools.map(function (t) { return t.id; }) : [];
-                        if (!ready.length) return;
-                        const merged = ready.concat(LOCAL_READY_TOOLS);
-                        const filtered = ORB_TOOLS_ALL.filter(function (t) { return merged.includes(t.id); });
-                        if (filtered.length === ORB_TOOLS.length) return;
-                        window.MR_ORB_TOOLS = filtered;
-                        if (typeof window.mrRenderLauncher === 'function') window.mrRenderLauncher();
-                        document.dispatchEvent(new CustomEvent('mrhua-capabilities', { detail: { tools: filtered } }));
-                    })
-                    .catch(function () {});
+                function refreshCapabilities() {
+                    return fetch('/api/capabilities', { credentials: 'include' })
+                        .then(function (response) { return response.json(); })
+                        .then(function (data) {
+                            const ready = (data && Array.isArray(data.tools)) ? data.tools.map(function (t) { return t.id; }) : [];
+                            if (!ready.length) return;
+                            const merged = ready.concat(LOCAL_READY_TOOLS);
+                            const filtered = ORB_TOOLS_ALL.filter(function (t) { return merged.includes(t.id); });
+                            if (filtered.length === ORB_TOOLS.length) return;
+                            window.MR_ORB_TOOLS = filtered;
+                            if (window.OrbHub) window.OrbHub.tools = filtered;
+                            if (typeof window.mrRenderLauncher === 'function') window.mrRenderLauncher();
+                            document.dispatchEvent(new CustomEvent('mrhua-capabilities', { detail: { tools: filtered } }));
+                        })
+                        .catch(function () {});
+                }
+                // 登录后才拿得到 /api/capabilities（未登录是 401）：登录成功要再问一次，
+                // 否则刚登录的人看到的还是未登录时那几扇窗，刷新页面才齐。
+                window.__mrRefreshCapabilities = refreshCapabilities;
+                refreshCapabilities();
 
                 let chatOpen = false;
                 let orbPos = {x:window.innerWidth/2, y:window.innerHeight/2};
@@ -10784,7 +10791,12 @@ const results = asArray(data.results);
                     return scored.slice(0, 10).map(r => r.item);
                 }
                 window.showCommandPalette=showCommandPalette;
-                function showCommandPalette(){cmdk.classList.add('show');cmdkInput.value='';renderCmdk(ORB_TOOLS.slice(0,10));setTimeout(()=>cmdkInput.focus(),50);}
+                // 面板里的清单要跟着 /api/capabilities 的结果走：它比加载时的常量新。
+                // 也不能只给前十项——窗口接得越多，后接的那些就永远点不到。
+                function currentTools(){
+                    return (Array.isArray(window.MR_ORB_TOOLS) && window.MR_ORB_TOOLS.length) ? window.MR_ORB_TOOLS : ORB_TOOLS;
+                }
+                function showCommandPalette(){cmdk.classList.add('show');cmdkInput.value='';renderCmdk(currentTools().slice(0,40));setTimeout(()=>cmdkInput.focus(),50);}
                 function hideCommandPalette(){cmdk.classList.remove('show');}
                 function renderCmdk(items){cmdkResults=items;cmdkSelected=0;cmdkList.innerHTML='';
                     if(!items.length){cmdkList.innerHTML='<div class="cmdk-empty">没有找到匹配的工具</div>';return;}
@@ -10792,7 +10804,7 @@ const results = asArray(data.results);
                         el.innerHTML='<span class="cmdk-item-icon">'+t.icon+'</span><span class="cmdk-item-name">'+t.name+'</span><span class="cmdk-item-cat">'+t.cat+'</span>';
                         el.onclick=()=>{openWindow(t.id);hideCommandPalette();};cmdkList.appendChild(el);});}
                 cmdkInput.addEventListener('input',()=>{const q=cmdkInput.value;
-                    renderCmdk(fuzzySearch(ORB_TOOLS, q, ['name','id','cat']));});
+                    renderCmdk(fuzzySearch(currentTools(), q, ['name','id','cat']));});
                 cmdkInput.addEventListener('keydown',e=>{
                     if(e.key==='ArrowDown'){e.preventDefault();cmdkSelected=Math.min(cmdkSelected+1,cmdkResults.length-1);updateCmdkSel();}
                     else if(e.key==='ArrowUp'){e.preventDefault();cmdkSelected=Math.max(cmdkSelected-1,0);updateCmdkSel();}
@@ -13803,6 +13815,7 @@ const transfers = asArray(data.transfers);
                             window.__authStatus = null;
                             result.innerHTML = '<span style="color:#43a047;">✅ 登录成功</span>';
                             if (typeof updateUserInfo === 'function') updateUserInfo(d.username);
+                            if (typeof window.__mrRefreshCapabilities === 'function') window.__mrRefreshCapabilities();
                             setTimeout(loadIdentity, 800);
                         } else { result.innerHTML = '<span style="color:#e53935;">❌ ' + escapeHtml(d.error || '失败') + '</span>'; }
                     } catch(e) { result.innerHTML = '<span style="color:#e53935;">❌ 网络错误</span>'; }
@@ -13870,6 +13883,7 @@ const transfers = asArray(data.transfers);
                                 if (result) result.innerHTML = '<span style="color:#43a047;">验证码登录成功</span>';
                                 window.__authStatus = null;
                                 if (typeof updateUserInfo === 'function') updateUserInfo(d.username);
+                                if (typeof window.__mrRefreshCapabilities === 'function') window.__mrRefreshCapabilities();
                                 setTimeout(loadIdentity, 800);
                             } else if (result) {
                                 result.innerHTML = '<span style="color:#e53935;">' + escapeHtml(d.error || '登录失败') + '</span>';
@@ -14829,7 +14843,7 @@ tools: dns_lookup A, http_fingerprint, port_scan -p 1-1000
                             html += `<div style="margin-bottom:14px;"><div style="display:flex;justify-content:space-between;font-size:0.85rem;margin-bottom:4px;"><b>内存</b><span>${fmtBytes(data.memory.used)} / ${fmtBytes(data.memory.total)} (${data.memory.percent}%)</span></div>${bar(data.memory.percent)}</div>`;
                         }
                         if (data.disk) {
-                            html += `<div style="margin-bottom:14px;"><div style="display:flex;justify-content:space-between;font-size:0.85rem;margin-bottom:4px;"><b>磁盘 (/)</b><span>${fmtBytes(data.disk.used)} / ${fmtBytes(data.disk.total)} (${data.disk.percent}%)</span></div>${bar(data.disk.percent)}</div>`;
+                            html += `<div style="margin-bottom:14px;"><div style="display:flex;justify-content:space-between;font-size:0.85rem;margin-bottom:4px;"><b>磁盘 (系统盘)</b><span>${fmtBytes(data.disk.used)} / ${fmtBytes(data.disk.total)} (${data.disk.percent}%)</span></div>${bar(data.disk.percent)}</div>`;
                         }
                         if (data.network) {
                             html += `<div style="padding:10px;background:#f5f5f5;border-radius:8px;font-size:0.82rem;">

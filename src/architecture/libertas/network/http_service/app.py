@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from libertas.foundation.terminal import terminal
 
-from .routes import auth, chat, loop, memory, system, tools
+from .routes import auth, chat, desk, loop, memory, system, tools
 from .runtime import ServiceRuntime, find_repo_root
 
 ENTRY_PATH = "/interface/web/mrhua/"
@@ -84,6 +84,7 @@ def create_app(runtime: Optional[ServiceRuntime] = None) -> FastAPI:
     app.include_router(loop.router)
     app.include_router(tools.router)
     app.include_router(memory.router)
+    app.include_router(desk.router)
 
     @app.post("/api/system/shutdown")
     async def shutdown(request: Request):
