@@ -10351,7 +10351,7 @@ const results = asArray(data.results);
                 // MrHua 内部不设订阅入口：订阅只保留 3D 桌面的原生窗口，避免入口重复。
                 // governance 的统计/角色接口本轮已接上；它不进 /api/capabilities 的
                 // 三项 READY_TOOLS（部署脚本仍检查 count:3），所以前端单独保留。
-                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'plugins'];
+                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'plugins', 'wanshare'];
                 const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr'];
                 const ORB_TOOLS = ORB_TOOLS_ALL.filter(t => BACKEND_READY_FALLBACK.includes(t.id));
                 // 工具窗口的唯一来源：任务栏 / Exposé / 启动器都从这里取，避免多处登记漂移
@@ -11824,7 +11824,7 @@ const peers = asArray(roomData.peers);
                                 if (m.type === 'file') {
                                     const dlLink = m.direction === 'in' ? `<a href="/api/wan/download/${encodeURIComponent(m.filename)}" download style="color:${mine?'#fff':'#1565c0'};font-size:0.68rem;margin-left:6px;">⬇下载</a>` : '';
                                     return `<div style="align-self:${mine?'flex-end':'flex-start'};max-width:80%;padding:6px 10px;border-radius:10px;background:${mine?'#fff3e0':'#f3e5f5'};font-size:0.8rem;" onmouseenter="this.querySelector('.wan-msg-actions').style.display='flex'" onmouseleave="this.querySelector('.wan-msg-actions').style.display='none'">
-                                        📎 <strong>${escHtml(m.filename)}</strong> (${(m.size/1024).toFixed(1)}KB)${dlLink}<div style="font-size:0.65rem;color:#888;margin-top:2px;">${mine?'':escHtml(m.nickname||'')} ${m.timestamp||''}</div>${actions}</div>`;
+                                        📎 <strong>${escHtml(m.filename)}</strong> (${m.size < 1024 ? m.size + 'B' : (m.size/1024).toFixed(1) + 'KB'})${dlLink}<div style="font-size:0.65rem;color:#888;margin-top:2px;">${mine?'':escHtml(m.nickname||'')} ${m.timestamp||''}</div>${actions}</div>`;
                                 }
                                 // 协作邀请消息：检测 [协作邀请] 标记和房间ID
                                 const inviteMatch = (m.text || '').match(/\[协作邀请\][\s\S]*?房间ID:\s*([a-zA-Z0-9_-]+)/);

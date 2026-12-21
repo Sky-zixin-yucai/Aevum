@@ -137,6 +137,7 @@ async def capabilities(request: Request):
             {"id": "pack", "name": "包身份"},
             {"id": "versionmgr", "name": "版本发布"},
             {"id": "plugins", "name": "插件"},
+            {"id": "wanshare", "name": "广域网"},
         ],
         "server": "libertas.http_service",
         "generated_at": int(time.time()),

@@ -12,10 +12,10 @@
             <div id="wan-top-bar" style="padding:8px 12px;background:linear-gradient(135deg,#e3f2fd,#f3e5f5);border-bottom:1px solid #e0e0e0;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
                 <span style="font-size:0.82rem;font-weight:600;color:#333;">🌍 公共社区</span>
                 <input type="text" id="wan-nickname" placeholder="昵称（选填）" style="width:110px;padding:5px 10px;border:1px solid #90caf9;border-radius:6px;font-size:0.78rem;" />
-                <input type="text" id="wan-broker" value="broker.hivemq.com" list="broker-list" style="width:170px;padding:5px 10px;border:1px solid #90caf9;border-radius:6px;font-size:0.78rem;" title="MQTT中继服务器，可从列表选择或输入自定义地址" />
+                <input type="text" id="wan-broker" value="broker.emqx.io" list="broker-list" style="width:170px;padding:5px 10px;border:1px solid #90caf9;border-radius:6px;font-size:0.78rem;" title="MQTT中继服务器，可从列表选择或输入自定义地址" />
                 <datalist id="broker-list">
-                    <option value="broker.hivemq.com">HiveMQ 公共中继（德国）</option>
                     <option value="broker.emqx.io">EMQX 公共中继</option>
+                    <option value="broker.hivemq.com">HiveMQ 公共中继（德国，部分网络封 1883/8883）</option>
                     <option value="test.mosquitto.org">Mosquitto 测试中继</option>
                 </datalist>
                 <button id="wan-broker-ping" type="button" style="padding:4px 8px;background:#fff;border:1px solid #90caf9;border-radius:6px;cursor:pointer;font-size:0.7rem;color:#1565c0;" title="测试中继延迟">📶</button>
