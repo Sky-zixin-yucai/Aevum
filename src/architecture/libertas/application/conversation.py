@@ -22,6 +22,9 @@ class ConversationService:
         self.components = components
         self.state = state
         self.data_dir = data_dir
+        # 当前激活的身份档案（/api/auth/subusers 里 active 那条）由运行时注入；
+        # 没有激活项时返回 None。
+        self.identity_provider = None
         # 最近一轮的模型推理（来自 <thinking> 段或 reasoning_content），
         # 对话流把它作为「思考过程」发给前端；规则回复时为空。
         self.last_thinking = ""
@@ -103,7 +106,13 @@ class ConversationService:
     def _answer(self, text: str):
         """返回 (回复, 来源说明或空)。"""
         related = self._related_memories(text)
-        system_prompt = cloud_chat.load_persona_prompt(self.data_dir)
+        identity = None
+        if self.identity_provider is not None:
+            try:
+                identity = self.identity_provider()
+            except Exception as exc:
+                terminal.warn(f"读取身份档案失败: {exc}", "conversation")
+        system_prompt = cloud_chat.load_persona_prompt(self.data_dir, identity=identity)
         # 记忆里存着早期「本地规则模式」时期的回复，直接当上下文喂给模型，
         # 模型会照着旧记录说「我跑在规则模式上」——用户看到的就成了"还是没接模型"。
         # 所以先声明当前真实状态，并把这些过时片段滤掉。

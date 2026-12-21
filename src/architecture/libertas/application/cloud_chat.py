@@ -114,8 +114,12 @@ def key_state() -> Dict[str, Any]:
     }
 
 
-def load_persona_prompt(data_dir: str = "") -> str:
-    """把人格设置窗口里的选择拼成一段系统提示；读不到就用默认人格。"""
+def load_persona_prompt(data_dir: str = "", identity: Optional[Dict[str, Any]] = None) -> str:
+    """把人格设置窗口里的选择拼成一段系统提示；读不到就用默认人格。
+
+    identity 是身份认证窗口里激活的子用户（{"name": ..., "identity": {...}}）；
+    有激活项时把它的档案写进提示词，否则模型不知道「自己是谁」。
+    """
     data: Dict[str, Any] = {}
     if data_dir:
         path = os.path.join(data_dir, "ui", "prompt.json")
@@ -136,11 +140,41 @@ def load_persona_prompt(data_dir: str = "") -> str:
     obedience_text = OBEDIENCE_TEXT.get(obedience)
     if obedience_text:
         lines.append("服从等级：" + obedience_text + "。")
+
+    profile_lines = _identity_lines(identity)
+    if profile_lines:
+        lines.append("当前身份档案（身份认证窗口里激活的子用户，请以此自称并保持这个设定）：")
+        lines.extend("  - " + item for item in profile_lines)
+
     instructions = [str(item).strip() for item in (data.get("custom_instructions") or []) if str(item).strip()]
     if instructions:
         lines.append("用户附加要求：")
         lines.extend("  - " + item for item in instructions)
     return "\n".join(lines)
+
+
+def _identity_lines(identity: Optional[Dict[str, Any]]) -> List[str]:
+    """把子用户档案压成几行可读文本。
+
+    存进 identity 的键是中文（名字/角色/描述…），也可能是任意自定义键，
+    这里不假设固定结构，有什么写什么，最多 8 条，单条截 120 字。
+    """
+    if not isinstance(identity, dict):
+        return []
+    profile = identity.get("identity")
+    name = str(identity.get("name") or "").strip()
+    lines: List[str] = []
+    if name:
+        lines.append("名册名称：" + name)
+    if isinstance(profile, dict):
+        for key, value in profile.items():
+            text = str(value if value is not None else "").strip()
+            if not text or text in ("{}", "None"):
+                continue
+            lines.append("%s：%s" % (str(key).strip(), text[:120]))
+    elif isinstance(profile, str) and profile.strip():
+        lines.append("档案：" + profile.strip()[:200])
+    return lines[:8]
 
 
 THINKING_INSTRUCTION = (

@@ -93,11 +93,24 @@ async def status(request: Request):
     runtime = _runtime(request)
     snapshot = runtime.system.status()
     settings = runtime.settings
+    # 以前这里的 model_mode 写死「规则模式」，人格窗口顶上的标签就一直是规则模式，
+    # 明明已经在调云端模型——用户看到的就是自相矛盾。按真实配置报。
+    model_mode = "未知"
+    try:
+        from libertas.application import cloud_chat
+
+        state = cloud_chat.key_state()
+        if state.get("configured"):
+            model_mode = "云端模型 " + str(state.get("model") or "")
+        else:
+            model_mode = "仅本地规则（未配置云端密钥）"
+    except Exception:
+        pass
     return {
         "status": "运行中" if snapshot.get("running") else "已停止",
         "memory_count": runtime.memory_count(),
         "dialogue_count": snapshot.get("dialogue_count", 0),
-        "model_mode": "规则模式",
+        "model_mode": model_mode,
         "model_runtime_mode": settings.model_runtime_mode,
         "fault_tolerant": True,
         "system_stability": "稳定",
@@ -315,15 +328,33 @@ async def reset_settings(request: Request):
 
 def _prompt_view(runtime, data: Dict[str, Any]) -> Dict[str, Any]:
     instructions = data.get("custom_instructions") or []
-    lines = ["[人格] " + str(data.get("persona")), "[场景] " + str(data.get("scenario"))]
-    if instructions:
-        lines.append("[自定义指令]")
-        lines.extend("  - " + str(item) for item in instructions)
+    # 预览要显示「模型真正看到的东西」，不是 [人格] xxx 这两行壳子：
+    # 以前这里只拼两行，用户看不出自己的设置有没有生效，也看不到身份档案。
+    try:
+        from libertas.application import cloud_chat
+
+        identity = None
+        try:
+            identity = runtime.auth.get_active_sub_user()
+        except Exception:
+            identity = None
+        preview = cloud_chat.load_persona_prompt(
+            getattr(runtime.settings, "data_dir", ""), identity=identity
+        )
+        if identity:
+            preview += "\n（上方已包含身份认证窗口里激活的档案）"
+        preview += "\n（每轮对话还会在这段话后面追加最近 3 条相关记忆片段）"
+    except Exception:
+        lines = ["[人格] " + str(data.get("persona")), "[场景] " + str(data.get("scenario"))]
+        if instructions:
+            lines.append("[自定义指令]")
+            lines.extend("  - " + str(item) for item in instructions)
+        preview = "\n".join(lines)
     return {
         "success": True,
         "data": data,
         "presets": PROMPT_PRESETS,
-        "preview": "\n".join(lines),
+        "preview": preview,
         # 原来这里写死 True，前端那个「云端隐私」开关不管怎么点，重载后都显示已开启。
         "cloud_privacy": bool(data.get("cloud_privacy", True)),
         "runtime_mode": runtime.settings.model_runtime_mode,

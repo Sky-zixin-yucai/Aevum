@@ -9438,6 +9438,14 @@ const all = asArray(window._kbAllDocs);
                         b.textContent = (on ? '✅ ' : '⬜ ') + b.dataset.label;
                     });
                 }
+                // 窗口顶上那个「规则模式」原来是写死的静态文案：人格和模型都换了它也不动，
+                // 明明在调云端模型却写着规则模式，用户看到就是自相矛盾。按真实状态写。
+                const modeEl = document.getElementById('persona-current-mode');
+                if (modeEl) {
+                    fetchWithRetry('/api/status').then(r => r.json()).then(s => {
+                        if (s && s.model_mode) modeEl.textContent = s.model_mode;
+                    }).catch(() => {});
+                }
                 // 思考过程开关
                 const thinkingOn = cfg.thinking_enabled !== false;
                 document.querySelectorAll('input[name="thinking-toggle"]').forEach(r => {

@@ -58,6 +58,15 @@ class LibertasSystem:
             return result.output
         return self._conversation.respond(user_input, user_id)
 
+    def set_identity_provider(self, provider) -> None:
+        """把「当前激活的身份档案」的来源交给对话服务。
+
+        身份认证窗口里激活的子用户以前只影响窗口显示，模型根本看不到——
+        这里让它真的进入 system prompt。
+        """
+        if self._conversation is not None:
+            self._conversation.identity_provider = provider
+
     def status(self) -> Dict[str, Any]:
         return self.state.snapshot()
 

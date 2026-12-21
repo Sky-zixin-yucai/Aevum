@@ -54,6 +54,17 @@ class ServiceRuntime:
         self.scan_cancel_flag = False
         self.started_at = time.time()
         self._apply_saved_secrets()
+        # 身份认证窗口里激活的子用户要真的进 system prompt，否则那扇窗只是摆设。
+        try:
+            self.system.set_identity_provider(self._active_identity)
+        except Exception as exc:
+            terminal.warn(f"身份档案接入对话失败: {exc}", "http_service")
+
+    def _active_identity(self):
+        try:
+            return self.auth.get_active_sub_user()
+        except Exception:
+            return None
 
     def _apply_saved_secrets(self) -> None:
         """把设置窗口存下的密钥发布到运行期配置。
