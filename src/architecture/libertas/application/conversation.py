@@ -5,17 +5,23 @@ from __future__ import annotations
 import time
 from typing import Dict, List
 
+from libertas.application import cloud_chat
 from libertas.application.components import ApplicationComponents
 from libertas.application.state import ApplicationState
 from libertas.foundation.terminal import terminal
 
 
 class ConversationService:
-    """执行安全检查、记忆读写与本地规则回复。"""
+    """执行安全检查、记忆读写，并把自由文本交给云端模型。
 
-    def __init__(self, components: ApplicationComponents, state: ApplicationState):
+    有可用密钥时回复来自模型；没有或调用失败时退回本地规则，并把原因
+    附在回复末尾——不静默换成念稿，否则用户会以为模型在用。
+    """
+
+    def __init__(self, components: ApplicationComponents, state: ApplicationState, data_dir: str = ""):
         self.components = components
         self.state = state
+        self.data_dir = data_dir
 
     def respond(self, user_input: str, user_id: str = "anonymous") -> str:
         text = self._normalize(user_input)
@@ -28,8 +34,10 @@ class ConversationService:
             return f"请求未处理。原因: {reasons}"
 
         self._remember(text, user_id)
-        reply = self._rule_reply(text)
+        reply, source_note = self._answer(text)
         reply = self._post_process(reply, text)
+        if source_note:
+            reply = reply + "\n\n（" + source_note + "）"
         self._remember(reply, "assistant", memory_type="对话回复")
         self.state.record_dialogue()
 
@@ -81,6 +89,26 @@ class ConversationService:
                 snippets.append(str(content)[:80])
         return snippets
 
+    def _answer(self, text: str):
+        """返回 (回复, 来源说明或空)。"""
+        related = self._related_memories(text)
+        system_prompt = cloud_chat.load_persona_prompt(self.data_dir)
+        if related:
+            system_prompt += "\n可参考的用户历史记录（片段）：\n" + "\n".join("  - " + item for item in related)
+
+        result = cloud_chat.chat_once(text, system_prompt=system_prompt)
+        if result.get("ok"):
+            reply = str(result.get("text") or "").strip()
+            if reply:
+                return reply, ""
+            return (self._rule_reply(text) or "云端返回了空回复。"), "云端没有给出内容，上面这条来自本地规则"
+
+        rule = self._rule_reply(text)
+        reason = str(result.get("error") or "云端调用失败")
+        if rule:
+            return rule, "以上来自本地规则；" + reason
+        return "这条需要模型回答，但云端没有给出回复。", reason
+
     def _rule_reply(self, text: str) -> str:
         lower = text.lower()
         if any(word in text for word in ("你好", "您好", "嗨", "在吗")) or lower in ("hi", "hello"):
@@ -90,17 +118,17 @@ class ConversationService:
         if any(word in text for word in ("再见", "拜拜", "晚安")) or lower in ("bye", "goodbye"):
             return "再见。"
         if any(word in text for word in ("你是谁", "你叫什么", "介绍一下你自己")):
-            return "我是 Libertas，当前运行的是本地规则模式，可读写记忆、调用已注册工具并执行安全检查。"
+            return "我是 Libertas，本地桌面系统里的助手，可读写记忆、调用已注册工具并执行安全检查。"
         if any(word in text for word in ("帮助", "怎么用", "能做什么")):
-            return "输入 /帮助 查看命令。直接输入文字会先经过安全检查，再写入记忆并生成本地规则回复。"
+            return "输入 /帮助 查看命令。直接输入文字会先经过安全检查，再写入记忆，然后交给云端模型回答。"
         if any(word in text for word in ("状态", "运行情况")) or lower == "status":
             return "输入 /状态 查看组件可用性与运行计数。"
         if "?" in text or "？" in text or any(word in text for word in ("什么", "怎么", "为什么", "如何")):
             related = self._related_memories(text)
             if related:
                 return "相关记忆:\n" + "\n".join(f"  - {item}" for item in related)
-            return "当前为本地规则模式，模型接口尚未配置，无法生成深度回答。可先用 /记忆 检索已有记录。"
-        return "已记录。当前为本地规则模式；配置模型接口后可由模型生成回答。"
+            return None
+        return None
 
     def _post_process(self, reply: str, prompt: str) -> str:
         output = self.components.output

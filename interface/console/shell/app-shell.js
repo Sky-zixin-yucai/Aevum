@@ -3493,6 +3493,20 @@ const win = document.getElementById('win-' + id);
                 return body;
             }
 
+            // 只有「像在下命令」的句子才先弹工具卡。以前每句话都先去匹配工具，
+            // 只要词面撞上某个工具名就直接 return、不进对话——于是问「你现在用的
+            // 是模型还是规则」也会被 hashcat-rules 截住，看起来像"AI 对话不了"。
+            const TOOL_ACTION_WORDS = [
+                '执行', '运行', '跑一下', '跑个', '扫描', '扫一下', '扫下', '破解', '爆破',
+                '探测', '探测一下', '检测', '枚举', '抓包', '爬取', '攻击', '连接', '试试工具',
+                'nmap', 'sqlmap', 'hydra', 'hashcat', 'msfconsole', 'nikto', 'dirb', 'gobuster'
+            ];
+            function looksLikeToolCommand(text) {
+                const lowered = String(text || '').toLowerCase();
+                if (!lowered) return false;
+                return TOOL_ACTION_WORDS.some(function (word) { return lowered.indexOf(word) !== -1; });
+            }
+
             async function fetchToolIntent(text) {
                 try {
                     const resp = await fetch(API_BASE + '/api/tools/suggest', {
@@ -3773,7 +3787,8 @@ const win = document.getElementById('win-' + id);
 
                 // 人写的是「要干什么」：先按工具意图走，出工具卡等人点执行；
                 // 匹配不到工具才交给对话模型，AI 不替人决定跑什么。
-                const toolIntent = await fetchToolIntent(trimmed);
+                // 但只有像命令的句子才走这一步，纯提问直接进对话。
+                const toolIntent = looksLikeToolCommand(trimmed) ? await fetchToolIntent(trimmed) : null;
                 if (toolIntent) {
                     appendToolIntentCard(toolIntent);
                     return;
@@ -10353,8 +10368,10 @@ const results = asArray(data.results);
                 // MrHua 内部不设订阅入口：订阅只保留 3D 桌面的原生窗口，避免入口重复。
                 // governance 的统计/角色接口本轮已接上；它不进 /api/capabilities 的
                 // 三项 READY_TOOLS（部署脚本仍检查 count:3），所以前端单独保留。
-                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'plugins', 'wanshare', 'settings', 'browser'];
-                const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr'];
+                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'plugins', 'wanshare', 'settings', 'browser', 'auth'];
+                // auth（人格设置）后端是 /api/prompt/config，早就通了，只是清单漏登记，导致
+                // 快捷搜索里搜不到这扇窗；它不在 /api/capabilities 的 tools 里，所以两边都要写。
+                const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'auth'];
                 const ORB_TOOLS = ORB_TOOLS_ALL.filter(t => BACKEND_READY_FALLBACK.includes(t.id));
                 // 工具窗口的唯一来源：任务栏 / Exposé / 启动器都从这里取，避免多处登记漂移
                 window.MR_ORB_TOOLS = ORB_TOOLS;

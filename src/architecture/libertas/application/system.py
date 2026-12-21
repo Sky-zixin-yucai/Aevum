@@ -36,7 +36,9 @@ class LibertasSystem:
         terminal.info("正在初始化 Libertas 组件", "application")
         self._bootstrap = ApplicationBootstrap(self.settings, self.state)
         self.components = self._bootstrap.build()
-        self._conversation = ConversationService(self.components, self.state)
+        self._conversation = ConversationService(
+            self.components, self.state, data_dir=getattr(self.settings, "data_dir", "")
+        )
         self._commands = CommandHandler(self.components, self.state)
         self._shutdown = ShutdownService(self.components, self.state)
         self.state.mark_running()

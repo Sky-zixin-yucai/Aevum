@@ -1,8 +1,8 @@
 """对话流：POST /api/chat/stream_token。
 
 前端只认两种事件：``{"type":"chunk","content":...}`` 与 ``{"type":"done"}``，
-错误走 ``{"type":"error","content":...}``。回复正文来自 Libertas 的本地规则
-对话服务（ConversationService），不假装接入云端模型。
+错误走 ``{"type":"error","content":...}``。回复正文由 ConversationService 生成：
+有可用云端密钥时来自模型，没有或调用失败退回本地规则，并在正文末尾说明原因。
 """
 
 from __future__ import annotations
@@ -13,6 +13,8 @@ from typing import Iterator
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+
+from libertas.application import cloud_chat
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -41,7 +43,14 @@ async def stream_token(request: Request):
         return JSONResponse({"success": False, "error": "消息不能为空"}, status_code=400)
 
     def generate() -> Iterator[str]:
-        yield _sse({"type": "thinking", "content": "本地规则模式处理中"})
+        try:
+            configured = bool(cloud_chat.key_state().get("configured"))
+        except Exception:
+            configured = False
+        yield _sse({
+            "type": "thinking",
+            "content": "正在请求云端模型" if configured else "未配置云端密钥，用本地规则回复",
+        })
         try:
             reply = runtime.reply(message, user_id)
         except Exception as exc:  # 单轮失败不影响服务

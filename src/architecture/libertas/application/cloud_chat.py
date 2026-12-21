@@ -1,0 +1,197 @@
+"""对话走云端模型的最小一层。
+
+为什么单独开这一层：完整模型引擎（ModelEngine.generate_response）带着工具
+调用、搜索预处理、服从控制、本地权重生命周期一大串依赖，把它塞进 HTTP
+对话线程风险太大。这里只做一件事——拿当前生效的密钥，向 OpenAI 兼容接口
+发一次 chat，把回复原样带回来；不成功就把原因说清楚，绝不假装成功。
+
+密钥来源与优先级跟引擎保持一致：运行期配置（设置窗口存的 / 命令行传入）
+优先，其次 config.yaml；sk-xxxx 这类占位符不算数。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any, Dict, List, Optional
+
+DEFAULT_ENDPOINT = "https://api.deepseek.com/v1/chat/completions"
+DEFAULT_MODEL = "deepseek-chat"
+
+PERSONA_TEXT = {
+    "hua": "花先生：温和、直接，先把话听完再答，不堆术语。",
+    "engineer": "工程师：给方案、给步骤、少寒暄，能落地优先。",
+    "critic": "审阅者：先找漏洞再给结论，指出风险时说明依据。",
+    "quiet": "静默助手：只答所问，不加解释，不主动扩展。",
+}
+
+SCENARIO_TEXT = {
+    "casual": "闲聊，自然一点，不用摆出工作腔",
+    "security_scan": "安全扫描，先讲清风险点和依据，给可执行的处置步骤",
+    "code_generation": "代码生成，直接给能跑的代码，关键处一行注释",
+    "code_review": "代码审查，先列问题（按严重程度），再给改法",
+    "analysis": "深度分析，分层拆解，标明哪些是事实、哪些是推断",
+    "learning": "教学讲解，从基础讲起，必要时举例",
+    "daily": "日常对话",
+    "work": "工作协作",
+    "study": "学习讲解",
+}
+
+OBEDIENCE_TEXT = {
+    "balanced": "遇到不确定的地方先问一句，再动手",
+    "obedient": "按用户的说法执行，少反问",
+    "strict": "严格按用户要求，不擅自扩展范围",
+    "absolute": "绝对按用户指令执行，不添加未要求的内容",
+    1: "遇到不确定的地方先问一句",
+    2: "按用户说法执行，少反问",
+    3: "严格按用户要求，不擅自扩展范围",
+    4: "绝对按用户指令执行",
+}
+
+
+def _is_placeholder(key: str) -> bool:
+    """sk-xxxx / your-key / 空值都当没配。与 model_engine 的判据保持一致。"""
+    text = str(key or "").strip()
+    if not text:
+        return True
+    lowered = text.lower()
+    if "xxxx" in lowered or "your" in lowered or lowered in ("none", "null", "changeme"):
+        return True
+    return len(text) < 10
+
+
+def _providers() -> List[Dict[str, str]]:
+    """可用的 (endpoint, model, key) 组合，按配置顺序。"""
+    from libertas.foundation.config import config as global_config
+
+    endpoint = str(global_config.get("cloud_endpoint", "") or "").strip() or DEFAULT_ENDPOINT
+    model = str(global_config.get("cloud_model_name", "") or "").strip() or DEFAULT_MODEL
+    key = str(global_config.get("cloud_api_key", "") or "").strip()
+    return [{"endpoint": endpoint, "model": model, "key": key}]
+
+
+def key_state() -> Dict[str, Any]:
+    """当前是否真的有一把能用的密钥（只看是否配置，不验证有效性）。"""
+    provider = _providers()[0]
+    configured = not _is_placeholder(provider["key"])
+    return {
+        "configured": configured,
+        "endpoint": provider["endpoint"],
+        "model": provider["model"],
+        "masked": (provider["key"][:6] + "..." + provider["key"][-4:]) if configured else "",
+    }
+
+
+def load_persona_prompt(data_dir: str = "") -> str:
+    """把人格设置窗口里的选择拼成一段系统提示；读不到就用默认人格。"""
+    data: Dict[str, Any] = {}
+    if data_dir:
+        path = os.path.join(data_dir, "ui", "prompt.json")
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+
+    persona = str(data.get("persona") or "hua")
+    scenario = str(data.get("scenario") or "casual")
+    obedience = data.get("obedience", 3)
+    lines = ["你是 MrHua（Libertas）的本地桌面助手，运行在用户自己的机器上。"]
+    lines.append("人格：" + PERSONA_TEXT.get(persona, PERSONA_TEXT["hua"]))
+    lines.append("场景：" + SCENARIO_TEXT.get(scenario, "日常对话") + "。默认用中文回答，简洁、具体。")
+    obedience_text = OBEDIENCE_TEXT.get(obedience)
+    if obedience_text:
+        lines.append("服从等级：" + obedience_text + "。")
+    instructions = [str(item).strip() for item in (data.get("custom_instructions") or []) if str(item).strip()]
+    if instructions:
+        lines.append("用户附加要求：")
+        lines.extend("  - " + item for item in instructions)
+    return "\n".join(lines)
+
+
+def chat_once(user_text: str, system_prompt: str = "", timeout: int = 90) -> Dict[str, Any]:
+    """发一次云端对话。
+
+    返回 dict：
+      ok=True  → {"ok": True, "text": 回复, "endpoint", "model"}
+      ok=False → {"ok": False, "error": 人话原因, "kind": no_key|auth|http|network|bad_response}
+    永不抛异常：调用方直接按 ok 分支。
+    """
+    provider = _providers()[0]
+    endpoint, model, key = provider["endpoint"], provider["model"], provider["key"]
+    if _is_placeholder(key):
+        return {
+            "ok": False,
+            "kind": "no_key",
+            "error": "还没有配置可用的云端 API 密钥（设置 → 云端 API 密钥）。"
+                     "没密钥时只能用本地规则回复，问不了模型。",
+            "endpoint": endpoint,
+            "model": model,
+        }
+
+    messages: List[Dict[str, str]] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": user_text})
+
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.7,
+        "stream": False,
+    }
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + key}
+
+    try:
+        import requests
+
+        response = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+    except Exception as exc:  # 网络层什么都可能抛
+        return {
+            "ok": False,
+            "kind": "network",
+            "error": "连不上云端接口（%s）：%s" % (endpoint, exc),
+            "endpoint": endpoint,
+            "model": model,
+        }
+
+    if response.status_code in (401, 403):
+        return {
+            "ok": False,
+            "kind": "auth",
+            "error": "云端接口拒绝了这把密钥（HTTP %s）。检查密钥是否过期/额度用完，或端点与密钥不是同一家。"
+                     % response.status_code,
+            "endpoint": endpoint,
+            "model": model,
+        }
+    if response.status_code >= 400:
+        snippet = (response.text or "")[:300].replace("\n", " ")
+        return {
+            "ok": False,
+            "kind": "http",
+            "error": "云端返回 HTTP %s：%s" % (response.status_code, snippet),
+            "endpoint": endpoint,
+            "model": model,
+        }
+
+    try:
+        data = response.json()
+        text = data["choices"][0]["message"]["content"]
+    except Exception:
+        snippet = (response.text or "")[:300].replace("\n", " ")
+        return {
+            "ok": False,
+            "kind": "bad_response",
+            "error": "云端回了内容但不像 OpenAI 格式：%s" % snippet,
+            "endpoint": endpoint,
+            "model": model,
+        }
+
+    return {
+        "ok": True,
+        "text": str(text or "").strip(),
+        "endpoint": endpoint,
+        "model": model,
+    }

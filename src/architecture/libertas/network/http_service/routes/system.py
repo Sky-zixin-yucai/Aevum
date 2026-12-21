@@ -65,12 +65,15 @@ SETTINGS_SCHEMA: Dict[str, Dict[str, Any]] = {
 SECRET_KEYS = ("cloud_api_key",)
 
 PROMPT_DEFAULTS: Dict[str, Any] = {
+    # 默认值必须和前端按钮的键一致（casual / balanced），否则窗口一打开
+    # 「场景」和「服从等级」两排全是未选中，看起来像没生效。
     "persona": "hua",
-    "scenario": "daily",
-    "obedience": 3,
-    "immersion": {"emotion": True, "memory": True},
+    "scenario": "casual",
+    "obedience": "balanced",
+    "immersion": {"memory_recall": True, "emotional_resonance": True},
     "custom_instructions": [],
     "search_auth_level": 2,
+    "cloud_privacy": True,
 }
 
 PROMPT_PRESETS = [
@@ -312,15 +315,51 @@ def _prompt_view(runtime, data: Dict[str, Any]) -> Dict[str, Any]:
         "data": data,
         "presets": PROMPT_PRESETS,
         "preview": "\n".join(lines),
-        "cloud_privacy": True,
+        # 原来这里写死 True，前端那个「云端隐私」开关不管怎么点，重载后都显示已开启。
+        "cloud_privacy": bool(data.get("cloud_privacy", True)),
         "runtime_mode": runtime.settings.model_runtime_mode,
     }
+
+
+# 前端「场景模式」按钮用的键；以前一个都没校验，随便传什么都会存进去。
+PROMPT_SCENARIOS = (
+    "casual", "security_scan", "code_generation", "code_review", "analysis", "learning",
+    "daily", "work", "study",
+)
+# 前端「服从等级」按钮传的是字符串键，后端只认 int，于是每次点都报“必须是整数”，
+# 界面刷新后回到原状——这是人格设置里第二个点不动的按钮。
+PROMPT_OBEDIENCE_KEYS = ("balanced", "obedient", "strict", "absolute")
 
 
 @router.get("/prompt/config")
 async def get_prompt_config(request: Request):
     runtime = _runtime(request)
     return _prompt_view(runtime, runtime.load_state("prompt", PROMPT_DEFAULTS))
+
+
+@router.post("/prompt/persona")
+async def post_prompt_persona(request: Request):
+    """人格预设一键切换。
+
+    前端点预设打的是这条路径，但后端一直没有它（404），所以四个预设按下去
+    只会显示「❌ 失败」。这里补上：只认 PROMPT_PRESETS 里的键。
+    """
+    runtime = _runtime(request)
+    payload = await request.json()
+    preset = str(payload.get("preset") or "").strip()
+    known = {item["key"]: item for item in PROMPT_PRESETS}
+    if preset not in known:
+        return JSONResponse(
+            {"success": False, "error": f"未知的人格预设: {preset}"},
+            status_code=400,
+        )
+    data = runtime.load_state("prompt", PROMPT_DEFAULTS)
+    data["persona"] = preset
+    runtime.save_state("prompt", data)
+    view = _prompt_view(runtime, data)
+    view["success"] = True
+    view["name"] = known[preset]["name"]
+    return view
 
 
 @router.post("/prompt/config")
@@ -333,12 +372,26 @@ async def post_prompt_config(request: Request):
     if action == "persona":
         data["persona"] = str(payload.get("value") or data.get("persona"))
     elif action == "scenario":
-        data["scenario"] = str(payload.get("value") or data.get("scenario"))
+        value = str(payload.get("value") or "").strip()
+        if value and value not in PROMPT_SCENARIOS:
+            return JSONResponse(
+                {"success": False, "error": f"未知的场景模式: {value}", "allowed": list(PROMPT_SCENARIOS)},
+                status_code=400,
+            )
+        data["scenario"] = value or data.get("scenario")
     elif action == "obedience":
-        try:
-            data["obedience"] = int(payload.get("value", data.get("obedience", 3)))
-        except (TypeError, ValueError):
-            return {"success": False, "error": "服从等级必须是整数"}
+        raw = payload.get("value", data.get("obedience", 3))
+        text = str(raw).strip()
+        if text.lower() in PROMPT_OBEDIENCE_KEYS:
+            data["obedience"] = text.lower()
+        else:
+            try:
+                data["obedience"] = int(text)
+            except (TypeError, ValueError):
+                return JSONResponse(
+                    {"success": False, "error": "服从等级要么是整数，要么是 " + "/".join(PROMPT_OBEDIENCE_KEYS)},
+                    status_code=400,
+                )
     elif action == "instruction":
         instructions = list(data.get("custom_instructions") or [])
         value = str(payload.get("value") or "").strip()
@@ -363,6 +416,9 @@ async def post_prompt_config(request: Request):
             data["search_auth_level"] = int(payload.get("value", data.get("search_auth_level", 2)))
         except (TypeError, ValueError):
             return {"success": False, "error": "搜索权限等级必须是整数"}
+    elif action == "cloud_privacy":
+        # 前端「云端隐私」开关打的就是这个动作，而这里以前没有分支，一律 501。
+        data["cloud_privacy"] = bool(payload.get("value"))
     else:
         return JSONResponse(
             {"success": False, "error": f"未支持的配置动作: {action}", "action": action},
