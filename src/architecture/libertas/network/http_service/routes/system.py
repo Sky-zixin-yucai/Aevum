@@ -21,7 +21,7 @@ APPEARANCE_KEYS = (
 )
 
 APPEARANCE_DEFAULTS: Dict[str, Any] = {
-    "theme": "light",
+    "theme": "purple",
     "font_size": 14,
     "animations": True,
     "window_shadow": True,
@@ -32,7 +32,13 @@ SETTINGS_SCHEMA: Dict[str, Dict[str, Any]] = {
     "appearance": {
         "label": "界面外观",
         "items": {
-            "theme": {"label": "主题", "type": "select", "options": ["light", "dark"]},
+            "theme": {"label": "主题", "type": "select", "options": [
+                {"value": "purple", "label": "紫（默认）"},
+                {"value": "dark", "label": "深色"},
+                {"value": "ocean", "label": "海蓝"},
+                {"value": "forest", "label": "森绿"},
+                {"value": "sunset", "label": "日落"},
+            ]},
             "font_size": {"label": "字号(px)", "type": "text", "placeholder": "14"},
             "animations": {"label": "动画效果", "type": "boolean"},
             "window_shadow": {"label": "窗口阴影", "type": "boolean"},
@@ -138,6 +144,8 @@ async def capabilities(request: Request):
             {"id": "versionmgr", "name": "版本发布"},
             {"id": "plugins", "name": "插件"},
             {"id": "wanshare", "name": "广域网"},
+            {"id": "settings", "name": "设置"},
+            {"id": "browser", "name": "内置浏览器"},
         ],
         "server": "libertas.http_service",
         "generated_at": int(time.time()),

@@ -6702,9 +6702,10 @@ const results = asArray(data.results || data.memories);
                     await fetch('/api/settings/reset', {method: 'POST'});
                     _settingsCache = null;
                     fbLoadSettings();
+                    loadAndApplyAppearance();
                 };
                 const reloadBtn = document.getElementById('fb-settings-reload');
-                if (reloadBtn) reloadBtn.onclick = () => { _settingsCache = null; fbLoadSettings(); };
+                if (reloadBtn) reloadBtn.onclick = () => { _settingsCache = null; fbLoadSettings(); loadAndApplyAppearance(); };
             }
 
             // 后台静默刷新设置（不阻塞UI）
@@ -6747,10 +6748,18 @@ const results = asArray(data.results || data.memories);
                 root.style.setProperty('--theme-primary-dark', colors.dark);
                 root.style.setProperty('--theme-accent', colors.accent);
 
-                // 字体大小
-                const fontSizes = {small: '13px', medium: '15px', large: '17px'};
-                root.style.setProperty('--font-size-base', fontSizes[settings.font_size] || '15px');
-                document.body.style.fontSize = fontSizes[settings.font_size] || '15px';
+                // 字体大小（设置里存的是 px 数字，老配置可能是 small/medium/large）
+                const rawSize = settings.font_size;
+                const namedSizes = {small: '13px', medium: '15px', large: '17px'};
+                let pxSize = '14px';
+                if (rawSize !== undefined && rawSize !== null && String(rawSize).trim() !== '' && !isNaN(Number(rawSize))) {
+                    const n = Number(rawSize);
+                    pxSize = (n >= 9 && n <= 24 ? n : 14) + 'px';
+                } else if (namedSizes[rawSize]) {
+                    pxSize = namedSizes[rawSize];
+                }
+                root.style.setProperty('--font-size-base', pxSize);
+                document.body.style.fontSize = pxSize;
 
                 // 窗口动画
                 if (settings.animations === false) {
@@ -7238,12 +7247,11 @@ const results = asArray(data.results || data.memories);
                 window.addEventListener('message', function(e) {
                     if (!e.data || typeof e.data !== 'object') return;
                     if (e.data.type === 'br_navigate' && e.data.url) {
-                        // 用户点击了链接，提前更新地址栏（load事件会触发AI文本同步）
+                        // 用户点了链接：代理页已拦下默认跳转，由这边统一在同一个 iframe 里打开，
+                        // 免得新开标签或卡在"正在跳转"。
                         const realUrl = extractRealUrl(e.data.url);
                         if (realUrl && realUrl !== lastIframeUrl) {
-                            brUrl.value = realUrl;
-                            currentUrl = realUrl;
-                            setStatus('🔄 正在跳转到: ' + realUrl, false);
+                            navigate(realUrl);
                         }
                     } else if (e.data.type === 'br_loaded' && e.data.url) {
                         const realUrl = extractRealUrl(e.data.url);
@@ -10351,7 +10359,7 @@ const results = asArray(data.results);
                 // MrHua 内部不设订阅入口：订阅只保留 3D 桌面的原生窗口，避免入口重复。
                 // governance 的统计/角色接口本轮已接上；它不进 /api/capabilities 的
                 // 三项 READY_TOOLS（部署脚本仍检查 count:3），所以前端单独保留。
-                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'plugins', 'wanshare'];
+                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'plugins', 'wanshare', 'settings', 'browser'];
                 const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr'];
                 const ORB_TOOLS = ORB_TOOLS_ALL.filter(t => BACKEND_READY_FALLBACK.includes(t.id));
                 // 工具窗口的唯一来源：任务栏 / Exposé / 启动器都从这里取，避免多处登记漂移
