@@ -3504,7 +3504,10 @@ const win = document.getElementById('win-' + id);
                 // 不能只认安全圈的行话，否则人话全落到模型那边，模型又访问不了网络。
                 'curl', 'wget', 'dig', 'nslookup', 'whois', 'ping', 'tracert',
                 '请求', '访问一下', '访问网站', '抓一下', '抓个', '状态码', '响应头',
-                '能不能打开', '能打开', '打得开', '通不通', '能不能访问', '访问看看'
+                '能不能打开', '能打开', '打得开', '通不通', '能不能访问', '访问看看',
+                // 「看看本机监听的端口」是模型自己给人推荐的说法：门口认不出这句，
+                // 模型教的话就成了死路。多认几个，匹配不到只是多问一次后端，不进死结。
+                '看看', '看一下', '查一下', '本机', '端口', '监听', '暴露'
             ];
             function looksLikeToolCommand(text) {
                 const lowered = String(text || '').toLowerCase();
@@ -3557,6 +3560,11 @@ const win = document.getElementById('win-' + id);
                 if (data.note) {
                     html += '<div style="margin-top:6px;padding:6px 8px;background:#fff7e6;border-left:3px solid #faad14;'
                          + 'font-size:0.78rem;color:#8a6d3b;">' + toolEsc(data.note) + '</div>';
+                }
+                // 扫描原文是 XML，人能读的是结论：结论放上面，原文照旧完整留在下面
+                if (data.summary) {
+                    html += '<div style="margin-top:6px;padding:6px 8px;background:#f6ffed;border-left:3px solid #52c41a;'
+                         + 'font-size:0.78rem;color:#135200;">' + toolEsc(data.summary) + '</div>';
                 }
                 const raw = data.stdout || '';
                 html += '<pre style="margin-top:8px;max-height:280px;overflow:auto;padding:8px 10px;background:#1e1e1e;'

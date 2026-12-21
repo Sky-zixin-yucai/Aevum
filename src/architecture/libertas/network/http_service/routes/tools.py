@@ -279,6 +279,50 @@ def _archive(request: Request, user, tool_name: str, params: Dict[str, Any],
     return info
 
 
+def _port_summary(tool_name: str, stdout: str) -> str:
+    """把端口扫描的原文压成一句人话结论。
+
+    nmap 模板带 -oX -，回的是整段 XML：界面上人看到的是标签，看不到"到底开了几个口"。
+    这里只做归纳，原文照旧完整留在下面，不删不改。
+    """
+    text = stdout or ""
+    if not text:
+        return ""
+    lowered = (tool_name or "").lower()
+    opened: List[str] = []
+    other: Dict[str, int] = {}
+    if "<nmaprun" in text:
+        for match in re.finditer(
+            r'<port protocol="(\w+)" portid="(\d+)">\s*<state state="(\w+)"[^>]*/>'
+            r'(?:\s*<service name="([^"]*)")?',
+            text,
+        ):
+            _proto, port, state, service = match.groups()
+            if state == "open":
+                opened.append(f"{port}{'/' + service if service else ''}")
+            else:
+                other[state] = other.get(state, 0) + 1
+    elif "Discovered open port" in text:
+        for match in re.finditer(r"Discovered open port (\d+)/(\w+) on ([\d\.]+)", text):
+            opened.append(match.group(1))
+    else:
+        return ""
+    if not opened and not other:
+        return "这次没扫出任何端口：目标可能全过滤，或扫得太浅（只覆盖了模板里的端口范围）。"
+    parts = []
+    if opened:
+        shown = "、".join(opened[:12]) + ("…" if len(opened) > 12 else "")
+        parts.append(f"开放 {len(opened)} 个端口：{shown}")
+    else:
+        parts.append("没有开放端口")
+    for state, count in sorted(other.items()):
+        label = {"filtered": "被过滤", "closed": "关闭"}.get(state, state)
+        parts.append(f"{label} {count} 个")
+    if "<nmaprun" in text and "-p 1-1000" in text:
+        parts.append("范围只有 1-1000，要全量得改 ports 参数")
+    return "；".join(parts)
+
+
 def _exit_hint(tool_name: str, code: Any, stderr: str) -> str:
     """给失败的返回码一句人话。
 
@@ -372,6 +416,7 @@ def _execute_sync(request: Request, user, tool_name: str, params: Dict[str, Any]
         "duration_ms": round(result.duration_ms, 1),
         "stdout": result.raw_output or "",
         "stderr": result.error or "",
+        "summary": _port_summary(tool_name, result.raw_output or ""),
         "hint": _exit_hint(tool_name, result.return_code, result.error or ""),
         "parsed": bool(result.parsed),
         "data": result.data if isinstance(result.data, (dict, list, str, int, float, bool, type(None))) else str(result.data),
@@ -440,6 +485,20 @@ def _token_hit(token: str, haystack: str) -> bool:
 
 _KEYWORD_TABLE = None
 
+# 「我这台机器开了哪些端口」问的是自己这台，不是去扫别人；这种情况读本机连接表
+# 就够了，不该把 nmap/masscan 排到前面。带了明确的扫动词才另说。
+_LOCAL_WORDS = ("本机", "本地", "这台机器", "这台电脑", "自己这台", "localhost", "127.0.0.1")
+_PORT_WORDS = ("端口", "监听", "暴露", "port", "listen")
+_SCAN_WORDS = ("扫", "scan", "nmap", "masscan", "探测", "爆破")
+
+
+def _wants_local_ports(lowered: str) -> bool:
+    return (
+        any(word in lowered for word in _LOCAL_WORDS)
+        and any(word in lowered for word in _PORT_WORDS)
+        and not any(word in lowered for word in _SCAN_WORDS)
+    )
+
 # 只读的 HTTP 取数工具：只给网址、没说要扫的时候，允许它们靠"目标已抽到"进候选。
 # 扫描类工具不在此列——那类命令要有明确的扫的动作词才会出现。
 _HTTP_READ_TOOLS = {"http_headers", "curl_request"}
@@ -477,12 +536,16 @@ def _suggest(request: Request, text: str, limit: int = 5,
     lowered = text.lower()
     tokens = [t for t in re.split(r"[\s,，。；;、/]+", lowered) if t]
     keywords = _keywords()
+    local_ports = _wants_local_ports(lowered)
     scored = []
     for tool in library.list_tools():
         name = (getattr(tool, "name", "") or "").lower()
         desc = (getattr(tool, "description", "") or "").lower()
         tags = [str(t).lower() for t in (getattr(tool, "tags", []) or [])]
         score = 0
+        if local_ports and name == "netstat_connections":
+            # 说「本机端口」时先读本机连接表：这一步不该产生任何对外流量
+            score += 14
         if name and name in lowered:
             score += 6
         # 同义词表比"描述里恰好出现过这两个字"可信：直接说"证书"，就该先想到
