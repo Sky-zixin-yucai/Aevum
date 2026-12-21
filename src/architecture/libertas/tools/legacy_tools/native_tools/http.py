@@ -237,7 +237,7 @@ def native_http_fingerprint(url: str, timeout: float = 10) -> Dict[str, Any]:
         # WAF指纹检测
         wafs = []
         try:
-            from mrhua.security.waf_fingerprint import detect_waf
+            from libertas.security.legacy_security.waf_fingerprint import detect_waf
             wafs = detect_waf(resp.status, headers, body=body)
         except Exception:
             pass

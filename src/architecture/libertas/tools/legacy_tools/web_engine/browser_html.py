@@ -152,7 +152,7 @@ def _fetch_html_with_playwright_impl(url: str, timeout: int = 25000, cookies: li
         # 视觉分析：截图 + OCR + 页面类型分类（懒加载，默认关闭）
         vision_analysis = None
         try:
-            from mrhua.vision.engine import get_vision_engine
+            from libertas.vision.engine import get_vision_engine
             _ve = get_vision_engine()
             if _ve.enabled and _ve.browser_analysis_enabled:
                 _screenshot_bytes = page.screenshot(type="png", full_page=False)
@@ -192,7 +192,7 @@ def try_solve_captcha_on_page(page) -> bool:
     """在Playwright页面上检测并尝试自动填入文字验证码。
     返回True如果成功识别并填入。"""
     try:
-        from mrhua.vision.engine import get_vision_engine
+        from libertas.vision.engine import get_vision_engine
         ve = get_vision_engine()
         if not ve.enabled or not ve.captcha_enabled:
             return False

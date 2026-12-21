@@ -1,7 +1,7 @@
 """版本发布与分发系统：发布多平台安装包，通过WAN广播，用户检查更新并安装。
 
-注意：版本发布只分发编译后的安装包（.exe/.app/.bin），不分发源代码。
-源代码只能通过治理分叉（Fork）流程经社区投票后获取。
+注意：版本发布分发的是应用包（.exe/.app/.bin），包里自带源码。
+谁都能改自己那份，改好了愿意回流就回流；许可证是文件级的。
 """
 import os
 import sys
@@ -27,6 +27,93 @@ from .models import BuildCancelled
 
 class ReleaseDependencyMixin:
     """依赖配置、导入扫描、依赖检测与排除规则。"""
+
+    # ── 三张表：以前只有引用、没有定义，扫描一跑就 AttributeError ──
+    # 标准库名单走 sys.stdlib_module_names（3.10+），不手抄，跟着解释器走。
+    _STDLIB_MODULES = frozenset(getattr(sys, "stdlib_module_names", ())) | {
+        "builtins", "__future__", "typing_extensions",
+    }
+
+    # 导入名 → pip 发行名。主体从 importlib.metadata.packages_distributions() 现算
+    # （谁装的、装成什么名字，以本机为准），只补那些它认错的常见错位。
+    _MANUAL_IMPORT_MAP = {
+        "yaml": "PyYAML", "pil": "Pillow", "cv2": "opencv-python",
+        "serial": "pyserial", "docx": "python-docx", "dotenv": "python-dotenv",
+        "jwt": "PyJWT", "jose": "python-jose", "crypto": "pycryptodome",
+        "fitz": "PyMuPDF", "bs4": "beautifulsoup4", "sklearn": "scikit-learn",
+        "skimage": "scikit-image", "dateutil": "python-dateutil",
+        "multipart": "python-multipart", "magic": "python-magic",
+        "win32api": "pywin32", "win32con": "pywin32", "win32com": "pywin32",
+        "pythoncom": "pywin32", "usb": "pyusb", "grpc": "grpcio",
+        "attr": "attrs", "pkg_resources": "setuptools", "OpenSSL": "pyOpenSSL",
+    }
+
+    # 需要整包收集数据文件的（PyInstaller --collect-all）。只列确实带数据的。
+    _COLLECT_ALL_PACKAGES = {
+        "jieba", "tiktoken", "sentencepiece", "transformers", "mediapipe",
+        "opencv-python", "pyside6", "pyqt5", "pyqt6", "pypinyin", "vosk",
+    }
+
+    # minimal 档的「永不排除」白名单：运行时底座，用户取消勾选也不许裁。
+    _MINIMAL_KEEP = {
+        "fastapi", "starlette", "uvicorn", "pydantic", "pydantic_core",
+        "anyio", "sniffio", "h11", "click", "colorama", "typing_extensions",
+        "annotated_types", "cryptography", "psutil", "httpx", "httpcore",
+        "requests", "urllib3", "certifi", "idna", "charset_normalizer",
+        "python_multipart", "jieba", "numpy",
+    }
+
+    @property
+    def _MINIMAL_EXCLUDES(self):
+        """minimal 档的排除候选：本机装了、但 deep 扫描里一次都没被引用的包。
+
+        以前这里是一张手写常量表，实际并不存在（AttributeError 的来源之一）。
+        改成现算：扫一遍代码（deep 档，含动态导入），已装但零引用的发行名进候选。
+        只在 minimal 档使用，standard/deep 一律不裁剪。
+        """
+        cached = getattr(self, "_minimal_excludes_cache", None)
+        if cached is not None:
+            return cached
+        excludes = set()
+        try:
+            installed = self._get_installed_packages()   # 发行名小写 → 版本
+            scan = self.scan_imports("deep")
+            used_modules = {e["module"].lower() for e in
+                            scan.get("hidden_imports", []) + scan.get("collect_all", [])}
+            used_packages = {e["package"].lower() for e in
+                             scan.get("hidden_imports", []) + scan.get("collect_all", [])}
+            import_map = self._IMPORT_TO_PACKAGE
+            for dist in installed:
+                if dist in used_packages or dist in self._MINIMAL_KEEP:
+                    continue
+                excludes.add(import_map.get(dist, dist))
+            # 被扫描到的模块本身不能进排除
+            excludes -= used_modules
+        except Exception as exc:
+            logger.warning("计算 minimal 排除表失败，本次不裁剪: %s", exc)
+            excludes = set()
+        self._minimal_excludes_cache = excludes
+        return excludes
+
+    @property
+    def _IMPORT_TO_PACKAGE(self) -> Dict[str, str]:
+        """导入名 → pip 发行名（现算一次，缓存）。"""
+        cached = getattr(self, "_import_to_package_cache", None)
+        if cached is not None:
+            return cached
+        mapping: Dict[str, str] = {}
+        try:
+            from importlib.metadata import packages_distributions
+            for imp, dists in packages_distributions().items():
+                if dists and imp:
+                    mapping[str(imp).lower()] = dists[0]
+        except Exception:
+            pass
+        for imp, dist in self._MANUAL_IMPORT_MAP.items():
+            mapping[imp.lower()] = dist
+        self._import_to_package_cache = mapping
+        return mapping
+
 
     def _get_dep_config_path(self) -> str:
         return os.path.join(self.data_dir, "build_dependencies.json")
@@ -240,6 +327,15 @@ class ReleaseDependencyMixin:
             full = os.path.join(libertas_dir, d)
             if os.path.isdir(full) and os.path.isfile(os.path.join(full, "__init__.py")):
                 local_modules.add(d)
+        # 项目根下自己写的顶层包也算本地（例如 interface 侧的 mrhua），
+        # 否则会被当成第三方包报 "missing"。
+        try:
+            for d in os.listdir(self.project_root):
+                full = os.path.join(self.project_root, d)
+                if os.path.isdir(full) and os.path.isfile(os.path.join(full, "__init__.py")):
+                    local_modules.add(d)
+        except OSError:
+            pass
     
         third_party = set()
         optional_party = set()
@@ -266,7 +362,7 @@ class ReleaseDependencyMixin:
         collect_all = []
         missing = []
         for mod in sorted(third_party | optional_party):
-            pkg_name = self._IMPORT_TO_PACKAGE.get(mod, mod)
+            pkg_name = self._IMPORT_TO_PACKAGE.get(mod.lower(), self._IMPORT_TO_PACKAGE.get(mod, mod))
             ver = installed.get(pkg_name.lower(), installed.get(mod.lower(), ""))
             is_optional = mod in optional_party and mod not in third_party
             entry = {
@@ -343,7 +439,11 @@ class ReleaseDependencyMixin:
             custom_toml: 自定义 toml 文件路径（上传的）
         """
         # 1. 代码扫描
-        scan = self.scan_imports(depth)
+        # minimal 的语义是「产物最小」，不是「只看顶层文件」：只扫顶层会得到 0 个
+        # 第三方依赖，再叠上排除表就出一个启动即崩的包。所以 minimal 用 standard
+        # 的扫描范围，靠 _resolve_excludes 裁剪来变小。
+        scan_depth = "standard" if depth == "minimal" else depth
+        scan = self.scan_imports(scan_depth)
     
         # 2. 自定义 toml
         custom_deps = []

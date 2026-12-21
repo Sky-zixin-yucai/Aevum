@@ -133,6 +133,7 @@ async def capabilities(request: Request):
             {"id": "sandbox", "name": "沙箱执行"},
             {"id": "snapshots", "name": "快照与回滚"},
             {"id": "pack", "name": "包身份"},
+            {"id": "versionmgr", "name": "版本发布"},
         ],
         "server": "libertas.http_service",
         "generated_at": int(time.time()),

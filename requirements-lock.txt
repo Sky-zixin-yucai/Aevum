@@ -1,0 +1,18 @@
+# 由 ops/scripts/pack/gen_requirements.py 扫描生成，别手改。
+# 扫描深度 standard；版本取本机实装版本。
+beautifulsoup4==4.14.3
+cryptography==48.0.1
+fastapi==0.163.1
+httpx==0.28.1
+impacket==0.13.1
+jieba==0.42.1
+numpy==2.4.6
+Pillow==12.2.0
+playwright==1.62.0
+psutil==7.2.2
+python-multipart==0.0.37
+PyYAML==6.0.3
+requests==2.33.1
+selenium==4.48.0
+urllib3==2.7.0
+uvicorn==0.54.0

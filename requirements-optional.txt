@@ -1,0 +1,7 @@
+# 由 ops/scripts/pack/gen_requirements.py 扫描生成，别手改。
+# 扫描深度 standard；版本取本机实装版本。
+Flask==3.1.3
+pytesseract==0.3.13
+rapidocr-onnxruntime==1.2.3
+sentence-transformers==6.0.0
+win10toast==0.9

@@ -1,0 +1,193 @@
+"""版本发布窗口的后端接线：只接到「本来就已经写好」的那套 release 模块上。
+
+`libertas/release/` 下面早就有完整实现（依赖扫描、构建、多平台安装包、发布密钥），
+缺的只是这一层 HTTP。所以这里的原则是**接线，不重写**：
+
+- 依赖扫描直接调 ``VersionReleaseManager.detect_dependencies()``（AST 真扫 import，
+  已装版本走 importlib.metadata），不另写一套。
+- 版本号读 ``pack.json``；发布记录读 release 模块自己的 index。
+- 构建 / 发布这类"会动手"的动作这一批**不开**，如实回 501 并说明等哪一批。
+
+一个坑记在这儿：``VersionReleaseManager`` 默认的 project_root 算出来是
+``.../libertas``，而它扫的是 ``<project_root>/libertas``——按默认值会扫到
+``libertas/libertas``，永远报"找不到 libertas 目录"。所以这里显式传
+``<包根>/src/architecture``。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+from fastapi import APIRouter, File, Request, UploadFile
+from fastapi.responses import JSONResponse
+
+from libertas.foundation.config.paths import data_path
+from libertas.workspace import pack as pack_store
+
+from ..runtime import SESSION_COOKIE
+
+router = APIRouter(prefix="/api", tags=["release"])
+
+_manager_cache: Dict[str, Any] = {}
+
+
+def _current_user(request: Request):
+    runtime = request.app.state.runtime
+    return runtime.user_by_token(request.cookies.get(SESSION_COOKIE, ""))
+
+
+def _bad(message: str, status: int = 400):
+    return JSONResponse({"success": False, "error": message}, status_code=status)
+
+
+def _not_wired(what: str, batch: str):
+    return JSONResponse(
+        {"success": False, "code": "NOT_WIRED",
+         "error": f"{what}还没接上（计划在 {batch}）。现在能用的：依赖扫描。"},
+        status_code=501,
+    )
+
+
+def _manager():
+    """懒加载单例：构造一次就够，扫描要读几百个文件，不必每个请求都新建。"""
+    if _manager_cache.get("mgr") is not None:
+        return _manager_cache["mgr"]
+    from libertas.release.version_release.manager import VersionReleaseManager
+
+    project_root = str(pack_store.root() / "src" / "architecture")
+    mgr = VersionReleaseManager(project_root=project_root)
+    _manager_cache["mgr"] = mgr
+    return mgr
+
+
+def _installed_info() -> Dict[str, Any]:
+    info = pack_store.load()
+    generated = str(info.get("generated") or "")
+    return {
+        "version": str(info.get("version") or "0.0.0-dev"),
+        "pack_id": str(info.get("id") or ""),
+        "source_commit": str(info.get("source_commit") or ""),
+        "time_str": generated or time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+@router.get("/release/current")
+async def release_current(request: Request):
+    """当前版本 / 最新版本 / 有没有更新。还没发布过任何构建，就如实说没有。"""
+    if not _current_user(request):
+        return _bad("未登录", 401)
+    installed = _installed_info()
+    return {
+        "success": True,
+        "installed": installed,
+        "latest": None,
+        "update": {
+            "has_update": False,
+            "has_package": False,
+            "platform": "windows" if os.name == "nt" else "linux",
+            "message": "还没有发布过任何构建，所以无从比较——先在「发布新版本」里出第一个包",
+        },
+    }
+
+
+@router.get("/release/list")
+async def release_list(request: Request):
+    if not _current_user(request):
+        return _bad("未登录", 401)
+    return {"success": True, "releases": [], "installed": _installed_info(), "count": 0}
+
+
+@router.get("/release/dependencies")
+async def release_dependencies(request: Request, depth: str = "standard", toml: str = ""):
+    """扫描代码依赖。depth 只管扫描范围（minimal/standard/deep），不是取舍档位。"""
+    if not _current_user(request):
+        return _bad("未登录", 401)
+    if depth not in ("minimal", "standard", "deep"):
+        return _bad("depth 只能是 minimal / standard / deep")
+    try:
+        result = _manager().detect_dependencies(depth=depth, custom_toml=toml)
+    except Exception as exc:
+        return _bad(f"扫描失败: {exc}", 500)
+    if not result.get("success", True):
+        return _bad(str(result.get("error") or "扫描失败"), 500)
+    return result
+
+
+@router.post("/release/dependencies")
+async def release_dependencies_save(request: Request):
+    """保存勾选：哪个包进包、哪个不进。落 release/deps-selection.json。"""
+    if not _current_user(request):
+        return _bad("未登录", 401)
+    try:
+        payload: Dict[str, Any] = await request.json()
+    except Exception:
+        return _bad("请求体不是合法 JSON")
+    selected = payload.get("selected")
+    if not isinstance(selected, dict):
+        return _bad("selected 必须是 {包名: true/false}")
+    clean = {str(k).lower(): bool(v) for k, v in selected.items()}
+    try:
+        ok = _manager().save_dep_config({"selected": clean,
+                                        "depth": str(payload.get("depth") or "standard"),
+                                        "updated": time.strftime("%Y-%m-%d %H:%M:%S")})
+    except Exception as exc:
+        return _bad(f"保存失败: {exc}", 500)
+    return {"success": bool(ok), "count": len(clean),
+            "path": str(_manager()._get_dep_config_path())}
+
+
+@router.post("/release/upload-toml")
+async def release_upload_toml(request: Request, toml: UploadFile = File(...)):
+    """上传一个 pyproject.toml / requirements 片段，抽取里面的依赖声明。"""
+    if not _current_user(request):
+        return _bad("未登录", 401)
+    raw = await toml.read()
+    if len(raw) > 512 * 1024:
+        return _bad("toml 文件超过 512KB", 413)
+    folder = Path(data_path("release", "uploads"))
+    folder.mkdir(parents=True, exist_ok=True)
+    name = os.path.basename(toml.filename or "uploaded.toml")
+    target = folder / f"{int(time.time())}_{name}"
+    try:
+        target.write_bytes(raw)
+    except OSError as exc:
+        return _bad(f"存不下这个文件: {exc}", 500)
+    try:
+        deps = _manager()._parse_pyproject_deps(str(target))
+    except Exception:
+        deps = []
+    return {"success": True, "path": str(target), "name": name, "dep_count": len(deps)}
+
+
+@router.post("/release/build")
+async def release_build(request: Request):
+    return _not_wired("构建", "P2")
+
+
+@router.get("/release/build-progress")
+async def release_build_progress(request: Request):
+    return _not_wired("构建进度", "P2")
+
+
+@router.post("/release/cancel-build")
+async def release_cancel_build(request: Request):
+    return _not_wired("取消构建", "P2")
+
+
+@router.post("/release/publish")
+async def release_publish(request: Request):
+    return _not_wired("发布", "P5")
+
+
+@router.get("/release/icons")
+async def release_icons(request: Request):
+    return _not_wired("图标列表", "P5")
+
+
+@router.post("/release/upload-icon")
+async def release_upload_icon(request: Request):
+    return _not_wired("上传图标", "P5")

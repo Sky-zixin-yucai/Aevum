@@ -19,14 +19,14 @@
                 <button id="vm-check-now" style="width:100%;padding:12px;border:none;border-radius:10px;background:#2196f3;color:#fff;cursor:pointer;font-weight:600;font-size:0.9rem;">🔍 立即检查更新</button>
                 <div id="vm-update-status" style="margin-top:12px;"></div>
                 <div style="margin-top:16px;padding:12px;background:#f5f5f5;border-radius:10px;font-size:0.78rem;color:#888;text-align:center;line-height:1.6;">
-                    版本发布分发的是编译后的安装包（.exe/.app/.bin），可直接安装更新。<br>源代码只能通过「⚖️治理」中的分叉（Fork）流程，经社区投票通过后获取。
+                    版本发布分发的是应用包（.exe/.app/.bin），装好就能用。<br>包里自带源码：谁能改自己那份，改好了愿意回流就回流——回不回流都行，许可证是文件级的。
                 </div>
             </div>
             <div id="vm-panel-publish" class="vm-panel" style="flex:1;overflow-y:auto;padding:16px;display:none;">
                 <div id="vm-role-info" style="padding:12px;background:#f5f0fa;border-radius:10px;margin-bottom:14px;font-size:0.82rem;"></div>
                 <div id="vm-publish-form">
                     <div style="background:#fff3e0;border:1px solid #ffe0b2;border-radius:10px;padding:10px 14px;margin-bottom:14px;font-size:0.82rem;color:#e65100;">
-                        ⚠️ 发布版本会构建多平台安装包（非源代码），用户可直接安装更新。源代码只能通过治理分叉（Fork）流程获取。maintainer及以上可发布。
+                        ⚠️ 发布版本会构建多平台应用包，包内自带源码，别人可以改自己那份。maintainer及以上可发布。
                     </div>
                     <div style="margin-bottom:12px;">
                         <label style="font-size:0.82rem;color:#666;">版本号</label>
@@ -70,7 +70,7 @@
                             <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;align-items:center;">
                                 <label style="font-size:0.78rem;color:#666;">识别深度:</label>
                                 <select id="vm-dep-depth" style="padding:4px 8px;border:1px solid #ddd;border-radius:6px;font-size:0.78rem;">
-                                    <option value="minimal">最小（顶层文件）</option>
+                                    <option value="minimal">最小（裁掉零引用包）</option>
                                     <option value="standard" selected>标准（全部代码）</option>
                                     <option value="deep">深度（含动态导入）</option>
                                 </select>

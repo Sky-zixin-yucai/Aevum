@@ -1,3 +1,17 @@
+# 这份文件是手写的下限，真正的清单不在这里。
+#
+# 实际随包分发的依赖由扫描生成（代码里 import 到什么，就装什么，版本锁定）：
+#   ops/scripts/pack/gen_requirements.py --write   →  requirements-lock.txt
+#                                                     requirements-optional.txt
+#                                                     requirements-heavy.txt
+# 离线安装走 wheelhouse：
+#   ops/scripts/pack/build-wheelhouse.ps1          （打包机）
+#   ops/scripts/pack/bootstrap.ps1 -Wheelhouse …   （目标机）
+#
+# 下面几行只保证「拷到一台新机器、手上没有 wheelhouse」时也能 pip install 出一个基本壳。
+# python-multipart 必须在这里：FastAPI 的 Form/UploadFile 靠它，代码里不 import，扫描看不见。
+
 cryptography>=41
 fastapi>=0.115
+python-multipart>=0.0.9
 uvicorn[standard]>=0.30

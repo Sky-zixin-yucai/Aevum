@@ -1,0 +1,7 @@
+# 由 ops/scripts/pack/gen_requirements.py 扫描生成，别手改。
+# 扫描深度 standard；版本取本机实装版本。
+bitsandbytes==0.49.2
+llama_cpp_python==0.3.35
+scikit-learn==1.9.0
+torch==2.8.0+cu128
+transformers==5.9.0
