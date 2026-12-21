@@ -53,6 +53,25 @@ class ServiceRuntime:
         # 扫描取消标志：只影响输出推送，杀不掉已在跑的子进程（见 tools.py 注释）
         self.scan_cancel_flag = False
         self.started_at = time.time()
+        self._apply_saved_secrets()
+
+    def _apply_saved_secrets(self) -> None:
+        """把设置窗口存下的密钥发布到运行期配置。
+
+        只进内存（persist=False），绝不回写 config.yaml：密钥落在
+        ``<data-dir>/ui/secrets.json``（权限 600），删掉就回到 config.yaml 那份。
+        发布之后云端引擎每次取提供商列表都会读到它，不必重启。
+        """
+        try:
+            secret = str(self.load_state("secrets", {}).get("cloud_api_key") or "").strip()
+            if not secret:
+                return
+            from libertas.foundation.config import config as global_config
+
+            global_config.set("cloud_api_key", secret, source="runtime_only")
+            terminal.info("已加载设置窗口保存的云端密钥（本次运行生效）", "http_service")
+        except Exception as exc:  # 密钥坏了不能挡住启动
+            terminal.warn(f"加载本地密钥失败: {exc}", "http_service")
 
     # ---------------- 会话 ----------------
 

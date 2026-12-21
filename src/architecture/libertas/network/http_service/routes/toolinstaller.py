@@ -2,21 +2,31 @@
 
 只做三件小事，不猜也不假装：
 
-1. 检测：一次进 WSL（kali-linux）跑一遍 `command -v`，把 20 个工具的
-   真实路径报上来；查不到就是「未安装」，不写假版本号。
-2. 安装：只认下面 _CATALOG 里的白名单，命令是 `apt-get install -y <pkg>`，
-   包名来自代码而不是请求，拼不出别的命令。
+1. 检测：按当前机器真实的包管理器后端跑一遍探测，把 20 个工具的真实路径
+   报上来；查不到就是「未安装」，不写假版本号。
+2. 安装：只认下面 _CATALOG 里的白名单，命令由代码拼（包名来自代码，不是
+   请求），所以拼不出别的命令。
 3. 留痕：每次检测/安装都往 records 写一条，通知中心与告警读同一条。
 
-检测范围写清楚：只覆盖 WSL kali-linux 里的命令行工具，不碰 Windows 侧。
+后端是按平台选出来的，不写死某一种：
+
+- Windows + WSL（kali-linux）→ `wsl -d kali-linux -- apt-get install`
+- macOS → `brew install`（没有 brew 时，ProjectDiscovery 那批可以走 `go install`）
+- Linux → `apt-get install`（不是 root 就如实回「需要你手执行这条」）
+- 什么都没有 → 不假装能装，回手动命令
+
+工具本身不进分发包：包只带「怎么检测、怎么装」的说明，装不装由使用者决定。
 """
+
 
 from __future__ import annotations
 
+import os
+import platform
 import shutil
 import subprocess
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -99,17 +109,105 @@ def _wsl_available() -> bool:
     return shutil.which("wsl") is not None
 
 
+# ---------------------------------------------------------------- 平台后端
+#
+# 这台机器用什么装软件，是「查出来的」不是「假设的」：Windows 看有没有 wsl，
+# macOS 看有没有 brew，Linux 看有没有 apt-get，都不行就如实说没法装。
+
+# 同一个包在不同包管理器里名字不一样，只列真的不一样的
+_BREW_PKG = {"dnsutils": "bind", "metasploit-framework": "metasploit"}
+
+# ProjectDiscovery 那批在 brew 里是 formula 也常常跟不上，go install 更稳
+_GO_PKG = {
+    "naabu": "github.com/projectdiscovery/naabu/v2/cmd/naabu@latest",
+    "subfinder": "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest",
+    "dnsx": "github.com/projectdiscovery/dnsx/cmd/dnsx@latest",
+    "nuclei": "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
+}
+
+
+def _host_platform() -> str:
+    system = platform.system().lower()
+    if system.startswith("win"):
+        return "windows"
+    if system == "darwin":
+        return "darwin"
+    return "linux"
+
+
+def _backend() -> Dict[str, Any]:
+    """当前机器可用的安装后端：wsl / brew / apt / go / none。"""
+    host = _host_platform()
+    if host == "windows":
+        if _wsl_available():
+            return {"kind": "wsl", "host": host, "label": "WSL " + _WSL_DISTRO}
+        return {"kind": "none", "host": host, "label": "本机没有 WSL"}
+    if shutil.which("brew"):
+        return {"kind": "brew", "host": host, "label": "Homebrew"}
+    if shutil.which("apt-get"):
+        return {"kind": "apt", "host": host, "label": "apt-get"}
+    if shutil.which("go"):
+        return {"kind": "go", "host": host, "label": "go install"}
+    return {"kind": "none", "host": host, "label": "本机没找到 brew / apt-get"}
+
+
+def _install_plan(item: Dict[str, str]) -> Tuple[Optional[List[str]], str, str]:
+    """返回 (要执行的 argv, 给人看的命令, 备注)。argv 为 None 表示这台机器装不了。
+
+    命令全部由代码拼出来：包名只来自 _CATALOG，请求里没有可乘之机。
+    """
+    backend = _backend()
+    kind = backend["kind"]
+    pkg = item["pkg"]
+    go_pkg = _GO_PKG.get(item["name"], "")
+
+    if kind == "wsl":
+        command = "DEBIAN_FRONTEND=noninteractive apt-get install -y " + pkg
+        return ["wsl", "-d", _WSL_DISTRO, "--", "/bin/sh", "-c", command], command, "在 WSL 里装"
+
+    if kind == "brew":
+        brew_pkg = _BREW_PKG.get(pkg, item["name"])
+        return ["brew", "install", brew_pkg], "brew install " + brew_pkg, "Homebrew 装到 /opt/homebrew 或 /usr/local"
+
+    if kind == "apt":
+        argv = ["apt-get", "install", "-y", pkg]
+        root = hasattr(os, "geteuid") and os.geteuid() == 0
+        note = "" if root else "当前进程不是 root，安装大概率会失败；失败后照这条自己执行一次"
+        return argv, "apt-get install -y " + pkg, note
+
+    if go_pkg and shutil.which("go"):
+        command = "go install " + go_pkg
+        return ["go", "install", go_pkg], command, "用 go install 装到 GOPATH/bin"
+
+    # 这台机器装不了，就给一条「照着敲就行」的命令，按平台写，别给错平台的
+    host = _host_platform()
+    if host == "windows":
+        manual = "wsl -d <你的发行版> -- apt-get install -y " + pkg
+    elif host == "darwin":
+        manual = "brew install " + _BREW_PKG.get(pkg, item["name"]) if not go_pkg \
+            else "go install " + go_pkg
+    else:
+        manual = "sudo apt-get install -y " + pkg
+    return None, manual, "这台机器没有可用的包管理器，这条命令请你自己执行"
+
+
+def _local_probe(names: List[str]) -> Dict[str, str]:
+    """不走 WSL 的探测：按 PATH 找，找不到就是空串。"""
+    return {name: (shutil.which(name) or "") for name in names}
+
+
+
 def _probe() -> Dict[str, str]:
-    """一次进 WSL，把所有可执行名的真实路径取回来（查不到返回空串）。
+    """按当前后端探测 20 个可执行名的真实路径（查不到返回空串）。
 
     踩过的坑：`wsl.exe -- /bin/sh -c` 里带 `$变量` 会被外面那一层吃掉，
     输出只剩 `=`，于是一屏工具全报「未安装」。这里改成不依赖任何 shell 变量：
     每个工具一句 `command -v X || echo "X MISSING"`，按顺序对回去。
     """
     names = [item["name"] for item in _CATALOG]
+    if _backend()["kind"] != "wsl":
+        return _local_probe(names)
     script = "; ".join('command -v %s || echo "%s MISSING"' % (name, name) for name in names)
-    if not _wsl_available():
-        return {}
     try:
         done = subprocess.run(
             ["wsl", "-d", _WSL_DISTRO, "--", "/bin/sh", "-c", script],
@@ -140,6 +238,7 @@ def _rows(force: bool = False) -> List[Dict[str, Any]]:
     rows = []
     for item in _CATALOG:
         path = found.get(item["name"], "")
+        plan_argv, plan_text, plan_note = _install_plan(item)
         rows.append({
             "name": item["name"],
             "display_name": item["display_name"],
@@ -148,7 +247,9 @@ def _rows(force: bool = False) -> List[Dict[str, Any]]:
             "installed": bool(path),
             "path": path,
             "version": "",
-            "install_cmd": "apt-get install -y " + item["pkg"],
+            "install_cmd": plan_text,
+            "installable": plan_argv is not None,
+            "install_note": plan_note,
             "website": item["website"],
         })
     _cache["rows"] = rows
@@ -189,11 +290,20 @@ async def toolinstaller_list(request: Request, refresh: int = 0):
         return JSONResponse({"success": False, "error": "未登录"}, status_code=401)
     rows = _rows(force=bool(refresh))
     installed = len([row for row in rows if row["installed"]])
+    backend = _backend()
+    if backend["kind"] == "wsl":
+        scope = f"检测范围：WSL {_WSL_DISTRO}（Windows 侧工具不在检测内）"
+    elif backend["kind"] == "none":
+        scope = "检测范围：本机 PATH（没找到 brew / apt-get，只能看已装的）"
+    else:
+        scope = "检测范围：本机 PATH（" + backend["label"] + " 装的都在里面）"
     return {
         "success": True,
         "tools": rows,
         "installed": installed,
-        "scope": f"检测范围：WSL {_WSL_DISTRO}（Windows 侧工具不在检测内）",
+        "scope": scope,
+        "platform": _host_platform(),
+        "backend": backend,
         "wsl": _wsl_available(),
         "py_tools": _py_rows(),
         "py_dir": str(_py_store().directory()),
@@ -275,8 +385,7 @@ async def toolinstaller_install(request: Request, name: str):
     item = next((row for row in _CATALOG if row["name"] == name), None)
     if item is None:
         return JSONResponse({"success": False, "error": "不在安装白名单里"}, status_code=400)
-    if not _wsl_available():
-        return JSONResponse({"success": False, "error": "本机没有 wsl，无法安装"}, status_code=503)
+    # 装不装得动由后面的 _install_plan 按平台判断，这里不再假设一定是 WSL
 
     # 装了快照功能之后，「更新工具前自动拍一份」才真的有东西可拍；
     # 开关在快照窗口里，默认关，没开就什么都不做。
@@ -290,12 +399,17 @@ async def toolinstaller_install(request: Request, name: str):
             "自动快照失败：" + str(snap.get("error", ""))
 
     started = time.time()
-    try:
-        done = subprocess.run(
-            ["wsl", "-d", _WSL_DISTRO, "--", "/bin/sh", "-c",
-             "DEBIAN_FRONTEND=noninteractive apt-get install -y " + item["pkg"]],
-            capture_output=True, timeout=_TIMEOUT_INSTALL,
+    argv, command_text, plan_note = _install_plan(item)
+    if argv is None:
+        return JSONResponse(
+            {"success": False,
+             "error": "这台机器没有可用的包管理器，没法替你装。\n" + plan_note +
+                      "\n\n请自己执行：\n" + command_text,
+             "command": command_text},
+            status_code=503,
         )
+    try:
+        done = subprocess.run(argv, capture_output=True, timeout=_TIMEOUT_INSTALL)
         ok = done.returncode == 0
         out = ((done.stdout or b"") + (done.stderr or b"")).decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
@@ -308,7 +422,7 @@ async def toolinstaller_install(request: Request, name: str):
         source="工具安装", kind="tool_install",
         title=("安装成功：" if ok else "安装失败：") + item["display_name"],
         status="ok" if ok else "error",
-        command="apt-get install -y " + item["pkg"], target=_WSL_DISTRO,
+        command=command_text, target=_backend()["label"],
         tags=["tool", item["category"]], raw="\n".join(tail),
     )
     _cache["at"] = 0.0  # 下次列表强制重新检测，别让界面停在旧状态
@@ -317,6 +431,7 @@ async def toolinstaller_install(request: Request, name: str):
         "name": name,
         "error": "" if ok else "\n".join(tail) or "未拿到输出",
         "output": "\n".join(tail),
+        "command": command_text,
         "elapsed_ms": int((time.time() - started) * 1000),
         "website": item["website"],
         "snapshot": snapshot_note,
@@ -354,6 +469,17 @@ _WORDLISTS = [
 ]
 
 
+# 本机后端下「源字典不在」时，告诉用户装哪个包才有这份文件
+_WORDLIST_HINT = {
+    "web-common": "装 seclists 才有：brew install seclists（Linux：apt-get install seclists）",
+    "dir-medium": "装 seclists 才有：brew install seclists（Linux：apt-get install seclists）",
+    "dirb-common": "装 dirb 才有：brew install dirb（Linux：apt-get install dirb）",
+    "subdomains-5k": "装 seclists 才有：brew install seclists（Linux：apt-get install seclists）",
+    "passwords-1k": "装 seclists 才有：brew install seclists（Linux：apt-get install seclists）",
+    "rockyou": "Kali 自带；其它系统以 root 执行：gunzip /usr/share/wordlists/rockyou.txt.gz",
+}
+
+
 def _wordlist_dir():
     from pathlib import Path
 
@@ -373,12 +499,14 @@ def _to_wsl_path(win_path: str) -> str:
 
 
 def _wordlist_state() -> Dict[str, Dict[str, bool]]:
-    """一次进 WSL 看哪些字典真的在盘上。"""
+    """看哪些字典真的在盘上：WSL 后端进 WSL 看，其它后端直接看本机路径。"""
     sources = [item["src"] for item in _WORDLISTS]
-    script = "; ".join('test -f %s && echo "YES %s" || echo "NO %s"' % (src, src, src) for src in sources)
     state: Dict[str, Dict[str, bool]] = {src: {"source": False} for src in sources}
-    if not _wsl_available():
+    if _backend()["kind"] != "wsl":
+        for src in sources:
+            state[src]["source"] = os.path.isfile(src)
         return state
+    script = "; ".join('test -f %s && echo "YES %s" || echo "NO %s"' % (src, src, src) for src in sources)
     try:
         done = subprocess.run(
             ["wsl", "-d", _WSL_DISTRO, "--", "/bin/sh", "-c", script],
@@ -411,7 +539,11 @@ async def wordlists(request: Request):
             "source_ready": bool(state.get(item["src"], {}).get("source")),
             "source_path": item["src"],
         })
-    return {"success": True, "wordlists": rows, "scope": f"来源：WSL {_WSL_DISTRO} 本机字典，不联网下载"}
+    if _backend()["kind"] == "wsl":
+        scope = f"来源：WSL {_WSL_DISTRO} 本机字典，不联网下载"
+    else:
+        scope = "来源：本机 /usr/share 下的字典（装了 seclists / dirb 才有），不联网下载"
+    return {"success": True, "wordlists": rows, "scope": scope}
 
 
 @router.post("/toolinstaller/wordlists/{wordlist_id}/download")
@@ -422,8 +554,31 @@ async def wordlist_download(request: Request, wordlist_id: str):
     item = next((row for row in _WORDLISTS if row["id"] == wordlist_id), None)
     if item is None:
         return JSONResponse({"success": False, "error": "没有这个字典"}, status_code=404)
-    if not _wsl_available():
-        return JSONResponse({"success": False, "error": "本机没有 wsl，取不到字典"}, status_code=503)
+    if _backend()["kind"] != "wsl":
+        # 本机后端：直接从源路径复制，源不在就如实说清装哪个包才有
+        src = item["src"]
+        href = _WORDLIST_HINT.get(item["id"], "")
+        if not os.path.isfile(src):
+            return JSONResponse(
+                {"success": False,
+                 "error": "本机没有这份字典：%s\n%s" % (src, href)},
+                status_code=503,
+            )
+        target = _wordlist_dir() / item["file"]
+        started = time.time()
+        try:
+            shutil.copyfile(src, target)
+        except Exception as exc:
+            return JSONResponse({"success": False, "error": "复制失败：%s" % exc}, status_code=502)
+        size = target.stat().st_size if target.is_file() else 0
+        if not size:
+            return JSONResponse({"success": False, "error": "复制出来是空文件"}, status_code=502)
+        record_store.append_record(
+            source="工具安装", kind="wordlist", title="取字典：" + item["name"], status="ok",
+            command="cp " + src, target=str(target), tags=["wordlist", item["category"]],
+            raw=f"{size} bytes，耗时 {int((time.time() - started) * 1000)}ms",
+        )
+        return {"success": True, "path": str(target), "bytes": size}
 
     target = _wordlist_dir() / item["file"]
     wsl_target = _to_wsl_path(target)

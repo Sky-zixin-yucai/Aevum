@@ -6813,25 +6813,25 @@ const results = asArray(data.results || data.memories);
                 } catch (e) {}
             }
             
-            // ===== 云端 API 密钥（临时，不持久化）=====
+            // ===== 云端 API 密钥（存本机，立即生效）=====
             async function loadCloudKey() {
                 const input = document.getElementById('cloud-api-key-input');
                 const status = document.getElementById('cloud-key-status');
                 if (!input || !status) return;
                 try {
-                    const resp = await fetch('/api/cloud_key');
+                    const resp = await fetch('/api/settings');
                     const data = await resp.json();
-                    if (data.has_key) {
-                        if (data.config_key) {
-                            input.value = data.config_key;
-                            input.type = 'password';
-                        }
-                        const sourceLabel = data.source === 'session' ? '本次运行' :
-                                           data.source === 'config' ? 'config.yaml' : '配置';
-                        status.innerHTML = '✅ 已配置: <code>' + (data.masked || '') + '</code>（来源: ' + sourceLabel + '）';
+                    const st = (data && data.settings) || {};
+                    const masked = st.cloud_api_key || '';
+                    if (st.cloud_api_key_configured) {
+                        const sourceLabel = st.cloud_api_key_source === 'settings' ? '本机保存' : 'config.yaml';
+                        input.value = '';
+                        input.placeholder = masked || '已配置';
+                        status.innerHTML = '✅ 已配置: <code>' + masked + '</code>（来源: ' + sourceLabel + '）';
                         status.style.color = '#2e7d32';
                     } else {
                         input.value = '';
+                        input.placeholder = '粘贴 API 密钥';
                         status.textContent = '⚠️ 未配置密钥，云端模型不可用';
                         status.style.color = '#e65100';
                     }
@@ -6846,29 +6846,23 @@ const results = asArray(data.results || data.memories);
                 const status = document.getElementById('cloud-key-status');
                 if (!input) return;
                 const key = input.value.trim();
+                if (!key && !confirm('输入框是空的，继续应用会清除已存的密钥。继续？')) return;
                 try {
-                    const resp = await fetch('/api/cloud_key', {
+                    const resp = await fetch('/api/settings/secret', {
                         method: 'POST',
                         headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify({api_key: key})
+                        body: JSON.stringify({key: 'cloud_api_key', value: key})
                     });
                     const data = await resp.json();
                     if (data.success) {
-                        const st = data.status || {};
-                        if (st.has_key) {
-                            status.innerHTML = '✅ 已应用: <code>' + (st.masked || '') + '</code>（仅本次运行有效）';
-                            status.style.color = '#2e7d32';
-                        } else {
-                            status.textContent = '密钥已清空';
-                            status.style.color = '#666';
-                        }
-                    } else {
+                        input.value = '';
+                        await loadCloudKey();
+                    } else if (status) {
                         status.textContent = '❌ ' + (data.error || '设置失败');
                         status.style.color = '#c62828';
                     }
                 } catch (e) {
-                    status.textContent = '❌ 网络错误';
-                    status.style.color = '#c62828';
+                    if (status) { status.textContent = '❌ 网络错误'; status.style.color = '#c62828'; }
                 }
             }
 
@@ -13623,7 +13617,9 @@ const transfers = asArray(data.transfers);
                         const d = await r.json();
                         if (d.success) {
                             const installed = d.tools.filter(t => t.installed).length;
-                            summaryEl.textContent = `已安装 ${installed}/${d.tools.length}`;
+                            const backend = (d.backend && d.backend.label) || '本机';
+                            summaryEl.textContent = `已安装 ${installed}/${d.tools.length} · ${backend}`;
+                            if (d.scope) summaryEl.title = d.scope;
                             listEl.innerHTML = d.tools.map(t => `
                                 <div style="display:flex;align-items:center;padding:10px;border:1px solid #eee;border-radius:8px;margin-bottom:6px;gap:8px;">
                                     <span style="font-size:1.2rem;">${t.installed ? '✅' : '📦'}</span>
@@ -13632,7 +13628,9 @@ const transfers = asArray(data.transfers);
                                         <div style="font-size:0.75rem;color:#888;">${escapeHtml(t.desc)}</div>
                                         ${t.installed ? `<div style="font-size:0.72rem;color:#43a047;">${escapeHtml(t.version || t.path)}</div>` : `<div style="font-size:0.72rem;color:#ff9800;">安装命令: <code>${escapeHtml(t.install_cmd)}</code></div>`}
                                     </div>
-                                    ${t.installed ? '' : `<button class="ti-install-btn" data-name="${t.name}" style="padding:6px 14px;border:none;border-radius:6px;background:#2196f3;color:#fff;cursor:pointer;font-size:0.8rem;">安装</button>`}
+                                    ${t.installed ? '' : (t.installable === false
+                                        ? `<span style="font-size:0.72rem;color:#999;">这台机器没有可用的包管理器，请自己执行上面的命令</span>`
+                                        : `<button class="ti-install-btn" data-name="${t.name}" style="padding:6px 14px;border:none;border-radius:6px;background:#2196f3;color:#fff;cursor:pointer;font-size:0.8rem;">安装</button>`)}
                                 </div>`).join('');
                             listEl.querySelectorAll('.ti-install-btn').forEach(btn => {
                                 btn.onclick = async () => {
@@ -14323,7 +14321,7 @@ const transfers = asArray(data.transfers);
                     {id:'auth', title:'身份认证', content:`<h3>🪪 身份认证</h3><p><b>每人只能创建一个主账户。</b>对灵体说"打开身份认证"即可进入。</p><p><b>注册流程：</b></p><ol><li>输入真实邮箱地址和11位手机号</li><li>设置密码（至少6位）</li><li>系统自动生成：唯一用户名（MH开头）、许可证密钥、激活码</li><li><b>请立即复制保存许可证和激活码</b>，激活时两者都需要</li></ol><p><b>激活流程：</b></p><ol><li>在身份认证页面输入许可证密钥和激活码</li><li>两者同时验证通过后账户激活</li><li>只有激活后才能使用工具箱、记忆、网络共享等全部功能</li></ol><p><b>登录：</b>支持用户名、邮箱或手机号登录。</p><p><b>身份档案（子用户）：</b>在身份认证窗口展开「身份档案」，可以为不同场景创建独立的AI身份（如工作助手、学习伙伴），每个档案可设置AI的名字、性格、说话风格。激活某个档案后，AI将使用该身份与你对话。主用户始终拥有完整工具权限，身份档案仅切换AI身份，不影响工具使用。</p>`},
                     {id:'persona', title:'人格设置', content:`<h3>🎭 人格设置</h3><p>对灵体说"打开人格设置"或按 <code>Ctrl+K</code> 搜索"人格"即可打开。在这里定制 AI 的行为方式。</p><p><b>人格预设：</b>一键切换多种 AI 角色风格</p><p><b>场景模式：</b>根据当前任务选择模式（闲聊/安全扫描/代码生成/代码审查/深度分析/教学）</p><p><b>服从等级：</b>控制 AI 对指令的服从程度（平衡/顺从/严格/绝对服从）</p><p><b>沉浸感增强：</b>开启记忆引用、情感共鸣、主动关心、人格一致、环境感知</p><p><b>自定义指令：</b>添加你希望 AI 始终遵守的规则</p><p><b>身份档案：</b>如需自定义AI的名字、性格等身份信息，请在「🪪 身份认证」窗口的「身份档案」中创建和管理</p><p><b>云端隐私保护：</b>在「⚙️ 设置」→「云端隐私」中按分类控制哪些数据可以发送给云端模型（记忆/扫描/知识库/历史/工具结果等8类），默认仅发送对话历史、工具结果、用户上下文和系统提示词</p><p><b>网络搜索授权：</b>控制 AI 搜索模式（基础/标准/搜索+浏览/完全授权）</p><p><b>SSH隧道：</b>配置跳板机加密传输云端API流量</p><p><b>隐私脱敏引擎：</b>发送给云端前自动替换敏感信息，回复后本地还原</p>`},
                     {id:'settings', title:'系统设置', content:`<h3>⚙️ 系统设置</h3><p>对灵体说"打开设置"或按 <code>Ctrl+,</code> 打开系统调整面板，所有修改实时保存。</p>
-<h3>🔑 云端 API 密钥</h3><ul><li>在设置窗口顶部输入云端 API 密钥，点击「应用」生效</li><li>密钥<b>仅保存在内存中</b>，应用重启后需重新填写</li><li>如果 config.yaml 中已配置密钥，打开设置时自动显示</li><li>留空点「应用」可清除当前会话密钥</li><li>支持回车快速应用，👁 按钮切换显示/隐藏</li></ul>
+<h3>🔑 云端 API 密钥</h3><ul><li>在设置窗口那张「云端 API 密钥」卡里粘贴密钥，点「应用」或回车生效</li><li>密钥存在本机数据目录的 ui/secrets.json（权限 600），<b>不写 config.yaml</b></li><li>应用后<b>立即生效、不用重启</b>；下次启动自动加载</li><li>输入框留空点「应用」＝清除，运行时回退到 config.yaml 里那份</li><li>状态行只显示影子（前 6 位 + 后 4 位），不显示明文</li></ul>
 <h3>🤖 模型与云端</h3><ul><li><b>模型运行模式：</b>cloud（云端 API）或 local（本地模型）</li><li><b>启用模型：</b>关闭后仅使用规则模式，不调用 AI</li><li><b>本地模型路径：</b>local 模式下模型文件的目录路径（如 /Users/xxx/Models/Qwen2.5-7B-Instruct）</li><li><b>本地模型设备：</b>auto（自动检测）/ cpu / cuda（NVIDIA GPU）/ mps（Apple Silicon）</li><li><b>本地模型量化：</b>auto（自动降级）/ none（原生精度）/ 8bit / 4bit（最省显存）。显存不足时选 4bit，追求精度选 none 或 8bit</li><li><b>云端接口地址：</b>API 端点 URL（如 https://api.deepseek.com/v1/chat/completions）</li><li><b>云端模型名称：</b>如 deepseek-chat、gpt-4o 等</li><li><b>云端超时：</b>等待 API 响应的最大秒数</li><li><b>最大输出长度：</b>AI 回复的最大 token 数</li><li><b>温度：</b>控制创造性，0 为确定性，2 为最随机</li><li><b>启用深度思考：</b>控制 AI 是否展示思考过程</li></ul>
 <h3>🧬 向量化与知识库</h3><p>向量化引擎用于记忆检索、知识库语义搜索和<b>语义意图分类</b>（判断用户消息是搜索/工具/代码/闲聊/元问题）。四种引擎可选：</p><ul><li><b>TagHash：</b>标签哈希，最快，无需模型，适合基础使用（默认）</li><li><b>TF-IDF：</b>词频统计，比 TagHash 更精确，无需模型</li><li><b>Semantic：</b>本地语义模型（sentence-transformers），最精确但需要下载模型。可在设置中开关，关闭后不会自动下载或加载模型，切换后即时生效</li><li><b>Cloud API：</b>调用 OpenAI 兼容的 Embedding API，需要配置密钥</li></ul><p><b>自动回退链：</b>Semantic 模式下如果模型加载失败，自动降级到 TF-IDF，再降级到 TagHash，确保系统始终可用。启动日志中会显示当前回退链状态。</p><p><b>Semantic 模式：</b>在「语义模型名称或本地路径」中填写模型名（如 paraphrase-multilingual-MiniLM-L12-v2，首次使用自动下载）或本地模型的绝对路径。选择设备（auto/cpu/cuda/mps），设置缓存条数。</p><p><b>Cloud API 模式：</b>需要填写云端 Embedding 密钥（仅本次运行有效，不持久化）、端点 URL、模型名称、超时和缓存条数。</p><p><b>通用参数：</b>向量维度（64-1024，默认128）和向量归一化开关影响所有引擎。切换引擎或修改参数后，记忆索引会自动重建。</p>
 <h3>🔒 云端隐私（分类控制）</h3><p>总开关开启后，以下每类数据可单独控制是否允许发送给云端模型：</p><ul><li><b>记忆数据：</b>记忆河流和扫描记忆中的内容（默认不发送）</li><li><b>扫描结果：</b>端口、服务、漏洞等扫描数据（默认不发送）</li><li><b>知识库文档：</b>RAG 知识库中保存的文档内容（默认不发送）</li><li><b>反馈学习数据：</b>反馈学习器积累的偏好数据（默认不发送）</li><li><b>对话历史：</b>过去的对话记录，关闭后 AI 每次对话无上下文（默认发送，保持连贯）</li><li><b>工具调用结果：</b>安全工具返回的结果，关闭后 AI 无法基于工具结果回答（默认发送）</li><li><b>用户上下文：</b>用户主动提供的上下文信息（默认发送）</li><li><b>系统提示词：</b>人格和身份设置，关闭后 AI 使用最小行为指令（默认发送）</li></ul><p>总开关关闭时，所有数据正常发送（不推荐）。</p>

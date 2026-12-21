@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import time
 from typing import Any, Dict
@@ -58,6 +59,10 @@ SETTINGS_SCHEMA: Dict[str, Dict[str, Any]] = {
         },
     },
 }
+
+# 允许从设置界面写的密钥项：只认这几个名字，别的一律拒。
+# 界面上就是原来那张「云端 API 密钥」卡片，不再另开一组。
+SECRET_KEYS = ("cloud_api_key",)
 
 PROMPT_DEFAULTS: Dict[str, Any] = {
     "persona": "hua",
@@ -161,16 +166,49 @@ async def current_user(request: Request):
     return {"logged_in": True, "username": user.username, "user_id": user.user_id}
 
 
+def _mask_key(key: str) -> str:
+    """密钥只在界面上留个影子：sk-abc...wxyz。"""
+    key = (key or "").strip()
+    if not key:
+        return ""
+    if len(key) <= 10:
+        return "****"
+    return key[:6] + "..." + key[-4:]
+
+
+def _secret_state(runtime) -> Dict[str, Any]:
+    """当前生效的云端密钥状态：来源是界面存的还是 config.yaml 的。"""
+    from libertas.foundation.config import config as global_config
+
+    saved = str((runtime.load_state("secrets", {}) or {}).get("cloud_api_key") or "").strip()
+    if saved:
+        return {"key": saved, "source": "settings", "masked": _mask_key(saved), "configured": True}
+    cfg = str(global_config.get("cloud_api_key", "") or "").strip()
+    if cfg and len(cfg) >= 10 and "xxxx" not in cfg.lower():
+        return {"key": cfg, "source": "config", "masked": _mask_key(cfg), "configured": True}
+    return {"key": "", "source": None, "masked": "", "configured": False}
+
+
 @router.get("/settings")
 async def get_settings(request: Request):
     runtime = _runtime(request)
     appearance = runtime.load_state("settings", APPEARANCE_DEFAULTS)
     settings: Dict[str, Any] = {key: appearance.get(key, APPEARANCE_DEFAULTS.get(key)) for key in APPEARANCE_KEYS}
+    secret = _secret_state(runtime)
+    # 运行时（进程内存）里真正生效的那把，只回影子，用来核对「保存后是否立刻生效」
+    from libertas.foundation.config import config as global_config
+
+    live = _mask_key(str(global_config.get("cloud_api_key", "") or ""))
     settings.update(
         {
             "model_runtime_mode": runtime.settings.model_runtime_mode,
             "cloud_endpoint": runtime.settings.cloud_endpoint,
             "cloud_model_name": runtime.settings.cloud_model_name,
+            # 只回影子，不回明文；输入框留空表示「不动它」
+            "cloud_api_key": secret["masked"],
+            "cloud_api_key_source": secret["source"],
+            "cloud_api_key_configured": secret["configured"],
+            "cloud_api_key_live": live,
             "log_dir": runtime.settings.log_dir,
             "memory_private_dir": runtime.settings.memory_dir,
             "memory_global_dir": runtime.settings.memory_global_dir,
@@ -198,6 +236,62 @@ async def post_settings(request: Request):
     appearance[key] = payload.get("value")
     runtime.save_state("settings", appearance)
     return {"success": True, "key": key, "value": appearance[key]}
+
+
+@router.post("/settings/secret")
+async def post_settings_secret(request: Request):
+    """设置窗口写云端密钥：落本机 600 权限的 secrets.json，并立刻发布到运行期配置。
+
+    不写 config.yaml —— 那份是用户自己的配置，我们不替他改。
+    """
+    runtime = _runtime(request)
+    payload = await request.json()
+    key = str(payload.get("key") or "").strip()
+    if key not in SECRET_KEYS:
+        return JSONResponse(
+            {"success": False, "error": "这一项不允许从界面改写", "key": key},
+            status_code=400,
+        )
+    value = str(payload.get("value") or "").strip()
+    if value and len(value) < 10:
+        return JSONResponse(
+            {"success": False, "error": "密钥太短，看起来不是有效值", "key": key},
+            status_code=400,
+        )
+
+    secrets = dict(runtime.load_state("secrets", {}) or {})
+    if value:
+        secrets[key] = value
+    else:
+        secrets.pop(key, None)
+    runtime.save_state("secrets", secrets)
+
+    path = runtime.ui_state_path("secrets")
+    try:  # 明文密钥文件，POSIX 上收成 600；Windows 没有这个语义，忽略即可
+        os.chmod(path, 0o600)
+    except Exception:
+        pass
+
+    try:
+        from libertas.foundation.config import config as global_config
+
+        # runtime_only：内存里立刻生效，save() 写盘时会换回原值，绝不落到 config.yaml
+        global_config.set("cloud_api_key", value, source="runtime_only")
+    except Exception as exc:
+        return JSONResponse(
+            {"success": False, "error": "已存到本机，但发布到运行期失败：%s" % exc, "key": key},
+            status_code=500,
+        )
+
+    return {
+        "success": True,
+        "key": key,
+        "masked": _mask_key(value),
+        "configured": bool(value),
+        "source": "settings" if value else None,
+        "path": str(path),
+        "note": "已保存，本次运行立即生效（不需要重启）" if value else "已清除，运行时回到 config.yaml 那份",
+    }
 
 
 @router.post("/settings/reset")

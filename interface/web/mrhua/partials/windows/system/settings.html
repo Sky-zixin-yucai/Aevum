@@ -12,12 +12,12 @@
             <div style="padding:10px 14px;background:#f3e5f5;border:1px solid #ce93d8;border-radius:10px;">
                 <label style="font-size:0.85rem;color:#6a1b9a;font-weight:600;">🔑 云端 API 密钥</label>
                 <div style="display:flex;gap:6px;margin-top:8px;">
-                    <input type="password" id="cloud-api-key-input" placeholder="粘贴 API 密钥（仅本次运行有效，不保存）" style="flex:1;padding:6px 10px;border:1px solid #ce93d8;border-radius:6px;font-size:0.8rem;font-family:monospace;" autocomplete="off" />
+                    <input type="password" id="cloud-api-key-input" placeholder="粘贴 API 密钥" style="flex:1;padding:6px 10px;border:1px solid #ce93d8;border-radius:6px;font-size:0.8rem;font-family:monospace;" autocomplete="off" />
                     <button id="cloud-key-toggle" title="显示/隐藏" style="padding:6px 10px;background:#fff;border:1px solid #ce93d8;border-radius:6px;cursor:pointer;font-size:0.8rem;">👁</button>
                     <button id="cloud-key-apply" style="padding:6px 14px;background:#8e24aa;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:0.8rem;">应用</button>
                 </div>
                 <div id="cloud-key-status" style="font-size:0.75rem;color:#666;margin-top:6px;">检查中...</div>
-                <div style="font-size:0.7rem;color:#999;margin-top:3px;">密钥仅保存在内存中，应用重启后需重新填写。若 config.yaml 已配置密钥则自动显示。</div>
+                <div style="font-size:0.7rem;color:#999;margin-top:3px;">密钥存本机数据目录（不进 config.yaml），点「应用」或回车立即生效，下次启动自动加载；留空应用＝清除。</div>
             </div>
             <div style="padding:10px 14px;background:#f3e5f5;border:1px solid #ce93d8;border-radius:10px;">
                 <label style="font-size:0.85rem;color:#6a1b9a;font-weight:600;">🔮 灵体皮肤</label>

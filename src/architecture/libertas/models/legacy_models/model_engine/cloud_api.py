@@ -298,7 +298,8 @@ class ModelEngineCloudAPI(object):
                 c = str(c or "").strip()
                 if c and not is_placeholder_key(c):
                     if str(_gc.get("cloud_api_key", "") or "").strip() != c:
-                        _gc.set("cloud_api_key", c, persist=False)
+                        # runtime_only：只进内存，save() 写盘时自动换回原值
+                        _gc.set("cloud_api_key", c, source="runtime_only")
                     return
         except Exception:
             pass

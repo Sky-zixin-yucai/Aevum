@@ -43,6 +43,9 @@ class Config:
         self._config: Dict[str, Any] = {}
         self._config_file_path: Optional[str] = None
         self._sources: Dict[str, str] = {}
+        # 「只活在内存里」的值（例如设置窗口填的云端密钥）：记下它覆盖前的原值，
+        # save() 时按原值写盘，免得运行时密钥被顺手落到 config.yaml 里。
+        self._runtime_shadow: Dict[str, Any] = {}
         self._load_from_env()
         self._load_from_file()
         self._set_defaults()
@@ -280,7 +283,13 @@ class Config:
         return value
 
     def set(self, key: str, value: Any, source: str = "runtime"):
-        """设置配置项，支持点号分隔"""
+        """设置配置项，支持点号分隔
+
+        source="runtime_only" 表示「这一项只在该进程内存里有效」：值可以立刻被
+        各处读到，但 save() 写盘时会换回覆盖前的原值，绝不落到 config.yaml。
+        """
+        if source == "runtime_only" and key not in self._runtime_shadow:
+            self._runtime_shadow[key] = self._raw_get(key)
         keys = key.split('.')
         target = self._config
         for k in keys[:-1]:
@@ -289,6 +298,16 @@ class Config:
             target = target[k]
         target[keys[-1]] = value
         self._sources[key] = source
+
+    def _raw_get(self, key: str, default: Any = None) -> Any:
+        """只在内存配置里取值（不看环境变量、不触发默认值逻辑）。"""
+        target: Any = self._config
+        for part in key.split('.'):
+            if isinstance(target, dict) and part in target:
+                target = target[part]
+            else:
+                return default
+        return target
 
     def delete(self, key: str) -> bool:
         """删除配置项"""
@@ -339,20 +358,43 @@ class Config:
         return copy.deepcopy(self._config)
 
     def save(self, path: str = None) -> bool:
-        """保存配置到文件"""
+        """保存配置到文件
+
+        写盘前把「只活在内存里」的项换回原值：密钥这类东西必须是用户自己写进
+        config.yaml，不能被某次 save() 顺手带下去。
+        """
         if yaml is None:
             return False
+        payload = self._config
+        if self._runtime_shadow:
+            import copy
+
+            payload = copy.deepcopy(self._config)
+            for key, original in self._runtime_shadow.items():
+                parts = key.split('.')
+                target = payload
+                for part in parts[:-1]:
+                    if isinstance(target, dict) and isinstance(target.get(part), dict):
+                        target = target[part]
+                    else:
+                        target = None
+                        break
+                if isinstance(target, dict) and parts[-1] in target:
+                    if original is None:
+                        target.pop(parts[-1], None)
+                    else:
+                        target[parts[-1]] = original
         path = path or self._config_file_path or os.path.join(get_data_dir(), 'config.yaml')
         try:
             with open(path, 'w', encoding='utf-8') as f:
-                yaml.dump(self._config, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+                yaml.dump(payload, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
             self._config_file_path = path
             return True
         except Exception:
             try:
                 path = os.path.join(get_data_dir(), 'config.yaml')
                 with open(path, 'w', encoding='utf-8') as f:
-                    yaml.dump(self._config, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+                    yaml.dump(payload, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
                 self._config_file_path = path
                 return True
             except Exception:
