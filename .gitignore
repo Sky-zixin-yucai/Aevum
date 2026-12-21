@@ -102,3 +102,9 @@ pack-data/
 # 但整套攻击链（利用链、后渗透、爆破、载荷库）属于"武器库"，开源包里不该有。
 # 要用的时候以"逻辑留、内容走内容包"的方式重写，不整包搬回来。
 /src/architecture/libertas/security/legacy_security/
+
+# 本地备份/临时副本：只留本机，不进版本库（需要时在 .excluded/backups 找）
+*.bak*
+*.orig
+*~
+*.swp
