@@ -5,6 +5,10 @@
 
 三条都要求登录，都只处理文本（不碰二进制），写盘是「先写临时文件再替换」，
 半路断了不会留下半个文件；系统目录直接拒绝，防止手一滑把系统文件改掉。
+
+**只在包内**：编辑器的对象是「应用目录这份源码」，不是整台电脑。所以读、写、列目录
+都先解析成绝对路径，再要求它落在包根之下；越界一律 403。这同时堵掉了原来
+「读接口没有任何根约束、能读全盘（含 .ssh）」的那个洞。
 """
 
 from __future__ import annotations
@@ -15,6 +19,9 @@ from typing import Any, Dict, List
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+
+from libertas.foundation.config.paths import data_path
+from libertas.workspace import pack as pack_store
 
 from ..runtime import SESSION_COOKIE
 
@@ -40,12 +47,28 @@ def _bad(message: str, status: int = 400):
 
 
 def _resolve(raw: str) -> Path:
-    return Path(raw).expanduser().resolve()
+    """相对路径按「包根」解析（"." 就是包根），绝对路径原样解析。"""
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = pack_store.root() / path
+    return path.resolve()
+
+
+def _outside_message(target: Path) -> str:
+    return (f"只允许编辑包内的文件：{target} 不在包根 {pack_store.root()} 之下。"
+            f"要改别处，先把文件放进包里。")
 
 
 def _is_protected(path: Path) -> bool:
     text = str(path).lower()
     return any(text == root or text.startswith(root + os.sep) for root in _PROTECTED)
+
+
+def _export_dir() -> Path:
+    """导出目录：<数据根>/exports。聊天里「保存到文件」落这儿，不再让前端乱填路径。"""
+    folder = Path(data_path("exports"))
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
 
 
 @router.post("/list")
@@ -62,6 +85,8 @@ async def list_dir(request: Request):
         target = _resolve(raw)
     except OSError:
         return _bad("路径不可解析")
+    if not pack_store.is_inside(target):
+        return _bad(_outside_message(target), 403)
     if not target.exists():
         return _bad(f"目录不存在: {target}", 404)
     if not target.is_dir():
@@ -105,6 +130,8 @@ async def read_file(request: Request):
         target = _resolve(raw)
     except OSError:
         return _bad("路径不可解析")
+    if not pack_store.is_inside(target):
+        return _bad(_outside_message(target), 403)
     if not target.is_file():
         return _bad(f"文件不存在: {target}", 404)
 
@@ -151,6 +178,8 @@ async def write_file(request: Request):
         target = _resolve(raw)
     except OSError:
         return _bad("路径不可解析")
+    if not pack_store.is_inside(target):
+        return _bad(_outside_message(target), 403)
     if _is_protected(target):
         return _bad(f"系统目录不允许写入: {target}", 403)
     if target.is_dir():
@@ -170,3 +199,41 @@ async def write_file(request: Request):
         return _bad(f"写入失败: {exc}", 500)
 
     return {"success": True, "path": str(target), "bytes_written": len(data)}
+
+
+@router.post("/export")
+async def export_file(request: Request):
+    """把一段文本存进导出目录（<数据根>/exports），并如实把落地路径回给用户。
+
+    为什么单独开一个口子：聊天窗口的「保存到文件」原来让前端自己填绝对路径，
+    等于把「写哪儿」交给一次 prompt。现在路径由服务端定，前端只给文件名。
+    """
+    if not _current_user(request):
+        return _bad("未登录", 401)
+    try:
+        payload: Dict[str, Any] = await request.json()
+    except Exception:
+        return _bad("请求体不是合法 JSON")
+
+    name = str(payload.get("filename") or "").strip() or "export.txt"
+    if "/" in name or "\\" in name or name in (".", ".."):
+        return _bad("文件名不能带目录，只能是一个名字")
+    content = payload.get("content")
+    if not isinstance(content, str):
+        return _bad("content 必须是字符串")
+    data = content.encode("utf-8")
+    if len(data) > _MAX_READ:
+        return _bad(f"内容超过 {_MAX_READ // 1024 // 1024}MB 上限", 413)
+
+    folder = _export_dir()
+    target = folder / name
+    try:
+        temp = target.with_name(target.name + ".mrtmp")
+        with open(temp, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, target)
+    except OSError as exc:
+        return _bad(f"写入失败: {exc}", 500)
+    return {"success": True, "path": str(target), "dir": str(folder), "bytes_written": len(data)}

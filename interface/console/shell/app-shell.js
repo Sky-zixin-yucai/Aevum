@@ -4241,31 +4241,27 @@ const win = document.getElementById('win-' + id);
                         if (codeBlocks.length === 1) {
                             const b = codeBlocks[0];
                             const ext = extMap[b.lang] || 'txt';
-                            const defaultName = 'code_' + Date.now() + '.' + ext;
-                            const outPath = prompt('保存代码到：', '~/Desktop/' + defaultName);
-                            if (!outPath) return;
-                            fetch(API_BASE + '/api/file/write', {
+                            const fname = 'code_' + Date.now() + '.' + ext;
+                            fetch(API_BASE + '/api/file/export', {
                                 method: 'POST',
                                 headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ path: outPath, content: b.code })
+                                body: JSON.stringify({ filename: fname, content: b.code })
                             }).then(r => r.json()).then(data => {
                                 alert(data.success ? '✅ 代码已保存到: ' + data.path : '❌ 保存失败: ' + (data.error || '未知错误'));
                             }).catch(err => alert('保存失败: ' + err.message));
                         } else {
-                            // 多个代码块：分别保存
-                            const dir = prompt('多个代码块，保存到目录（如 ~/Desktop/codes/）：', '~/Desktop/codes/');
-                            if (!dir) return;
+                            // 多个代码块：分别存进导出目录，文件名带序号
                             Promise.all(codeBlocks.map((b, i) => {
                                 const ext = extMap[b.lang] || 'txt';
                                 const fname = 'block_' + (i+1) + '_' + Date.now() + '.' + ext;
-                                const fpath = dir.replace(/\/?$/, '/') + fname;
-                                return fetch(API_BASE + '/api/file/write', {
+                                return fetch(API_BASE + '/api/file/export', {
                                     method: 'POST',
                                     headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ path: fpath, content: b.code })
+                                    body: JSON.stringify({ filename: fname, content: b.code })
                                 }).then(r => r.json());
                             })).then(results => {
                                 const ok = results.filter(r => r.success).length;
+                                const dir = (results.find(r => r.dir) || {}).dir || '导出目录';
                                 alert('✅ 已保存 ' + ok + '/' + codeBlocks.length + ' 个代码文件到 ' + dir);
                             }).catch(err => alert('保存失败: ' + err.message));
                         }
@@ -4311,13 +4307,11 @@ const win = document.getElementById('win-' + id);
                 saveFileBtn.textContent = '💾 保存到文件';
                 saveFileBtn.onclick = function(e) {
                     e.stopPropagation();
-                    const defaultName = 'mrhua_reply_' + new Date().toISOString().slice(0,10) + '.txt';
-                    const outPath = prompt('保存到本地路径（如 /tmp/ 或 ~/Desktop/）：', '~/Desktop/' + defaultName);
-                    if (!outPath) return;
-                    fetch(API_BASE + '/api/file/write', {
+                    const fname = 'mrhua_reply_' + new Date().toISOString().slice(0,10) + '.txt';
+                    fetch(API_BASE + '/api/file/export', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ path: outPath, content: text })
+                        body: JSON.stringify({ filename: fname, content: text })
                     }).then(r => r.json()).then(data => {
                         if (data.success) alert('✅ 已保存到: ' + data.path);
                         else alert('保存失败: ' + (data.error || '未知错误'));

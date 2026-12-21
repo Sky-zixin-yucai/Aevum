@@ -26,6 +26,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from libertas.foundation.config.paths import data_path
+from libertas.workspace import pack as pack_store
 
 from ..runtime import SESSION_COOKIE
 
@@ -80,6 +81,7 @@ def append_record(source: str = "其他", kind: str = "event", title: str = "",
         "raw_truncated": truncated,
         "raw_size": len(text),
         "owner": owner,
+        "pack": pack_store.pack_id(),
     }
     line = json.dumps(record, ensure_ascii=False)
     with _lock:

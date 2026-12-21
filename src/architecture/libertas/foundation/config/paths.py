@@ -20,7 +20,12 @@ def get_data_dir() -> str:
     环境变量 LIBERTAS_DATA_DIR 优先
     """
     env_dir = os.environ.get("LIBERTAS_DATA_DIR")
-    if env_dir:
+    pack_dir = _pack_data_dir()
+    if pack_dir:
+        # 包声明的数据位置优先于环境变量：子进程继承的是父进程启动那一刻的环境块，
+        # 改注册表不会立刻反映到已在跑的壳上，旧值会把数据悄悄劈回旧路径（本机踩过）。
+        base = pack_dir
+    elif env_dir:
         base = os.path.abspath(os.path.expanduser(env_dir))
     elif os.name == "nt":  # Windows
         system_drive = os.environ.get("SystemDrive", "C:").rstrip("\\")
@@ -36,6 +41,17 @@ def get_data_dir() -> str:
         base = os.path.join(os.path.expanduser("~"), "LibertasData")
     os.makedirs(base, exist_ok=True)
     return base
+
+
+def _pack_data_dir() -> Optional[str]:
+    """当前目录是一个包（有 pack.json）时，返回它声明的数据目录（默认包内 data/）。"""
+    try:
+        from libertas.workspace import pack as pack_store
+        if pack_store.exists():
+            return str(pack_store.data_dir())
+    except Exception:
+        return None
+    return None
 
 def get_config_dir() -> str:
     """获取配置目录"""

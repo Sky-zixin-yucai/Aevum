@@ -132,6 +132,7 @@ async def capabilities(request: Request):
             {"id": "toolinstaller", "name": "安全工具安装"},
             {"id": "sandbox", "name": "沙箱执行"},
             {"id": "snapshots", "name": "快照与回滚"},
+            {"id": "pack", "name": "包身份"},
         ],
         "server": "libertas.http_service",
         "generated_at": int(time.time()),

@@ -1,0 +1,19 @@
+{
+  "id": "mrhua-pack",
+  "version": "0.1.0-dev",
+  "source_commit": "7024750",
+  "generated": "2026-12-21 19:17:03",
+  "note": "包的身份。文件清单不放在这里：它在构建时由 libertas/workspace/pack.py 的 manifest()/write() 现算，避免仓库里躺一份随时过期的清单。",
+  "data": {
+    "mode": "external",
+    "dir": "D:\\LibertasData",
+    "why": "本机开发这份把数据留在 D:\\LibertasData，不搬进仓库；分发出去的包改成 {\"mode\": \"inner\"}，数据就在包内 pack-data/。"
+  },
+  "run": {
+    "entry": "python -X utf8 -m libertas.network.http_service",
+    "cwd": "src/architecture",
+    "default_port": 33652,
+    "url_path": "/interface/web/mrhua/",
+    "bootstrap": "ops/scripts/pack/bootstrap.ps1"
+  }
+}
