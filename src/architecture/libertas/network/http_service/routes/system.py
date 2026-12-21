@@ -123,6 +123,7 @@ async def capabilities(request: Request):
             {"id": "devtools", "name": "开发者工具"},
             {"id": "search", "name": "搜索"},
             {"id": "http", "name": "HTTP请求"},
+            {"id": "codeeditor", "name": "代码编辑器"},
         ],
         "server": "libertas.http_service",
         "generated_at": int(time.time()),
