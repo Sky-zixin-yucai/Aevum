@@ -919,13 +919,15 @@ S31_CFLAGS := --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
               -Wall -Wextra -Werror -DBOARD_ESP32S31 \
               -MMD -MP \
               -I. -I$(S31_ARCH) -I../common/geometry -I../common/control_proto \
+              -I../common/motion \
               -DFORTUNA_BUILD_STAMP='"$(S31_STAMP)"'
 
 S31_OBJS := $(S31_BUILD)/start.o $(S31_BUILD)/trap_m.o $(S31_BUILD)/time_s31.o \
             $(S31_BUILD)/wdt_s31.o $(S31_BUILD)/timg_s31.o \
             $(S31_BUILD)/uart.o $(S31_BUILD)/status.o $(S31_BUILD)/main.o \
             $(S31_BUILD)/path.o $(S31_BUILD)/line.o $(S31_BUILD)/arc.o \
-            $(S31_BUILD)/fixed.o $(S31_BUILD)/trig.o
+            $(S31_BUILD)/fixed.o $(S31_BUILD)/trig.o \
+            $(S31_BUILD)/motion.o $(S31_BUILD)/goal.o $(S31_BUILD)/joint.o
 
 S31_ELF := $(S31_BUILD)/fortuna-s31.elf
 S31_BIN := $(S31_BUILD)/fortuna-s31.bin
@@ -953,6 +955,9 @@ $(S31_BUILD)/line.o: ../common/geometry/line.c | $(S31_BUILD)
 $(S31_BUILD)/arc.o: ../common/geometry/arc.c | $(S31_BUILD)
 $(S31_BUILD)/fixed.o: ../common/geometry/fixed.c | $(S31_BUILD)
 $(S31_BUILD)/trig.o: ../common/geometry/trig.c | $(S31_BUILD)
+$(S31_BUILD)/motion.o: ../common/motion/motion.c | $(S31_BUILD)
+$(S31_BUILD)/goal.o: ../common/control_proto/goal.c | $(S31_BUILD)
+$(S31_BUILD)/joint.o: ../common/control_proto/joint.c | $(S31_BUILD)
 
 $(S31_BUILD)/%.o:
 	$(CC) $(S31_CFLAGS) -c $< -o $@

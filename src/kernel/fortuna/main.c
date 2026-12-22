@@ -14,6 +14,14 @@
 #include "wdt_s31.h"
 #include "timg_s31.h"
 
+/*
+ * 动作层按契约直接复用共享实现：motion 只依赖 path/goal/fixed，joint 只依赖
+ * geom_types，三个 .c 都不碰 sched/process/tty。所以 S31 不需要裁剪，
+ * 也不需要先造调度器就能把控制环的负载跑起来。
+ */
+#include "joint.h"
+#include "motion.h"
+
 #ifndef FORTUNA_BUILD_STAMP
 #define FORTUNA_BUILD_STAMP "unknown"
 #endif
@@ -253,6 +261,51 @@ static void s31_report_absent(void)
 #define S31_HEARTBEAT_TICKS 100u
 #define S31_CYC_PER_US (S31_CPU_HZ / 1000000u)
 
+/*
+ * 两台关节的声明式表（与 QEMU 线同一套结构体）：0 号是直线轴、1 号是转动轴。
+ * forward/turn 是"每米/每弧度对应多少关节增量"的标定值，这里都取 1.0，
+ * 只为了把 joint 层的换算路径真实跑起来，不代表任何实机标定。
+ */
+static const struct joint_desc s31_joint_table[2] = {
+    {0u, JOINT_AXIS_LINEAR, 0u, 0u, 0, -0x400000, 0x400000, FXONE, 0},
+    {1u, JOINT_AXIS_ROTARY, 0u, 0u, 0, -0x400000, 0x400000, 0, FXONE},
+};
+
+/*
+ * 提交一个单参数目标。id 必须递增（motion 用它做 latest-wins 判重），
+ * 这里由调用方自己数。
+ */
+static void s31_submit_goal(u32 id, unsigned char kind, unsigned char ptype,
+                            geom_i32 value)
+{
+    struct goal g;
+    unsigned int i;
+
+    g.id = id;
+    g.ttl_ms = 0;
+    g.kind = kind;
+    g.flags = GOAL_FLAG_NONE;
+    g.count = 1u;
+    for (i = 0; i < GOAL_MAX_PARAMS; i++) {
+        g.params[i].type = 0u;
+        g.params[i].len = 0u;
+        g.params[i].value = 0;
+    }
+    g.params[0].type = ptype;
+    g.params[0].len = 4u;
+    g.params[0].value = value;
+
+    (void)motion_submit(&g);
+}
+
+/*
+ * 控制环负载：每拍走一遍动作层。
+ *
+ * 交替下发 "走 2 m" 和 "转 90 度"，一个目标做完立刻发下一个，让控制环
+ * 一直处在真实几何推进当中——不是空转，也不是一次性的自测。
+ * 每拍记录动作层自己花掉的周期数，和节拍抖动一起打出来：
+ * 前者回答"算一次要多久"，后者回答"算的时候会不会把节拍挤歪"。
+ */
 static void s31_irq_loop(void)
 {
     u32 ticks = 0;
@@ -260,10 +313,23 @@ static void s31_irq_loop(void)
     u64 prev = s31_cycles64();
     u32 dt_min = 0xffffffffu;
     u32 dt_max = 0;
+    u32 goal_id = 0;
+    u32 cost_min = 0xffffffffu;
+    u32 cost_max = 0;
+
+    motion_init();
+    joint_init();
+    (void)joint_bind(s31_joint_table, 2u);
+
+    goal_id++;
+    s31_submit_goal(goal_id, GOAL_KIND_MOVE, GOAL_PARAM_DISTANCE, FXONE * 2);
 
     for (;;) {
         u64 now;
+        u32 c0;
         u32 dt;
+        u32 cost;
+        struct motion_status st;
 
         while (s31_timg_irq_count() == last)
             ;
@@ -277,6 +343,28 @@ static void s31_irq_loop(void)
             dt_min = dt;
         if (dt > dt_max)
             dt_max = dt;
+
+        /* ---- 每拍的控制工作：动作层推进 + 关节目标换算 ---- */
+        c0 = s31_cycles32();
+        motion_tick();
+        joint_tick();
+        cost = s31_cycles32() - c0;
+
+        if (cost < cost_min)
+            cost_min = cost;
+        if (cost > cost_max)
+            cost_max = cost;
+
+        motion_status_get(&st);
+        if (st.state == GOAL_STATE_DONE || st.state == GOAL_STATE_REJECTED) {
+            goal_id++;
+            if ((goal_id & 1u) != 0u)
+                s31_submit_goal(goal_id, GOAL_KIND_MOVE, GOAL_PARAM_DISTANCE,
+                                FXONE * 2);
+            else
+                s31_submit_goal(goal_id, GOAL_KIND_TURN, GOAL_PARAM_ANGLE,
+                                102943); /* pi/2 弧度 */
+        }
 
         ticks++;
         if ((ticks % S31_HEARTBEAT_TICKS) == 0u) {
@@ -300,10 +388,22 @@ static void s31_irq_loop(void)
             uart_put_u32(imin);
             uart_puts("..");
             uart_put_u32(imax);
+            uart_puts(" cost ");
+            uart_put_u32(cost_min);
+            uart_puts("..");
+            uart_put_u32(cost_max);
+            uart_puts(" mv ");
+            uart_put_u32(st.state);
+            uart_puts("/");
+            uart_put_hex((u32)st.x);
+            uart_puts("/");
+            uart_put_hex((u32)st.z);
             uart_puts("\n");
 
             dt_min = 0xffffffffu;
             dt_max = 0;
+            cost_min = 0xffffffffu;
+            cost_max = 0;
         }
     }
 }
