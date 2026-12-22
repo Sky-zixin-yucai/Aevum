@@ -30,6 +30,7 @@
  * 由 memoria_stub.c 答成"没有"。核跑在节拍循环里，每 10 拍一步。
  */
 #include "ring.h"
+#include "score_mood.h"
 
 #ifndef FORTUNA_BUILD_STAMP
 #define FORTUNA_BUILD_STAMP "unknown"
@@ -399,6 +400,11 @@ static u32 s31_mem_cyc;         /* 最近一步的周期 */
 static u32 s31_mem_cyc_min = 0xffffffffu;
 static u32 s31_mem_cyc_max;
 
+/* 行为层状态：先声明，串口行（下面）和交接格都要用 */
+static u32 s31_mood_mood = 0xffu; /* 本拍心情（0xff = 还没选过） */
+static u32 s31_mood_turns;
+volatile u32 s31_goal_taken; /* 中断真正执行了几个行为目标 */
+
 static mem_fx s31_mem_pct(mem_fx v)
 {
     /* 只做 32 位乘：v 顶到 4.0 时 262144*100 也才 2.6e7，不会溢出，
@@ -459,8 +465,13 @@ static void s31_mem_report(void)
     uart_put_u32(mem_units());
     uart_puts(" q ");
     uart_put_u32(s31_mem_pct(s31_mem_rep.q_mean));
-    uart_puts(" d ");
-    uart_put_u32(s31_mem_pct(s31_mem_rep.density));
+    /* 密度换成心情：这一行现在要回答"它到底在干什么"，而不只是"算得多热"。 */
+    uart_puts(" m ");
+    uart_puts(mem_npc_mood_name(s31_mood_mood));
+    uart_puts(" t ");
+    uart_put_u32(s31_mood_turns);
+    uart_puts(" g ");
+    uart_put_u32(s31_goal_taken);
     uart_puts(" ar ");
     uart_put_u32(s31_mem_pct(s31_mem_rep.drives[0]));
     uart_puts(" ca ");
@@ -469,6 +480,100 @@ static void s31_mem_report(void)
 
     s31_mem_cyc_min = 0xffffffffu;
     s31_mem_cyc_max = 0;
+}
+
+/*
+ * ---------------- 行为 → 目标 的交接 ----------------
+ *
+ * 板上原来目标来自中断里写死的 +2 m / +90° / -2 m / -90° 轮转：那只是把
+ * motion/joint 这条换算路径跑通的自测，不是行为。现在改由行为层出目标。
+ *
+ * 分工不能混：中断是唯一的目标提交者（主循环写 goal 会被中断读到半截结构），
+ * 行为核一步 40 ms 又只能留在后台。所以中间放一个单写单读的交接格：
+ * 后台把"我想做什么"连序号一起写上，中断在目标做完的那一刻取走并清序号。
+ * 读的时候若序号变了（后台正在改），这一份作废，下一拍再取——宁可晚 10 ms，
+ * 也不要让中断看见半截值。
+ */
+static volatile u32 s31_bg_seq;             /* 后台每选出一个目标就 +1 */
+static volatile unsigned char s31_bg_kind;
+static volatile geom_i32 s31_bg_value;
+static u32 s31_isr_seq;                     /* 中断侧已取到的序号 */
+
+/*
+ * 心情 → 目标。没有世界坐标、没有里程计，所以这里只在关节空间里出题：
+ * 直线轴在 ±2 m 之内来回，转动轴在 ±90° 之内来回，撞到边界就换向。
+ * 幅度按核给的 gain（0.85..1.15）缩放，这样"注意力"在硬件上是看得见的。
+ *
+ * 六个心情对应六种动作，方向不是硬编码的极性，而是"此刻身体在哪"算出来的：
+ *   seek  往前探 0.6 m      work  稳着走 0.3 m     scan  左右看 ±45°
+ *   idle  小幅转 ±15°       avoid 反向退 ±60°      rest  不出目标，站着
+ */
+static void s31_mood_pick(void)
+{
+    const struct mem_npc *npc;
+    geom_i32 base;
+    geom_i32 lim;
+    geom_i32 value;
+    unsigned char kind;
+
+    npc = mem_npc_step(s31_mem_rep.drives);
+    s31_mood_mood = npc->mood;
+    s31_mood_turns = npc->turns;
+
+    if (npc->mood == MEM_NPC_REST)
+        return; /* 力竭：不出目标，控制环把手上这个做完就停 */
+
+    switch (npc->mood) {
+    case MEM_NPC_SEEK:
+        kind = GOAL_KIND_MOVE;
+        base = 39322; /* 0.6 m */
+        break;
+    case MEM_NPC_WORK:
+        kind = GOAL_KIND_MOVE;
+        base = 19661; /* 0.3 m */
+        break;
+    case MEM_NPC_SCAN:
+        kind = GOAL_KIND_TURN;
+        base = 51471; /* pi/4 */
+        break;
+    case MEM_NPC_AVOID:
+        kind = GOAL_KIND_TURN;
+        base = 68555; /* pi/3，取反向 */
+        break;
+    case MEM_NPC_IDLE:
+        kind = GOAL_KIND_TURN;
+        base = 10294; /* pi/12 */
+        break;
+    default:
+        return;
+    }
+
+    if (kind == GOAL_KIND_MOVE) {
+        lim = FXONE * 2;
+        if (s31_joint_shadow[0] >= lim)
+            value = -base;
+        else if (s31_joint_shadow[0] <= -lim)
+            value = base;
+        else
+            value = (npc->mood == MEM_NPC_AVOID) ? -base : base;
+    } else {
+        lim = 102943; /* pi/2 */
+        if (s31_joint_shadow[1] >= lim)
+            value = -base;
+        else if (s31_joint_shadow[1] <= -lim)
+            value = base;
+        else if (npc->mood == MEM_NPC_AVOID)
+            value = -base;
+        else
+            value = ((npc->turns & 1u) != 0u) ? -base : base;
+    }
+
+    /* gain 是 Q16.16，乘法走 M 扩展的 mulh，不引 libgcc */
+    value = (geom_i32)(((geom_i64)value * (geom_i64)npc->gain) >> 16);
+
+    s31_bg_kind = kind;
+    s31_bg_value = value;
+    s31_bg_seq++;   /* 最后一步才公布：前面写的值此时一并可见 */
 }
 
 /*
@@ -539,26 +644,28 @@ void s31_irq_control(void)
      * 上，就会读到写了一半的结构。谁写谁负责，所以只有中断写。
      */
     motion_status_get(&st);
-    if (s31_ctl_ticks == 0u || st.state == GOAL_STATE_DONE ||
+    /*
+     * IDLE 也要算"空闲"：开机时动作层就是这个状态，只等 DONE 的话第一目标
+     * 永远发不出去（实测 g 恒 0、q 恒 0、mv 恒 0）。
+     */
+    if (st.state == GOAL_STATE_IDLE || st.state == GOAL_STATE_DONE ||
         st.state == GOAL_STATE_REJECTED) {
-        s31_ctl_goal++;
-        switch (s31_ctl_goal & 3u) {
-        case 1u:
-            s31_submit_goal(s31_ctl_goal, GOAL_KIND_MOVE, GOAL_PARAM_DISTANCE,
-                            FXONE * 2);
-            break;
-        case 2u:
-            s31_submit_goal(s31_ctl_goal, GOAL_KIND_TURN, GOAL_PARAM_ANGLE,
-                            102943); /* pi/2 */
-            break;
-        case 3u:
-            s31_submit_goal(s31_ctl_goal, GOAL_KIND_MOVE, GOAL_PARAM_DISTANCE,
-                            -FXONE * 2);
-            break;
-        default:
-            s31_submit_goal(s31_ctl_goal, GOAL_KIND_TURN, GOAL_PARAM_ANGLE,
-                            -102943);
-            break;
+        u32 seq = s31_bg_seq;
+
+        if (seq != s31_isr_seq) {
+            unsigned char kind = s31_bg_kind;
+            geom_i32 value = s31_bg_value;
+
+            /* 取的过程中后台又改过：这一份作废，下一拍再取 */
+            if (seq == s31_bg_seq) {
+                s31_isr_seq = seq;
+                s31_ctl_goal++;
+                s31_submit_goal(s31_ctl_goal, kind,
+                                (kind == GOAL_KIND_MOVE) ? GOAL_PARAM_DISTANCE
+                                                         : GOAL_PARAM_ANGLE,
+                                value);
+                s31_goal_taken++;
+            }
         }
     }
 
@@ -588,6 +695,7 @@ static void s31_irq_loop(void)
      */
     mem_init();
     mem_plasticity_set(1u);
+    mem_npc_init(); /* 行为层：drives → 心情的选择器，初值确定性 */
     uart_puts("s31: mem init dim ");
     uart_put_u32(MEM_DIM);
     uart_puts(" w ");
@@ -640,6 +748,9 @@ static void s31_irq_loop(void)
 
         if ((s32)(ticks - next_mem) >= 0) {
             s31_mem_tick(ticks, s31_ctl_dt);
+            /* 行为层紧跟在核后面读这一拍的 drives：心情是"对已经发生的那一
+             * 拍"的判断，先结算再选下一步，和主机侧 driver 同一个顺序。 */
+            s31_mood_pick();
             next_mem = ticks + MEM_S31_TICKS;
         }
 

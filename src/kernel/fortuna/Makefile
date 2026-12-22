@@ -939,8 +939,10 @@ S31_OBJS := $(S31_BUILD)/start.o $(S31_BUILD)/trap_m.o $(S31_BUILD)/time_s31.o \
             $(S31_BUILD)/fixed.o $(S31_BUILD)/trig.o \
             $(S31_BUILD)/motion.o $(S31_BUILD)/goal.o $(S31_BUILD)/joint.o \
             $(S31_BUILD)/gpio_s31.o $(S31_BUILD)/string_s31.o \
+            $(S31_BUILD)/div64.o \
             $(S31_BUILD)/memoria_ring.o $(S31_BUILD)/memoria_project_math.o \
-            $(S31_BUILD)/memoria_score_predict.o $(S31_BUILD)/memoria_stub.o
+            $(S31_BUILD)/memoria_score_predict.o \
+            $(S31_BUILD)/memoria_score_mood.o $(S31_BUILD)/memoria_stub.o
 
 S31_ELF := $(S31_BUILD)/fortuna-s31.elf
 S31_BIN := $(S31_BUILD)/fortuna-s31.bin
@@ -951,6 +953,10 @@ S31_IMG := $(S31_BUILD)/fortuna-s31.img
 # 循环周期仍旧差 4 倍。
 S31_DEPS := $(S31_OBJS:.o=.d)
 -include $(S31_DEPS)
+
+# 新增对象第一次编时 .d 还不存在，make 会顺着内建规则去"链式"造它（表现为
+# clang: no input files）。给依赖文件本身一条空规则，把隐式规则链掐断。
+$(S31_DEPS):
 
 $(S31_BUILD):
 	mkdir -p $@
@@ -973,9 +979,13 @@ $(S31_BUILD)/goal.o: ../common/control_proto/goal.c | $(S31_BUILD)
 $(S31_BUILD)/joint.o: ../common/control_proto/joint.c | $(S31_BUILD)
 $(S31_BUILD)/gpio_s31.o: $(S31_ARCH)/gpio_s31.c | $(S31_BUILD)
 $(S31_BUILD)/string_s31.o: $(S31_ARCH)/string_s31.c | $(S31_BUILD)
+# 行为层（score_mood.c）里有一处按变量做 64 位除法，S31 没有 libgcc；
+# 复用 rv32 主线那份移位减法的 __divdi3/__udivdi3/__moddi3/__umoddi3。
+$(S31_BUILD)/div64.o: arch/riscv/div64.c | $(S31_BUILD)
 $(S31_BUILD)/memoria_ring.o: ../common/memoria/ring.c | $(S31_BUILD)
 $(S31_BUILD)/memoria_project_math.o: ../common/memoria/project_math.c | $(S31_BUILD)
 $(S31_BUILD)/memoria_score_predict.o: ../common/memoria/score_predict.c | $(S31_BUILD)
+$(S31_BUILD)/memoria_score_mood.o: ../common/memoria/score_mood.c | $(S31_BUILD)
 $(S31_BUILD)/memoria_stub.o: memoria_stub.c | $(S31_BUILD)
 
 $(S31_BUILD)/%.o:
