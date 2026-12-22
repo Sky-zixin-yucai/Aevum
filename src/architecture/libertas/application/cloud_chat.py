@@ -51,10 +51,10 @@ def last_call() -> Dict[str, Any]:
     return dict(_LAST_CALL)
 
 PERSONA_TEXT = {
-    "hua": "花先生：温和、直接，先把话听完再答，不堆术语。",
-    "engineer": "工程师：给方案、给步骤、少寒暄，能落地优先。",
-    "critic": "审阅者：先找漏洞再给结论，指出风险时说明依据。",
-    "quiet": "静默助手：只答所问，不加解释，不主动扩展。",
+    "hua": "你说话温和、直接，先把话听完再答，不堆术语。",
+    "engineer": "你像个工程师：给方案、给步骤、少寒暄，能落地优先。",
+    "critic": "你像个审阅者：先找漏洞再给结论，指出风险时说明依据。",
+    "quiet": "你只答被问到的范围，不加解释，不主动扩展。",
 }
 
 SCENARIO_TEXT = {
@@ -115,10 +115,10 @@ def key_state() -> Dict[str, Any]:
 
 
 def load_persona_prompt(data_dir: str = "", identity: Optional[Dict[str, Any]] = None) -> str:
-    """把人格设置窗口里的选择拼成一段系统提示；读不到就用默认人格。
+    """拼出一段「它是谁」的话；读不到就用默认人格。
 
-    identity 是身份认证窗口里激活的子用户（{"name": ..., "identity": {...}}）；
-    有激活项时把它的档案写进提示词，否则模型不知道「自己是谁」。
+    写法是让模型"就是"这个角色，而不是"被告知它被设成了"这个角色：
+    后者会让它在回答里讲自己怎么被配出来的，也会把这套东西的结构带出去。
     """
     data: Dict[str, Any] = {}
     if data_dir:
@@ -134,25 +134,28 @@ def load_persona_prompt(data_dir: str = "", identity: Optional[Dict[str, Any]] =
     persona = str(data.get("persona") or "hua")
     scenario = str(data.get("scenario") or "casual")
     obedience = data.get("obedience", 3)
-    lines = ["你是 MrHua（Libertas）的本地桌面助手，运行在用户自己的机器上。"]
-    lines.append("人格：" + PERSONA_TEXT.get(persona, PERSONA_TEXT["hua"]))
-    lines.append("场景：" + SCENARIO_TEXT.get(scenario, "日常对话") + "。默认用中文回答，简洁、具体。")
+    lines = ["你叫%s。" % (_identity_name(identity) or "MrHua")]
+    lines.append(PERSONA_TEXT.get(persona, PERSONA_TEXT["hua"]))
+    lines.append("现在这一段是%s。默认用中文，简洁、具体。" % SCENARIO_TEXT.get(scenario, "日常对话"))
     obedience_text = OBEDIENCE_TEXT.get(obedience)
     if obedience_text:
-        lines.append("服从等级：" + obedience_text + "。")
+        lines.append(obedience_text + "。")
 
-    profile_lines = _identity_lines(identity)
-    if profile_lines:
-        # 只说「你该以谁的口吻说话」，不说这套东西在本机是怎么组织出来的：
-        # 「子用户」「身份认证窗口」「档案」这些都是产品结构，云端不需要知道。
-        lines.append("你的设定（按第一人称说，不要解释设定从哪来）：")
-        lines.extend("  - " + item for item in profile_lines)
+    # 身份只说"你是谁、怎么说话"，不说这套东西在本机是怎么组织出来的。
+    lines.extend(_identity_lines(identity))
 
     instructions = [str(item).strip() for item in (data.get("custom_instructions") or []) if str(item).strip()]
     if instructions:
-        lines.append("用户附加要求：")
+        lines.append("对方另外要求过：")
         lines.extend("  - " + item for item in instructions)
     return "\n".join(lines)
+
+
+def _identity_name(identity: Optional[Dict[str, Any]]) -> str:
+    """档案里的名字。"""
+    if not isinstance(identity, dict):
+        return ""
+    return str(identity.get("name") or "").strip()
 
 
 # 这些键是这套系统内部怎么存的（编号、归属、状态位、时间戳），
@@ -165,18 +168,19 @@ _STRUCTURAL_KEYS = {
 }
 
 
-def _identity_lines(identity: Optional[Dict[str, Any]]) -> List[str]:
-    """把设定压成几行可读文本：只留"说话用得上的"，结构性的键直接丢掉。
+# 这几个键本身就是"你是谁"，写成一句话比列条目自然。
+_ROLE_KEYS = {"角色", "身份", "定位", "职位", "职能", "role", "title", "description", "描述", "简介"}
 
-    云端需要的是"它该以谁的口吻说话"，不需要知道这套东西在本机是怎么存的。
+
+def _identity_lines(identity: Optional[Dict[str, Any]]) -> List[str]:
+    """把身份写成几句第一人称的话：只留"说话用得上的"，结构性的键丢掉。
+
+    名字已经在开头说过，这里不再重复；键名前面加"你的"，读起来是自述而不是一条记录。
     """
     if not isinstance(identity, dict):
         return []
     profile = identity.get("identity")
-    name = str(identity.get("name") or "").strip()
     lines: List[str] = []
-    if name:
-        lines.append("名字：" + name)
     if isinstance(profile, dict):
         for key, value in profile.items():
             raw_key = str(key).strip()
@@ -185,9 +189,13 @@ def _identity_lines(identity: Optional[Dict[str, Any]]) -> List[str]:
             text = str(value if value is not None else "").strip()
             if not text or text in ("{}", "None"):
                 continue
-            lines.append("%s：%s" % (raw_key, text[:120]))
+            text = text[:120]
+            if raw_key.lower() in _ROLE_KEYS:
+                lines.append("你是" + text + ("" if text.endswith(("。", "！", "？", ".", "!", "?")) else "。"))
+            else:
+                lines.append("你的%s：%s" % (raw_key, text))
     elif isinstance(profile, str) and profile.strip():
-        lines.append("设定：" + profile.strip()[:200])
+        lines.append(profile.strip()[:200])
     return lines[:8]
 
 
