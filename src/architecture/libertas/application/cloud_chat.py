@@ -143,7 +143,9 @@ def load_persona_prompt(data_dir: str = "", identity: Optional[Dict[str, Any]] =
 
     profile_lines = _identity_lines(identity)
     if profile_lines:
-        lines.append("当前身份档案（身份认证窗口里激活的子用户，请以此自称并保持这个设定）：")
+        # 只说「你该以谁的口吻说话」，不说这套东西在本机是怎么组织出来的：
+        # 「子用户」「身份认证窗口」「档案」这些都是产品结构，云端不需要知道。
+        lines.append("你的设定（按第一人称说，不要解释设定从哪来）：")
         lines.extend("  - " + item for item in profile_lines)
 
     instructions = [str(item).strip() for item in (data.get("custom_instructions") or []) if str(item).strip()]
@@ -153,11 +155,20 @@ def load_persona_prompt(data_dir: str = "", identity: Optional[Dict[str, Any]] =
     return "\n".join(lines)
 
 
-def _identity_lines(identity: Optional[Dict[str, Any]]) -> List[str]:
-    """把子用户档案压成几行可读文本。
+# 这些键是这套系统内部怎么存的（编号、归属、状态位、时间戳），
+# 对"该用什么口吻说话"没有任何用，一律不往云端发。
+_STRUCTURAL_KEYS = {
+    "id", "sid", "sub_id", "user_id", "owner_user_id", "parent_id",
+    "active", "last_active", "created_at", "updated_at", "created_time",
+    "password", "password_hash", "token", "session", "schema", "version",
+    "avatar_url", "file", "path",
+}
 
-    存进 identity 的键是中文（名字/角色/描述…），也可能是任意自定义键，
-    这里不假设固定结构，有什么写什么，最多 8 条，单条截 120 字。
+
+def _identity_lines(identity: Optional[Dict[str, Any]]) -> List[str]:
+    """把设定压成几行可读文本：只留"说话用得上的"，结构性的键直接丢掉。
+
+    云端需要的是"它该以谁的口吻说话"，不需要知道这套东西在本机是怎么存的。
     """
     if not isinstance(identity, dict):
         return []
@@ -165,15 +176,18 @@ def _identity_lines(identity: Optional[Dict[str, Any]]) -> List[str]:
     name = str(identity.get("name") or "").strip()
     lines: List[str] = []
     if name:
-        lines.append("名册名称：" + name)
+        lines.append("名字：" + name)
     if isinstance(profile, dict):
         for key, value in profile.items():
+            raw_key = str(key).strip()
+            if raw_key.lower() in _STRUCTURAL_KEYS:
+                continue
             text = str(value if value is not None else "").strip()
             if not text or text in ("{}", "None"):
                 continue
-            lines.append("%s：%s" % (str(key).strip(), text[:120]))
+            lines.append("%s：%s" % (raw_key, text[:120]))
     elif isinstance(profile, str) and profile.strip():
-        lines.append("档案：" + profile.strip()[:200])
+        lines.append("设定：" + profile.strip()[:200])
     return lines[:8]
 
 
