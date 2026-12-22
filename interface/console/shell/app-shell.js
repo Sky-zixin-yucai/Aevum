@@ -3850,6 +3850,17 @@ const win = document.getElementById('win-' + id);
                     return;
                 }
                 const counts = data.counts || {};
+                // 记一份精简结论：下一句话如果问的是同一个目标，就把它补给模型。
+                // 模型没长眼睛，看不到这张卡片；不给它结论，它只能瞎猜要查什么。
+                try {
+                    window.__mrhuaAim = {
+                        target: data.target,
+                        at: Date.now(),
+                        findings: (data.findings || []).map(function (f) {
+                            return {level: f.level, title: f.title};
+                        })
+                    };
+                } catch (e) {}
                 let html = '<div style="font-size:0.82rem;color:#6b5b95;margin-bottom:6px;">'
                      + '只读检查：命令由后端拼、由本机执行，AI 没有参与；每条结论都跟着依据。</div>';
                 html += '<div style="font-weight:600;">🎯 ' + toolEsc(data.target)
@@ -4107,6 +4118,23 @@ const win = document.getElementById('win-' + id);
                 appendChatMessage('user', trimmed);
                 if (chatInput) { chatInput.value = ''; chatInput.style.height = 'auto'; }
 
+                // 同一目标的瞄准结论要跟着这句话一起过去：模型看不到界面上的卡片，
+                // 不给它结论，它只能猜要查什么（上一轮就猜成了扫宿主端口）。
+                // 只在句子里确实提到这个目标时才带，别的目标不带、过期也不带。
+                let outbound = trimmed;
+                const lastAim = window.__mrhuaAim;
+                if (lastAim && lastAim.target && lastAim.findings && lastAim.findings.length
+                    && (Date.now() - lastAim.at) < 15 * 60 * 1000
+                    && trimmed.indexOf(lastAim.target) !== -1) {
+                    outbound = trimmed
+                        + '\n\n（本机刚跑出来的瞄准结论，供你判断，不必重跑：\n'
+                        + '目标 ' + lastAim.target + '\n'
+                        + lastAim.findings.map(function (f) {
+                            return '[' + (AIM_LEVELS[f.level] || AIM_LEVELS.info).label + '] ' + f.title;
+                        }).join('\n')
+                        + '）';
+                }
+
                 // 调度语句：一行一条「能力 目标」。这是三种决策方共用的同一种写法，
                 // 人现在就能自己写；规则和模型将来写的也是这几行，只是由谁来写。
                 const dispatchLines = parseDispatchLines(trimmed);
@@ -4115,8 +4143,14 @@ const win = document.getElementById('win-' + id);
                     return;
                 }
 
+                // 「瞄准」这个词出现在对比句里（"看跟瞄准说的是不是一回事"）不是在下命令。
+                // 规则档只接直白的命令句：带比较、疑问的交给模型，别把人的追问当成又一次执行。
+                const ASK_WORDS = ['是不是', '是否', '对不对', '对一下', '比较', '对比',
+                                   '为什么', '怎么', '吗', '？', '?'];
+                const askingNotCommand = ASK_WORDS.some(function (w) { return trimmed.indexOf(w) !== -1; });
+
                 // 瞄准：一句话锁定一个目标，只读查一遍出问题清单，不等模型
-                if (looksLikeAim(trimmed)) {
+                if (!askingNotCommand && looksLikeAim(trimmed)) {
                     const aimTarget = extractAimTarget(trimmed);
                     if (aimTarget) {
                         await appendAimCard(aimTarget);
@@ -4127,7 +4161,8 @@ const win = document.getElementById('win-' + id);
                 // 人写的是「要干什么」：先按工具意图走，出工具卡等人点执行；
                 // 匹配不到工具才交给对话模型，AI 不替人决定跑什么。
                 // 但只有像命令的句子才走这一步，纯提问直接进对话。
-                const toolIntent = (looksLikeToolCommand(trimmed) && !tooManyTargetsForRule(trimmed))
+                const toolIntent = (!askingNotCommand && looksLikeToolCommand(trimmed)
+                    && !tooManyTargetsForRule(trimmed))
                     ? await fetchToolIntent(trimmed) : null;
                 if (toolIntent) {
                     appendToolIntentCard(toolIntent);
@@ -4159,7 +4194,7 @@ const win = document.getElementById('win-' + id);
                     const response = await fetch(API_CHAT_STREAM, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ message: trimmed, user_id: userId, context: {}, lang: currentLang }),
+                        body: JSON.stringify({ message: outbound, user_id: userId, context: {}, lang: currentLang }),
                         credentials: 'include',
                         signal: chatAbortController.signal
                     });
