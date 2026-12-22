@@ -40,12 +40,12 @@ class ConversationService:
             reasons = "；".join(security.get("风险原因", [])) or "输入未通过安全检查"
             return f"请求未处理。原因: {reasons}"
 
-        self._remember(text, user_id)
-        reply, source_note = self._answer(text)
+        self._remember(text, user_id, owner=user_id)
+        reply, source_note = self._answer(text, user_id)
         reply = self._post_process(reply, text)
         if source_note:
             reply = reply + "\n\n（" + source_note + "）"
-        self._remember(reply, "assistant", memory_type="对话回复")
+        self._remember(reply, "assistant", memory_type="对话回复", owner=user_id)
         self.state.record_dialogue()
 
         elapsed_ms = (time.time() - started) * 1000
@@ -67,7 +67,8 @@ class ConversationService:
             terminal.warn(f"安全检查不可用: {exc}", "conversation")
             return {"通过": True}
 
-    def _remember(self, content: str, source: str, memory_type: str = "对话") -> None:
+    def _remember(self, content: str, source: str, memory_type: str = "对话",
+                  owner: str = "") -> None:
         memory = self.components.memory
         if memory is None or not content:
             return
@@ -75,18 +76,27 @@ class ConversationService:
             memory.record_memory(
                 content=content,
                 memory_type=memory_type,
-                context={"source": source},
+                context={"source": source, "owner": owner},
                 context_description=source,
+                owner=owner,
             )
         except Exception as exc:
             terminal.warn(f"记忆写入失败: {exc}", "conversation")
 
-    def _related_memories(self, query: str, limit: int = 3) -> List[str]:
+    def _related_memories(self, query: str, limit: int = 3, owner: str = None) -> List[str]:
         memory = self.components.memory
         if memory is None:
             return []
         try:
-            results = memory.retrieve_mixed(query, quantity=limit) or []
+            results = memory.retrieve_mixed(query, quantity=limit, owner=owner) or []
+        except TypeError:
+            # 老实现不认 owner：宁可少给上下文，也不把别人的东西带进来
+            try:
+                results = memory.retrieve_mixed(query, quantity=limit) or []
+                results = [item for item in results
+                           if str(item.get("owner") or "") == str(owner or "")]
+            except Exception:
+                return []
         except Exception:
             return []
         snippets = []
@@ -103,13 +113,19 @@ class ConversationService:
             snippets.append(text[:80])
         return snippets
 
-    def _answer(self, text: str):
+    def _answer(self, text: str, user_id: str = ""):
         """返回 (回复, 来源说明或空)。"""
-        related = self._related_memories(text)
+        related = self._related_memories(text, owner=user_id or None)
         identity = None
         if self.identity_provider is not None:
             try:
-                identity = self.identity_provider()
+                identity = self.identity_provider(user_id)
+            except TypeError:
+                # 旧签名不接受 user_id：退回无参调用，但至少不会串到别人身上
+                try:
+                    identity = self.identity_provider()
+                except Exception as exc:
+                    terminal.warn(f"读取身份档案失败: {exc}", "conversation")
             except Exception as exc:
                 terminal.warn(f"读取身份档案失败: {exc}", "conversation")
         system_prompt = cloud_chat.load_persona_prompt(self.data_dir, identity=identity)

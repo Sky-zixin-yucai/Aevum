@@ -18,9 +18,27 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from libertas.application import cloud_chat
 
+from ..runtime import SESSION_COOKIE
+
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
 CHUNK_SIZE = 24
+
+
+def _session_user(request: Request):
+    """对话属于谁，只认会话里的登录人。
+
+    以前 user_id 是前端传上来的，谁都能填一个别人的号——上下文隔离就成了摆设。
+    现在有登录态就用登录人；没有登录态（本地未登录试用）才退到前端传的值。
+    """
+    runtime = request.app.state.runtime
+    try:
+        user = runtime.user_by_token(request.cookies.get(SESSION_COOKIE, ""))
+    except Exception:
+        user = None
+    if user is not None:
+        return str(getattr(user, "user_id", "") or getattr(user, "username", "") or "")
+    return ""
 
 
 def _sse(payload: dict) -> str:
@@ -45,7 +63,7 @@ async def stream_token(request: Request):
     except Exception:
         payload = {}
     message = str((payload or {}).get("message") or "").strip()
-    user_id = str((payload or {}).get("user_id") or "anonymous")
+    user_id = _session_user(request) or str((payload or {}).get("user_id") or "anonymous")
     if not message:
         return JSONResponse({"success": False, "error": "消息不能为空"}, status_code=400)
 

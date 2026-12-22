@@ -50,7 +50,7 @@ class MemoryScanRecordMixin:
     """扫描记忆、扫描内容生成与漏洞记忆写入。"""
 
     def record_scan_memory(self, target: str, scan_type: str, content: str,
-                           raw_output: str, extra: Dict = None) -> str:
+                           raw_output: str, extra: Dict = None, owner: str = "") -> str:
         """
         记录安全扫描结果到专用目录，并更新扫描索引（优化版：支持任意工具类型）
         强制在内容中插入 [scan_type] 确保工具名可被检索。
@@ -69,6 +69,7 @@ class MemoryScanRecordMixin:
             context = {
                 "target": target,
                 "scan_type": scan_type,
+                "owner": str(owner or ""),
                 "raw_output": raw_output[:5000] if raw_output else "",
                 **(extra or {})
             }
@@ -79,7 +80,8 @@ class MemoryScanRecordMixin:
                 memory_type="安全扫描",
                 emotional_color="中性",
                 context_description=f"{scan_type} - {target}",
-                context=context
+                context=context,
+                owner=owner,
             )
     
             # 5. 移动到扫描专用目录

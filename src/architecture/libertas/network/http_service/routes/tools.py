@@ -259,11 +259,13 @@ def _archive(request: Request, user, tool_name: str, params: Dict[str, Any],
         info["archive_error"] = "记忆系统没装配，原文没有落盘"
         return info
     try:
+        owner = str(getattr(user, "user_id", "") or "")
         memory_id = memory.record_scan_memory(
             target=_target_of(params),
             scan_type=tool_name,
             content=content,
             raw_output=raw,
+            owner=owner,
             extra={
                 "command": command,
                 "params": params,

@@ -73,24 +73,39 @@ class AuthSubUserMixin:
             return True
 
     def set_active_sub_user(self, sid: str) -> bool:
-        """设置活跃子用户（身份档案），sid为空则取消"""
+        """设置活跃子用户（身份档案），sid为空则取消。
+
+        激活只在同一个归属账号内部生效：A 账号切换档案不该把 B 账号的档案顶掉，
+        否则两个人用一个服务时，谁的档案在生效就说不清了。
+        """
         with self._lock:
+            owner = str((self._sub_users.get(sid) or {}).get("owner_user_id", "")) if sid else ""
             for s in self._sub_users.values():
-                s["active"] = False
+                if not sid or str(s.get("owner_user_id", "")) == owner:
+                    s["active"] = False
             if sid and sid in self._sub_users:
                 self._sub_users[sid]["active"] = True
                 self._sub_users[sid]["last_active"] = time.time()
                 self._active_sub_user = sid
-            else:
+            elif not sid:
                 self._active_sub_user = None
             self._save()
         return True
 
-    def get_active_sub_user(self) -> Optional[Dict]:
-        """获取当前活跃子用户"""
+    def get_active_sub_user(self, owner_user_id: Optional[str] = None) -> Optional[Dict]:
+        """取当前活跃子用户。
+
+        给了 ``owner_user_id`` 就只在这个账号名下的档案里找——不同账号各有各的档案，
+        不能因为别人刚激活过一条，就把那条塞进你的系统提示词。
+        """
         with self._lock:
-            if self._active_sub_user and self._active_sub_user in self._sub_users:
-                return dict(self._sub_users[self._active_sub_user])
+            if owner_user_id is None:
+                if self._active_sub_user and self._active_sub_user in self._sub_users:
+                    return dict(self._sub_users[self._active_sub_user])
+                return None
+            for sub in self._sub_users.values():
+                if sub.get("active") and str(sub.get("owner_user_id", "")) == str(owner_user_id):
+                    return dict(sub)
         return None
 
     def list_sub_users(self, owner_user_id: Optional[str] = None) -> List[Dict]:

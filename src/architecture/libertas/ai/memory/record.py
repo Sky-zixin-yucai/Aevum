@@ -54,7 +54,8 @@ class MemoryRecordMixin:
                       associated_memories: List[str] = None,
                       context: Dict[str, Any] = None,
                       context_description: str = "",
-                      importance: float = None) -> str:
+                      importance: float = None,
+                      owner: str = "") -> str:
         """
         记录一条新记忆（吸收0.1.5，完整实现）
         自动提取主题标签，并自动查找关联记忆（利用认知网络）
@@ -135,6 +136,7 @@ class MemoryRecordMixin:
                 "context_description": context_description,
                 "context": context or {},
                 "context_str": context_str,
+                "owner": str(owner or ""),
                 "related_memories": final_associated,
                 "tags": auto_topics,
                 "importance": importance_score,

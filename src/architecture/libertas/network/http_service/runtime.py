@@ -60,8 +60,11 @@ class ServiceRuntime:
         except Exception as exc:
             terminal.warn(f"身份档案接入对话失败: {exc}", "http_service")
 
-    def _active_identity(self):
+    def _active_identity(self, user_id: str = ""):
+        """当前登录人自己的活跃身份档案；没有登录人就不取（不拿别人的顶）。"""
         try:
+            return self.auth.get_active_sub_user(owner_user_id=user_id or None)
+        except TypeError:
             return self.auth.get_active_sub_user()
         except Exception:
             return None

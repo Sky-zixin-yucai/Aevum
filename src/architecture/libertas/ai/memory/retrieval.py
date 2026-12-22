@@ -154,11 +154,14 @@ class MemoryRetrievalMixin:
     
             return candidates[:top_k]
 
-    def retrieve_mixed(self, query: str, quantity: int = 5) -> List[Dict[str, Any]]:
+    def retrieve_mixed(self, query: str, quantity: int = 5, owner: str = None) -> List[Dict[str, Any]]:
         """
         混合检索（吸收0.1.5，完整实现）
         同时使用关键词（主题标签）和全文内容匹配。
         数据源：私密记忆（主）+ 全局记忆（补充）+ 扫描记忆（增强）
+
+        ``owner`` 给定时只返回这个人自己的记忆：换用户就是换上下文，
+        一个专门聊天的主体不该看到另一个人的扫描结果。
         """
         with self._lock:
             # 1. 分词提取关键词
@@ -243,6 +246,11 @@ class MemoryRetrievalMixin:
             for tag, mem in full_results.items():
                 if tag not in merged:
                     merged[tag] = mem
+
+            # 4.5 按归属过滤：没写归属的旧记录算无主，给了 owner 就不带出来
+            if owner is not None:
+                merged = {tag: mem for tag, mem in merged.items()
+                          if str(mem.get("owner") or "") == str(owner)}
     
             private_tags = set(self.get_all_memory_tags())
     
