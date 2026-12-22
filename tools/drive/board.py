@@ -23,10 +23,11 @@ S31 上只有：
 
 串口那边的口径（一行一条，全整数，板上没有 FPU）：
     move <毫米>   turn <毫度>   reward   free   status
-位姿流（20 Hz，板子自己发）：
-    s31: p <q0 hex> <q1 hex> <mood> <hold>
+位姿流（20 Hz，板子自己发；q 是现在，t 是关节层正要去哪）：
+    s31: p <q0 hex> <q1 hex> <t0 hex> <t1 hex> <mood> <hold>
 """
 
+import collections
 import json
 import math
 import os
@@ -45,6 +46,42 @@ TURN_TOL = math.radians(3.0)
 MOVE_TOL = 0.03            # 米
 # 补一次要隔这么久：板上一条命令够它走一小段，追太紧只会互相顶掉
 REISSUE_GAP = 0.5
+
+# 板子 20 Hz 一行，页面要的是帧率：桥按 50 Hz 吐，用一阶低通把台阶抹平。
+# 不做按到达时刻插值——串口按块到，时间轴不均匀，插出来的速度会蹦。
+EMIT_HZ = 50.0
+SMOOTH_TAU = 0.07          # 秒：抹平的时间常数，滞后约 70 ms
+
+
+def forest(world=14.0, seed=20261205):
+    """同一片林子：照 driver.c 里 place_forest 的口径，一个数不差地重算一遍。
+
+    页面上的树不该是另画的一批。driver 训练时看的就是这片（LCG 种子写死），
+    这里只是把同一套规则再说一次：两道林带夹着跑道、树与树之间留 2.6 m 净空。
+    """
+    state = seed
+    obs = []
+    gap = 2.6
+
+    def rnd():
+        nonlocal state
+        state = (state * 1103515245 + 12345) & 0xFFFFFFFF
+        return (state >> 16) & 0x7FFF
+
+    tries = 0
+    while tries < 8000 and len(obs) < 64:
+        tries += 1
+        ang = (rnd() % 1000) / 1000.0 * TWO_PI
+        if rnd() & 1:
+            rad = 2.4 + (rnd() % 1000) / 1000.0 * 0.7
+        else:
+            rad = 7.8 + (rnd() % 1000) / 1000.0 * 1.5
+        x = math.cos(ang) * rad
+        z = math.sin(ang) * rad
+        r = 0.52 + (rnd() % 40) / 100.0
+        if all(math.hypot(x - ox, z - oz) >= r + orr + gap for ox, oz, orr in obs):
+            obs.append((x, z, r))
+    return world, obs
 
 
 def wrap(a):
@@ -77,6 +114,8 @@ class Board(object):
         self.lock = threading.Lock()
         self.q0 = 0.0          # 米
         self.q1 = 0.0          # 弧度
+        self.tgt_q0 = 0.0      # 关节层正要去的地方（绝对）
+        self.tgt_q1 = 0.0
         self.mood = 'idle'
         self.hold = 0          # 1 = 外部攥着
         self.credit = 0
@@ -86,8 +125,12 @@ class Board(object):
         self.target = None     # (r, theta) 或者 None
         self.rewards = 0
         self.speed = 0.0
-        self.last_pose = None
+        self.last_emit = None
+        self.disp = None       # 抹平后的显示位置 [x, z, h, tx, tz]
         self.closing = False
+
+        # 板子那 20 Hz 的样本，只留最近几条；吐帧时朝最新的一条靠近
+        self.hist = collections.deque(maxlen=4)
 
     # ---------- 串口 ----------
     def send(self, line):
@@ -121,20 +164,27 @@ class Board(object):
         body = s[5:]
         if body.startswith('p '):
             f = body.split()
-            if len(f) < 5:
+            # p q0 q1 t0 t1 mood hold
+            if len(f) < 7:
                 return
             try:
                 q0 = self._fixed(f[1])
                 q1 = self._fixed(f[2])
+                t0 = self._fixed(f[3])
+                t1 = self._fixed(f[4])
             except ValueError:
                 return
             self.q0, self.q1 = q0, q1
-            self.mood = f[3]
+            self.tgt_q0, self.tgt_q1 = t0, t1
+            self.mood = f[5]
             try:
-                self.hold = int(f[4])
+                self.hold = int(f[6])
             except ValueError:
                 self.hold = 0
             self.seen_pose = True
+            self.hist.append((time.time(),
+                              q0 * math.cos(q1), q0 * math.sin(q1), q1,
+                              t0 * math.cos(t1), t0 * math.sin(t1)))
         elif body.startswith('mem st '):
             # c 是行为层结算次数，g 是执行了几个目标；页面上不画，但排障要看
             f = body.split()
@@ -168,7 +218,7 @@ class Board(object):
         """页面给的是平面点；换成"先转向、再前进"，然后闭上环修。"""
         r = math.hypot(x, z)
         th = math.atan2(z, x)
-        self.send('turn %d' % int(round(math.degrees(wrap(th - self.q1)) * 1000)))
+        self.send('turn %d' % int(round(math.degrees(wrap(th - self.tgt_q1)) * 1000)))
         with self.lock:
             self.target = (r, th, x, z, 'go', time.time())
 
@@ -189,54 +239,74 @@ class Board(object):
             return
         r, th, x, z, _phase, last = t
         now = time.time()
-        err_t = wrap(th - self.q1)
-        err_r = r - self.q0
+        # 误差对着**关节层正要去的目标**算，不是对着现在的位置：板上收的是相对
+        # 增量，拿当前位置去算，同一段路会被重复下单。实测发三次 move 1401 mm
+        # 就冲过头，一路顶到 ±4 m 的限位，最后停在 (4.0, 2.67) 而不是 (3.0, 2.0)。
+        err_t = wrap(th - self.tgt_q1)
+        err_r = r - self.tgt_q0
         if abs(err_t) <= TURN_TOL and abs(err_r) <= MOVE_TOL:
             with self.lock:
                 self.target = (r, th, x, z, 'done', now)
+            return
+        # 目标已经贴在限位上还差着：这是要不到的位置，认了，别死循环下单
+        if (abs(err_r) > MOVE_TOL and abs(self.tgt_q0) >= 3.99) or \
+                (abs(err_t) > TURN_TOL and abs(self.tgt_q1) >= 3.99):
+            with self.lock:
+                self.target = (r, th, x, z, 'done', now)
+            sys.stderr.write('目标 %.2f,%.2f 超出关节限位，停在能到的地方\n' % (x, z))
             return
         if now - last < REISSUE_GAP:
             return
         # 一次只修一个轴，转向优先：两个一起发，第二条会把第一条顶掉（板上
         # 一次只有一个外部目标），等于白说。
-        #
-        # 为什么非要在外面闭环：板上收的是相对量，而外部目标要等动作层空闲才
-        # 被取走。这中间后台还在按自己的心情转，等到取走时基准已经变了。实测
-        # 一次 -37.2° 的命令落到关节上差 8.6°——差值就是这段等待里后台转过去
-        # 的那些。所以这里每 0.5 s 重测一次，把剩下的补上。
-        if abs(err_t) > TURN_TOL:            self.send('turn %d' % int(round(math.degrees(err_t) * 1000)))
+        if abs(err_t) > TURN_TOL:
+            self.send('turn %d' % int(round(math.degrees(err_t) * 1000)))
         else:
             self.send('move %d' % int(round(err_r * 1000.0)))
         with self.lock:
             self.target = (r, th, x, z, 'go', now)
 
     # ---------- 说给页面听 ----------
-    def emit(self):
-        x, z = self.pose_xy()
-        now = time.time()
-        # 速度按两次位姿差分算：关节走的是绝对位置，速度只有这里能看
-        if self.last_pose is not None:
-            px, pz, pt = self.last_pose
-            d = math.hypot(x - px, z - pz)
-            dt = max(now - pt, 1e-3)
-            self.speed = 0.7 * self.speed + 0.3 * (d / dt)
-        self.last_pose = (x, z, now)
-        with self.lock:
-            t = self.target
+    def emit(self, now):
+        """按 50 Hz 吐帧，位置用一阶低通把 20 Hz 的台阶抹平。
+
+        不做按时间戳插值：串口是按块到的，一行 34 字符也可能攒两行一起到，
+        拿到达时刻当时间轴，插出来的"速度"会蹦到 5 m/s（实测）。低通不需要
+        时间轴是均匀的，只要每帧朝最新样本靠近一点：视觉上连续，滞后约 70 ms。
+        """
+        if not self.hist:
+            return
+        s = self.hist[-1]
+        if self.disp is None:
+            self.disp = [s[1], s[2], s[3], s[4], s[5]]
+            self.last_emit = (now, self.disp[0], self.disp[1])
+        else:
+            dt = max(now - self.last_emit[0], 1e-3)
+            k = 1.0 - math.exp(-dt / SMOOTH_TAU)
+            d = self.disp
+            d[0] += (s[1] - d[0]) * k
+            d[1] += (s[2] - d[1]) * k
+            d[2] += wrap(s[3] - d[2]) * k
+            d[3] += (s[4] - d[3]) * k
+            d[4] += (s[5] - d[4]) * k
+            px, pz = self.last_emit[1], self.last_emit[2]
+            inst = math.hypot(d[0] - px, d[1] - pz) / dt
+            # 卡在 2 m/s 以内：那是这台机器的量级，再大就是离散台阶的假象
+            self.speed = 0.75 * self.speed + 0.25 * min(2.0, inst)
+            self.last_emit = (now, d[0], d[1])
         msg = {
             'type': 'pose',
             't': round(now % 10000, 2),
-            'x': round(x, 3),
-            'z': round(z, 3),
-            'h': round(self.q1, 4),
+            'x': round(self.disp[0], 3),
+            'z': round(self.disp[1], 3),
+            'h': round(self.disp[2], 4),
             'v': round(self.speed, 3),
             'mood': self.mood,
             'hits': 0,
             'rw': self.rewards,
+            'tx': round(self.disp[3], 2),
+            'tz': round(self.disp[4], 2),
         }
-        if t is not None:
-            msg['tx'] = round(t[2], 2)
-            msg['tz'] = round(t[3], 2)
         sys.stdout.write(json.dumps(msg, ensure_ascii=False) + '\n')
         sys.stdout.flush()
 
@@ -283,7 +353,7 @@ def main(argv):
     port = 'COM7'
     baud = 115200
     reset = False
-    emit_hz = 10.0
+    emit_hz = EMIT_HZ
     for a in argv[1:]:
         if a.startswith('--baud='):
             baud = int(a.split('=', 1)[1])
@@ -298,9 +368,11 @@ def main(argv):
     threading.Thread(target=board._read_loop, daemon=True).start()
     threading.Thread(target=udp_loop, args=(board,), daemon=True).start()
 
-    # 场地只说一次，且只说"我知道的"：板上没有世界模型，就没有树。
-    # 世界坐标那一侧由文件提供，落到这里就是一条 --world 的事。
-    sys.stdout.write(json.dumps({'type': 'world', 'half': 30.0, 'obs': []}) + '\n')
+    # 场地只说一次：这片林子和 driver 训练时看的是同一片（同一个种子、同一条规则）
+    half, obs = forest()
+    sys.stdout.write(json.dumps({'type': 'world', 'half': half,
+                                 'obs': [[round(x, 2), round(z, 2), round(r, 2)]
+                                         for x, z, r in obs]}) + '\n')
     sys.stdout.flush()
 
     period = 1.0 / emit_hz
@@ -311,9 +383,9 @@ def main(argv):
             now = time.time()
             if now >= nxt:
                 if board.seen_pose:
-                    board.emit()
+                    board.emit(now)
                 nxt = now + period
-            time.sleep(0.01)
+            time.sleep(0.004)
     except KeyboardInterrupt:
         pass
     finally:

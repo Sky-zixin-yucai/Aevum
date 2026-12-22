@@ -525,15 +525,25 @@ static void s31_mem_report(void)
  * r·cosθ / r·sinθ 就落成平面上的一个点——世界那侧由文件提供，板子只管自己
  * 的关节，不去假装知道树在哪。
  *
+ * 行里带两组：q 是现在在哪，t 是关节层正要去哪（joint_status 里的 target）。
+ * 有 t 页面才画得出"它想去哪"——行为层自己挑的目标也在里面，不用另开一条口子。
+ *
  * 20 Hz 是按行为核的节拍定的：核一步 40 ms，位姿再快也只是同一拍的复读。
  * 最后一位是闩：1 表示现在由外部攥着，0 表示行为层自己在选目标。
  */
 static void s31_pose_line(void)
 {
+    struct joint_status js;
+
+    joint_status_get(&js);
     uart_puts("s31: p ");
-    uart_put_hex((u32)s31_joint_shadow[0]);
+    uart_put_hex((u32)js.q[0]);
     uart_puts(" ");
-    uart_put_hex((u32)s31_joint_shadow[1]);
+    uart_put_hex((u32)js.q[1]);
+    uart_puts(" ");
+    uart_put_hex((u32)js.target[0]);
+    uart_puts(" ");
+    uart_put_hex((u32)js.target[1]);
     uart_puts(" ");
     uart_puts(mem_npc_mood_name(s31_mood_mood));
     uart_puts(" ");
