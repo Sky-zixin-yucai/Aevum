@@ -3928,13 +3928,25 @@ const win = document.getElementById('win-' + id);
                                   .filter(function (s) { return s.length > 0; });
                 if (!lines.length || lines.length > 8) return null;
                 const parsed = [];
+                let ownCommand = false;
                 for (let i = 0; i < lines.length; i++) {
+                    // `!` 开头：人自己写的一条本机命令，工具不解释、不拼参数、不改写。
+                    // 只有人打得出来——模型那一路（extractDispatchFromReply）只认能力名。
+                    if (lines[i].charAt(0) === '!' || lines[i].charAt(0) === '！') {
+                        const cmd = lines[i].slice(1).trim();
+                        if (!cmd) return null;
+                        ownCommand = true;
+                        parsed.push({capability: 'shell', target: cmd, raw: '! ' + cmd});
+                        continue;
+                    }
                     const m = lines[i].match(/^([A-Za-z]+|[\u4e00-\u9fa5]+)[\s　]+(.+)$/);
                     if (!m) return null;
                     const key = DISPATCH_ALIAS[m[1]] || m[1].toLowerCase();
                     if (!DISPATCH_CAPS[key]) return null;
                     parsed.push({capability: key, target: m[2].trim()});
                 }
+                // 本机命令一律先摊开、等人点执行，不跟"人写即签字"那条捷径走。
+                if (ownCommand) parsed.needConfirm = true;
                 return parsed;
             }
 
@@ -3982,14 +3994,19 @@ const win = document.getElementById('win-' + id);
 
                 async function runIt() {
                     ui.textContent = '⏳ 正在执行 ' + lines.length + ' 条（'
-                                   + lines.map(function (l) { return DISPATCH_CAPS[l.capability]; }).join('、') + '）…';
+                                   + lines.map(function (l) {
+                                       return DISPATCH_CAPS[l.capability] || '本机命令';
+                                   }).join('、') + '）…';
                     let data = null;
                     try {
                         const resp = await fetch(API_BASE + '/api/tools/dispatch', {
                             method: 'POST',
                             headers: {'Content-Type': 'application/json'},
                             body: JSON.stringify({
-                                lines: lines.map(function (l) { return l.capability + ' ' + l.target; })
+                                // 自己写的命令原样送过去（带 `!`），能力行仍由本机拼命令。
+                                lines: lines.map(function (l) {
+                                    return l.raw || (l.capability + ' ' + l.target);
+                                })
                             }),
                             credentials: 'include'
                         });
@@ -4024,6 +4041,14 @@ const win = document.getElementById('win-' + id);
                                  + '· ' + toolEsc(hit.path) + '　HTTP ' + toolEsc(hit.status)
                                  + '　' + toolEsc(hit.note) + '</div>';
                         });
+                        // 自己写的命令：输出是主角，原样摊开，不截成一句摘要。
+                        if (step.capability === 'shell') {
+                            const body = ((step.stdout || '') + (step.stderr || '')).trim();
+                            html += '<pre style="margin:6px 0 0;padding:6px 8px;background:#1e1e1e;color:#d4d4d4;'
+                                 + 'border-radius:6px;font-size:0.72rem;max-height:260px;overflow:auto;'
+                                 + 'white-space:pre-wrap;word-break:break-all;">'
+                                 + toolEsc(body.slice(0, 6000) || '（没有任何输出）') + '</pre>';
+                        }
                         html += '</div>';
                     });
                     const counts = data.counts || {};
@@ -4052,22 +4077,34 @@ const win = document.getElementById('win-' + id);
                 }
 
                 // 人自己写的那几行＝已经签过字，直接跑。
-                if (!opts.confirm) {
+                // 例外是自己写的本机命令：命令本身要摊在眼前看一眼，再点一次。
+                if (!opts.confirm && !lines.needConfirm) {
                     return runIt();
                 }
 
                 // 模型写的那几行：先把清单摊出来，点执行才发。
                 // 这是"决策方换成 AI，签字权还在人"——它只提议，不代跑。
+                const hasOwnCommand = lines.some(function (l) { return l.capability === 'shell'; });
                 let html = '<div style="font-size:0.82rem;color:#6b5b95;margin-bottom:6px;">'
-                         + 'AI 写了 ' + lines.length + ' 条调度语句（决策方是模型，执行仍在本机）。'
-                         + '它不知道工具叫什么，也不碰命令。确认后才跑。'
-                         + '<br><span style="color:#8c8c8c;font-size:0.76rem;">'
-                         + '目标里不带协议：走 http 还是 https，由本机实测决定，不让模型替它猜。</span></div>';                html += '<div style="display:flex;flex-direction:column;gap:4px;">';
+                         + (hasOwnCommand
+                             ? '这是你自己写的一条本机命令（' + lines.length + ' 条）。'
+                               + '工具不解释、不拼参数、不改写，下面就是它将要跑的原样。'
+                               + '<br><span style="color:#8c8c8c;font-size:0.76rem;">'
+                               + '输出原封不动回来，不过滤也不总结。</span>'
+                             : 'AI 写了 ' + lines.length + ' 条调度语句（决策方是模型，执行仍在本机）。'
+                               + '它不知道工具叫什么，也不碰命令。确认后才跑。'
+                               + '<br><span style="color:#8c8c8c;font-size:0.76rem;">'
+                               + '目标里不带协议：走 http 还是 https，由本机实测决定，不让模型替它猜。</span>')
+                         + '</div>';
+                html += '<div style="display:flex;flex-direction:column;gap:4px;">';
                 lines.forEach(function (l) {
                     html += '<div style="font-size:0.78rem;color:#262626;padding:4px 8px;background:#fafafa;'
-                         + 'border-left:3px solid #b39ddb;border-radius:4px;">'
-                         + toolEsc(DISPATCH_CAPS[l.capability])
-                         + '　<span style="color:#8c8c8c;">' + toolEsc(l.target) + '</span></div>';
+                         + 'border-left:3px solid ' + (l.capability === 'shell' ? '#fa8c16' : '#b39ddb')
+                         + ';border-radius:4px;">'
+                         + toolEsc(DISPATCH_CAPS[l.capability] || '本机命令')
+                         + '　<span style="color:#8c8c8c;'
+                         + (l.capability === 'shell' ? 'font-family:monospace;word-break:break-all;' : '')
+                         + '">' + toolEsc(l.target) + '</span></div>';
                 });
                 html += '</div>';
                 ui.innerHTML = html;

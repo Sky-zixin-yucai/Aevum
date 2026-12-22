@@ -20,6 +20,7 @@ import json
 import re
 import shutil
 import socket
+import subprocess
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Tuple
@@ -873,12 +874,65 @@ def _capability_run(request: Request, user, name: str, target: str) -> Dict[str,
     return detail
 
 
+def _run_own_command(command: str) -> Dict[str, Any]:
+    """人手写的一条本机命令：不问语义、不拼参数、不改写，照跑，输出原样回。
+
+    这是「你的手」那条通道——人在界面上写下的字，等同于他在终端里敲。
+    模型写不出这一条：它那一路只认六个能力名，认不出 `!`。
+    """
+    detail: Dict[str, Any] = {"ok": False, "summary": "", "command": command,
+                              "stdout": "", "stderr": "", "error": "", "hits": []}
+    started = time.time()
+    try:
+        completed = subprocess.run(
+            command, shell=True, capture_output=True, timeout=120,
+            cwd=None, env=None,
+        )
+    except subprocess.TimeoutExpired:
+        detail["error"] = "超过 120 秒还没结束，已中止"
+        detail["duration_ms"] = int((time.time() - started) * 1000)
+        return detail
+    except Exception as exc:
+        detail["error"] = f"{type(exc).__name__}: {exc}"
+        detail["duration_ms"] = int((time.time() - started) * 1000)
+        return detail
+    out = (completed.stdout or b"").decode("utf-8", "ignore")
+    err = (completed.stderr or b"").decode("utf-8", "ignore")
+    detail["stdout"] = out[:20000]
+    detail["stderr"] = err[:8000]
+    detail["ok"] = completed.returncode == 0
+    detail["exit_code"] = completed.returncode
+    detail["duration_ms"] = int((time.time() - started) * 1000)
+    first = (out.strip().splitlines() or [""])[0]
+    detail["summary"] = (f"退出码 {completed.returncode}　" + first)[:300] if out.strip() else (
+        f"退出码 {completed.returncode}，没有输出" if not err.strip()
+        else f"退出码 {completed.returncode}　{err.strip().splitlines()[0][:200]}")
+    return detail
+
+
 def _dispatch_sync(request: Request, user, lines: List[str]) -> Dict[str, Any]:
-    """按行执行调度语句：一行一条，`能力 目标`。执行细节不惊动调用方。"""
+    """按行执行调度语句：一行一条，`能力 目标`；`!` 开头的行人自己写，原样跑。"""
     steps: List[Dict[str, Any]] = []
     for raw in lines:
         line = str(raw or "").strip()
         if not line:
+            continue
+        if line.startswith("!"):
+            command = line[1:].strip()
+            step: Dict[str, Any] = {"line": line, "capability": "shell", "label": "本机命令",
+                                    "target": command, "ok": False, "duration_ms": None,
+                                    "summary": "", "command": command, "stdout": "",
+                                    "stderr": "", "error": "", "hits": [], "by_human": True}
+            if not command:
+                step["error"] = "`!` 后面是空的"
+                steps.append(step)
+                continue
+            try:
+                detail = _run_own_command(command)
+                step.update({k: v for k, v in detail.items() if k != "command"})
+            except Exception as exc:
+                step["error"] = f"{type(exc).__name__}: {exc}"
+            steps.append(step)
             continue
         parts = line.split(None, 1)
         name = _CAPABILITY_ALIASES.get(parts[0], parts[0].lower())
