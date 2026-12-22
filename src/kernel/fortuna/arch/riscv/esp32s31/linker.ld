@@ -43,11 +43,15 @@ SECTIONS
         __bss_end = .;
     } > RAM
 
-    /* trap 里的寄存器保存区，不进镜像 */
+    /*
+     * trap 里的寄存器保存区，不进镜像。
+     * 128 字节：中断要能返回，必须存下 x1/x5..x31（t0 由 mscratch 交换，
+     * 不占槽位），28 个寄存器 112 字节，留 16 字节余量。
+     */
     .trap_area (NOLOAD) : {
         . = ALIGN(16);
         m_trap_area = .;
-        . += 32;
+        . += 128;
     } > RAM
 
     /DISCARD/ : {

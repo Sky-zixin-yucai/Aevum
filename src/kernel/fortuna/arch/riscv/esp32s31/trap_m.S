@@ -10,10 +10,16 @@
  * 因此这里给出一张 64 项的表，每一项都是跳同一个入口：
  * 硬件无论是"按 cause 索引表"还是"直接跳表首"，都会进同一个处理程序。
  *
- * 处理程序只做一件事：把 mcause 和 mepc 打到串口，然后停机。
- * 目的不是容错，是让故障可读——没有这个，出错就是一片沉默。
- * 打印全部用汇编直写 UART0，不调用 C、不动栈：trap 可能发生在任何时刻，
- * sp 是否可信不做假设；寄存器借用 mscratch 换出，存进 m_trap_area。
+ * 处理程序分两条路：
+ *
+ * 1. 中断（先把 TIMG0 T0 的 INT_ST 判一下）：存下全部通用寄存器 -> 打一行
+ *    "i<cause> <mepc>" -> 清 TIMG 中断 -> 原样恢复 -> mret。必须能返回，
+ *    否则控制环永远起不来。
+ * 2. 异常：打 "c<cause> e<mepc> v<mtval>" 然后停机。目的不是容错，是让
+ *    故障可读——没有这个，出错就是一片沉默。
+ *
+ * t0 不进保存区：进来自动 `csrrw t0, mscratch, t0`（t0=保存区，
+ * mscratch=原 t0），出去再交换一次就各自归位，省一个槽位也不会有中间态。
  *
  * 每个字符之间必须留延时：这颗板子的 UART 不是 16550，状态寄存器位置未知，
  * 不能等"发送就绪"，只能把字距拉开（与 bringup.S 同法）。
@@ -39,26 +45,114 @@ m_trap_table:
     .globl m_trap_common
 m_trap_common:
     csrrw t0, mscratch, t0      /* t0 = 保存区，mscratch = 原 t0 */
-    sw    t1, 4(t0)
-    sw    t2, 8(t0)
+
+    sw    ra, 4(t0)
+    sw    t1, 8(t0)
+    sw    t2, 12(t0)
+    sw    t3, 16(t0)
+    sw    t4, 20(t0)
+    sw    t5, 24(t0)
+    sw    t6, 28(t0)
+    sw    a0, 32(t0)
+    sw    a1, 36(t0)
+    sw    a2, 40(t0)
+    sw    a3, 44(t0)
+    sw    a4, 48(t0)
+    sw    a5, 52(t0)
+    sw    a6, 56(t0)
+    sw    a7, 60(t0)
+    sw    s0, 64(t0)
+    sw    s1, 68(t0)
+    sw    s2, 72(t0)
+    sw    s3, 76(t0)
+    sw    s4, 80(t0)
+    sw    s5, 84(t0)
+    sw    s6, 88(t0)
+    sw    s7, 92(t0)
+    sw    s8, 96(t0)
+    sw    s9, 100(t0)
+    sw    s10, 104(t0)
+    sw    s11, 108(t0)
 
     csrr  s0, mcause
     csrr  s1, mepc
     csrr  s2, mtval
 
-    li    a1, 0x2038A000        /* UART0，THR 在偏移 0 */
+    /*
+     * 先按"是谁在叫"分流，而不是只看 mcause 的符号位：这颗核的 mcause
+     * 高字节带私有状态位（异常实测 0x38000002），符号位不可信。
+     * 目前只武装了 TIMG0 T0 一路中断，所以看它的 INT_ST 就够判定。
+     */
+    li    a3, 0x20580078        /* TIMG0 INT_ST_TIMERS */
+    lw    a4, 0(a3)
+    andi  a4, a4, 1
+    beqz  a4, m_trap_exception
+
+/* ---------------- 中断：清中断 -> 重挂 -> 计数 -> 返回 ---------------- */
+
+    li    a3, 0x2058007c        /* TIMG0 INT_CLR_TIMERS */
+    li    a4, 1
+    sw    a4, 0(a3)
 
     /*
-     * 辅助函数一律用显式链接寄存器（s3 = 外层链接，s4 = hex32 内的链接）。
-     * 用 call/ret 会互相踩 ra：hex32 内部的 call 会覆盖它自己的返回地址，
-     * 结果是打了 8 位数字之后跳回自己内部，卡死——第一版就是这么断的。
+     * ALARM_EN 的权限是 R/W/SC（timer_group_reg.h 原文），也就是触发一次
+     * 硬件自己就把它清掉。不清它，这个 alarm 只会响一次——上板实测就是
+     * "第一次进了，之后 irq 永远停在 1"。所以每次中断都要重新挂上。
      */
+    li    a3, 0x20580000        /* TIMG0 T0CONFIG */
+    lw    a4, 0(a3)
+    li    a5, 0x00000400        /* ALARM_EN */
+    or    a4, a4, a5
+    sw    a4, 0(a3)
+
+    /* 计数交给 C 侧读，便于心跳里对账 */
+    la    a3, s31_trap_irq_count
+    lw    a4, 0(a3)
+    addi  a4, a4, 1
+    sw    a4, 0(a3)
+
+    lw    ra, 4(t0)
+    lw    t1, 8(t0)
+    lw    t2, 12(t0)
+    lw    t3, 16(t0)
+    lw    t4, 20(t0)
+    lw    t5, 24(t0)
+    lw    t6, 28(t0)
+    lw    a0, 32(t0)
+    lw    a1, 36(t0)
+    lw    a2, 40(t0)
+    lw    a3, 44(t0)
+    lw    a4, 48(t0)
+    lw    a5, 52(t0)
+    lw    a6, 56(t0)
+    lw    a7, 60(t0)
+    lw    s0, 64(t0)
+    lw    s1, 68(t0)
+    lw    s2, 72(t0)
+    lw    s3, 76(t0)
+    lw    s4, 80(t0)
+    lw    s5, 84(t0)
+    lw    s6, 88(t0)
+    lw    s7, 92(t0)
+    lw    s8, 96(t0)
+    lw    s9, 100(t0)
+    lw    s10, 104(t0)
+    lw    s11, 108(t0)
+
+    csrrw t0, mscratch, t0      /* t0 复原，mscratch 复原成保存区 */
+    mret
+
+/* ---------------- 异常：打印后停机 ---------------- */
+
+m_trap_exception:
+    li    a1, 0x2038A000
+
     li    a2, 99                /* 'c' */
     jal   s4, putc_asm
     mv    a0, s0
     jal   s3, hex32
 
-    li    a2, 32                /* ' ' */
+    li    a2, 32
     jal   s4, putc_asm
     li    a2, 101               /* 'e' */
     jal   s4, putc_asm

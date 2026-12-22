@@ -12,6 +12,7 @@
  */
 #include "time_s31.h"
 #include "wdt_s31.h"
+#include "timg_s31.h"
 
 #ifndef FORTUNA_BUILD_STAMP
 #define FORTUNA_BUILD_STAMP "unknown"
@@ -236,28 +237,46 @@ static void s31_report_absent(void)
 }
 
 /*
- * 100 Hz 周期，用 rdcycle 时基排点。
- * 现在是空的执行体：只证明"真机上能按周期时基稳定排 100 Hz"，
- * 每秒打一行心跳（拍数 + 芯片自己的毫秒）。
- * 控制环（motion/joint）接进来的位置就在这个循环体里。
+ * 100 Hz 控制节拍，由 TIMG0 T0 的 10 ms 周期中断驱动。
  *
- * 排点用 64 位周期数而不是 32 位微秒：32 位 rdcycle 在 80 MHz 下
- * 每 53.7 秒回绕一次，用"绝对时间比较"排点时，回绕那一刻 now 会跳回
- * 53 秒之前，循环要空等一整圈才继续 —— 实测就是心跳停在 tick 5300。
- * 64 位周期数在可预见的时间里不会回绕，比较直接做。
+ * 断点历史（都是实测）：
+ * - 早先用 rdcycle 轮询排点，能跑但只是"自己给自己数拍"，不接硬时基；
+ * - 中断打通后发现 TIMG_T0_ALARM_EN 是自清零位，触发一次硬件就清掉，
+ *   表现为 irq 永远停在 1，所以中断里必须每次重新挂；
+ * - 这颗核的 mie 不可写（写 1<<n 回读仍是 0），使能位在 CLIC 的内存映射里，
+ *   且外部源要用 16 起步的 CPU 中断号（0..15 是核内部号段）。
+ *
+ * 现在中断体只做三件事：清中断、重挂 alarm、计数自增。控制环的每拍工作
+ * 放在主循环里"等计数变化"，这样中断里不出 UART、时长可控，也方便以后
+ * 把动作层搬进去。dt 打的是相邻两拍之间真实经过的周期数，直接反映抖动。
  */
 #define S31_HEARTBEAT_TICKS 100u
-#define S31_PERIOD_CYCLES (S31_CPU_HZ / 100u)
+#define S31_CYC_PER_US (S31_CPU_HZ / 1000000u)
 
-static void s31_period_loop(void)
+static void s31_irq_loop(void)
 {
-    u64 next = s31_cycles64();
     u32 ticks = 0;
+    u32 last = s31_timg_irq_count();
+    u64 prev = s31_cycles64();
+    u32 dt_min = 0xffffffffu;
+    u32 dt_max = 0;
 
     for (;;) {
-        next += S31_PERIOD_CYCLES;
-        while (s31_cycles64() < next)
+        u64 now;
+        u32 dt;
+
+        while (s31_timg_irq_count() == last)
             ;
+        last = s31_timg_irq_count();
+
+        now = s31_cycles64();
+        dt = (u32)(now - prev); /* 名义 800000 周期 = 10 ms */
+        prev = now;
+
+        if (dt < dt_min)
+            dt_min = dt;
+        if (dt > dt_max)
+            dt_max = dt;
 
         ticks++;
         if ((ticks % S31_HEARTBEAT_TICKS) == 0u) {
@@ -265,7 +284,18 @@ static void s31_period_loop(void)
             uart_put_u32(ticks);
             uart_puts(" ms ");
             uart_put_u32(s31_now_ms());
+            uart_puts(" irq ");
+            uart_put_u32(s31_timg_irq_count());
+            uart_puts(" dt ");
+            uart_put_u32(dt_min / S31_CYC_PER_US);
+            uart_puts("..");
+            uart_put_u32(dt_max / S31_CYC_PER_US);
+            uart_puts(" us st ");
+            uart_put_hex(s31_timg_int_st());
             uart_puts("\n");
+
+            dt_min = 0xffffffffu;
+            dt_max = 0;
         }
     }
 }
@@ -287,6 +317,28 @@ int main(void)
         uart_puts("s31: rtc_wdt still enabled (write protected?)\n");
     s31_rtc_wdt_report();
 
+    /*
+     * TIMG0 T0 周期中断：分频 40 -> 1 MHz（源是 40 MHz XTAL，字段即除数），
+     * 比较值 500000 -> 0.5 秒一次。先把"中断真能进、还能返回"做实，
+     * 再谈拿它驱动 100 Hz 控制环。
+     */
+    s31_timg_t0_irq_start(40u, 10000u, 16u);
+    uart_puts("s31: timg0 t0 irq armed, 10 ms period, cpu int 16\n");
+    uart_puts("s31: mie=");
+    uart_put_hex(s31_csr_mie());
+    uart_puts(" mstatus=");
+    uart_put_hex(s31_csr_mstatus());
+    uart_puts("\n");
+    uart_puts("s31: clic cfg=");
+    uart_put_hex(s31_clic_cfg());
+    uart_puts(" info=");
+    uart_put_hex(s31_clic_info());
+    uart_puts(" thresh=");
+    uart_put_hex(s31_clic_thresh());
+    uart_puts(" i16=");
+    uart_put_hex(s31_clic_int_ctrl(16u));
+    uart_puts("\n");
+
     uart_puts("\nfortuna s31 ");
     uart_puts(FORTUNA_BUILD_STAMP);
     uart_puts("\n");
@@ -295,8 +347,8 @@ int main(void)
     geometry_selftest();
     s31_report_absent();
 
-    uart_puts("s31: 100 Hz period loop, rdcycle timebase, no interrupts yet\n");
-    s31_period_loop();
+    uart_puts("s31: 100 Hz control tick from TIMG0 T0 irq (10 ms), loop consumes ticks\n");
+    s31_irq_loop();
     return 0;
 }
 
