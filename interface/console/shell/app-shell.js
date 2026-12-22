@@ -3515,6 +3515,23 @@ const win = document.getElementById('win-' + id);
                 return TOOL_ACTION_WORDS.some(function (word) { return lowered.indexOf(word) !== -1; });
             }
 
+            // 规则档只会给「一个目标、一条命令」，而且它拼命令时不看端口：
+            // "127.0.0.1:33652" 会被它写成 https://127.0.0.1，端口和协议都是猜的。
+            // 所以这种句子不交给规则档——交给模型写调度语句，几条、点几次都看得见。
+            function tooManyTargetsForRule(text) {
+                const raw = String(text || '');
+                const urls = raw.match(/https?:\/\/[^\s，。；、]+/gi) || [];
+                const rest = raw.replace(/https?:\/\/[^\s，。；、]+/gi, ' ');
+                const bare = rest.match(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b|\b(?:[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?\.)+[a-z]{2,}\b/gi) || [];
+                const seen = [];
+                urls.concat(bare).forEach(function (t) {
+                    const key = t.toLowerCase().replace(/\/$/, '');
+                    if (seen.indexOf(key) === -1) seen.push(key);
+                });
+                if (seen.length > 1) return true;
+                return seen.some(function (t) { return /:\d+$/.test(t); });
+            }
+
             async function fetchToolIntent(text) {
                 try {
                     const resp = await fetch(API_BASE + '/api/tools/suggest', {
@@ -3906,78 +3923,156 @@ const win = document.getElementById('win-' + id);
                 return parsed;
             }
 
-            async function appendDispatchCard(lines) {
-                const body = toolCardShell('🛠 调度');
-                const ui = document.createElement('div');
-                ui.textContent = '⏳ 正在执行 ' + lines.length + ' 条（'
-                               + lines.map(function (l) { return DISPATCH_CAPS[l.capability]; }).join('、') + '）…';
-                body.appendChild(ui);
-                let data = null;
-                try {
-                    const resp = await fetch(API_BASE + '/api/tools/dispatch', {
-                        method: 'POST',
-                        headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify({
-                            lines: lines.map(function (l) { return l.capability + ' ' + l.target; })
-                        }),
-                        credentials: 'include'
-                    });
-                    data = await resp.json();
-                } catch (err) {
-                    ui.innerHTML = '<div style="color:#c0392b;font-size:0.82rem;">❌ 调度失败：'
-                                 + toolEsc(err.message) + '</div>';
-                    return;
-                }
-                if (!data || !data.success) {
-                    ui.innerHTML = '<div style="color:#c0392b;font-size:0.82rem;">❌ '
-                                 + toolEsc((data && data.error) || '没有结果') + '</div>';
-                    return;
-                }
-                let html = '<div style="font-size:0.82rem;color:#6b5b95;margin-bottom:6px;">'
-                         + '调度语句只写能力名，命令由本机拼；下面每条都能展开看原始输出。</div>';
-                (data.steps || []).forEach(function (step) {
-                    const color = step.ok ? '#237804' : '#c0392b';
-                    html += '<div style="margin-top:8px;padding:6px 8px;background:#fafafa;'
-                         + 'border-left:3px solid ' + color + ';border-radius:4px;">';
-                    html += '<div style="font-size:0.8rem;color:#262626;">'
-                         + '<b style="color:' + color + ';">' + (step.ok ? '✓' : '✗') + '</b>　'
-                         + toolEsc(step.label) + '　<span style="color:#8c8c8c;">'
-                         + toolEsc(step.target) + '</span></div>';
-                    const text = step.summary || step.error || '';
-                    if (text) {
-                        html += '<div style="font-size:0.76rem;color:#595959;margin-top:2px;">'
-                             + toolEsc(text) + '</div>';
+            // 模型在回复里写的调度语句：认出来、从正文剥掉，改成一张等人签字的卡。
+            // AI 只写「哪条能力、对哪个目标」；命令怎么拼、在哪执行都不归它。
+            // 认不出的行原样留在正文里，绝不去猜。
+            function extractDispatchFromReply(text) {
+                const raw = String(text || '');
+                if (!raw) return null;
+                const kept = [];
+                const found = [];
+                raw.split(/\r?\n/).forEach(function (line) {
+                    const cleaned = String(line).trim()
+                        .replace(/^[-*•·]+\s*/, '')
+                        .replace(/^`+|`+$/g, '')
+                        .trim();
+                    // 目标必须是一个不带空格的整体：这样「端口 22 对外开放」这种
+                    // 结论句不会被当成调度语句吃掉。
+                    const m = cleaned.match(/^([A-Za-z]{2,10}|[\u4e00-\u9fa5]{1,4})[\s　]+(\S+)$/);
+                    if (m) {
+                        const key = DISPATCH_ALIAS[m[1]] || m[1].toLowerCase();
+                        const target = m[2].replace(/[。；;，、,]+$/, '');
+                        if (DISPATCH_CAPS[key] && target) {
+                            found.push({capability: key, target: target});
+                            return;
+                        }
                     }
-                    (step.hits || []).forEach(function (hit) {
-                        html += '<div style="font-size:0.76rem;color:#c0392b;margin-top:2px;">'
-                             + '· ' + toolEsc(hit.path) + '　HTTP ' + toolEsc(hit.status)
-                             + '　' + toolEsc(hit.note) + '</div>';
-                    });
-                    html += '</div>';
+                    kept.push(line);
                 });
-                const counts = data.counts || {};
-                html += '<div style="margin-top:8px;font-size:0.72rem;color:#999;">'
-                     + '共 ' + (counts.steps || 0) + ' 条，成功 ' + (counts.ok || 0)
-                     + '，失败 ' + (counts.failed || 0) + '</div>';
+                if (!found.length) return null;
+                return {
+                    lines: found.slice(0, 8),
+                    cleaned: kept.join('\n').replace(/\n{3,}/g, '\n\n').trim()
+                };
+            }
+
+            async function appendDispatchCard(lines, opts) {
+                opts = opts || {};
+                const body = toolCardShell(opts.title || '🛠 调度');
+                const ui = document.createElement('div');
+                body.appendChild(ui);
+
+                async function runIt() {
+                    ui.textContent = '⏳ 正在执行 ' + lines.length + ' 条（'
+                                   + lines.map(function (l) { return DISPATCH_CAPS[l.capability]; }).join('、') + '）…';
+                    let data = null;
+                    try {
+                        const resp = await fetch(API_BASE + '/api/tools/dispatch', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({
+                                lines: lines.map(function (l) { return l.capability + ' ' + l.target; })
+                            }),
+                            credentials: 'include'
+                        });
+                        data = await resp.json();
+                    } catch (err) {
+                        ui.innerHTML = '<div style="color:#c0392b;font-size:0.82rem;">❌ 调度失败：'
+                                     + toolEsc(err.message) + '</div>';
+                        return;
+                    }
+                    if (!data || !data.success) {
+                        ui.innerHTML = '<div style="color:#c0392b;font-size:0.82rem;">❌ '
+                                     + toolEsc((data && data.error) || '没有结果') + '</div>';
+                        return;
+                    }
+                    let html = '<div style="font-size:0.82rem;color:#6b5b95;margin-bottom:6px;">'
+                             + '调度语句只写能力名，命令由本机拼；下面每条都能展开看原始输出。</div>';
+                    (data.steps || []).forEach(function (step) {
+                        const color = step.ok ? '#237804' : '#c0392b';
+                        html += '<div style="margin-top:8px;padding:6px 8px;background:#fafafa;'
+                             + 'border-left:3px solid ' + color + ';border-radius:4px;">';
+                        html += '<div style="font-size:0.8rem;color:#262626;">'
+                             + '<b style="color:' + color + ';">' + (step.ok ? '✓' : '✗') + '</b>　'
+                             + toolEsc(step.label) + '　<span style="color:#8c8c8c;">'
+                             + toolEsc(step.target) + '</span></div>';
+                        const text = step.summary || step.error || '';
+                        if (text) {
+                            html += '<div style="font-size:0.76rem;color:#595959;margin-top:2px;">'
+                                 + toolEsc(text) + '</div>';
+                        }
+                        (step.hits || []).forEach(function (hit) {
+                            html += '<div style="font-size:0.76rem;color:#c0392b;margin-top:2px;">'
+                                 + '· ' + toolEsc(hit.path) + '　HTTP ' + toolEsc(hit.status)
+                                 + '　' + toolEsc(hit.note) + '</div>';
+                        });
+                        html += '</div>';
+                    });
+                    const counts = data.counts || {};
+                    html += '<div style="margin-top:8px;font-size:0.72rem;color:#999;">'
+                         + '共 ' + (counts.steps || 0) + ' 条，成功 ' + (counts.ok || 0)
+                         + '，失败 ' + (counts.failed || 0) + '</div>';
+                    ui.innerHTML = html;
+
+                    const details = document.createElement('details');
+                    details.style.cssText = 'margin-top:8px;';
+                    let inner = '<summary style="cursor:pointer;font-size:0.76rem;color:#6b5b95;">'
+                              + '原始证据（命令 / 输出 / 耗时）</summary>';
+                    (data.steps || []).forEach(function (step) {
+                        inner += '<div style="margin-top:6px;font-size:0.72rem;color:#555;">'
+                              + toolEsc(step.label) + '　' + toolEsc(step.target)
+                              + (step.duration_ms != null ? '　' + step.duration_ms + ' ms' : '') + '</div>';
+                        inner += '<pre style="margin:2px 0 0;padding:6px 8px;background:#1e1e1e;color:#d4d4d4;'
+                              + 'border-radius:6px;font-size:0.7rem;max-height:180px;overflow:auto;'
+                              + 'white-space:pre-wrap;word-break:break-all;">'
+                              + toolEsc((step.command || '（内建能力，无外部命令）') + '\n'
+                              + ((step.stdout || '').slice(0, 1200)) + (step.stderr || '')) + '</pre>';
+                    });
+                    details.innerHTML = inner;
+                    body.appendChild(details);
+                    return data;
+                }
+
+                // 人自己写的那几行＝已经签过字，直接跑。
+                if (!opts.confirm) {
+                    return runIt();
+                }
+
+                // 模型写的那几行：先把清单摊出来，点执行才发。
+                // 这是"决策方换成 AI，签字权还在人"——它只提议，不代跑。
+                let html = '<div style="font-size:0.82rem;color:#6b5b95;margin-bottom:6px;">'
+                         + 'AI 写了 ' + lines.length + ' 条调度语句（决策方是模型，执行仍在本机）。'
+                         + '它不知道工具叫什么，也不碰命令。确认后才跑。</div>';
+                html += '<div style="display:flex;flex-direction:column;gap:4px;">';
+                lines.forEach(function (l) {
+                    html += '<div style="font-size:0.78rem;color:#262626;padding:4px 8px;background:#fafafa;'
+                         + 'border-left:3px solid #b39ddb;border-radius:4px;">'
+                         + toolEsc(DISPATCH_CAPS[l.capability])
+                         + '　<span style="color:#8c8c8c;">' + toolEsc(l.target) + '</span></div>';
+                });
+                html += '</div>';
                 ui.innerHTML = html;
 
-                const details = document.createElement('details');
-                details.style.cssText = 'margin-top:8px;';
-                let inner = '<summary style="cursor:pointer;font-size:0.76rem;color:#6b5b95;">'
-                          + '原始证据（命令 / 输出 / 耗时）</summary>';
-                (data.steps || []).forEach(function (step) {
-                    inner += '<div style="margin-top:6px;font-size:0.72rem;color:#555;">'
-                          + toolEsc(step.label) + '　' + toolEsc(step.target)
-                          + (step.duration_ms != null ? '　' + step.duration_ms + ' ms' : '') + '</div>';
-                    inner += '<pre style="margin:2px 0 0;padding:6px 8px;background:#1e1e1e;color:#d4d4d4;'
-                          + 'border-radius:6px;font-size:0.7rem;max-height:180px;overflow:auto;'
-                          + 'white-space:pre-wrap;word-break:break-all;">'
-                          + toolEsc((step.command || '（内建能力，无外部命令）') + '\n'
-                          + ((step.stdout || '').slice(0, 1200)) + (step.stderr || '')) + '</pre>';
-                });
-                details.innerHTML = inner;
-                body.appendChild(details);
-                return data;
+                const row = document.createElement('div');
+                row.style.cssText = 'margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;';
+                const runBtn = document.createElement('button');
+                runBtn.textContent = '▶ 执行';
+                runBtn.style.cssText = 'padding:6px 16px;border:none;border-radius:6px;background:#52c41a;'
+                    + 'color:#fff;cursor:pointer;font-size:0.8rem;';
+                runBtn.onclick = function () {
+                    row.remove();
+                    runIt();
+                };
+                row.appendChild(runBtn);
+                const skipBtn = document.createElement('button');
+                skipBtn.textContent = '不执行';
+                skipBtn.style.cssText = 'padding:6px 14px;border:1px solid #ccc;border-radius:6px;background:#fff;'
+                    + 'color:#666;cursor:pointer;font-size:0.8rem;';
+                skipBtn.onclick = function () {
+                    ui.innerHTML = '<div style="font-size:0.8rem;color:#8c8c8c;">已跳过，没有执行。</div>';
+                };
+                row.appendChild(skipBtn);
+                ui.appendChild(row);
             }
 
             async function sendChatStream(message) {
@@ -4024,7 +4119,8 @@ const win = document.getElementById('win-' + id);
                 // 人写的是「要干什么」：先按工具意图走，出工具卡等人点执行；
                 // 匹配不到工具才交给对话模型，AI 不替人决定跑什么。
                 // 但只有像命令的句子才走这一步，纯提问直接进对话。
-                const toolIntent = looksLikeToolCommand(trimmed) ? await fetchToolIntent(trimmed) : null;
+                const toolIntent = (looksLikeToolCommand(trimmed) && !tooManyTargetsForRule(trimmed))
+                    ? await fetchToolIntent(trimmed) : null;
                 if (toolIntent) {
                     appendToolIntentCard(toolIntent);
                     return;
@@ -4196,10 +4292,16 @@ const win = document.getElementById('win-' + id);
                                 if (window.OrbHub) window.OrbHub.setState('');
                                 if (streamRenderTimer) { clearTimeout(streamRenderTimer); streamRenderTimer = null; }
                                 if (placeholderDiv && content && !replyErrored) {
-                                    if (accumulatedText.trim()) {
-                                        content.innerHTML = renderMarkdown(accumulatedText);
-                                        addActionButtons(placeholderDiv, accumulatedText);
+                                    // 模型自己在回复里写的调度语句：从正文剥出来，改成待确认的卡
+                                    const byModel = extractDispatchFromReply(accumulatedText);
+                                    const shown = byModel ? byModel.cleaned : accumulatedText;
+                                    if (shown.trim()) {
+                                        content.innerHTML = renderMarkdown(shown);
+                                        addActionButtons(placeholderDiv, shown);
+                                    } else if (byModel) {
+                                        content.textContent = '（调度语句在下面这张卡里，命令由本机拼）';
                                     } else { content.textContent = '（对方暂时没有回应）'; }
+                                    if (byModel) appendDispatchCard(byModel.lines, {confirm: true});
                                 }
                             } else if (data.type === 'error') {
                                 replyCompleted = true;
