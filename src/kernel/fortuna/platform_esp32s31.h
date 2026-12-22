@@ -116,4 +116,27 @@
  * 那条路在这块板上不存在，USB 走 2.0 OTG 与 USB Serial/JTAG。
  */
 
+/* ---------- RTC(LP) 看门狗 ---------- */
+
+/*
+ * 上电后由 ROM 与二阶段 bootloader 武装，IDF 应用在启动早期把它关掉；
+ * 不管它就会在约 1–2 秒后复位（rst:0x10 CHIP_LP_WDT_RESET），频率与
+ * "中断有没有开"无关。
+ *
+ * 基址依据（本机取证）：bootloader 反汇编 lui a5,0x20801 后把该页地址
+ * 当 wdt_hal 结构体首字传参，并直接读写页内 0x0 / 0x2c / 0x30。
+ * 偏移依据：ESP-IDF master
+ * components/soc/esp32s31/register/soc/rtc_wdt_reg.h
+ *   CONFIG0=0x00 (BIT31=WDT_EN)  FEED=0x14 (BIT31)
+ *   WPROTECT=0x18  INT_ENA=0x2c  INT_CLR=0x30  DATE=0x3fc
+ * 这套寄存器与 esp32s3 的 RTC_CNTL_WDT 不是同一套，偏移也不同。
+ */
+#define PLATFORM_RTC_WDT_BASE 0x20801000u
+#define PLATFORM_RTC_WDT_CONFIG0 (PLATFORM_RTC_WDT_BASE + 0x00u)
+#define PLATFORM_RTC_WDT_FEED (PLATFORM_RTC_WDT_BASE + 0x14u)
+#define PLATFORM_RTC_WDT_WPROTECT (PLATFORM_RTC_WDT_BASE + 0x18u)
+#define PLATFORM_RTC_WDT_INT_ENA (PLATFORM_RTC_WDT_BASE + 0x2cu)
+#define PLATFORM_RTC_WDT_INT_CLR (PLATFORM_RTC_WDT_BASE + 0x30u)
+#define PLATFORM_RTC_WDT_DATE (PLATFORM_RTC_WDT_BASE + 0x3fcu)
+
 #endif

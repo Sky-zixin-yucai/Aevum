@@ -4,7 +4,11 @@
 
 #include "platform.h"
 #include "status.h"
+#if !defined(BOARD_ESP32S31)
 #include "tty.h"
+#else
+#include "time_s31.h"
+#endif
 
 #define UART_THR 0u
 #define UART_IER 1u
@@ -19,12 +23,48 @@
 
 static volatile unsigned char *uart0 = (volatile unsigned char *)PLATFORM_UART_BASE;
 
+#if defined(BOARD_ESP32S31)
+/*
+ * S31 的 UART 不是 16550：THR 在偏移 0 可用，但 LSR（偏移 5）读不到状态，
+ * THRE 这一位恒为 0。第一版按 16550 轮询，结果是开机全静音——等发送就绪
+ * 的循环永远出不来。
+ *
+ * 在拿到状态寄存器的位定义之前，用"直写 + 字距等待"。等待按周期算，
+ * 不按空转次数：一次空转花几个周期取决于编译器和优化，改一行代码就会
+ * 变，而 UART 只认时间。
+ *
+ * 115200 8N1 每字符 10 位，每位的周期数是 S31_CPU_HZ / 115200；再留半
+ * 个字符位的余量。CPU 频率改成真实值（80 MHz，实测见 time_s31.h）之后，
+ * 这个宏自己跟着走，不用再手工试数。
+ */
+#define UART_TX_BIT_CYCLES (S31_CPU_HZ / 115200u)
+#define UART_TX_CHAR_CYCLES (UART_TX_BIT_CYCLES * 10u + (UART_TX_BIT_CYCLES / 2u))
+
+static u32 uart_cycles(void)
+{
+    u32 v;
+
+    __asm__ volatile("rdcycle %0" : "=r"(v));
+    return v;
+}
+
+void uart_putc(char c)
+{
+    u32 start;
+
+    uart0[UART_THR] = (unsigned char)c;
+    start = uart_cycles();
+    while ((u32)(uart_cycles() - start) < UART_TX_CHAR_CYCLES)
+        ;
+}
+#else
 void uart_putc(char c)
 {
     while ((uart0[UART_LSR] & UART_LSR_THRE) == 0)
         ;
     uart0[UART_THR] = (unsigned char)c;
 }
+#endif
 
 void uart_puts(const char *s)
 {
@@ -70,6 +110,24 @@ void uart_put_hex(u32 value)
         uart_putc(hex[(value >> shift) & 0xfu]);
 }
 
+#if defined(BOARD_ESP32S31)
+/*
+ * 接收路径在 S31 上整体缺席：没有中断矩阵，LSR.DR/BI 也不可信，
+ * 而且没有用户态与作业控制（tty 那一层不存在）。
+ * 这里做成显式空实现，不带 tty 依赖，也不假装能收。
+ */
+void uart_enable_rx_irq(void)
+{
+}
+
+void uart_handle_irq(void)
+{
+}
+
+void uart_poll(void)
+{
+}
+#else
 void uart_enable_rx_irq(void)
 {
     uart0[UART_LCR] = 0x03u;
@@ -97,6 +155,7 @@ void uart_poll(void)
     if ((lsr & (UART_LSR_DR | UART_LSR_BI)) != 0)
         uart_handle_irq();
 }
+#endif
 
 void uart_send_break(void)
 {

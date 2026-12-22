@@ -42,6 +42,25 @@ u32 s31_elapsed_us(u32 since)
     return s31_now_us() - since;
 }
 
+/*
+ * 毫秒走 64 位周期数：32 位微秒在 80 MHz 下 53.7 秒就回绕，
+ * 拿来打长时间轴的日志会出现"跑着跑着时间倒退"。
+ *
+ * 不做 64 位除法（会拉进 __udivdi3，镜像里没有 libgcc）。按
+ * 2^32 = 80000 * 53687 + 7296 拆开，只用 32 位乘和 32 位除常量：
+ *   cycles / 80000 = hi * 53687 + (lo + hi * 7296) / 80000
+ * 精确，前提是 hi * 7296 不满 32 位，即约 8.9 小时以内不溢出；
+ * 而这个函数本身在 49 天就回绕，回绕尺度远大于上述前提，够用。
+ */
+u32 s31_now_ms(void)
+{
+    u64 cycles = s31_cycles64();
+    u32 hi = (u32)(cycles >> 32);
+    u32 lo = (u32)cycles;
+
+    return hi * 53687u + (lo + hi * 7296u) / 80000u;
+}
+
 void s31_busy_wait_us(u32 us)
 {
     u32 start = s31_now_us();

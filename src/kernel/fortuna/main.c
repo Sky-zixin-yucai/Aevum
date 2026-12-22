@@ -1,14 +1,30 @@
+#include "fixed.h"
+#include "path.h"
+#include "trig.h"
+#include "drivers/uart.h"
+
+#if defined(BOARD_ESP32S31)
+/*
+ * S31 线：单特权级、无分页、无 PLIC、无 virtio、无 PCIe。
+ * 只留能真跑的部分（串口 + 几何动作层 + rdcycle 时基），其余子系统
+ * 在启动时逐条声明 not present —— 不许静默少一块，否则接线时看不出
+ * 到底是"没编进来"还是"编译错误被忽略"。
+ */
+#include "time_s31.h"
+#include "wdt_s31.h"
+
+#ifndef FORTUNA_BUILD_STAMP
+#define FORTUNA_BUILD_STAMP "unknown"
+#endif
+#else
 #include "block_cache.h"
 #include "drivers/plic.h"
-#include "drivers/uart.h"
 #include "drivers/virtio_blk.h"
 #include "drivers/virtio_net.h"
-#include "fixed.h"
 #include "fortunafs.h"
 #include "memoria_task.h"
 #include "net/a2dp.h"
 #include "net/net.h"
-#include "path.h"
 #include "process.h"
 #include "ramfs.h"
 #include "rt_platform.h"
@@ -21,6 +37,9 @@
 extern char user_entry[];
 extern char __user_start[];
 extern char __user_end[];
+#endif
+
+#if !defined(BOARD_ESP32S31)
 
 static void mount_block_device(void)
 {
@@ -50,6 +69,7 @@ static void mount_block_device(void)
     uart_put_u32((u32)files);
     uart_puts("\n");
 }
+#endif
 
 /*
  * Boot smoke test for the shared geometry layer.  It is deliberately not a
@@ -105,6 +125,8 @@ static void geometry_selftest(void)
     uart_put_u32((u32)st.kappa);
     uart_puts("\n");
 }
+
+#if !defined(BOARD_ESP32S31)
 
 static void bring_up_network(void)
 {
@@ -182,3 +204,100 @@ int main(void)
 
     thread_exit();
 }
+
+#else /* BOARD_ESP32S31 */
+
+/*
+ * S31 启动路径。
+ *
+ * 这块芯片没有 S/U 模式，所以进程、分页、tty 作业控制这一整片不存在；
+ * 也没有 PLIC/PCIe，virtio 与 xHCI 那一套无从谈起。这里的做法是：
+ * 能跑的照跑（几何动作层 + 100 Hz 周期），不能跑的一条条点名。
+ *
+ * 不接任何在线模型：内核镜像里没有云端客户端，智能控制留在网关侧。
+ */
+
+static void s31_absent(const char *name)
+{
+    uart_puts("s31: ");
+    uart_puts(name);
+    uart_puts(" not present\n");
+}
+
+static void s31_report_absent(void)
+{
+    s31_absent("plic");
+    s31_absent("virtio-blk/fortunafs");
+    s31_absent("virtio-net");
+    s31_absent("pci/xhci/usb-bt");
+    s31_absent("a2dp");
+    s31_absent("vm/user shell");
+    s31_absent("tty job control");
+}
+
+/*
+ * 100 Hz 周期，用 rdcycle 时基排点。
+ * 现在是空的执行体：只证明"真机上能按周期时基稳定排 100 Hz"，
+ * 每秒打一行心跳（拍数 + 芯片自己的毫秒）。
+ * 控制环（motion/joint）接进来的位置就在这个循环体里。
+ *
+ * 排点用 64 位周期数而不是 32 位微秒：32 位 rdcycle 在 80 MHz 下
+ * 每 53.7 秒回绕一次，用"绝对时间比较"排点时，回绕那一刻 now 会跳回
+ * 53 秒之前，循环要空等一整圈才继续 —— 实测就是心跳停在 tick 5300。
+ * 64 位周期数在可预见的时间里不会回绕，比较直接做。
+ */
+#define S31_HEARTBEAT_TICKS 100u
+#define S31_PERIOD_CYCLES (S31_CPU_HZ / 100u)
+
+static void s31_period_loop(void)
+{
+    u64 next = s31_cycles64();
+    u32 ticks = 0;
+
+    for (;;) {
+        next += S31_PERIOD_CYCLES;
+        while (s31_cycles64() < next)
+            ;
+
+        ticks++;
+        if ((ticks % S31_HEARTBEAT_TICKS) == 0u) {
+            uart_puts("s31: tick ");
+            uart_put_u32(ticks);
+            uart_puts(" ms ");
+            uart_put_u32(s31_now_ms());
+            uart_puts("\n");
+        }
+    }
+}
+
+int main(void)
+{
+    /*
+     * 开机第一个动作：关 RTC(LP) 看门狗。
+     *
+     * ROM 与二阶段 bootloader 会把这只狗武装着交给应用，IDF 应用靠自己的
+     * 启动代码关掉它；我们直接接管入口，没人关，于是约 1 秒后吃到
+     * rst:0x10 CHIP_LP_WDT_RESET —— 日志看着正常，然后整片重来。
+     * 关断前后各打一次寄存器快照，让"关掉没有"成为可见证据而不是推断。
+     */
+    s31_rtc_wdt_report();
+    if (s31_rtc_wdt_disable() == 0)
+        uart_puts("s31: rtc_wdt disabled\n");
+    else
+        uart_puts("s31: rtc_wdt still enabled (write protected?)\n");
+    s31_rtc_wdt_report();
+
+    uart_puts("\nfortuna s31 ");
+    uart_puts(FORTUNA_BUILD_STAMP);
+    uart_puts("\n");
+    uart_puts("mode: M only, single privilege level\n");
+
+    geometry_selftest();
+    s31_report_absent();
+
+    uart_puts("s31: 100 Hz period loop, rdcycle timebase, no interrupts yet\n");
+    s31_period_loop();
+    return 0;
+}
+
+#endif /* BOARD_ESP32S31 */

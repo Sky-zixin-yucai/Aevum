@@ -902,3 +902,72 @@ test: $(HOST_TEST) $(FD_TEST) $(TTY_TEST) $(VFS_TEST) $(GEOM_TEST) $(GOAL_TEST) 
 
 clean:
 	rm -rf build
+
+
+# ---- ESP32-S31 板级目标 ---------------------------------------------------
+# 用法：make BOARD=esp32s31 s31
+# 只编这一条线在真机上能跑的部件：M 模式入口、trap 向量表、rdcycle 时基、
+# 串口、几何动作层。进程/分页/virtio/PCIe 在 main.c 里按板门控掉。
+ifeq ($(BOARD),esp32s31)
+
+S31_BUILD := build/esp32s31
+S31_ARCH  := arch/riscv/esp32s31
+S31_LOAD  ?= 0x2F000000
+S31_STAMP := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown) $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+S31_CFLAGS := --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
+              -mcmodel=medany -ffreestanding -fno-builtin -nostdlib -O2 \
+              -Wall -Wextra -Werror -DBOARD_ESP32S31 \
+              -MMD -MP \
+              -I. -I$(S31_ARCH) -I../common/geometry -I../common/control_proto \
+              -DFORTUNA_BUILD_STAMP='"$(S31_STAMP)"'
+
+S31_OBJS := $(S31_BUILD)/start.o $(S31_BUILD)/trap_m.o $(S31_BUILD)/time_s31.o \
+            $(S31_BUILD)/wdt_s31.o \
+            $(S31_BUILD)/uart.o $(S31_BUILD)/status.o $(S31_BUILD)/main.o \
+            $(S31_BUILD)/path.o $(S31_BUILD)/line.o $(S31_BUILD)/arc.o \
+            $(S31_BUILD)/fixed.o $(S31_BUILD)/trig.o
+
+S31_ELF := $(S31_BUILD)/fortuna-s31.elf
+S31_BIN := $(S31_BUILD)/fortuna-s31.bin
+S31_IMG := $(S31_BUILD)/fortuna-s31.img
+
+# 头文件依赖由 -MMD 生成。少了这一行，改 time_s31.h 的常量不会触发重编，
+# 目标文件会带着旧的除数继续跑——实测踩过：把 CPU 频率从 320 改到 80 MHz，
+# 循环周期仍旧差 4 倍。
+S31_DEPS := $(S31_OBJS:.o=.d)
+-include $(S31_DEPS)
+
+$(S31_BUILD):
+	mkdir -p $@
+
+$(S31_BUILD)/start.o: $(S31_ARCH)/start.S | $(S31_BUILD)
+$(S31_BUILD)/trap_m.o: $(S31_ARCH)/trap_m.S | $(S31_BUILD)
+$(S31_BUILD)/time_s31.o: $(S31_ARCH)/time_s31.c | $(S31_BUILD)
+$(S31_BUILD)/wdt_s31.o: $(S31_ARCH)/wdt_s31.c | $(S31_BUILD)
+$(S31_BUILD)/uart.o: drivers/uart.c | $(S31_BUILD)
+$(S31_BUILD)/status.o: ../common/control_proto/status.c | $(S31_BUILD)
+$(S31_BUILD)/main.o: main.c | $(S31_BUILD)
+$(S31_BUILD)/path.o: ../common/geometry/path.c | $(S31_BUILD)
+$(S31_BUILD)/line.o: ../common/geometry/line.c | $(S31_BUILD)
+$(S31_BUILD)/arc.o: ../common/geometry/arc.c | $(S31_BUILD)
+$(S31_BUILD)/fixed.o: ../common/geometry/fixed.c | $(S31_BUILD)
+$(S31_BUILD)/trig.o: ../common/geometry/trig.c | $(S31_BUILD)
+
+$(S31_BUILD)/%.o:
+	$(CC) $(S31_CFLAGS) -c $< -o $@
+
+$(S31_ELF): $(S31_OBJS) $(S31_ARCH)/linker.ld
+	$(LD) -T $(S31_ARCH)/linker.ld -o $@ $(S31_OBJS)
+
+$(S31_BIN): $(S31_ELF)
+	llvm-objcopy -O binary $< $@
+
+$(S31_IMG): $(S31_BIN) tools/mkimage_s31.py
+	python3 tools/mkimage_s31.py $< $@ --load $(S31_LOAD) --entry $(S31_LOAD)
+
+.PHONY: s31
+s31: $(S31_IMG)
+	@echo "image: $(S31_IMG)"
+	@wc -c < $(S31_IMG)
+
+endif
