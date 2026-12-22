@@ -1,6 +1,7 @@
 """AI辅助规则编写器：通过自然语言生成WAF/YARA/Snort/Sigma/Nuclei规则。"""
 import os
 import json
+import re
 import time
 from typing import Dict, Optional
 from libertas.foundation.config import get_data_dir
@@ -189,4 +190,7 @@ class RuleWriter:
             rule_id=rule_id,
             sid=rule_id,
             uuid=str(uuid.uuid4()),
+            # WAF 模板里有个 {pattern}：以前没传，模板回退一调就 KeyError('pattern')。
+            # 这里用转义后的需求原文当占位正则——能跑，但只是起点，要按实际流量改。
+            pattern=re.escape(description),
         )

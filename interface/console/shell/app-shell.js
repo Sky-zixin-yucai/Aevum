@@ -10804,7 +10804,7 @@ const results = asArray(data.results);
                 // MrHua 内部不设订阅入口：订阅只保留 3D 桌面的原生窗口，避免入口重复。
                 // governance 的统计/角色接口本轮已接上；它不进 /api/capabilities 的
                 // 三项 READY_TOOLS（部署脚本仍检查 count:3），所以前端单独保留。
-                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'plugins', 'wanshare', 'settings', 'browser', 'auth'];
+                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'plugins', 'wanshare', 'settings', 'browser', 'auth', 'rulewriter'];
                 // auth（人格设置）后端是 /api/prompt/config，早就通了，只是清单漏登记，导致
                 // 快捷搜索里搜不到这扇窗；它不在 /api/capabilities 的 tools 里，所以两边都要写。
                 const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'auth'];

@@ -167,6 +167,7 @@ async def capabilities(request: Request):
             {"id": "wanshare", "name": "广域网"},
             {"id": "settings", "name": "设置"},
             {"id": "browser", "name": "内置浏览器"},
+            {"id": "rulewriter", "name": "AI规则编写"},
         ],
         "server": "libertas.http_service",
         "generated_at": int(time.time()),
