@@ -403,7 +403,8 @@ static u32 s31_mem_cyc_max;
 /* 行为层状态：先声明，串口行（下面）和交接格都要用 */
 static u32 s31_mood_mood = 0xffu; /* 本拍心情（0xff = 还没选过） */
 static u32 s31_mood_turns;
-volatile u32 s31_goal_taken; /* 中断真正执行了几个行为目标 */
+volatile u32 s31_goal_taken;      /* 中断真正执行了几个行为目标 */
+static u32 s31_reward_pending;    /* 串口收到的 reward，下一拍结账 */
 
 static mem_fx s31_mem_pct(mem_fx v)
 {
@@ -442,9 +443,28 @@ static void s31_mem_tick(u32 tick, u32 dt)
     u32 c0;
 
     s31_mem_fill(&s31_mem_in, tick, dt);
+
+    /*
+     * 串口给的 reward 落成偏置脉冲：1.5 而不是 1.0。和主机侧 driver 同一个
+     * 口径——核看见的是"刚才那一下是好"，Hebbian 才有方向可偏；恒 1 是一条
+     * 常量线，学不出东西。
+     */
+    if (s31_reward_pending != 0u)
+        s31_mem_in.ch[11] = MEM_FX_ONE + 32768;
+
     c0 = s31_cycles32();
     mem_step(&s31_mem_in, &s31_mem_rep);
     s31_mem_cyc = s31_cycles32() - c0;
+
+    /*
+     * 每拍都结账，且先结账再选心情——与 driver 同一顺序、同一口径。
+     * 这里必须每拍调一次，不能只在收到 reward 时调：mem_npc_credit 内部的
+     * 节流计数（MEM_NPC_EVENT_GAP=20 拍）是在"被调用的那一次"里递减的，
+     * 只在有奖励时调，等于把节流窗口拉长到 20 个奖励，实测 4 次 reward
+     * 只落账 1 次（c 恒 1）。平时 ch[11]=1.0，over=0，函数自己会早退。
+     */
+    mem_npc_credit(s31_mem_in.ch[11]);
+    s31_reward_pending = 0u;
 
     if (s31_mem_cyc < s31_mem_cyc_min)
         s31_mem_cyc_min = s31_mem_cyc;
@@ -470,6 +490,9 @@ static void s31_mem_report(void)
     uart_puts(mem_npc_mood_name(s31_mood_mood));
     uart_puts(" t ");
     uart_put_u32(s31_mood_turns);
+    /* c 是行为层的奖励结算次数：串口 reward 有没有真落到权重上，看它 */
+    uart_puts(" c ");
+    uart_put_u32(mem_npc_credit_steps());
     uart_puts(" g ");
     uart_put_u32(s31_goal_taken);
     uart_puts(" ar ");
@@ -480,6 +503,225 @@ static void s31_mem_report(void)
 
     s31_mem_cyc_min = 0xffffffffu;
     s31_mem_cyc_max = 0;
+}
+
+/*
+ * ---------------- 串口：外部意图进来 ----------------
+ *
+ * 背景：板上原来只能自己说了算（行为层出目标），外面一个字都进不来 ——
+ * UART 只有发送。现在补接收，但分工要守规矩：
+ *
+ *   中断里只搬字节，不解析、不打印。原因很实际：行为核一步占住后台 40 ms，
+ *   40 ms 在 115200 下是 460 个字符，FIFO 只有 128 字节，等主循环去取就晚了。
+ *   中断每 10 ms 取一次，一次最多 32 字节（32 字节/10 ms = 3200 字符/秒，
+ *   比线路速率 1152 还高，FIFO 永远追得上），存进 64 字节环。
+ *
+ *   解析在主循环：那里可以打印、可以慢，说错的行整行丢掉，不算命令。
+ *
+ * 一行一条，'\n' 结束，全整数（板上没有 FPU，口径也该是整数口径）：
+ *   move <毫米>    走多远，负数是反向
+ *   turn <毫度>    转多少，负数是反向
+ *   reward         给上一拍的选择记一分（行为层权重 + 核的偏置脉冲）
+ *   free           清掉外部目标，交还给行为层自己选
+ *   status         打一行串口寄存器，确认接收路径还是活的
+ */
+#define S31_RX_RING 256u
+#define S31_RX_RING_MASK (S31_RX_RING - 1u)
+/*
+ * 一次进中断最多搬多少字节。115200 8N1 的线路速率是 11520 字节/秒，
+ * 10 ms 一拍最多到 115 个，所以上限必须 ≥ 115，否则突发就把硬件 FIFO
+ * （128 字节）撑爆——第一版取 32，等于只接得住 3.2 kB/s，实测 200 字节
+ * 突发就丢成碎片。128 个字节在中断里约 2.5k 周期（30 µs），只有正在收
+ * 数据时才有这笔开销。
+ */
+#define S31_RX_DRAIN_MAX 128u
+
+static volatile unsigned char s31_rx_ring[S31_RX_RING];
+static volatile u32 s31_rx_head; /* 中断写 */
+static volatile u32 s31_rx_tail; /* 后台写 */
+volatile u32 s31_rx_drops;
+volatile u32 s31_rx_lines;   /* 完整行数 */
+volatile u32 s31_rx_cmds;    /* 认得并执行的命令数 */
+volatile u32 s31_rewards;    /* reward 次数 */
+
+/* 外部目标：与行为层用同一套交接方式，中断优先取外部 */
+static volatile u32 s31_ext_seq;
+static volatile unsigned char s31_ext_kind;
+static volatile geom_i32 s31_ext_value;
+static u32 s31_isr_ext_seq;
+
+static char s31_rx_line[32];
+static u32 s31_rx_len;
+static u32 s31_rx_discard; /* 超长行：从溢出到换行整段丢掉，别把尾巴当命令 */
+
+/* 中断侧：把 FIFO 里的字节搬进环，最多 32 个，不解析不打印 */
+void s31_irq_rx(void)
+{
+    u32 n = 0;
+    int c;
+
+    while (n < S31_RX_DRAIN_MAX) {
+        u32 next;
+
+        c = uart_getc();
+        if (c < 0)
+            break;
+        next = (s31_rx_head + 1u) & S31_RX_RING_MASK;
+        if (next == s31_rx_tail) {
+            /* 环满：丢新字节并记账。丢一条命令好过在中断里等 */
+            s31_rx_drops++;
+            break;
+        }
+        s31_rx_ring[s31_rx_head] = (unsigned char)c;
+        s31_rx_head = next;
+        n++;
+    }
+}
+
+static int s31_rx_pop(void)
+{
+    int c;
+
+    if (s31_rx_tail == s31_rx_head)
+        return -1;
+    c = (int)s31_rx_ring[s31_rx_tail];
+    s31_rx_tail = (s31_rx_tail + 1u) & S31_RX_RING_MASK;
+    return c;
+}
+
+static int s31_starts(const char *s, const char *p)
+{
+    while (*p != '\0') {
+        if (*s != *p)
+            return 0;
+        s++;
+        p++;
+    }
+    return 1;
+}
+
+static int s31_parse_i32(const char **ps, geom_i32 *out)
+{
+    const char *s = *ps;
+    long v = 0;
+    int neg = 0;
+    int any = 0;
+
+    while (*s == ' ')
+        s++;
+    if (*s == '-') {
+        neg = 1;
+        s++;
+    }
+    while (*s >= '0' && *s <= '9') {
+        if (v < 100000000L)
+            v = v * 10L + (long)(*s - '0');
+        s++;
+        any = 1;
+    }
+    if (!any)
+        return 0;
+    *out = (geom_i32)(neg ? -v : v);
+    *ps = s;
+    return 1;
+}
+
+/* 毫米 → Q16.16 米；先夹到 ±20 m，32 位乘法才不会溢出 */
+static geom_i32 s31_mm_to_fx(geom_i32 mm)
+{
+    if (mm > 20000)
+        mm = 20000;
+    if (mm < -20000)
+        mm = -20000;
+    return (geom_i32)(((long)mm * 65536L) / 1000L);
+}
+
+/* 毫度 → Q16.16 弧度：1 毫度 ≈ 1.1438e-3 rad，取 1144/1000（误差 0.02%） */
+static geom_i32 s31_mdeg_to_fx(geom_i32 md)
+{
+    return (geom_i32)(((long)md * 1144L) / 1000L);
+}
+
+static void s31_rx_run(const char *line)
+{
+    const char *s = line;
+    geom_i32 v;
+
+    if (s31_starts(s, "move")) {
+        s += 4;
+        if (!s31_parse_i32(&s, &v))
+            return;
+        s31_ext_kind = GOAL_KIND_MOVE;
+        s31_ext_value = s31_mm_to_fx(v);
+        s31_ext_seq++;
+        s31_rx_cmds++;
+    } else if (s31_starts(s, "turn")) {
+        s += 4;
+        if (!s31_parse_i32(&s, &v))
+            return;
+        s31_ext_kind = GOAL_KIND_TURN;
+        s31_ext_value = s31_mdeg_to_fx(v);
+        s31_ext_seq++;
+        s31_rx_cmds++;
+    } else if (s31_starts(s, "reward")) {
+        s31_reward_pending = 1u;
+        s31_rewards++;
+        s31_rx_cmds++;
+    } else if (s31_starts(s, "free")) {
+        /* 把外部序号抬到中断已取的位置，行为层立刻接回去 */
+        s31_isr_ext_seq = s31_ext_seq;
+        s31_rx_cmds++;
+    } else if (s31_starts(s, "status")) {
+        uart_puts("s31: uart st ");
+        uart_put_hex(uart_rx_status());
+        uart_puts(" cfg0 ");
+        uart_put_hex(uart_reg_read(0x20u));
+        uart_puts(" cfg1 ");
+        uart_put_hex(uart_reg_read(0x24u));
+        uart_puts(" mem ");
+        uart_put_hex(uart_reg_read(0x38u));
+        uart_puts(" rxst ");
+        uart_put_hex(uart_reg_read(0x40u));
+        uart_puts(" ln ");
+        uart_put_u32(s31_rx_lines);
+        uart_puts(" cmd ");
+        uart_put_u32(s31_rx_cmds);
+        uart_puts(" drop ");
+        uart_put_u32(s31_rx_drops);
+        uart_puts(" \n");
+        s31_rx_cmds++;
+    }
+}
+
+/* 后台：拼行 + 解析。认得也好不认得也好都回显一行，串口是唯一现场。 */
+static void s31_rx_poll(void)
+{
+    int c;
+
+    while ((c = s31_rx_pop()) >= 0) {
+        if (c == '\r')
+            continue;
+        if (c == '\n') {
+            if (s31_rx_discard != 0u) {
+                /* 这一行的前半截已经因为超长丢掉了，尾巴也不许当命令 */
+                s31_rx_discard = 0u;
+                s31_rx_len = 0;
+            } else if (s31_rx_len != 0u) {
+                s31_rx_line[s31_rx_len] = '\0';
+                s31_rx_lines++;
+                s31_rx_run(s31_rx_line);
+                uart_puts("s31: rx ");
+                uart_puts(s31_rx_line);
+                uart_puts("\n");
+                s31_rx_len = 0;
+            }
+        } else if (s31_rx_len + 1u < sizeof(s31_rx_line)) {
+            s31_rx_line[s31_rx_len++] = (char)c;
+        } else {
+            s31_rx_discard = 1u;
+            s31_rx_len = 0;
+        }
+    }
 }
 
 /*
@@ -650,15 +892,15 @@ void s31_irq_control(void)
      */
     if (st.state == GOAL_STATE_IDLE || st.state == GOAL_STATE_DONE ||
         st.state == GOAL_STATE_REJECTED) {
-        u32 seq = s31_bg_seq;
+        u32 seq = s31_ext_seq;
 
-        if (seq != s31_isr_seq) {
-            unsigned char kind = s31_bg_kind;
-            geom_i32 value = s31_bg_value;
+        /* 外部意图优先：人牵着的时候，行为层不许抢方向盘 */
+        if (seq != s31_isr_ext_seq) {
+            unsigned char kind = s31_ext_kind;
+            geom_i32 value = s31_ext_value;
 
-            /* 取的过程中后台又改过：这一份作废，下一拍再取 */
-            if (seq == s31_bg_seq) {
-                s31_isr_seq = seq;
+            if (seq == s31_ext_seq) {
+                s31_isr_ext_seq = seq;
                 s31_ctl_goal++;
                 s31_submit_goal(s31_ctl_goal, kind,
                                 (kind == GOAL_KIND_MOVE) ? GOAL_PARAM_DISTANCE
@@ -666,10 +908,31 @@ void s31_irq_control(void)
                                 value);
                 s31_goal_taken++;
             }
+        } else {
+            seq = s31_bg_seq;
+
+            if (seq != s31_isr_seq) {
+                unsigned char kind = s31_bg_kind;
+                geom_i32 value = s31_bg_value;
+
+                /* 取的过程中后台又改过：这一份作废，下一拍再取 */
+                if (seq == s31_bg_seq) {
+                    s31_isr_seq = seq;
+                    s31_ctl_goal++;
+                    s31_submit_goal(s31_ctl_goal, kind,
+                                    (kind == GOAL_KIND_MOVE) ? GOAL_PARAM_DISTANCE
+                                                             : GOAL_PARAM_ANGLE,
+                                    value);
+                    s31_goal_taken++;
+                }
+            }
         }
     }
 
     s31_ctl_ticks++;
+
+    /* 收字节只搬不解析：后台 40 ms 一步的间隙里，FIFO 只有 128 字节可撑 */
+    s31_irq_rx();
 }
 
 static void s31_irq_loop(void)
@@ -726,6 +989,23 @@ static void s31_irq_loop(void)
         uart_puts(" cyc\n");
     }
 
+    /*
+     * 串口寄存器快照。S31 的 LSR 读不到状态，接收只能落在 STATUS(0x1C) 的
+     * rxfifo_cnt 上；开机先打一行原始值，确认位定义时不用再猜。
+     */
+    uart_puts("s31: uart st ");
+    uart_put_hex(uart_rx_status());
+    uart_puts(" cfg0 ");
+    uart_put_hex(uart_reg_read(0x20u));
+    uart_puts(" cfg1 ");
+    uart_put_hex(uart_reg_read(0x24u));
+    uart_puts(" mem ");
+    uart_put_hex(uart_reg_read(0x38u));
+    uart_puts(" rxst ");
+    uart_put_hex(uart_reg_read(0x40u));
+    uart_puts("\n");
+    uart_puts("s31: rx ready (move/turn/reward/free/status)\n");
+
     for (;;) {
         u32 beat;
         u32 cmin;
@@ -753,6 +1033,9 @@ static void s31_irq_loop(void)
             s31_mood_pick();
             next_mem = ticks + MEM_S31_TICKS;
         }
+
+        /* 串口命令：每拍都取一次，拼行与解析都在后台，不进中断 */
+        s31_rx_poll();
 
         beat = ticks / S31_HEARTBEAT_TICKS;
         if (beat == last_beat)

@@ -112,10 +112,37 @@ void uart_put_hex(u32 value)
 
 #if defined(BOARD_ESP32S31)
 /*
- * 接收路径在 S31 上整体缺席：没有中断矩阵，LSR.DR/BI 也不可信，
- * 而且没有用户态与作业控制（tty 那一层不存在）。
- * 这里做成显式空实现，不带 tty 依赖，也不假装能收。
+ * 接收路径在 S31 上不是"没有"，而是"不能用 LSR 判断"：这颗 UART 的状态
+ * 在 UART_STATUS(0x1C) 里，bit[7:0] 是 rxfifo_cnt，bit[23:16] 是 txfifo_cnt；
+ * 数据本身还是从偏移 0 进 FIFO。第一版按 16550 去等 LSR.DR，永远等不到，
+ * 于是被记成"接收整体缺席"。
+ *
+ * 这里只做轮询，不开中断：CLIC 那一套已经用在 TIMG0 上，接收进中断会让
+ * 硬实时那条线的时序多一个不确定来源，而命令行是"人发的"，10 ms 的粒度
+ * 完全够。取到的字节交给 uart_rx_line()（主循环）拼行解析。
  */
+#define UART_STATUS 0x1cu
+#define UART_RXCNT_MASK 0xffu
+
+int uart_getc(void)
+{
+    u32 st = *(volatile u32 *)(uart0 + UART_STATUS);
+
+    if ((st & UART_RXCNT_MASK) == 0u)
+        return -1;
+    return (int)(*(volatile u32 *)uart0 & 0xffu);
+}
+
+u32 uart_rx_status(void)
+{
+    return *(volatile u32 *)(uart0 + UART_STATUS);
+}
+
+u32 uart_reg_read(u32 off)
+{
+    return *(volatile u32 *)(uart0 + off);
+}
+
 void uart_enable_rx_irq(void)
 {
 }
@@ -128,6 +155,22 @@ void uart_poll(void)
 {
 }
 #else
+int uart_getc(void)
+{
+    if ((uart0[UART_LSR] & UART_LSR_DR) == 0u)
+        return -1;
+    return (int)uart0[UART_THR];
+}
+
+u32 uart_rx_status(void)
+{
+    return (u32)uart0[UART_LSR];
+}
+
+u32 uart_reg_read(u32 off)
+{
+    return (u32)uart0[off];
+}
 void uart_enable_rx_irq(void)
 {
     uart0[UART_LCR] = 0x03u;
