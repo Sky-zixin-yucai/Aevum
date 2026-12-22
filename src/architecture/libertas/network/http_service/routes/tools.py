@@ -754,6 +754,190 @@ async def tools_aim(request: Request):
     return data
 
 
+# ---------------------------------------------------------------- 能力层
+# 调度语句里只出现"能力"，不出现工具。外面（界面、云端、人）说得出能力名，
+# 具体用哪个命令、装在哪、参数怎么拼，全在本机这一层完成。
+# 这样两头都干净：写指令的不必知道工具箱里有什么，执行也不必由谁操心。
+_CAPABILITIES: Dict[str, str] = {
+    "dns": "域名解析",
+    "sniff": "服务探嗅",
+    "headers": "响应头检查",
+    "cert": "证书校验",
+    "ports": "端口检查",
+    "paths": "敏感路径探针",
+}
+
+# 中文别名，只为了人写得顺手；能力表本身仍是上面那几个英文短名
+_CAPABILITY_ALIASES: Dict[str, str] = {
+    "解析": "dns", "探嗅": "sniff", "响应头": "headers", "证书": "cert",
+    "端口": "ports", "路径": "paths",
+}
+
+
+def _capability_run(request: Request, user, name: str, target: str) -> Dict[str, Any]:
+    """把一条能力调用落到本机的具体做法上。返回的东西一律完整，不裁剪。"""
+    detail: Dict[str, Any] = {"ok": False, "summary": "", "command": "",
+                              "stdout": "", "stderr": "", "error": "", "hits": []}
+    host, _, port_text = target.partition(":")
+    port = int(port_text) if port_text.isdigit() else None
+
+    if name == "dns":
+        try:
+            ips = sorted({info[4][0] for info in socket.getaddrinfo(target, None)})
+            detail["ok"] = bool(ips)
+            detail["summary"] = f"{target} → " + ("、".join(ips[:6]) if ips else "查不到")
+        except Exception as exc:
+            detail["error"] = f"{type(exc).__name__}: {exc}"
+        return detail
+
+    if name == "sniff":
+        if not port:
+            detail["error"] = "得写成 主机:端口，例如 127.0.0.1:6379"
+            return detail
+        result = _sniff_service(host, port)
+        kind = result.get("kind") or "unknown"
+        detail["ok"] = kind != "unreachable"
+        detail["summary"] = f"{kind}　{result.get('banner') or ''}".strip()
+        if kind == "unreachable":
+            detail["error"] = result.get("note") or "连不上"
+        return detail
+
+    if name == "headers":
+        url = target if target.lower().startswith("http") else "http://" + target
+        try:
+            _code, payload = _execute_sync(request, user, "http_headers",
+                                           {"url": url, "method": "GET", "follow_redirects": True},
+                                           False, f"{url} 的响应头")
+        except Exception as exc:
+            detail["error"] = f"{type(exc).__name__}: {exc}"
+            return detail
+        stdout = (payload.get("stdout") or "").strip()
+        detail.update(command=payload.get("command") or "", stdout=stdout,
+                      stderr=payload.get("stderr") or "")
+        detail["ok"] = bool(stdout)
+        detail["summary"] = stdout.splitlines()[0] if stdout else (
+            payload.get("hint") or payload.get("error") or "没有拿到响应头")
+        return detail
+
+    if name == "cert":
+        result = _tls_probe(host, port or 443)
+        if result.get("not_after"):
+            days = result.get("days_left")
+            detail["ok"] = True
+            detail["summary"] = f"到期 {result['not_after']}" + (
+                f"，还剩 {days} 天" if days is not None else "")
+        else:
+            detail["error"] = result.get("error") or "读不到证书"
+        return detail
+
+    if name == "ports":
+        try:
+            _code, payload = _execute_sync(request, user, "nmap_scan",
+                                           {"target": host, "ports": _AIM_PORTS,
+                                            "scan_type": "connect", "timing": "T4",
+                                            "output_xml": True},
+                                           False, f"{host} 的常见端口")
+        except Exception as exc:
+            detail["error"] = f"{type(exc).__name__}: {exc}"
+            return detail
+        raw = payload.get("stdout") or ""
+        opened = re.findall(r'portid="(\d+)">\s*<state state="open"', raw)
+        detail.update(command=payload.get("command") or "", stdout=raw[:2000],
+                      stderr=payload.get("stderr") or "")
+        detail["ok"] = bool(payload.get("success"))
+        detail["summary"] = ("开放：" + "、".join(opened)) if opened else "常见端口都没开（只查了这一批）"
+        return detail
+
+    if name == "paths":
+        base = target if target.lower().startswith("http") else "http://" + target
+        base = base.rstrip("/")
+        baseline = _http_probe(f"{base}/aim-baseline-{abs(hash(target)) % 10 ** 8}.txt")
+        excluded = 0
+        for path, level, note in _AIM_PATHS:
+            probe = _http_probe(base + path)
+            if _same_as_baseline(probe, baseline):
+                excluded += 1
+                continue
+            if probe.get("status") in (200, 206):
+                detail["hits"].append({"path": path, "level": level, "note": note,
+                                       "status": probe.get("status"), "len": probe.get("len")})
+        detail["ok"] = True
+        detail["summary"] = (f"命中 {len(detail['hits'])} 条，按基线排除 {excluded} 条"
+                            f"（基线 {baseline.get('status')}/{baseline.get('len')} 字节）")
+        return detail
+
+    detail["error"] = f"没有这个能力：{name}"
+    return detail
+
+
+def _dispatch_sync(request: Request, user, lines: List[str]) -> Dict[str, Any]:
+    """按行执行调度语句：一行一条，`能力 目标`。执行细节不惊动调用方。"""
+    steps: List[Dict[str, Any]] = []
+    for raw in lines:
+        line = str(raw or "").strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        name = _CAPABILITY_ALIASES.get(parts[0], parts[0].lower())
+        target = parts[1].strip() if len(parts) > 1 else ""
+        step: Dict[str, Any] = {"line": line, "capability": name,
+                                "label": _CAPABILITIES.get(name, parts[0]),
+                                "target": target, "ok": False, "duration_ms": None,
+                                "summary": "", "command": "", "stdout": "",
+                                "stderr": "", "error": "", "hits": []}
+        if name not in _CAPABILITIES:
+            step["error"] = "没有这个能力（可用：" + "、".join(_CAPABILITIES) + "）"
+            steps.append(step)
+            continue
+        if not target:
+            step["error"] = "缺目标"
+            steps.append(step)
+            continue
+        started = time.time()
+        try:
+            step.update(_capability_run(request, user, name, target))
+        except Exception as exc:
+            step["error"] = f"{type(exc).__name__}: {exc}"
+        step["duration_ms"] = int((time.time() - started) * 1000)
+        steps.append(step)
+
+    ok_count = sum(1 for s in steps if s.get("ok"))
+    return {
+        "success": True,
+        "steps": steps,
+        "counts": {"steps": len(steps), "ok": ok_count, "failed": len(steps) - ok_count},
+        "capabilities": [{"name": k, "label": v} for k, v in _CAPABILITIES.items()],
+    }
+
+
+@router.post("/tools/dispatch")
+async def tools_dispatch(request: Request):
+    """调度语句入口。人、规则、模型都可以往这里写同样格式的几行。
+
+    这里只认能力名和目标，认不出就明确拒绝，不做模糊猜测；
+    每条的执行过程（命令、输出、耗时）完整返回，界面上可以全部展开看。
+    """
+    user = _current_user(request)
+    if user is None:
+        return _unauthorized()
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    payload = payload or {}
+    lines = payload.get("lines")
+    if not isinstance(lines, list):
+        text = str(payload.get("text") or "").replace("；", "\n").replace(";", "\n")
+        lines = [item for item in text.splitlines()]
+    lines = [str(item) for item in lines if str(item).strip()]
+    if not lines:
+        return JSONResponse({"success": False, "error": "lines 不能为空"}, status_code=400)
+    if len(lines) > 8:
+        lines = lines[:8]
+    data = await asyncio.to_thread(_dispatch_sync, request, user, lines)
+    return data
+
+
 # 常见对外端口：只查这几个。全端口扫描是另一件事，瞄准镜不该一上手就轰。
 _AIM_PORTS = "22,80,443,3306,5432,6379,3389,8080,8443"
 

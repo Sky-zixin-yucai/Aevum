@@ -3878,6 +3878,108 @@ const win = document.getElementById('win-' + id);
                 return data;
             }
 
+            // ---------------------------------------------------------------- 调度
+            // 一行一条「能力 目标」。写的人（人、规则、模型）只需要知道能力名，
+            // 命令怎么拼在本机完成；执行完把命令、输出、耗时全部摊开，不藏。
+            const DISPATCH_CAPS = {
+                dns: '域名解析', sniff: '服务探嗅', headers: '响应头检查',
+                cert: '证书校验', ports: '端口检查', paths: '敏感路径探针'
+            };
+            const DISPATCH_ALIAS = {
+                '解析': 'dns', '探嗅': 'sniff', '响应头': 'headers',
+                '证书': 'cert', '端口': 'ports', '路径': 'paths'
+            };
+            function parseDispatchLines(text) {
+                const raw = String(text || '').trim();
+                if (!raw) return null;
+                const lines = raw.split(/\r?\n|；|;/).map(function (s) { return s.trim(); })
+                                  .filter(function (s) { return s.length > 0; });
+                if (!lines.length || lines.length > 8) return null;
+                const parsed = [];
+                for (let i = 0; i < lines.length; i++) {
+                    const m = lines[i].match(/^([A-Za-z]+|[\u4e00-\u9fa5]+)[\s　]+(.+)$/);
+                    if (!m) return null;
+                    const key = DISPATCH_ALIAS[m[1]] || m[1].toLowerCase();
+                    if (!DISPATCH_CAPS[key]) return null;
+                    parsed.push({capability: key, target: m[2].trim()});
+                }
+                return parsed;
+            }
+
+            async function appendDispatchCard(lines) {
+                const body = toolCardShell('🛠 调度');
+                const ui = document.createElement('div');
+                ui.textContent = '⏳ 正在执行 ' + lines.length + ' 条（'
+                               + lines.map(function (l) { return DISPATCH_CAPS[l.capability]; }).join('、') + '）…';
+                body.appendChild(ui);
+                let data = null;
+                try {
+                    const resp = await fetch(API_BASE + '/api/tools/dispatch', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({
+                            lines: lines.map(function (l) { return l.capability + ' ' + l.target; })
+                        }),
+                        credentials: 'include'
+                    });
+                    data = await resp.json();
+                } catch (err) {
+                    ui.innerHTML = '<div style="color:#c0392b;font-size:0.82rem;">❌ 调度失败：'
+                                 + toolEsc(err.message) + '</div>';
+                    return;
+                }
+                if (!data || !data.success) {
+                    ui.innerHTML = '<div style="color:#c0392b;font-size:0.82rem;">❌ '
+                                 + toolEsc((data && data.error) || '没有结果') + '</div>';
+                    return;
+                }
+                let html = '<div style="font-size:0.82rem;color:#6b5b95;margin-bottom:6px;">'
+                         + '调度语句只写能力名，命令由本机拼；下面每条都能展开看原始输出。</div>';
+                (data.steps || []).forEach(function (step) {
+                    const color = step.ok ? '#237804' : '#c0392b';
+                    html += '<div style="margin-top:8px;padding:6px 8px;background:#fafafa;'
+                         + 'border-left:3px solid ' + color + ';border-radius:4px;">';
+                    html += '<div style="font-size:0.8rem;color:#262626;">'
+                         + '<b style="color:' + color + ';">' + (step.ok ? '✓' : '✗') + '</b>　'
+                         + toolEsc(step.label) + '　<span style="color:#8c8c8c;">'
+                         + toolEsc(step.target) + '</span></div>';
+                    const text = step.summary || step.error || '';
+                    if (text) {
+                        html += '<div style="font-size:0.76rem;color:#595959;margin-top:2px;">'
+                             + toolEsc(text) + '</div>';
+                    }
+                    (step.hits || []).forEach(function (hit) {
+                        html += '<div style="font-size:0.76rem;color:#c0392b;margin-top:2px;">'
+                             + '· ' + toolEsc(hit.path) + '　HTTP ' + toolEsc(hit.status)
+                             + '　' + toolEsc(hit.note) + '</div>';
+                    });
+                    html += '</div>';
+                });
+                const counts = data.counts || {};
+                html += '<div style="margin-top:8px;font-size:0.72rem;color:#999;">'
+                     + '共 ' + (counts.steps || 0) + ' 条，成功 ' + (counts.ok || 0)
+                     + '，失败 ' + (counts.failed || 0) + '</div>';
+                ui.innerHTML = html;
+
+                const details = document.createElement('details');
+                details.style.cssText = 'margin-top:8px;';
+                let inner = '<summary style="cursor:pointer;font-size:0.76rem;color:#6b5b95;">'
+                          + '原始证据（命令 / 输出 / 耗时）</summary>';
+                (data.steps || []).forEach(function (step) {
+                    inner += '<div style="margin-top:6px;font-size:0.72rem;color:#555;">'
+                          + toolEsc(step.label) + '　' + toolEsc(step.target)
+                          + (step.duration_ms != null ? '　' + step.duration_ms + ' ms' : '') + '</div>';
+                    inner += '<pre style="margin:2px 0 0;padding:6px 8px;background:#1e1e1e;color:#d4d4d4;'
+                          + 'border-radius:6px;font-size:0.7rem;max-height:180px;overflow:auto;'
+                          + 'white-space:pre-wrap;word-break:break-all;">'
+                          + toolEsc((step.command || '（内建能力，无外部命令）') + '\n'
+                          + ((step.stdout || '').slice(0, 1200)) + (step.stderr || '')) + '</pre>';
+                });
+                details.innerHTML = inner;
+                body.appendChild(details);
+                return data;
+            }
+
             async function sendChatStream(message) {
                 if (isWaiting) return;
                 if (!message || !message.trim()) return;
@@ -3901,6 +4003,14 @@ const win = document.getElementById('win-' + id);
 
                 appendChatMessage('user', trimmed);
                 if (chatInput) { chatInput.value = ''; chatInput.style.height = 'auto'; }
+
+                // 调度语句：一行一条「能力 目标」。这是三种决策方共用的同一种写法，
+                // 人现在就能自己写；规则和模型将来写的也是这几行，只是由谁来写。
+                const dispatchLines = parseDispatchLines(trimmed);
+                if (dispatchLines) {
+                    await appendDispatchCard(dispatchLines);
+                    return;
+                }
 
                 // 瞄准：一句话锁定一个目标，只读查一遍出问题清单，不等模型
                 if (looksLikeAim(trimmed)) {
