@@ -22,12 +22,30 @@
  * "infinite".
  */
 
+/*
+ * Tunables that set the arena. Guarded so a board with a small SRAM can cut
+ * them at link time (-DMEM_UNITS_MAX=1) instead of editing this file; the
+ * arena is what costs bytes, and a board that cannot hold three units still
+ * runs exactly the same code with one.
+ */
+#ifndef MEM_DIM
 #define MEM_DIM 16
+#endif
+#ifndef MEM_HID
 #define MEM_HID 32
+#endif
+#ifndef MEM_HID_MAX
 #define MEM_HID_MAX 64
+#endif
+#ifndef MEM_SUBNETS
 #define MEM_SUBNETS 3
+#endif
+#ifndef MEM_UNITS
 #define MEM_UNITS 1
+#endif
+#ifndef MEM_UNITS_MAX
 #define MEM_UNITS_MAX 3
+#endif
 
 /* External channels the caller fills, plus the two oscillator channels. */
 #define MEM_IN_EXT 16

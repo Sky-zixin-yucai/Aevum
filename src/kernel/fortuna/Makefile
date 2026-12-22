@@ -69,6 +69,9 @@ MOTION_OBJ := $(BUILD)/motion.o
 MEMORIA_SRCS := ../common/memoria/ring.c ../common/memoria/project_math.c \
                 ../common/memoria/score_predict.c
 MEMORIA_OBJS := $(patsubst ../common/memoria/%.c,$(BUILD)/memoria_%.o,$(MEMORIA_SRCS))
+# ring.c 的快照口还要问语言网与思考环有多大，两个器官都不进镜像，
+# 由 memoria_stub.c 把"没有"答成 0（段 1 只有行为网、不写段 6）。
+MEMORIA_STUB_OBJ := $(BUILD)/memoria_stub.o
 MEMORIA_TASK_OBJ := $(BUILD)/memoria_task.o
 DIV64_OBJ := $(BUILD)/div64.o
 SKILL_OBJS :=
@@ -762,6 +765,9 @@ $(BUILD)/memoria_%.o: ../common/memoria/%.c | $(BUILD)
 $(MEMORIA_TASK_OBJ): memoria_task.c memoria_task.h ../common/memoria/ring.h sched.h drivers/uart.h types.h | $(BUILD)
 	$(CC) $(CFLAGS) -c memoria_task.c -o $(MEMORIA_TASK_OBJ)
 
+$(MEMORIA_STUB_OBJ): memoria_stub.c | $(BUILD)
+	$(CC) $(CFLAGS) -c memoria_stub.c -o $(MEMORIA_STUB_OBJ)
+
 $(DIV64_OBJ): arch/riscv/div64.c | $(BUILD)
 	$(CC) $(CFLAGS) -c arch/riscv/div64.c -o $(DIV64_OBJ)
 
@@ -771,7 +777,7 @@ $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
                 $(CONTROL_GOAL_OBJ) $(CONTROL_INTENT_OBJ) $(CONTROL_JOINT_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) $(LIBC_OBJ) \
                 $(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
                 $(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-                $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(VMTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(WAITTEST_BLOB_OBJ) $(PRIOTEST_BLOB_OBJ) $(PRIOEXP_BLOB_OBJ) $(MIXEXP_BLOB_OBJ) $(GEOM_OBJS) $(MEMORIA_OBJS) $(MEMORIA_TASK_OBJ) $(SKILL_OBJS) $(DIV64_OBJ) arch/riscv/linker.ld
+                $(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(VMTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(WAITTEST_BLOB_OBJ) $(PRIOTEST_BLOB_OBJ) $(PRIOEXP_BLOB_OBJ) $(MIXEXP_BLOB_OBJ) $(GEOM_OBJS) $(MEMORIA_OBJS) $(MEMORIA_TASK_OBJ) $(MEMORIA_STUB_OBJ) $(SKILL_OBJS) $(DIV64_OBJ) arch/riscv/linker.ld
 	$(LD) $(LDFLAGS) -T arch/riscv/linker.ld \
 		$(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(PCI_OBJ) $(XHCI_OBJ) $(USB_HCI_OBJ) \
@@ -779,7 +785,7 @@ $(KERNEL): $(START_OBJ) $(TRAP_OBJ) $(MAIN_OBJ) $(UART_OBJ) $(PLIC_OBJ) \
 		$(CONTROL_GOAL_OBJ) $(CONTROL_INTENT_OBJ) $(CONTROL_JOINT_OBJ) $(CONTROL_STATUS_OBJ) $(MOTION_OBJ) $(LIBC_OBJ) \
 		$(SCHED_OBJ) $(SCHED_POLICY_OBJ) $(SIGNAL_OBJ) $(TABLE_OBJ) $(RT_LOOP_OBJ) $(RT_PLATFORM_OBJ) $(TRAP_C_OBJ) $(VM_OBJ) $(PROCESS_OBJ) $(SYSCALL_OBJ) \
 		$(TTY_OBJ) $(VFS_OBJ) $(RAMFS_OBJ) $(FORTUNAFS_OBJ) $(USER_OBJ) \
-		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(VMTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(WAITTEST_BLOB_OBJ) $(PRIOTEST_BLOB_OBJ) $(PRIOEXP_BLOB_OBJ) $(MIXEXP_BLOB_OBJ) $(GEOM_OBJS) $(MEMORIA_OBJS) $(MEMORIA_TASK_OBJ) $(SKILL_OBJS) $(DIV64_OBJ) -o $(KERNEL)
+		$(FD_OBJ) $(PIPE_OBJ) $(EXEC_BLOB_OBJ) $(SIGTEST_BLOB_OBJ) $(PIPETEST_BLOB_OBJ) $(SUSPENDTEST_BLOB_OBJ) $(SIGWAITTEST_BLOB_OBJ) $(RESTARTTEST_BLOB_OBJ) $(ALTSTACKTEST_BLOB_OBJ) $(STOPCONTTEST_BLOB_OBJ) $(PGRPTEST_BLOB_OBJ) $(UNLINKTEST_BLOB_OBJ) $(RENAMETEST_BLOB_OBJ) $(JOBCTLTEST_BLOB_OBJ) $(FAULTTEST_BLOB_OBJ) $(VMTEST_BLOB_OBJ) $(TTICTEST_BLOB_OBJ) $(WAITTEST_BLOB_OBJ) $(PRIOTEST_BLOB_OBJ) $(PRIOEXP_BLOB_OBJ) $(MIXEXP_BLOB_OBJ) $(GEOM_OBJS) $(MEMORIA_OBJS) $(MEMORIA_TASK_OBJ) $(MEMORIA_STUB_OBJ) $(SKILL_OBJS) $(DIV64_OBJ) -o $(KERNEL)
 
 DISK ?= $(BUILD)/disk.img
 
@@ -919,16 +925,22 @@ S31_CFLAGS := --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
               -Wall -Wextra -Werror -DBOARD_ESP32S31 \
               -MMD -MP \
               -I. -I$(S31_ARCH) -I../common/geometry -I../common/control_proto \
-              -I../common/motion \
+              -I../common/motion -I../common/memoria \
+              -DMEM_UNITS_MAX=2 -DMEM_HID_MAX=32 \
               -DFORTUNA_BUILD_STAMP='"$(S31_STAMP)"'
 
+# 板上行为核：与主线同一份 ring.c，但不开 MEM_W_DYNAMIC —— 没有分片机，
+# 权重体落 .bss（静态 462 KiB，512 KB SRAM 里放得下）；语言网与思考环
+# 由 memoria_stub.c 答成 0，所以镜像里没有那两样。
 S31_OBJS := $(S31_BUILD)/start.o $(S31_BUILD)/trap_m.o $(S31_BUILD)/time_s31.o \
             $(S31_BUILD)/wdt_s31.o $(S31_BUILD)/timg_s31.o \
             $(S31_BUILD)/uart.o $(S31_BUILD)/status.o $(S31_BUILD)/main.o \
             $(S31_BUILD)/path.o $(S31_BUILD)/line.o $(S31_BUILD)/arc.o \
             $(S31_BUILD)/fixed.o $(S31_BUILD)/trig.o \
             $(S31_BUILD)/motion.o $(S31_BUILD)/goal.o $(S31_BUILD)/joint.o \
-            $(S31_BUILD)/gpio_s31.o
+            $(S31_BUILD)/gpio_s31.o $(S31_BUILD)/string_s31.o \
+            $(S31_BUILD)/memoria_ring.o $(S31_BUILD)/memoria_project_math.o \
+            $(S31_BUILD)/memoria_score_predict.o $(S31_BUILD)/memoria_stub.o
 
 S31_ELF := $(S31_BUILD)/fortuna-s31.elf
 S31_BIN := $(S31_BUILD)/fortuna-s31.bin
@@ -960,6 +972,11 @@ $(S31_BUILD)/motion.o: ../common/motion/motion.c | $(S31_BUILD)
 $(S31_BUILD)/goal.o: ../common/control_proto/goal.c | $(S31_BUILD)
 $(S31_BUILD)/joint.o: ../common/control_proto/joint.c | $(S31_BUILD)
 $(S31_BUILD)/gpio_s31.o: $(S31_ARCH)/gpio_s31.c | $(S31_BUILD)
+$(S31_BUILD)/string_s31.o: $(S31_ARCH)/string_s31.c | $(S31_BUILD)
+$(S31_BUILD)/memoria_ring.o: ../common/memoria/ring.c | $(S31_BUILD)
+$(S31_BUILD)/memoria_project_math.o: ../common/memoria/project_math.c | $(S31_BUILD)
+$(S31_BUILD)/memoria_score_predict.o: ../common/memoria/score_predict.c | $(S31_BUILD)
+$(S31_BUILD)/memoria_stub.o: memoria_stub.c | $(S31_BUILD)
 
 $(S31_BUILD)/%.o:
 	$(CC) $(S31_CFLAGS) -c $< -o $@

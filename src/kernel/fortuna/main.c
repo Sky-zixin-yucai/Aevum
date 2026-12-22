@@ -24,6 +24,13 @@
 
 #include "gpio_s31.h"
 
+/*
+ * 行为核（memoria）。板上没有分片机、没有线程，所以不开 MEM_W_DYNAMIC：
+ * 权重体落静态区（.bss），由链接脚本的 512 KB SRAM 装；语言网与思考环
+ * 由 memoria_stub.c 答成"没有"。核跑在节拍循环里，每 10 拍一步。
+ */
+#include "ring.h"
+
 #ifndef FORTUNA_BUILD_STAMP
 #define FORTUNA_BUILD_STAMP "unknown"
 #endif
@@ -373,152 +380,343 @@ static void s31_submit_goal(u32 id, unsigned char kind, unsigned char ptype,
  * 每拍记录动作层自己花掉的周期数，和节拍抖动一起打出来：
  * 前者回答"算一次要多久"，后者回答"算的时候会不会把节拍挤歪"。
  */
+/*
+ * 行为核在板上的一拍。
+ *
+ * 与 QEMU 那条线同一个核、同一份公式，只换了喂法：那边是 fair 类线程喂
+ * 线程表负载与链路状态；这里没有线程表、没有网，喂的是这台机器真正有的
+ * 三个量——时间锯齿（0）、这一拍晚了多少（1）、偏置（11）。宁可真喂三个
+ * 也不拿占位值凑满十八个：占位值会让核"记得"一个不存在的世界。
+ */
+#define MEM_S31_TICKS 10u    /* 时基 100 Hz，10 拍 = 10 Hz：与训练口径一致 */
+#define MEM_S31_MINUTE 6000u /* 一分钟锯齿，跟 QEMU 那条线同一个周期 */
+#define MEM_S31_NOMINAL 800000u /* 名义一拍 800000 周期 = 10 ms */
+
+static struct mem_input s31_mem_in;
+static struct mem_report s31_mem_rep;
+static u32 s31_mem_steps;
+static u32 s31_mem_cyc;         /* 最近一步的周期 */
+static u32 s31_mem_cyc_min = 0xffffffffu;
+static u32 s31_mem_cyc_max;
+
+static mem_fx s31_mem_pct(mem_fx v)
+{
+    /* 只做 32 位乘：v 顶到 4.0 时 262144*100 也才 2.6e7，不会溢出，
+     * 也不会让链接器去找 __divdi3/__multi3（板上没有那份库）。 */
+    return (mem_fx)((v * 100) >> MEM_FX_BITS);
+}
+
+static void s31_mem_fill(struct mem_input *in, u32 tick, u32 dt)
+{
+    long d;
+    unsigned int i;
+
+    for (i = 0; i < MEM_IN_EXT; i++)
+        in->ch[i] = 0;
+
+    /* 0 uptime：一分钟锯齿，给核一个走得动的时间感（与主线同一口径）。
+     * 用 u32 算：6000 * 65536 = 393,216,000 装得下，不引 64 位除法。 */
+    in->ch[0] = (mem_fx)(((u32)(tick % MEM_S31_MINUTE) * 65536u) / MEM_S31_MINUTE);
+
+    /* 1 tick jitter：这一拍晚了多少，±10% 顶到 ±1。
+     * 先夹到 ±80000 再把 80000 拆成 80*1000，全程 32 位。 */
+    d = (long)dt - (long)MEM_S31_NOMINAL;
+    if (d > 80000L)
+        d = 80000L;
+    if (d < -80000L)
+        d = -80000L;
+    in->ch[1] = (mem_fx)((d / 80L) * 65536L / 1000L);
+
+    /* 11 bias：恒 1，核的默认驱动 */
+    in->ch[11] = MEM_FX_ONE;
+}
+
+static void s31_mem_tick(u32 tick, u32 dt)
+{
+    u32 c0;
+
+    s31_mem_fill(&s31_mem_in, tick, dt);
+    c0 = s31_cycles32();
+    mem_step(&s31_mem_in, &s31_mem_rep);
+    s31_mem_cyc = s31_cycles32() - c0;
+
+    if (s31_mem_cyc < s31_mem_cyc_min)
+        s31_mem_cyc_min = s31_mem_cyc;
+    if (s31_mem_cyc > s31_mem_cyc_max)
+        s31_mem_cyc_max = s31_mem_cyc;
+    s31_mem_steps++;
+}
+
+static void s31_mem_report(void)
+{
+    uart_puts("s31: mem st ");
+    uart_put_u32(s31_mem_steps);
+    uart_puts(" cyc ");
+    uart_put_u32(s31_mem_cyc_min);
+    uart_puts("..");
+    uart_put_u32(s31_mem_cyc_max);
+    uart_puts(" u ");
+    uart_put_u32(mem_units());
+    uart_puts(" q ");
+    uart_put_u32(s31_mem_pct(s31_mem_rep.q_mean));
+    uart_puts(" d ");
+    uart_put_u32(s31_mem_pct(s31_mem_rep.density));
+    uart_puts(" ar ");
+    uart_put_u32(s31_mem_pct(s31_mem_rep.drives[0]));
+    uart_puts(" ca ");
+    uart_put_u32(s31_mem_pct(s31_mem_rep.drives[4]));
+    uart_puts("\n");
+
+    s31_mem_cyc_min = 0xffffffffu;
+    s31_mem_cyc_max = 0;
+}
+
+/*
+ * ---------------- 中断侧控制环（硬实时） ----------------
+ *
+ * 这一段由 trap_m.S 在 TIMG0 T0 中断里 `call` 进来，每 10 ms 一次。它只做
+ * 三件事：推进动作层、换算关节、发下一个目标。**不许打印、不许等串口、
+ * 不许关中断、不许调行为核**——一旦这里慢了，节拍就没了，而节拍是这台
+ * 机器唯一硬的东西。
+ *
+ * 主循环里剩的都是"后台"：行为核一步 40 ms、一行串口 9 ms、WS2812 一帧
+ * 115 us。它们慢只会让后台自己慢，中断到点照进，这就是 S31 上的优先级
+ * 分配方式：不靠调度器，靠"谁在中断里"。
+ */
+volatile u32 s31_ctl_ticks;              /* 已推进的控制拍数 */
+volatile u32 s31_ctl_dt;                 /* 最近一拍的周期（cycle） */
+volatile u32 s31_ctl_dt_min = 0xffffffffu;
+volatile u32 s31_ctl_dt_max;
+volatile u32 s31_ctl_cyc_min = 0xffffffffu; /* 一拍控制工作本身花多少 */
+volatile u32 s31_ctl_cyc_max;
+
+static u32 s31_ctl_prev;
+static u32 s31_ctl_goal;
+
+/*
+ * 门闩：中断在 s31_timg_t0_irq_start() 里就打开了，比 motion_init/joint_init
+ * 早。开门之前中断只记时间，不许进控制——第一版没这道门，上电第一条中断
+ * 就拿空关节表调 joint_tick，当场 load access fault（实测 mepc 0x2f000278、
+ * mtval 0x23，然后板子静默）。
+ */
+volatile u32 s31_ctl_ready;
+
+void s31_irq_control(void)
+{
+    u32 now;
+    u32 cost;
+    u32 dt;
+    struct motion_status st;
+
+    now = s31_cycles32();
+
+    if (s31_ctl_ready == 0u) {
+        s31_ctl_prev = now;
+        s31_ctl_dt = MEM_S31_NOMINAL;
+        return;
+    }
+
+    dt = (s31_ctl_prev == 0u) ? MEM_S31_NOMINAL : (now - s31_ctl_prev);
+    s31_ctl_prev = now;
+    s31_ctl_dt = dt;
+    if (dt < s31_ctl_dt_min)
+        s31_ctl_dt_min = dt;
+    if (dt > s31_ctl_dt_max)
+        s31_ctl_dt_max = dt;
+
+    cost = now;
+    motion_tick();
+    joint_tick();
+    cost = s31_cycles32() - cost;
+
+    if (cost < s31_ctl_cyc_min)
+        s31_ctl_cyc_min = cost;
+    if (cost > s31_ctl_cyc_max)
+        s31_ctl_cyc_max = cost;
+
+    /*
+     * 目标循环也放中断里：主循环若还在写 goal，中断正好在 motion_status_get
+     * 上，就会读到写了一半的结构。谁写谁负责，所以只有中断写。
+     */
+    motion_status_get(&st);
+    if (s31_ctl_ticks == 0u || st.state == GOAL_STATE_DONE ||
+        st.state == GOAL_STATE_REJECTED) {
+        s31_ctl_goal++;
+        switch (s31_ctl_goal & 3u) {
+        case 1u:
+            s31_submit_goal(s31_ctl_goal, GOAL_KIND_MOVE, GOAL_PARAM_DISTANCE,
+                            FXONE * 2);
+            break;
+        case 2u:
+            s31_submit_goal(s31_ctl_goal, GOAL_KIND_TURN, GOAL_PARAM_ANGLE,
+                            102943); /* pi/2 */
+            break;
+        case 3u:
+            s31_submit_goal(s31_ctl_goal, GOAL_KIND_MOVE, GOAL_PARAM_DISTANCE,
+                            -FXONE * 2);
+            break;
+        default:
+            s31_submit_goal(s31_ctl_goal, GOAL_KIND_TURN, GOAL_PARAM_ANGLE,
+                            -102943);
+            break;
+        }
+    }
+
+    s31_ctl_ticks++;
+}
+
 static void s31_irq_loop(void)
 {
-    u32 ticks = 0;
-    u32 last = s31_timg_irq_count();
-    u64 prev = s31_cycles64();
-    u32 dt_min = 0xffffffffu;
-    u32 dt_max = 0;
-    u32 goal_id = 0;
-    u32 cost_min = 0xffffffffu;
-    u32 cost_max = 0;
+    u32 seen = 0;
+    u32 ticks;
+    u32 next_mem = 0;   /* 首步立即起势，之后每 MEM_S31_TICKS 拍一步 */
+    u32 last_beat = 0;
 
     motion_init();
     joint_init();
     (void)joint_bind(s31_joint_table, 2u);
 
-    goal_id++;
-    s31_submit_goal(goal_id, GOAL_KIND_MOVE, GOAL_PARAM_DISTANCE, FXONE * 2);
+    /*
+     * 表绑好、状态清好之后才开门：从这一刻起，每 10 ms 的中断自己推进控制。
+     */
+    s31_ctl_prev = s31_cycles32();
+    s31_ctl_ready = 1u;
+
+    /*
+     * 行为核起势：权重体在 .bss 里（静态 462 KiB），mem_init 把它写成
+     * 确定性初值，可塑性打开——不打开就只会算不会长。
+     */
+    mem_init();
+    mem_plasticity_set(1u);
+    uart_puts("s31: mem init dim ");
+    uart_put_u32(MEM_DIM);
+    uart_puts(" w ");
+    uart_put_u32((u32)sizeof(struct mem_weights));
+    uart_puts("B ckpt ");
+    uart_put_u32(mem_checkpoint_bytes());
+    uart_puts("B\n");
+
+    /*
+     * 开机微基准：连跑 5 步。循环里那 3.2 M 周期若真是 mem_step 自己花的，
+     * 这里也该是同一个数；若小得多，那 40 ms 就来自别处（中断、打印、
+     * 或我对 cycles32 的理解有误），必须当场撇清。
+     */
+    {
+        u32 b0;
+        u32 b1;
+        u32 k;
+
+        s31_mem_fill(&s31_mem_in, 0u, MEM_S31_NOMINAL);
+        b0 = s31_cycles32();
+        for (k = 0; k < 5u; k++)
+            mem_step(&s31_mem_in, &s31_mem_rep);
+        b1 = s31_cycles32();
+        uart_puts("s31: mem bench 5x ");
+        uart_put_u32(b1 - b0);
+        uart_puts(" cyc, per-step ");
+        uart_put_u32((b1 - b0) / 5u);
+        uart_puts(" cyc\n");
+    }
 
     for (;;) {
-        u64 now;
-        u32 c0;
-        u32 dt;
-        u32 cost;
-        struct motion_status st;
+        u32 beat;
+        u32 cmin;
+        u32 cmax;
+        u32 dmin;
+        u32 dmax;
 
-        while (s31_timg_irq_count() == last)
+        /*
+         * 控制环已经在中断里推进了：这里只等"拍数变了"，再干后台的活。
+         * 等待期间什么都不做，被 mem_step 或打印拖住多久，节拍照样准。
+         *
+         * 注意拍数可能一次跳好几格（行为核一步 40 ms = 4 拍），所以下面
+         * 两处排程都用"上次之后"而不是"拍号取模"——取模在跳拍时会把整格
+         * 错过，实测表现为心跳行忽然不出现。
+         */
+        seen = s31_ctl_ticks;
+        while (s31_ctl_ticks == seen)
             ;
-        last = s31_timg_irq_count();
+        ticks = s31_ctl_ticks;
 
-        now = s31_cycles64();
-        dt = (u32)(now - prev); /* 名义 800000 周期 = 10 ms */
-        prev = now;
-
-        if (dt < dt_min)
-            dt_min = dt;
-        if (dt > dt_max)
-            dt_max = dt;
-
-        /* ---- 每拍的控制工作：动作层推进 + 关节目标换算 ---- */
-        c0 = s31_cycles32();
-        motion_tick();
-        joint_tick();
-        cost = s31_cycles32() - c0;
-
-        if (cost < cost_min)
-            cost_min = cost;
-        if (cost > cost_max)
-            cost_max = cost;
-
-        motion_status_get(&st);
-        if (st.state == GOAL_STATE_DONE || st.state == GOAL_STATE_REJECTED) {
-            goal_id++;
-            /*
-             * 必须来回走：早先一直发"走 2 m / 转 90°"是单向累加，几十拍后
-             * 关节就撞到限位，joint_tick 见 q 不再变化就不调钩子，
-             * 于是灯永远停在最后一帧——看上去像"输出挂了"，其实是演示目标写错。
-             * 现在按 +2m / +90° / -2m / -90° 循环，两个轴都在量程内往复，
-             * 灯每拍都有变化。
-             */
-            switch (goal_id & 3u) {
-            case 1u:
-                s31_submit_goal(goal_id, GOAL_KIND_MOVE, GOAL_PARAM_DISTANCE,
-                                FXONE * 2);
-                break;
-            case 2u:
-                s31_submit_goal(goal_id, GOAL_KIND_TURN, GOAL_PARAM_ANGLE,
-                                102943); /* pi/2 弧度 */
-                break;
-            case 3u:
-                s31_submit_goal(goal_id, GOAL_KIND_MOVE, GOAL_PARAM_DISTANCE,
-                                -FXONE * 2);
-                break;
-            default:
-                s31_submit_goal(goal_id, GOAL_KIND_TURN, GOAL_PARAM_ANGLE,
-                                -102943);
-                break;
-            }
+        if ((s32)(ticks - next_mem) >= 0) {
+            s31_mem_tick(ticks, s31_ctl_dt);
+            next_mem = ticks + MEM_S31_TICKS;
         }
 
-        ticks++;
-        if ((ticks % S31_HEARTBEAT_TICKS) == 0u) {
+        beat = ticks / S31_HEARTBEAT_TICKS;
+        if (beat == last_beat)
+            continue;
+        last_beat = beat;
+
+        /*
+         * 一拍只出一行：整行约 90 字符在 115200 下要 8 ms。行为核行、
+         * 节拍行、执行器行三种轮流占位。
+         */
+        cmin = s31_ctl_cyc_min;
+        cmax = s31_ctl_cyc_max;
+        dmin = s31_ctl_dt_min;
+        dmax = s31_ctl_dt_max;
+        s31_ctl_cyc_min = 0xffffffffu;
+        s31_ctl_cyc_max = 0;
+        s31_ctl_dt_min = 0xffffffffu;
+        s31_ctl_dt_max = 0;
+
+        if ((beat % 5u) == 0u) {
+            s31_mem_report();
+        } else if ((beat & 1u) != 0u) {
             u32 imin = s31_irq_dt_min;
             u32 imax = s31_irq_dt_max;
-            /*
-             * 一拍只出一行。整行 ~104 字符在 115200 下要 9.0 ms，已经贴着
-             * 10 ms 预算；两行挤在同一拍就是 13 ms（实测 dt 13041）。
-             * 所以奇数拍打节拍行、偶数拍打执行器行，各占 9 ms 以内。
-             */
-            u32 beat = ticks / S31_HEARTBEAT_TICKS;
 
             s31_irq_dt_min = 0xffffffffu;
             s31_irq_dt_max = 0;
 
-            if ((beat & 1u) != 0u) {
-                uart_puts("s31: tick ");
-                uart_put_u32(ticks);
-                uart_puts(" ms ");
-                uart_put_u32(s31_now_ms());
-                uart_puts(" irq ");
-                uart_put_u32(s31_timg_irq_count());
-                uart_puts(" dt ");
-                uart_put_u32(dt_min / S31_CYC_PER_US);
-                uart_puts("..");
-                uart_put_u32(dt_max / S31_CYC_PER_US);
-                uart_puts(" irqcyc ");
-                uart_put_u32(imin);
-                uart_puts("..");
-                uart_put_u32(imax);
-                uart_puts(" cost ");
-                uart_put_u32(cost_min);
-                uart_puts("..");
-                uart_put_u32(cost_max);
-                uart_puts("\n");
-            } else {
-                uart_puts("s31: led f");
-                uart_put_u32(s31_led_frames);
-                uart_puts(" grb ");
-                uart_put_hex(s31_led_grb);
-                uart_puts(" frame ");
-                uart_put_u32(s31_led_cyc);
-                uart_puts(" q ");
-                uart_put_hex((u32)s31_joint_shadow[0]);
-                uart_puts("/");
-                uart_put_hex((u32)s31_joint_shadow[1]);
-                uart_puts(" mv ");
-                uart_put_u32(st.state);
-                uart_puts("\n");
-            }
+            uart_puts("s31: tick ");
+            uart_put_u32(ticks);
+            uart_puts(" ms ");
+            uart_put_u32(s31_now_ms());
+            uart_puts(" irqcyc ");
+            uart_put_u32(imin);
+            uart_puts("..");
+            uart_put_u32(imax);
+            uart_puts(" ctl ");
+            uart_put_u32(dmin);
+            uart_puts("..");
+            uart_put_u32(dmax);
+            uart_puts(" cyc ");
+            uart_put_u32(cmin);
+            uart_puts("..");
+            uart_put_u32(cmax);
+            uart_puts("\n");
+        } else {
+            struct motion_status st;
 
-            dt_min = 0xffffffffu;
-            dt_max = 0;
-            cost_min = 0xffffffffu;
-            cost_max = 0;
+            motion_status_get(&st);
+            uart_puts("s31: led f");
+            uart_put_u32(s31_led_frames);
+            uart_puts(" grb ");
+            uart_put_hex(s31_led_grb);
+            uart_puts(" frame ");
+            uart_put_u32(s31_led_cyc);
+            uart_puts(" q ");
+            uart_put_hex((u32)s31_joint_shadow[0]);
+            uart_puts("/");
+            uart_put_hex((u32)s31_joint_shadow[1]);
+            uart_puts(" mv ");
+            uart_put_u32(st.state);
+            uart_puts("\n");
+        }
 
-            /*
-             * 输出放在节拍之外：一帧 115 us，在 10 ms 的空闲里不心疼。
-             * 帧照推，回显交给下一拍的执行器行，这里不打字。
-             */
-            if (s31_joint_dirty != 0u) {
-                u32 lc0 = s31_cycles32();
+        /*
+         * 输出放在节拍之外：一帧 115 us。帧照推，回显交给下一拍的
+         * 执行器行，这里不打字。
+         */
+        if (s31_joint_dirty != 0u) {
+            u32 lc0 = s31_cycles32();
 
-                s31_led_grb = s31_show_joints();
-                /* 必须在返回后立刻取：放进打印里会把串口时间也算进帧长 */
-                s31_led_cyc = s31_cycles32() - lc0;
-                s31_led_frames++;
-            }
+            s31_led_grb = s31_show_joints();
+            /* 必须在返回后立刻取：放进打印里会把串口时间也算进帧长 */
+            s31_led_cyc = s31_cycles32() - lc0;
+            s31_led_frames++;
         }
     }
 }
