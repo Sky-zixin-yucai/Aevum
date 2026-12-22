@@ -24,6 +24,16 @@ const PORT = parseInt(process.argv[2] || '8090', 10);
 const ROOT = path.resolve(__dirname, '..', '..', 'interface', 'web');
 const ENGINE = path.resolve(__dirname, '..', '..', 'engine');
 const DRIVER = path.resolve(__dirname, '..', '..', 'build', 'driver.exe');
+const BOARD = path.resolve(__dirname, 'board.py');
+
+/*
+ * 核也可以不在这个进程里：S31 那块板子上跑着一份行为核，串口那头由
+ * tools/drive/board.py 翻译成同样的话。--bridge 表示"核在别处，别报 idle"，
+ * --board COM7 顺手把桥拉起来；两个都不用，就还是原来的等 driver。
+ */
+const bridgeAsk = process.argv.indexOf('--bridge') > 0;
+let boardLink = null;
+
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -109,7 +119,7 @@ const server = http.createServer((req, res) => {
       } catch (e) { line = ''; }
       if (line) cmdSock.send(line, CMD_PORT, '127.0.0.1');
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: !!line && !!driver }));
+      res.end(JSON.stringify({ ok: !!line && coreUp() }));
     });
     return;
   }
@@ -149,7 +159,7 @@ server.on('upgrade', (req, socket) => {
   if (worldMsg) socket.write(frame(worldMsg));
   if (vocabMsg) socket.write(frame(vocabMsg));
   /* 当前核的状态先报一次，页面据此决定画不画车。 */
-  socket.write(frame(JSON.stringify({ type: 'core', state: driver ? 'running' : 'idle' })));
+  socket.write(frame(JSON.stringify({ type: 'core', state: coreUp() ? 'running' : 'idle' })));
 
   const drop = () => clients.delete(socket);
   socket.on('error', drop);
@@ -165,14 +175,36 @@ server.on('upgrade', (req, socket) => {
  *
  *   node tools/drive/server.js 8090            只有画面，等一个核把位姿送进来
  *   node tools/drive/server.js 8090 --driver   顺手把 build/driver.exe --serve 拉起来
+ *   node tools/drive/server.js 8090 --bridge --board COM7
+ *                                              核在 S31 上，串口那头由 board.py 翻译
  *   node tools/drive/server.js 8090 --driver --state build/s.bin
  *                                              带着上次的行当起核，换二进制也用这一行
  *
  * 核退出时向所有页面广播 core/exited，页面把车撤掉，不留最后一帧当活体。
  */
+/* 有核就算 running：要么 driver 在这个进程里，要么桥把那块板子接进来了 */
+function coreUp() {
+  return !!(driver || boardLink || bridgeAsk);
+}
+
+/*
+ * 桥：把串口对面那块板子说成 driver 的 JSON，页面完全不用改。
+ * 解释器允许外部指定——pyserial 不一定装在系统自带那一个里。
+ */
+function startBoard(port) {
+  if (boardLink) return;
+  const py = process.env.AEVUM_PY || 'python';
+  boardLink = spawn(py, [BOARD, port], { stdio: ['ignore', 'pipe', 'pipe'] });
+  readline.createInterface({ input: boardLink.stdout }).on('line', broadcast);
+  boardLink.stderr.on('data', (d) => process.stderr.write('[board] ' + d));
+  boardLink.on('exit', (code) => {
+    console.error('board exited', code);
+    boardLink = null;
+  });
+}
+
 function startDriver() {
-  if (driver) return;
-  const args = ['--serve'];
+  if (driver) return;  const args = ['--serve'];
   const si = process.argv.indexOf('--state');
 
   /* 快照路径原样交给 driver：换二进制时两边指着同一个文件，行为接着走。 */
@@ -201,6 +233,10 @@ function startDriver() {
 }
 
 if (process.argv.indexOf('--driver') > 0) startDriver();
+
+/* --board COM7: 板上那份行为核当核用，串口进、JSON 出 */
+const bp = process.argv.indexOf('--board');
+if (bp > 0 && process.argv[bp + 1]) startBoard(process.argv[bp + 1]);
 
 server.listen(PORT, '127.0.0.1', () => {
   console.log('http://127.0.0.1:' + PORT + '/drive.html');

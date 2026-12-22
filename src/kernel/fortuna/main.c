@@ -320,6 +320,8 @@ static u32 s31_show_joints(void)
  * 把动作层搬进去。dt 打的是相邻两拍之间真实经过的周期数，直接反映抖动。
  */
 #define S31_HEARTBEAT_TICKS 100u
+/* 位姿行 20 Hz：每 5 拍一行。一行约 34 字符 = 3 ms，占 50 ms 的 6% */
+#define S31_POSE_TICKS 5u
 #define S31_CYC_PER_US (S31_CPU_HZ / 1000000u)
 
 /*
@@ -405,6 +407,16 @@ static u32 s31_mood_mood = 0xffu; /* 本拍心情（0xff = 还没选过） */
 static u32 s31_mood_turns;
 volatile u32 s31_goal_taken;      /* 中断真正执行了几个行为目标 */
 static u32 s31_reward_pending;    /* 串口收到的 reward，下一拍结账 */
+/*
+ * 外部意图的闩：1 = 现在由外部攥着，行为层不许递目标。
+ *
+ * 第一版是"来了新目标就抢一次，之后交回行为层"，于是外部这条命令做完的那
+ * 一刹，后台立刻按自己的心情挑下一个目标。人想把"先转向、再前进"两步连起来
+ * 做，中间那一拍就会被后台插进去，两边的参照系都变了。现在只要外部没喊
+ * free 就一直攥着；到位后不重复提交（动作层本来就停在目标上），不花算力。
+ */
+static u32 s31_isr_ext_hold;
+
 
 static mem_fx s31_mem_pct(mem_fx v)
 {
@@ -506,6 +518,30 @@ static void s31_mem_report(void)
 }
 
 /*
+ * 位姿行：给外面那层"桥"看的，20 Hz。
+ *
+ * 板上没有世界坐标，也没有里程计，只有两个关节：0 是直线轴（Q16.16 米），
+ * 1 是转动轴（Q16.16 弧度）。这两个量在极坐标里正好是"半径 + 方位"，外面拿
+ * r·cosθ / r·sinθ 就落成平面上的一个点——世界那侧由文件提供，板子只管自己
+ * 的关节，不去假装知道树在哪。
+ *
+ * 20 Hz 是按行为核的节拍定的：核一步 40 ms，位姿再快也只是同一拍的复读。
+ * 最后一位是闩：1 表示现在由外部攥着，0 表示行为层自己在选目标。
+ */
+static void s31_pose_line(void)
+{
+    uart_puts("s31: p ");
+    uart_put_hex((u32)s31_joint_shadow[0]);
+    uart_puts(" ");
+    uart_put_hex((u32)s31_joint_shadow[1]);
+    uart_puts(" ");
+    uart_puts(mem_npc_mood_name(s31_mood_mood));
+    uart_puts(" ");
+    uart_put_u32(s31_isr_ext_hold);
+    uart_puts("\n");
+}
+
+/*
  * ---------------- 串口：外部意图进来 ----------------
  *
  * 背景：板上原来只能自己说了算（行为层出目标），外面一个字都进不来 ——
@@ -513,8 +549,8 @@ static void s31_mem_report(void)
  *
  *   中断里只搬字节，不解析、不打印。原因很实际：行为核一步占住后台 40 ms，
  *   40 ms 在 115200 下是 460 个字符，FIFO 只有 128 字节，等主循环去取就晚了。
- *   中断每 10 ms 取一次，一次最多 32 字节（32 字节/10 ms = 3200 字符/秒，
- *   比线路速率 1152 还高，FIFO 永远追得上），存进 64 字节环。
+ *   中断每 10 ms 取一次，一次最多 128 字节（128 字节/10 ms = 11520 字符/秒，
+ *   正好压住线路速率 115200/10，FIFO 追得上），存进 256 字节环。
  *
  *   解析在主循环：那里可以打印、可以慢，说错的行整行丢掉，不算命令。
  *
@@ -668,8 +704,9 @@ static void s31_rx_run(const char *line)
         s31_rewards++;
         s31_rx_cmds++;
     } else if (s31_starts(s, "free")) {
-        /* 把外部序号抬到中断已取的位置，行为层立刻接回去 */
+        /* 把外部序号抬到中断已取的位置，并且松手，行为层立刻接回去 */
         s31_isr_ext_seq = s31_ext_seq;
+        s31_isr_ext_hold = 0u;
         s31_rx_cmds++;
     } else if (s31_starts(s, "status")) {
         uart_puts("s31: uart st ");
@@ -688,6 +725,8 @@ static void s31_rx_run(const char *line)
         uart_put_u32(s31_rx_cmds);
         uart_puts(" drop ");
         uart_put_u32(s31_rx_drops);
+        uart_puts(" hold ");
+        uart_put_u32(s31_isr_ext_hold);
         uart_puts(" \n");
         s31_rx_cmds++;
     }
@@ -901,6 +940,7 @@ void s31_irq_control(void)
 
             if (seq == s31_ext_seq) {
                 s31_isr_ext_seq = seq;
+                s31_isr_ext_hold = 1u;   /* 攥住，等 free 再松 */
                 s31_ctl_goal++;
                 s31_submit_goal(s31_ctl_goal, kind,
                                 (kind == GOAL_KIND_MOVE) ? GOAL_PARAM_DISTANCE
@@ -908,7 +948,7 @@ void s31_irq_control(void)
                                 value);
                 s31_goal_taken++;
             }
-        } else {
+        } else if (s31_isr_ext_hold == 0u) {
             seq = s31_bg_seq;
 
             if (seq != s31_isr_seq) {
@@ -940,6 +980,7 @@ static void s31_irq_loop(void)
     u32 seen = 0;
     u32 ticks;
     u32 next_mem = 0;   /* 首步立即起势，之后每 MEM_S31_TICKS 拍一步 */
+    u32 next_pose = 0;  /* 位姿先从 0 起，开机就有一行可看 */
     u32 last_beat = 0;
 
     motion_init();
@@ -1036,6 +1077,15 @@ static void s31_irq_loop(void)
 
         /* 串口命令：每拍都取一次，拼行与解析都在后台，不进中断 */
         s31_rx_poll();
+
+        /*
+         * 位姿行不跟 1 秒的心跳走：画面要 20 Hz，外面那层桥靠它算世界坐标。
+         * 排程同样用"上次之后"——行为核一步占 4 拍，取模会把整格错过。
+         */
+        if ((s32)(ticks - next_pose) >= 0) {
+            s31_pose_line();
+            next_pose = ticks + S31_POSE_TICKS;
+        }
 
         beat = ticks / S31_HEARTBEAT_TICKS;
         if (beat == last_beat)
