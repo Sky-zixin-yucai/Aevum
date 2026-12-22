@@ -3811,9 +3811,13 @@ const win = document.getElementById('win-' + id);
                 const raw = String(text || '');
                 const url = raw.match(/https?:\/\/[^\s，。；、]+/i);
                 if (url) return url[0];
+                // 端口不能丢：写成 127.0.0.1:18100 时它是"某台机器上的一个口"，
+                // 丢了端口就变成整台主机，会去扫宿主自己的 3389/22，结论全错。
+                const hostPort = raw.match(/\b(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}\b/);
+                if (hostPort) return hostPort[0];
                 const ip = raw.match(/\b\d{1,3}(?:\.\d{1,3}){3}\b/);
                 if (ip) return ip[0];
-                const domain = raw.match(/\b(?:[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?\.)+[a-z]{2,}\b/i);
+                const domain = raw.match(/\b(?:[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d{1,5})?\b/i);
                 return domain ? domain[0] : '';
             }
             const AIM_LEVELS = {

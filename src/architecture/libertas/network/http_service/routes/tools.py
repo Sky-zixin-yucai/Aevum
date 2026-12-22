@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import re
 import shutil
@@ -996,17 +997,25 @@ def _http_probe(url: str, timeout: float = 8.0) -> Dict[str, Any]:
             body = resp.read(200000)
             text = body.decode("utf-8", "ignore")
             title = re.search(r"(?is)<title>(.*?)</title>", text)
+            final = resp.geturl() or url
             return {
                 "status": int(resp.status),
                 "len": len(body),
                 "hash": hashlib.sha256(body).hexdigest()[:16],
                 "title": (title.group(1).strip() if title else ""),
+                "location": resp.headers.get("Location") or "",
+                # 被重定向过：随便编的路径也被送到别处，说明门口挡着东西（多半是登录页）
+                "redirected": final.rstrip("/") != url.rstrip("/"),
+                "final_url": final,
                 "error": "",
             }
     except urllib.error.HTTPError as exc:
-        return {"status": int(exc.code), "len": 0, "hash": "", "title": "", "error": ""}
+        return {"status": int(exc.code), "len": 0, "hash": "", "title": "",
+                "location": (exc.headers.get("Location") if exc.headers else "") or "",
+                "redirected": False, "final_url": url, "error": ""}
     except Exception as exc:
-        return {"status": 0, "len": 0, "hash": "", "title": "", "error": f"{type(exc).__name__}: {exc}"}
+        return {"status": 0, "len": 0, "hash": "", "title": "", "location": "",
+                "redirected": False, "final_url": "", "error": f"{type(exc).__name__}: {exc}"}
 
 
 def _same_as_baseline(probe: Dict[str, Any], base: Dict[str, Any]) -> bool:
@@ -1074,6 +1083,43 @@ def _sniff_service(host: str, port: int, timeout: float = 4.0) -> Dict[str, Any]
     elif banner.startswith("RFB"):
         kind = "vnc"
     return {"kind": kind, "banner": banner[:160], "note": ""}
+
+
+def _is_local_target(host: str) -> bool:
+    """目标是本机/内网吗——判断"只有明文 HTTP"该报多重时要用。"""
+    name = (host or "").strip().lower().strip("[]")
+    if name in ("localhost", "::1", "0.0.0.0"):
+        return True
+    if name.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback or ip.is_link_local
+
+
+def _shiro_fingerprint(base_url: str, timeout: float = 6.0) -> bool:
+    """认 Apache Shiro：只发一个无效的 rememberMe 值，看服务器自己怎么处理。
+
+    不是利用：不带任何序列化数据、不猜密钥，也不需要密钥。Shiro 认得这个 cookie 名，
+    解不开就会回一句 rememberMe=deleteMe；别的框架不会这么答。
+    """
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        base_url,
+        headers={"User-Agent": "MrHua-Aim/1.0 (self-asset check)", "Cookie": "rememberMe=1"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            cookies = resp.headers.get_all("Set-Cookie") or []
+    except urllib.error.HTTPError as exc:
+        cookies = exc.headers.get_all("Set-Cookie") or [] if exc.headers else []
+    except Exception:
+        return False
+    return any("rememberme=deleteme" in str(item).lower().replace(" ", "") for item in cookies)
 
 
 def _aim_sync(request: Request, user, target: str, scheme: str = "https") -> Dict[str, Any]:
@@ -1162,7 +1208,7 @@ def _aim_sync(request: Request, user, target: str, scheme: str = "https") -> Dic
                     "level": "medium",
                     "title": "Redis 没设密码就能发命令",
                     "evidence": f"{port} 口上不用认证就回了 {sniff.get('banner')}："
-                                "任何人连上去都能读走全部数据，也能拿去写计划任务",
+                                "任何人连上去都能读走全部数据，也能改写里面的内容",
                 })
             elif kind == "mysql":
                 findings.append({
@@ -1188,12 +1234,8 @@ def _aim_sync(request: Request, user, target: str, scheme: str = "https") -> Dic
         alt = run("http_headers", {"url": f"{other}://{target}", "method": "GET", "follow_redirects": True},
                   f"{target} 的响应头（{other}）")
         if alt.get("success") and (alt.get("stdout") or "").strip():
-            findings.append({
-                "level": "high" if other == "http" else "info",
-                "title": f"{scheme.upper()} 打不开，只有 {other.upper()}",
-                "evidence": (f"{base_url} 连不上（{head.get('hint') or head.get('stderr') or '无响应'}）；"
-                             f"{other}:// 能通。对外提供服务却没有加密通道，这是要先补的一条"),
-            })
+            # 这里只记"换了个协议才通"，要不要报、报多重留给下面统一判：
+            # 之前这里先来一条 high、下面再来一条 medium，同一件事说了两遍。
             base_url = f"{other}://{target}"
             scheme = other
             head, raw_head = alt, (alt.get("stdout") or "")
@@ -1207,19 +1249,28 @@ def _aim_sync(request: Request, user, target: str, scheme: str = "https") -> Dic
         status_line = raw_head.strip().splitlines()[0]
         findings.append({"level": "info", "title": "响应", "evidence": status_line})
         if scheme == "http":
-            # 明确走的是 http，就再确认一次有没有 https：没有加密通道是要报的一条
+            # 明确走的是 http，就再确认一次有没有 https：没有加密通道是要报的一条，
+            # 但报多重得看目标是谁——本机/内网的一个口走明文是常态，对外服务才是问题。
             tls_head = run("http_headers", {"url": f"https://{target}", "method": "GET",
                                             "follow_redirects": True}, f"{target} 的 https 响应头")
             if not (tls_head.get("success") and (tls_head.get("stdout") or "").strip()):
+                local = _is_local_target(host)
                 findings.append({
-                    "level": "medium",
-                    "title": "只在 HTTP 上提供服务",
+                    "level": "info" if local else "medium",
+                    "title": "只走明文 HTTP" + ("（本机/内网，通常可接受）" if local else ""),
                     "evidence": f"http://{target} 能通，https:// 连不上"
                                 f"（{tls_head.get('hint') or tls_head.get('stderr') or '无响应'}）："
-                                "内容和口令都走明文",
+                                + ("本机或内网的一个口，明文一般可以接受；真要对外开放就得补 TLS。"
+                                   if local else
+                                   "内容和口令都走明文，对外服务要补 TLS。")
+                                + "先有 https 再谈 HSTS，这条不单独算问题。",
                 })
         lowered_head = raw_head.lower()
         for header, level, note in _AIM_HEADERS:
+            # HSTS 只在已经有 https 的前提下才有意义：站还在明文上时单独报缺 HSTS，
+            # 是把"先补加密"和"再补策略"混成两条，读的人会以为要修两件事。
+            if scheme == "http" and header == "strict-transport-security":
+                continue
             if (header + ":") not in lowered_head:
                 findings.append({"level": level, "title": f"缺安全头 {header}",
                                  "evidence": note + f"（响应里没有 {header}）"})
@@ -1239,6 +1290,25 @@ def _aim_sync(request: Request, user, target: str, scheme: str = "https") -> Dic
             findings.append({"level": "info", "title": "看起来是静态站",
                              "evidence": "响应带 ETag/Last-Modified、没有 Set-Cookie："
                                          "没有后台和数据库入口，重点在配置与暴露面，不在应用漏洞"})
+
+        # 组件指纹：让服务器自己承认是哪个框架。认不出就不说话，不猜。
+        if _shiro_fingerprint(base_url):
+            checks.append({
+                "tool": "fingerprint",
+                "command": f"GET {base_url} 带一句 Cookie: rememberMe=1",
+                "success": True,
+                "exit_code": 0,
+                "duration_ms": None,
+                "stdout": "Set-Cookie: rememberMe=deleteMe（只有 Shiro 会这样处理这个 cookie）",
+                "stderr": "",
+                "hint": "",
+            })
+            findings.append({"level": "info", "title": "这是个 Apache Shiro 的站",
+                             "evidence": "发了一个无效的 rememberMe 值，服务器回了 rememberMe=deleteMe——"
+                                         "只有 Shiro 会认这个 cookie 名并这样拒绝。没带序列化数据，也没猜密钥"})
+            findings.append({"level": "low", "title": "Shiro 版本要确认到 1.2.5 以上",
+                             "evidence": "Shiro 的 rememberMe 反序列化在 1.2.4 及更早在默认密钥下出过 RCE；"
+                                         "看依赖或 pom 确认版本，够新就不用管。这一步只做识别，没有试利用"})
 
     # 3. 证书：按浏览器的方式校验一次（只有真的走 https 才谈得上证书）
     tls_port = port or 443
@@ -1311,12 +1381,26 @@ def _aim_sync(request: Request, user, target: str, scheme: str = "https") -> Dic
             "hint": "",
         })
         if not exposed:
-            findings.append({
-                "level": "info",
-                "title": "常见敏感路径没有真命中",
-                "evidence": f"探了 {len(_AIM_PATHS)} 条，其中 {excluded} 条与基线页一致（软 404 回落），"
-                            "其余状态码不是 200；没有拿到不该公开的文件",
-            })
+            status = baseline.get("status") or 0
+            if baseline.get("redirected") or 300 <= status < 400:
+                # 随便编的路径也被送去了别处（多半是登录页）。这时候"没命中"说明不了
+                # 任何事——说成"软 404 回落"是错的判读：不是没有东西，是看不进去。
+                findings.append({
+                    "level": "info",
+                    "title": "这一步被挡在门外，没有结论",
+                    "evidence": "随便编的基线路径被送去了 "
+                                + (baseline.get("final_url") or baseline.get("location") or "另一个地址")
+                                + f"（状态 {status}）：门口统一做了重定向，多半要先登录，"
+                                  "所以「路径能不能访问」测不出来。要查这一层，得用有权限的账号，"
+                                  "或者看部署里有没有配错的静态目录",
+                })
+            else:
+                findings.append({
+                    "level": "info",
+                    "title": "常见敏感路径没有真命中",
+                    "evidence": f"探了 {len(_AIM_PATHS)} 条，其中 {excluded} 条与基线页一致（软 404 回落），"
+                                "其余状态码不是 200；没有拿到不该公开的文件",
+                })
 
     # 5. 常见端口
     # 目标写成 host:port 时，它是"一台机器上的一个服务"，不是整台主机：
