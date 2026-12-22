@@ -179,6 +179,26 @@ u32 s31_clic_int_ctrl(u32 n)
     return timg_read(CLIC_CTRL_BASE + (n & 0x3fu) * 4u);
 }
 
+/*
+ * 临时关/开某一路中断。给"帧内不能被打断"的时序用（WS2812 之类）。
+ * 这期间若有 alarm 触发，pending 会留在 TIMG 的 INT_ST 里，开回来以后
+ * 中断照样进去——但 ALARM_EN 是自清零位，要等中断体重挂，
+ * 所以关得越短越好，且不要指望这期间的节拍还准。
+ */
+void s31_clic_irq_mask(u32 n)
+{
+    u32 reg = CLIC_CTRL_BASE + (n & 0x3fu) * 4u;
+
+    timg_write(reg, timg_read(reg) & ~CLIC_IE);
+}
+
+void s31_clic_irq_unmask(u32 n)
+{
+    u32 reg = CLIC_CTRL_BASE + (n & 0x3fu) * 4u;
+
+    timg_write(reg, timg_read(reg) | CLIC_IE);
+}
+
 u32 s31_timg_irq_count(void)
 {
     return s31_trap_irq_count;

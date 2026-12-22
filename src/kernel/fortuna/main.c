@@ -22,6 +22,8 @@
 #include "joint.h"
 #include "motion.h"
 
+#include "gpio_s31.h"
+
 #ifndef FORTUNA_BUILD_STAMP
 #define FORTUNA_BUILD_STAMP "unknown"
 #endif
@@ -245,6 +247,57 @@ static void s31_report_absent(void)
 }
 
 /*
+ * joint 层留了一个弱钩子 joint_hw_write，这里给 S31 提供强实现。
+ *
+ * 关键取舍：钩子只写影子变量，不直接推 WS2812。因为钩子是在控制拍里被
+ * 调用的，而推一帧 WS2812 要 30 us（2400 周期）并且必须关中断，
+ * 放在拍内会把节拍质量直接毁掉（现在的整拍才 1287 周期）。
+ * 所以拍内只记账，真正的输出放在节拍之外的空闲时间做。
+ */
+static volatile geom_i32 s31_joint_shadow[2];
+static volatile u32 s31_joint_dirty;
+
+/* 执行器侧记账：推了多少帧、最后一帧的 grb 与耗时，供心跳回显 */
+static u32 s31_led_frames;
+static u32 s31_led_grb;
+static u32 s31_led_cyc;
+
+void joint_hw_write(unsigned int id, geom_i32 q)
+{
+    if (id < 2u) {
+        s31_joint_shadow[id] = q;
+        s31_joint_dirty = 1u;
+    }
+}
+
+/* q 是 Q16.16，量程 [-0x400000, 0x400000]，线性压到 0..255 给灯用 */
+static u32 s31_q_to_level(geom_i32 q)
+{
+    geom_i32 span = 0x400000;
+    u32 t;
+
+    if (q < -span)
+        q = -span;
+    if (q > span)
+        q = span;
+
+    t = (u32)(q + span); /* 0 .. 0x800000 */
+    return (t * 255u) / 0x800000u;
+}
+
+/* 一帧：绿=关节 0，红=关节 1。GRB 顺序是灯珠自己规定的 */
+static u32 s31_show_joints(void)
+{
+    u32 grb;
+
+    grb = (s31_q_to_level(s31_joint_shadow[0]) << 16) |
+          (s31_q_to_level(s31_joint_shadow[1]) << 8);
+    s31_ws2812_send(S31_WS2812_PIN, &grb, 1u);
+    s31_joint_dirty = 0u;
+    return grb;
+}
+
+/*
  * 100 Hz 控制节拍，由 TIMG0 T0 的 10 ms 周期中断驱动。
  *
  * 断点历史（都是实测）：
@@ -296,6 +349,20 @@ static void s31_submit_goal(u32 id, unsigned char kind, unsigned char ptype,
     g.params[0].value = value;
 
     (void)motion_submit(&g);
+
+    /*
+     * 动作层 → 关节层的桥。
+     *
+     * 这条桥原来只存在于 QEMU 线的网络意图路径里（joint_move/joint_turn 由
+     * 控制协议侧调用），S31 没有网络，就没人调——实测关节值 q 全程是 0，
+     * joint_hw_write 只在开机 home 那一次被调到（帧计数 f1 卡住不动）。
+     * 一个目标发一次就够了：joint_move 只是把位移折算进 target，
+     * 真正的连续运动由 joint_tick 每拍按 JOINT_SLEW 推 q 产生。
+     */
+    if (kind == GOAL_KIND_MOVE)
+        (void)joint_move(value);
+    else
+        (void)joint_turn(value);
 }
 
 /*
@@ -358,54 +425,142 @@ static void s31_irq_loop(void)
         motion_status_get(&st);
         if (st.state == GOAL_STATE_DONE || st.state == GOAL_STATE_REJECTED) {
             goal_id++;
-            if ((goal_id & 1u) != 0u)
+            /*
+             * 必须来回走：早先一直发"走 2 m / 转 90°"是单向累加，几十拍后
+             * 关节就撞到限位，joint_tick 见 q 不再变化就不调钩子，
+             * 于是灯永远停在最后一帧——看上去像"输出挂了"，其实是演示目标写错。
+             * 现在按 +2m / +90° / -2m / -90° 循环，两个轴都在量程内往复，
+             * 灯每拍都有变化。
+             */
+            switch (goal_id & 3u) {
+            case 1u:
                 s31_submit_goal(goal_id, GOAL_KIND_MOVE, GOAL_PARAM_DISTANCE,
                                 FXONE * 2);
-            else
+                break;
+            case 2u:
                 s31_submit_goal(goal_id, GOAL_KIND_TURN, GOAL_PARAM_ANGLE,
                                 102943); /* pi/2 弧度 */
+                break;
+            case 3u:
+                s31_submit_goal(goal_id, GOAL_KIND_MOVE, GOAL_PARAM_DISTANCE,
+                                -FXONE * 2);
+                break;
+            default:
+                s31_submit_goal(goal_id, GOAL_KIND_TURN, GOAL_PARAM_ANGLE,
+                                -102943);
+                break;
+            }
         }
 
         ticks++;
         if ((ticks % S31_HEARTBEAT_TICKS) == 0u) {
             u32 imin = s31_irq_dt_min;
             u32 imax = s31_irq_dt_max;
+            /*
+             * 一拍只出一行。整行 ~104 字符在 115200 下要 9.0 ms，已经贴着
+             * 10 ms 预算；两行挤在同一拍就是 13 ms（实测 dt 13041）。
+             * 所以奇数拍打节拍行、偶数拍打执行器行，各占 9 ms 以内。
+             */
+            u32 beat = ticks / S31_HEARTBEAT_TICKS;
 
             s31_irq_dt_min = 0xffffffffu;
             s31_irq_dt_max = 0;
 
-            uart_puts("s31: tick ");
-            uart_put_u32(ticks);
-            uart_puts(" ms ");
-            uart_put_u32(s31_now_ms());
-            uart_puts(" irq ");
-            uart_put_u32(s31_timg_irq_count());
-            uart_puts(" dt ");
-            uart_put_u32(dt_min / S31_CYC_PER_US);
-            uart_puts("..");
-            uart_put_u32(dt_max / S31_CYC_PER_US);
-            uart_puts(" irqcyc ");
-            uart_put_u32(imin);
-            uart_puts("..");
-            uart_put_u32(imax);
-            uart_puts(" cost ");
-            uart_put_u32(cost_min);
-            uart_puts("..");
-            uart_put_u32(cost_max);
-            uart_puts(" mv ");
-            uart_put_u32(st.state);
-            uart_puts("/");
-            uart_put_hex((u32)st.x);
-            uart_puts("/");
-            uart_put_hex((u32)st.z);
-            uart_puts("\n");
+            if ((beat & 1u) != 0u) {
+                uart_puts("s31: tick ");
+                uart_put_u32(ticks);
+                uart_puts(" ms ");
+                uart_put_u32(s31_now_ms());
+                uart_puts(" irq ");
+                uart_put_u32(s31_timg_irq_count());
+                uart_puts(" dt ");
+                uart_put_u32(dt_min / S31_CYC_PER_US);
+                uart_puts("..");
+                uart_put_u32(dt_max / S31_CYC_PER_US);
+                uart_puts(" irqcyc ");
+                uart_put_u32(imin);
+                uart_puts("..");
+                uart_put_u32(imax);
+                uart_puts(" cost ");
+                uart_put_u32(cost_min);
+                uart_puts("..");
+                uart_put_u32(cost_max);
+                uart_puts("\n");
+            } else {
+                uart_puts("s31: led f");
+                uart_put_u32(s31_led_frames);
+                uart_puts(" grb ");
+                uart_put_hex(s31_led_grb);
+                uart_puts(" frame ");
+                uart_put_u32(s31_led_cyc);
+                uart_puts(" q ");
+                uart_put_hex((u32)s31_joint_shadow[0]);
+                uart_puts("/");
+                uart_put_hex((u32)s31_joint_shadow[1]);
+                uart_puts(" mv ");
+                uart_put_u32(st.state);
+                uart_puts("\n");
+            }
 
             dt_min = 0xffffffffu;
             dt_max = 0;
             cost_min = 0xffffffffu;
             cost_max = 0;
+
+            /*
+             * 输出放在节拍之外：一帧 115 us，在 10 ms 的空闲里不心疼。
+             * 帧照推，回显交给下一拍的执行器行，这里不打字。
+             */
+            if (s31_joint_dirty != 0u) {
+                u32 lc0 = s31_cycles32();
+
+                s31_led_grb = s31_show_joints();
+                /* 必须在返回后立刻取：放进打印里会把串口时间也算进帧长 */
+                s31_led_cyc = s31_cycles32() - lc0;
+                s31_led_frames++;
+            }
         }
     }
+}
+
+/*
+ * 开机扫灯：绿、红两路一起从 0 爬到 255 再回 0，24 步、每步 60 ms。
+ *
+ * 串口只能证明"帧已经发出去了"，灯珠有没有收到、锁存对不对、这颗是不是
+ * WS2812，只有眼睛能证。所以开机先做一次渐变，人看一眼就知道执行器通没通。
+ */
+static void s31_led_sweep(void)
+{
+    u32 step;
+    u32 fmin = 0xffffffffu;
+    u32 fmax = 0;
+
+    for (step = 0; step < 24u; step++) {
+        u32 level;
+        u32 grb;
+        u32 lc0;
+        u32 lc1;
+
+        level = (step < 12u) ? (step * 255u) / 11u : ((23u - step) * 255u) / 11u;
+        grb = (level << 16) | (level << 8);
+
+        lc0 = s31_cycles32();
+        s31_ws2812_send(S31_WS2812_PIN, &grb, 1u);
+        lc1 = s31_cycles32();
+
+        if ((lc1 - lc0) < fmin)
+            fmin = lc1 - lc0;
+        if ((lc1 - lc0) > fmax)
+            fmax = lc1 - lc0;
+
+        s31_busy_wait_us(60000u);
+    }
+
+    uart_puts("s31: led sweep 24 step frame ");
+    uart_put_u32(fmin);
+    uart_puts("..");
+    uart_put_u32(fmax);
+    uart_puts(" cyc\n");
 }
 
 int main(void)
@@ -455,7 +610,59 @@ int main(void)
     geometry_selftest();
     s31_report_absent();
 
+    /*
+     * 引脚路径自证：把 WS2812 数据线配成 GPIO 输出后，写 1 读回 1、
+     * 写 0 读回 0。这一步不依赖任何外部器件——如果读回来的值不跟着变，
+     * 说明 MCU_SEL/FUN_IE/ENABLE 里有一步没生效，后面推灯全是空谈。
+     */
+    s31_gpio_out_init(S31_WS2812_PIN);
+    s31_gpio_set(S31_WS2812_PIN, 1);
+    {
+        u32 hi = s31_gpio_get(S31_WS2812_PIN);
+
+        s31_gpio_set(S31_WS2812_PIN, 0);
+        uart_puts("s31: gpio60 out hi=");
+        uart_put_u32(hi);
+        uart_puts(" lo=");
+        uart_put_u32(s31_gpio_get(S31_WS2812_PIN));
+        uart_puts("\n");
+    }
+
     uart_puts("s31: 100 Hz control tick from TIMG0 T0 irq (10 ms), loop consumes ticks\n");
+
+    /*
+     * 基线自证：单次 GPIO 写、单灯帧各要多少周期。
+     * 这两个数是后面每次改动的对照组——换编译器、改优化等级、动 gpio_s31.c，
+     * 都会在这两行里露头。之前"帧 2.7 ms"的假象就是这两行拆出来的：
+     * 写一次 22 周期（正常）、复位 6413 周期（正常），问题不在驱动在测法。
+     */
+    {
+        u32 t0;
+        u32 t1;
+        u32 i;
+        u32 frame = 0x00007fu;
+
+        t0 = s31_cycles32();
+        for (i = 0; i < 1000u; i++)
+            s31_gpio_set(S31_WS2812_PIN, (int)(i & 1u));
+        t1 = s31_cycles32();
+        uart_puts("s31: baseline gpio_set = ");
+        uart_put_u32((t1 - t0) / 1000u);
+        uart_puts(" cyc/write\n");
+
+        t0 = s31_cycles32();
+        s31_ws2812_send(S31_WS2812_PIN, &frame, 1u);
+        t1 = s31_cycles32();
+        uart_puts("s31: baseline ws2812 1led = ");
+        uart_put_u32(t1 - t0);
+        uart_puts(" cyc, ");
+        uart_put_u32((t1 - t0 - 6400u) / 24u);
+        uart_puts(" cyc/bit\n");
+    }
+
+    /* 扫一遍灯：这一步是给人眼看的，串口只能记录它花了多少周期 */
+    s31_led_sweep();
+
     s31_irq_loop();
     return 0;
 }

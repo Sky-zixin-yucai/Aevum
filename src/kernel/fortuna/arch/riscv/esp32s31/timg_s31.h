@@ -56,4 +56,8 @@ u32 s31_clic_info(void);
 u32 s31_clic_thresh(void);
 u32 s31_clic_int_ctrl(u32 n);
 
+/* 临时关/开某一路 CLIC 中断（帧内时序保护用），见 .c 里的注意事项。 */
+void s31_clic_irq_mask(u32 n);
+void s31_clic_irq_unmask(u32 n);
+
 #endif
