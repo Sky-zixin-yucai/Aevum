@@ -1085,6 +1085,44 @@ def _sniff_service(host: str, port: int, timeout: float = 4.0) -> Dict[str, Any]
     return {"kind": kind, "banner": banner[:160], "note": ""}
 
 
+# 页面自己写着的组件名/版本，比任何猜测都硬。只认这些明确的写法，认不出就不说话。
+_HTML_SIGNS = (
+    (re.compile(r"Apache Tomcat/(\d+(?:\.\d+)+)", re.I), "Apache Tomcat"),
+    (re.compile(r"Powered by\s*(?:<a[^>]*>)?\s*ThinkPHP\s*/?\s*(\d+(?:\.\d+)+)?", re.I), "ThinkPHP"),
+    (re.compile(r"Drupal\s+(\d+\.\d+)", re.I), "Drupal"),
+    (re.compile(r"<title>\s*Solr Admin", re.I), "Apache Solr"),
+    (re.compile(r"<title>\s*ActiveMQ", re.I), "Apache ActiveMQ"),
+    (re.compile(r"Dashboard\s*\[Jenkins\]", re.I), "Jenkins"),
+    (re.compile(r"<title>\s*WebLogic Server Administration Console", re.I), "Oracle WebLogic"),
+    (re.compile(r"<title>\s*Nexus Repository Manager", re.I), "Nexus Repository"),
+)
+
+
+def _fingerprint_html(url: str, timeout: float = 8.0) -> List[Dict[str, str]]:
+    """从首页本身认组件与版本：页面标题/正文里写着什么就报什么。"""
+    import urllib.error
+    import urllib.request
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "MrHua-Aim/1.0 (self-asset check)"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read(200000).decode("utf-8", "ignore")
+    except Exception:
+        return []
+    hits: List[Dict[str, str]] = []
+    seen = set()
+    for pattern, product in _HTML_SIGNS:
+        match = pattern.search(body)
+        if not match or product in seen:
+            continue
+        seen.add(product)
+        version = ""
+        if match.groups():
+            version = str(match.group(1) or "").strip()
+        hits.append({"product": product, "version": version, "match": match.group(0)[:120].strip()})
+    return hits
+
+
 def _is_local_target(host: str) -> bool:
     """目标是本机/内网吗——判断"只有明文 HTTP"该报多重时要用。"""
     name = (host or "").strip().lower().strip("[]")
@@ -1290,6 +1328,27 @@ def _aim_sync(request: Request, user, target: str, scheme: str = "https") -> Dic
             findings.append({"level": "info", "title": "看起来是静态站",
                              "evidence": "响应带 ETag/Last-Modified、没有 Set-Cookie："
                                          "没有后台和数据库入口，重点在配置与暴露面，不在应用漏洞"})
+
+        # 组件指纹先从首页读：页面自己写着的组件名和版本，比任何推测都硬。
+        for hit in _fingerprint_html(base_url):
+            label = hit["product"] + ((" " + hit["version"]) if hit["version"] else "")
+            checks.append({
+                "tool": "fingerprint",
+                "command": f"GET {base_url} 读首页标题/正文",
+                "success": True,
+                "exit_code": 0,
+                "duration_ms": None,
+                "stdout": f"{label}　命中「{hit['match']}」",
+                "stderr": "",
+                "hint": "",
+            })
+            findings.append({
+                "level": "info",
+                "title": f"组件指纹：{label}",
+                "evidence": f"首页里就写着「{hit['match']}」——不是猜的。"
+                            + ("版本号对外可见，能缩小别人的试错范围：升级，或把默认页换掉，线索就少一条。"
+                               if hit["version"] else ""),
+            })
 
         # 组件指纹：让服务器自己承认是哪个框架。认不出就不说话，不猜。
         if _shiro_fingerprint(base_url):

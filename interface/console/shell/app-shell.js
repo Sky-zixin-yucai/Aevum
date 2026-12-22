@@ -3945,7 +3945,10 @@ const win = document.getElementById('win-' + id);
                     const m = cleaned.match(/^([A-Za-z]{2,10}|[\u4e00-\u9fa5]{1,4})[\s　]+(\S+)$/);
                     if (m) {
                         const key = DISPATCH_ALIAS[m[1]] || m[1].toLowerCase();
-                        const target = m[2].replace(/[。；;，、,]+$/, '');
+                        // 协议是模型猜的，不是事实：剥掉，让本机自己按实测选。
+                        // 它只该说清「查谁」，不该替执行端决定走哪个口。
+                        const target = m[2].replace(/[。；;，、,]+$/, '')
+                            .replace(/^[a-z]+:\/\//i, '');
                         if (DISPATCH_CAPS[key] && target) {
                             found.push({capability: key, target: target});
                             return;
@@ -4046,8 +4049,9 @@ const win = document.getElementById('win-' + id);
                 // 这是"决策方换成 AI，签字权还在人"——它只提议，不代跑。
                 let html = '<div style="font-size:0.82rem;color:#6b5b95;margin-bottom:6px;">'
                          + 'AI 写了 ' + lines.length + ' 条调度语句（决策方是模型，执行仍在本机）。'
-                         + '它不知道工具叫什么，也不碰命令。确认后才跑。</div>';
-                html += '<div style="display:flex;flex-direction:column;gap:4px;">';
+                         + '它不知道工具叫什么，也不碰命令。确认后才跑。'
+                         + '<br><span style="color:#8c8c8c;font-size:0.76rem;">'
+                         + '目标里不带协议：走 http 还是 https，由本机实测决定，不让模型替它猜。</span></div>';                html += '<div style="display:flex;flex-direction:column;gap:4px;">';
                 lines.forEach(function (l) {
                     html += '<div style="font-size:0.78rem;color:#262626;padding:4px 8px;background:#fafafa;'
                          + 'border-left:3px solid #b39ddb;border-radius:4px;">'
