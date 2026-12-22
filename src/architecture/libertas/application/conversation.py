@@ -161,6 +161,14 @@ class ConversationService:
             self.last_thinking = str(result.get("thinking") or "").strip()
             reply = str(result.get("text") or "").strip()
             if reply:
+                # 联网查过就把出处摊在回复末尾：正文里的 [编号] 要靠它才能对上，
+                # 不给清单等于让他只能信我。没有来源就不加这段。
+                sources = result.get("sources") or []
+                if sources:
+                    lines = ["", "来源（本机现查，%s）：" % time.strftime("%H:%M")]
+                    for index, item in enumerate(sources, 1):
+                        lines.append("[%d] %s — %s" % (index, item.get("title") or "", item.get("url") or ""))
+                    reply = reply + "\n".join(lines)
                 return reply, ""
             return (self._rule_reply(text) or "云端返回了空回复。"), "云端没有给出内容，上面这条来自本地规则"
 

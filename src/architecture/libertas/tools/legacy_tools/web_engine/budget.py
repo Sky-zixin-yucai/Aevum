@@ -46,6 +46,8 @@ from ..web_search import (
     BROWSER_PRESETS, SEARCH_ENGINES, SEARCH_BACKENDS
 )
 from .constants import *
+# _MIN_TIMEOUT 以下划线开头，* 导出带不出来，这里单独导一次，否则 _split_timeout 一调就 NameError。
+from .constants import _MIN_TIMEOUT
 from .budget import *
 from .cache import *
 

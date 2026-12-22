@@ -54,7 +54,7 @@ def search_and_summarize(query: str, max_results: int = 8, fetch_top: int = 3, m
             except Exception:
                 pass
 
-    from .web_engine import _MIN_TIMEOUT
+    from ..web_engine.constants import _MIN_TIMEOUT
     _deadline = (None if not total_timeout or total_timeout <= 0
                  else time.time() + float(total_timeout))
 

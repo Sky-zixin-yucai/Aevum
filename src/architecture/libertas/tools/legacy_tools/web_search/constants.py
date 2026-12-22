@@ -68,6 +68,7 @@ SEARCH_ENGINES = {
     "duckduckgo": {"name": "DuckDuckGo", "url": "https://html.duckduckgo.com/html/", "param": "q"},
     "ddg_html": {"name": "DDG HTML", "url": "https://html.duckduckgo.com/html/", "param": "q"},
     "baidu": {"name": "百度", "url": "https://www.baidu.com/s", "param": "wd"},
+    "so360": {"name": "360搜索", "url": "https://www.so.com/s", "param": "q"},
     "brave": {"name": "Brave", "url": "https://search.brave.com/search", "param": "q"},
     "mojeek": {"name": "Mojeek", "url": "https://www.mojeek.com/search", "param": "q"},
     "qwant": {"name": "Qwant", "url": "https://www.qwant.com/", "param": "q"},
@@ -78,10 +79,10 @@ SEARCH_ENGINES = {
 }
 
 _REDIRECT_DOMAINS = [
-    "baidu.com/link", "www.baidu.com/link",
-    "baidu.com/baidu.php", "www.baidu.com/baidu.php",
+    "baidu.com/link", "www.baidu.com/link", "baidu.com/baidu.php", "www.baidu.com/baidu.php",
     "google.com/url", "www.google.com/url",
     "bing.com/ck/a", "www.bing.com/ck/a",
+    "so.com/link", "www.so.com/link",
 ]
 
 _PAGE_FETCH_TIMEOUT = 20

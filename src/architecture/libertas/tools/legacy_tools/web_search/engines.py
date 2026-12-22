@@ -2,6 +2,7 @@
 """
 外部网页搜索与抓取工具 - 多后端支持，高可靠性
 """
+import base64
 import re
 import time
 import threading
@@ -35,10 +36,33 @@ from .constants import *
 from .session import *
 
 
+def _unwrap_bing_url(url: str) -> str:
+    """Bing 常把真实地址包进 /ck/a?...&u=a1<base64url>。这种包装链接不能直接引用，
+    也不能当结果地址回给调用方，必须解回原始 URL；解不出来就原样返回，由调用方判断。"""
+    match = re.search(r"[?&](?:amp;)?u=a1([A-Za-z0-9_\-]+)", url or "")
+    if not match:
+        return url
+    raw = match.group(1)
+    raw += "=" * (-len(raw) % 4)
+    try:
+        real = base64.urlsafe_b64decode(raw).decode("utf-8", "replace")
+    except Exception:
+        return url
+    return real if real.startswith("http") else url
+
+
 def _search_bing(query: str, max_results: int = 8) -> List[Dict]:
     results = []
     url = "https://www.bing.com/search"
-    params = {"q": query, "count": max_results, "setlang": "zh-CN"}
+    # 语种要跟着查询走：中文查询才带 setlang=zh-CN；英文查询若也带，Bing 会按中文语境
+    # 把长查询改写成"第一个词"的泛结果（实测搜 docker desktop 4.103 release notes 会回
+    # Docker 首页 + 菜鸟教程）。英文查询走 mkt=en-US + ensearch=1，结果才对得上。
+    params: Dict[str, object] = {"q": query, "count": max_results}
+    if re.search(r"[\u4e00-\u9fff]", query):
+        params["setlang"] = "zh-CN"
+    else:
+        params["mkt"] = "en-US"
+        params["ensearch"] = "1"
     resp = _safe_get(url, params=params, headers=get_browser_headers())
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
@@ -48,7 +72,7 @@ def _search_bing(query: str, max_results: int = 8) -> List[Dict]:
         if not title_el:
             continue
         title = title_el.get_text(strip=True)
-        href = title_el.get("href", "")
+        href = _unwrap_bing_url(title_el.get("href", ""))
         snippet = snippet_el.get_text(strip=True) if snippet_el else ""
         if title and href and href.startswith("http"):
             results.append({"title": title, "url": href, "snippet": snippet})
@@ -126,6 +150,41 @@ def _search_google(query: str, max_results: int = 8) -> List[Dict]:
             break
     return results
 
+def _search_so360(query: str, max_results: int = 8) -> List[Dict]:
+    """360 搜索。国内可达，中英混合查询的相关性明显好于百度（实测「docker 最新稳定版本」
+    百度会飘到抖音/内核漏洞，360 直接给版本下载页）。真实地址在 a[data-mdurl] 上。"""
+    results = []
+    headers = get_browser_headers()
+    headers["Accept-Language"] = "zh-CN,zh;q=0.9"
+    resp = _safe_get("https://www.so.com/s", params={"q": query, "pn": 1}, headers=headers)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+    for item in soup.select("li.res-list"):
+        link = item.select_one("h3 a")
+        if not link:
+            continue
+        title = link.get_text(strip=True)
+        href = str(link.get("data-mdurl") or link.get("href") or "").strip()
+        if not title or not href.startswith("http") or "so.com/link" in href:
+            continue
+        snippet_el = item.select_one("p.res-desc, .res-desc, .res-comm-con p")
+        snippet = snippet_el.get_text(strip=True) if snippet_el else ""
+        results.append({"title": title, "url": href, "snippet": snippet})
+        if len(results) >= max_results:
+            break
+    return results
+
+
+_BAIDU_INTERNAL = (
+    "recommend_list.baidu.com", "nourl.ubs.baidu.com",
+    "baidu.com/link?", "baidu.com/s?", "baidu.com/from=",
+)
+
+
+def _is_baidu_internal(url: str) -> bool:
+    return any(part in (url or "") for part in _BAIDU_INTERNAL)
+
+
 def _search_baidu(query: str, max_results: int = 8) -> List[Dict]:
     results = []
     url = "https://www.baidu.com/s"
@@ -145,10 +204,13 @@ def _search_baidu(query: str, max_results: int = 8) -> List[Dict]:
         # 过滤无效URL：只保留http/https开头的
         if not href or not href.startswith("http"):
             continue
-        # 过滤百度内部链接（搜索设置、登录等）
-        if any(x in href for x in ["baidu.com/link?url=", "baidu.com/s?", "baidu.com/from="]):
-            if "baidu.com/link?url=" not in href:
-                continue
+        # 结果容器的 mu 属性就是真实地址（简书、公众号等直接可读），比 /link?url=
+        # 包装可靠；拿不到才退回 href，交给下面的解析兜底。纯百度内部推荐位丢掉。
+        mu = str(item.get("mu") or "").strip()
+        if mu.startswith("http") and not _is_baidu_internal(mu):
+            href = mu
+        elif _is_baidu_internal(href) and "baidu.com/link?" not in href:
+            continue
         snippet_el = item.select_one(
             ".c-abstract, .content-right_8Zs40, span.content-right_2s-H4, "
             "div.c-span-last, span.content-right_8Zs40, [class*=content-right]"

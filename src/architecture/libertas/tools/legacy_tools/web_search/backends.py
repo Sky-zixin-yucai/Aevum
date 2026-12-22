@@ -32,11 +32,12 @@ if HAS_REQUESTS:
     except Exception:
         pass
 from .engines import *
-from .engines import (_search_baidu, _search_bing, _search_brave, _search_ddg_html, _search_duckduckgo, _search_ecosia, _search_google, _search_mojeek, _search_qwant, _search_startpage, _search_wikipedia, _search_yahoo, _search_yandex)
+from .engines import (_search_baidu, _search_bing, _search_brave, _search_ddg_html, _search_duckduckgo, _search_ecosia, _search_google, _search_mojeek, _search_qwant, _search_so360, _search_startpage, _search_wikipedia, _search_yahoo, _search_yandex)
 
 
 SEARCH_BACKENDS = {
     "bing": _search_bing,
+    "so360": _search_so360,
     "google": _search_google,
     "duckduckgo": _search_duckduckgo,
     "baidu": _search_baidu,

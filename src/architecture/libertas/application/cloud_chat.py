@@ -205,6 +205,103 @@ THINKING_INSTRUCTION = (
     "正式回答里不要再出现 <thinking> 标签。"
 )
 
+# 这几类话说明对方要的是"现在网上有什么"，不是模型记忆里的东西。
+# 只在明确要联网时才检索：默认每次都搜会让普通对话也变慢、也白白把关键词送出去。
+_WEB_HINTS = (
+    "搜索", "搜一下", "搜搜", "帮我搜", "上网", "联网", "查一下", "查查",
+    "最新", "官网", "文档", "教程", "攻略", "资料", "出处",
+)
+
+
+def _needs_web(text: str) -> bool:
+    t = str(text or "").strip()
+    if not t or t.startswith(("!", "！")):
+        return False  # 表首感叹号是本机命令，不联网
+    low = t.lower()
+    if "http://" in low or "https://" in low or low.startswith("www."):
+        return True
+    return any(hint in t for hint in _WEB_HINTS)
+
+
+def _clean_query(text: str) -> str:
+    """把人话压成查询词：去掉「帮我搜索」这类动词头和「是多少/吗/？」这类尾巴。
+
+    不洗的话引擎会拿整句去匹配，实测「搜索 docker 最新稳定版本是多少」会返回
+    主题聚合页和短视频站，把真正的版本页挤掉。
+    """
+    q = str(text or "").strip()
+    q = re.sub(r"^(帮我|请|麻烦|给我|你)?\s*(搜索|搜一下|搜搜|搜|查一下|查查|上网查|联网查|上网|联网)"
+               r"(一下)?\s*[，,：:、]?\s*", "", q)
+    q = re.sub(r"(是多少|是什么|怎么样|怎么弄|吗|呢|吧|？|\?|。|！|!)+$", "", q)
+    return (q.strip() or str(text or "").strip())[:120]
+
+
+# 这些站点在搜索结果里只会有标题党聚合页/短视频，进正文等于往模型嘴里塞噪声。
+_JUNK_HOSTS = ("douyin.com", "360kan.com", "haokan.baidu.com", "kuaishou.com")
+
+
+def _is_junk(url: str) -> bool:
+    return any(host in (url or "") for host in _JUNK_HOSTS)
+
+
+def web_context(user_text: str, max_results: int = 4, fetch_chars: int = 1200) -> Dict[str, Any]:
+    """本机现查现抓，拼成一段带出处的话交给模型。
+
+    查不到就返回空，不编、不拿模型记忆顶上。返回：
+      {"text": 注入文本, "sources": [{title,url}], "error": 人话原因(可空)}
+    """
+    try:
+        from libertas.tools.legacy_tools.web_search import web_search, fetch_page_content
+    except Exception as exc:
+        return {"text": "", "sources": [], "error": "搜索模块不可用：%s" % exc}
+
+    query = _clean_query(user_text)
+    try:
+        raw = web_search(query, max_results=max_results + 2)
+    except Exception as exc:
+        return {"text": "", "sources": [], "error": "搜索失败：%s" % exc}
+
+    results = [r for r in (raw or [])
+               if isinstance(r, dict) and r.get("url") and not r.get("error") and not _is_junk(r.get("url"))]
+    results = results[:max_results]
+    if not results:
+        reason = ""
+        if raw and isinstance(raw[0], dict):
+            reason = str(raw[0].get("error") or "")
+        return {"text": "", "sources": [], "error": reason or "搜索没有结果"}
+
+    lines = [
+        "【本机联网检索】下面这些是你这台机器刚刚现查、现抓的内容，不是模型记忆，"
+        "时间 %s，查询词「%s」：" % (time.strftime("%Y-%m-%d %H:%M"), query),
+    ]
+    sources: List[Dict[str, str]] = []
+    for index, item in enumerate(results, 1):
+        title = str(item.get("title") or "").strip()[:120]
+        url = str(item.get("url") or "").strip()
+        snippet = str(item.get("snippet") or "").strip()[:300]
+        sources.append({"title": title, "url": url})
+        lines.append("[%d] %s — %s" % (index, title, url))
+        if snippet:
+            lines.append("    " + snippet)
+
+    body = ""
+    try:
+        page = fetch_page_content(sources[0]["url"], max_chars=fetch_chars, timeout=8)
+        body = str(page.get("content") or "").strip()
+    except Exception:
+        body = ""
+    if body:
+        lines.append("【网页正文节选】%s" % sources[0]["url"])
+        lines.append(body[:fetch_chars])
+    else:
+        lines.append("（没抓到网页正文，只有上面的标题与摘要。）")
+
+    lines.append(
+        "回答里涉及事实的部分只能引用上面这些内容，并在句末用 [编号] 标出出处；"
+        "上面没写的，就说「这次没查到」，不要用记忆补。"
+    )
+    return {"text": "\n".join(lines), "sources": sources, "error": ""}
+
 
 def _split_thinking(raw: str):
     """把回复里的 <thinking> 段拆出来：返回 (思考, 正文)。"""
@@ -218,7 +315,7 @@ def _split_thinking(raw: str):
 
 
 def chat_once(user_text: str, system_prompt: str = "", timeout: int = 90,
-              want_thinking: bool = True) -> Dict[str, Any]:
+              want_thinking: bool = True, allow_web: bool = True) -> Dict[str, Any]:
     """发一次云端对话。
 
     返回 dict：
@@ -244,6 +341,18 @@ def chat_once(user_text: str, system_prompt: str = "", timeout: int = 90,
     messages: List[Dict[str, str]] = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
+
+    # 联网检索放在模型之前、本机里做完：模型拿到的只是"查到了什么"，
+    # 它自己不联网、也没有搜索工具可调。查不到就如实告诉它"没查到"。
+    web: Dict[str, Any] = {"text": "", "sources": [], "error": ""}
+    if allow_web and _needs_web(user_text):
+        web = web_context(user_text)
+        if web.get("text"):
+            messages.append({"role": "system", "content": web["text"]})
+            _log("联网检索 ——> %d 条来源，注入 %d 字" % (len(web.get("sources") or []), len(web["text"])))
+        elif web.get("error"):
+            _log("联网检索 ——> 没结果：%s" % web["error"])
+
     messages.append({"role": "user", "content": user_text})
 
     payload = {
@@ -328,4 +437,5 @@ def chat_once(user_text: str, system_prompt: str = "", timeout: int = 90,
         "endpoint": endpoint,
         "model": model,
         "elapsed_ms": int(elapsed_ms),
+        "sources": web.get("sources") or [],
     }

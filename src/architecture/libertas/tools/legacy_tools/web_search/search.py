@@ -34,6 +34,12 @@ if HAS_REQUESTS:
 from .constants import *
 from .session import *
 from .redirects import *
+# 包初始化只会把函数补进各模块命名空间（__init__._link_functions），
+# SEARCH_BACKENDS 是 dict 不会被补，必须在这里自己导一次，否则 web_search() 一进就 NameError。
+from .backends import SEARCH_BACKENDS
+# 下划线开头的名字 not 被 * 导入，而 set_search_engine 改的是 session 里的全局量，
+# 所以这里拿模块本身、每次调用时读当下值，切引擎才能立刻生效。
+from . import session as _session_mod
 
 
 def web_search(query: str, max_results: int = 8, backend: str = "auto") -> List[Dict]:
@@ -41,15 +47,22 @@ def web_search(query: str, max_results: int = 8, backend: str = "auto") -> List[
         return [{"error": "缺少 requests 或 beautifulsoup4 依赖"}]
     backends = []
     if backend == "auto":
-        # 优先使用用户选择的搜索引擎，然后依次回退
-        primary = SEARCH_BACKENDS.get(_current_search_engine, _search_bing)
-        fallback_order = [primary]
-        for fn in [_search_bing, _search_ddg_html, _search_mojeek, _search_google,
-                   _search_duckduckgo, _search_qwant, _search_yahoo,
-                   _search_brave, _search_ecosia, _search_startpage, _search_yandex,
-                   _search_baidu,  # 百度放最后：中文拆词问题严重
-                   _search_wikipedia]:
-            if fn not in fallback_order:
+        # 实测（2026-12-22，本机直连）：中文查询百度相关性最好，Bing 会把长中文查询
+        # 改写成第一个词的泛结果；英文查询反过来，百度对纯英文几乎不给结果、只回占位页。
+        # 所以默认按语种挑首选引擎；用户在设置里显式选过（非默认 bing）则尊重用户。
+        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", query or ""))
+        picked = SEARCH_BACKENDS.get(getattr(_session_mod, "_current_search_engine", ""), None)
+        if picked is _search_bing:
+            picked = None  # bing 是出厂默认值，不代表用户主动选过
+        preferred = [_search_so360, _search_baidu, _search_bing] if has_cjk else [_search_bing, _search_so360, _search_baidu]
+        fallback_order = [picked] if picked else []
+        for fn in list(preferred) + [
+            _search_ddg_html, _search_mojeek, _search_google,
+            _search_duckduckgo, _search_qwant, _search_yahoo,
+            _search_brave, _search_ecosia, _search_startpage, _search_yandex,
+            _search_wikipedia,
+        ]:
+            if fn and fn not in fallback_order:
                 fallback_order.append(fn)
         backends = fallback_order
     elif backend in SEARCH_BACKENDS:
@@ -118,7 +131,10 @@ def fetch_page_content(url: str, max_chars: int = 5000, timeout: int = 20) -> Di
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
 
-    from .web_engine import _MIN_TIMEOUT, _split_timeout
+    # 这两个名字以下划线开头，包级 __init__ 的 * 导出带不出来，只能从各自子模块拿；
+    # 顺带修正包路径：web_engine 是 web_search 的兄弟包，不是子包。
+    from ..web_engine.constants import _MIN_TIMEOUT
+    from ..web_engine.budget import _split_timeout
 
     _deadline = time.time() + max(1.0, float(timeout))
 
@@ -136,7 +152,7 @@ def fetch_page_content(url: str, max_chars: int = 5000, timeout: int = 20) -> Di
     # ===== 优先使用无头浏览器（真正打开页面、等JS渲染完成） =====
     pw_result = None
     try:
-        from .web_engine import fetch_with_playwright
+        from ..web_engine import fetch_with_playwright
         if _has_budget():
             pw_result = fetch_with_playwright(url, timeout=int(max(1.0, _left()) * 1000),
                                               wait_until="networkidle", deadline=_deadline)
@@ -280,7 +296,7 @@ def fetch_page_content(url: str, max_chars: int = 5000, timeout: int = 20) -> Di
 
     # 回退策略0: Playwright真实浏览器（能过反爬、执行JS）
     try:
-        from .web_engine import fetch_with_playwright
+        from ..web_engine import fetch_with_playwright
         pw_result = None
         if _has_budget():
             pw_result = fetch_with_playwright(url, timeout=int(max(1.0, _left()) * 1000),
