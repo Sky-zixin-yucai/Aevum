@@ -109,6 +109,7 @@ const server = http.createServer((req, res) => {
         else if (j.op === 'goal' && isFinite(j.x) && isFinite(j.z)) line = 'goal ' + j.x + ' ' + j.z + '\n';
         else if (j.op === 'free') line = 'free\n';
         else if (j.op === 'reward') line = 'reward\n';
+        else if (j.op === 'punish') line = 'punish\n';
         else if (j.op === 'talk' && isFinite(j.id)) {
           const n = Math.max(1, Math.min(24, Math.floor(j.n || 8)));
           line = 'talk ' + Math.floor(j.id) + ' ' + n + '\n';

@@ -7,6 +7,7 @@ static struct {
     struct joint_desc desc[JOINT_MAX];
     geom_i32 q[JOINT_MAX];
     geom_i32 target[JOINT_MAX];
+    geom_i32 slew;   /* 每拍最多走多少；默认 0.1，机器可以按自己的速度改 */
     unsigned int count;
     unsigned int tick;
     int bound;
@@ -39,6 +40,7 @@ void joint_init(void)
     joint.count = 0;
     joint.tick = 0;
     joint.bound = 0;
+    joint.slew = JOINT_SLEW;
     for (i = 0; i < JOINT_MAX; i++) {
         joint.desc[i].id = (unsigned char)i;
         joint.desc[i].axis = JOINT_AXIS_ROTARY;
@@ -73,6 +75,10 @@ int joint_bind(const struct joint_desc *desc, unsigned int count)
 
     joint.count = count;
     joint.bound = 1;
+    /* 没走 joint_init 就 bind 的调用方（host 测试里就是这样）也得有个非零步长，
+       否则 q 一步都不动，q == target 的断言会挂 */
+    if (joint.slew == 0)
+        joint.slew = JOINT_SLEW;
     for (i = 0; i < count; i++) {
         joint.desc[i] = desc[i];
         joint.q[i] = clamp_joint(desc[i].home, desc[i].min, desc[i].max);
@@ -193,11 +199,12 @@ void joint_tick(void)
 
     for (i = 0; i < joint.count; i++) {
         geom_i32 diff = joint.target[i] - joint.q[i];
+        geom_i32 slew = joint.slew;
 
-        if (diff > JOINT_SLEW)
-            joint.q[i] += JOINT_SLEW;
-        else if (diff < -JOINT_SLEW)
-            joint.q[i] -= JOINT_SLEW;
+        if (diff > slew)
+            joint.q[i] += slew;
+        else if (diff < -slew)
+            joint.q[i] -= slew;
         else
             joint.q[i] = joint.target[i];
 
@@ -224,6 +231,20 @@ void joint_status_get(struct joint_status *out)
 int joint_bound(void)
 {
     return joint.bound;
+}
+
+/*
+ * 每拍走多快。默认 0.1（10 m/s，是"命令折算"的量级，不是机器能跑的速度）。
+ * 真机要按自己的身体定：S31 上取 0.005，即 0.5 m/s、28.6°/s——一步 0.3 m
+ * 用 0.6 秒，眼睛能看清"它正在走过去"，而不是瞬移。
+ */
+void joint_set_slew(geom_i32 per_tick)
+{
+    if (per_tick <= 0)
+        per_tick = 1;
+    if (per_tick > JOINT_FXONE)
+        per_tick = JOINT_FXONE;
+    joint.slew = per_tick;
 }
 
 unsigned int joint_count(void)

@@ -318,11 +318,14 @@ void mem_npc_credit(mem_fx level)
         credit_gap--;
     if (!credit_ready)
         return;
-    /* 1.0 是基线。只认明确的好事（到点、进休息），不认进度：
+    /* 1.0 是基线。只认明确的事件（到点、进休息），不认进度：
        进度是控制层的功劳，同一份信号喂两层就是重复记账，二十拍就能把
-       这张手写的表涂花。 */
+       这张手写的表涂花。
+       基线两侧都算数：0.5 是"这样不对"（punish），1.5 是"这样对"（reward）。
+       只有正的一侧时，这张表只会被拉向一个方向，学不到"别这么干"——负侧
+       走同一条路，只差符号。 */
     over = mem_sub(level, MEM_FX_ONE);
-    if (over < MEM_NPC_EVENT)
+    if (over < MEM_NPC_EVENT && over > -MEM_NPC_EVENT)
         return;
     if (credit_gap > 0u)
         return;
@@ -330,6 +333,8 @@ void mem_npc_credit(mem_fx level)
     r = (mem_i64)over;
     if (r > 32768)
         r = 32768;
+    if (r < -32768)
+        r = -32768;
     for (d = 0; d < MEM_DRIVES; d++) {
         mem_i64 dw = r * (mem_i64)credit_dev[d] / 65536;
         mem_i64 v;

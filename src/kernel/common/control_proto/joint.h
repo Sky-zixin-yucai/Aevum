@@ -54,6 +54,10 @@ void joint_status_get(struct joint_status *out);
 int joint_bound(void);
 unsigned int joint_count(void);
 
+/* 每拍最多走多少（Q16.16）。默认 0.1；机器按自己的速度改，别让"命令折算"
+   冒充"机器能跑多快"。 */
+void joint_set_slew(geom_i32 per_tick);
+
 /* BSP hook: write one joint target/position.  Default is a no-op. */
 void joint_hw_write(unsigned int id, geom_i32 q);
 

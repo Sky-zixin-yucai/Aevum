@@ -52,6 +52,9 @@ REISSUE_GAP = 0.5
 EMIT_HZ = 50.0
 SMOOTH_TAU = 0.07          # 秒：抹平的时间常数，滞后约 70 ms
 
+# 场地：main() 里用 forest() 算一次，页面画它、板子躲它，同一批树
+TREES = []
+
 
 def forest(world=14.0, seed=20261205):
     """同一片林子：照 driver.c 里 place_forest 的口径，一个数不差地重算一遍。
@@ -122,12 +125,17 @@ class Board(object):
         self.goal_taken = 0
         self.seen_pose = False
         self.last_rx = 0.0
-        self.target = None     # (r, theta) 或者 None
+        self.target = None     # (x, z, t) 页面给的那一点，None = 没有靶
+        self.arrived = 0       # 板子自己记的到点次数
+        self.task_on = 0
         self.rewards = 0
+        self.punished = 0
         self.speed = 0.0
         self.last_emit = None
         self.disp = None       # 抹平后的显示位置 [x, z, h, tx, tz]
         self.closing = False
+        self.n_emit = 0
+        self.obs_on = False    # 上一拍有没有把树报下去（0 = 视野里没有）
 
         # 板子那 20 Hz 的样本，只留最近几条；吐帧时朝最新的一条靠近
         self.hist = collections.deque(maxlen=4)
@@ -199,6 +207,23 @@ class Board(object):
                         self.goal_taken = int(f[i + 1])
                     except ValueError:
                         pass
+                elif tok == 'tk' and i + 1 < len(f):
+                    try:
+                        self.task_on = int(f[i + 1])
+                    except ValueError:
+                        pass
+                elif tok == 'arr' and i + 1 < len(f):
+                    try:
+                        n = int(f[i + 1])
+                    except ValueError:
+                        continue
+                    if n > self.arrived:
+                        self.arrived = n
+                        # 板子到自己记了账：靶子作废，让它站住，别让页面还画着环
+                        with self.lock:
+                            self.target = None
+        elif body.startswith('arrived '):
+            sys.stderr.write('%s\n' % (s,))
         elif body.startswith('rx '):
             self.last_rx = time.time()
             sys.stderr.write('%s\n' % (s,))
@@ -215,17 +240,57 @@ class Board(object):
         return (self.q0 * math.cos(self.q1), self.q0 * math.sin(self.q1))
 
     def goto(self, x, z):
-        """页面给的是平面点；换成"先转向、再前进"，然后闭上环修。"""
+        """页面给的是平面点；板上没有 atan2，所以这里换成 (r, θ) 发下去。
+
+        以前是"turn 一次 + move 一次 + 在这边闭环修"，两次下单之间板子的基准
+        会变（实测差 8.6°），而且桥得一直盯着。现在把靶子整个交给板子：
+        距离和方位都进它的 drives，它自己转向、自己前进、自己判到点。
+        """
         r = math.hypot(x, z)
         th = math.atan2(z, x)
-        self.send('turn %d' % int(round(math.degrees(wrap(th - self.tgt_q1)) * 1000)))
+        if r > 3.9:
+            r = 3.9   # 关节量程 ±4 m，超了它去不了，别下一条注定失败的靶
+        self.send('task %d %d' % (int(round(r * 1000.0)),
+                                  int(round(math.degrees(th) * 1000.0))))
         with self.lock:
-            self.target = (r, th, x, z, 'go', time.time())
+            self.target = (x, z, time.time())
+
+    def punish(self):
+        self.punished += 1
+        self.send('punish')
 
     def free(self):
         with self.lock:
             self.target = None
         self.send('free')
+
+    def sight(self):
+        """把最近的一棵树报给板子：距离（毫米）+ 相对方位（毫度）。
+
+        板子上没有雷达，树是这边按场地算出来的——同一套 forest() 种子，
+        所以它躲的树和页面上画的是同一批，不是两批。树的半径要从距离里
+        扣掉，不然它会贴着树冠继续走。3 m 之外不报（省串口，也没意义），
+        从有到无时报一次 0，避免它抱着上一棵树一直绕。
+        """
+        if not TREES:
+            return
+        x = self.q0 * math.cos(self.q1)
+        z = self.q0 * math.sin(self.q1)
+        best = None
+        for tx, tz, tr in TREES:
+            d = math.hypot(tx - x, tz - z) - tr
+            if best is None or d < best[0]:
+                best = (d, math.atan2(tz - z, tx - x))
+        d, bearing = best
+        if d > 3.0:
+            if self.obs_on:
+                self.send('obs 0 0')
+                self.obs_on = False
+            return
+        th = (bearing - self.q1 + math.pi) % (2.0 * math.pi) - math.pi
+        self.send('obs %d %d' % (int(round(max(d, 0.0) * 1000.0)),
+                                 int(round(math.degrees(th) * 1000.0))))
+        self.obs_on = True
 
     def reward(self):
         self.rewards += 1
@@ -233,38 +298,13 @@ class Board(object):
 
     # ---------- 阶段推进 ----------
     def step(self):
-        with self.lock:
-            t = self.target
-        if t is None or t[4] == 'done':
-            return
-        r, th, x, z, _phase, last = t
-        now = time.time()
-        # 误差对着**关节层正要去的目标**算，不是对着现在的位置：板上收的是相对
-        # 增量，拿当前位置去算，同一段路会被重复下单。实测发三次 move 1401 mm
-        # 就冲过头，一路顶到 ±4 m 的限位，最后停在 (4.0, 2.67) 而不是 (3.0, 2.0)。
-        err_t = wrap(th - self.tgt_q1)
-        err_r = r - self.tgt_q0
-        if abs(err_t) <= TURN_TOL and abs(err_r) <= MOVE_TOL:
-            with self.lock:
-                self.target = (r, th, x, z, 'done', now)
-            return
-        # 目标已经贴在限位上还差着：这是要不到的位置，认了，别死循环下单
-        if (abs(err_r) > MOVE_TOL and abs(self.tgt_q0) >= 3.99) or \
-                (abs(err_t) > TURN_TOL and abs(self.tgt_q1) >= 3.99):
-            with self.lock:
-                self.target = (r, th, x, z, 'done', now)
-            sys.stderr.write('目标 %.2f,%.2f 超出关节限位，停在能到的地方\n' % (x, z))
-            return
-        if now - last < REISSUE_GAP:
-            return
-        # 一次只修一个轴，转向优先：两个一起发，第二条会把第一条顶掉（板上
-        # 一次只有一个外部目标），等于白说。
-        if abs(err_t) > TURN_TOL:
-            self.send('turn %d' % int(round(math.degrees(err_t) * 1000)))
-        else:
-            self.send('move %d' % int(round(err_r * 1000.0)))
-        with self.lock:
-            self.target = (r, th, x, z, 'go', now)
+        """以前这里是闭环：算误差、补 turn、再补 move。
+
+        现在靶子在板子上，方向、步子、到点都由它自己判，桥不再插手——
+        它只留一件事：靶子还挂着就让它挂着，板子报"到了"就把靶撤掉
+        （`_line` 里认 arr 那一支）。
+        """
+        return
 
     # ---------- 说给页面听 ----------
     def emit(self, now):
@@ -304,11 +344,19 @@ class Board(object):
             'mood': self.mood,
             'hits': 0,
             'rw': self.rewards,
+            'pu': self.punished,
+            'c': self.credit,
+            'arr': self.arrived,
+            'tk': 1 if self.target is not None else 0,
             'tx': round(self.disp[3], 2),
             'tz': round(self.disp[4], 2),
         }
         sys.stdout.write(json.dumps(msg, ensure_ascii=False) + '\n')
         sys.stdout.flush()
+        # 树不用 50 Hz 报：10 Hz 够板子反应，串口也留出余量给位姿
+        self.n_emit += 1
+        if self.n_emit % 5 == 0 and self.seen_pose:
+            self.sight()
 
     def close(self):
         self.closing = True
@@ -336,6 +384,8 @@ def udp_loop(board):
         op = f[0]
         if op == 'reward':
             board.reward()
+        elif op == 'punish':
+            board.punish()
         elif op == 'free':
             board.free()
         elif op in ('goal', 'grab') and len(f) >= 3:
@@ -370,10 +420,12 @@ def main(argv):
 
     # 场地只说一次：这片林子和 driver 训练时看的是同一片（同一个种子、同一条规则）
     half, obs = forest()
+    TREES[:] = obs
     sys.stdout.write(json.dumps({'type': 'world', 'half': half,
                                  'obs': [[round(x, 2), round(z, 2), round(r, 2)]
                                          for x, z, r in obs]}) + '\n')
     sys.stdout.flush()
+    sys.stderr.write('forest %d trees half %.1f m\n' % (len(obs), half))
 
     period = 1.0 / emit_hz
     nxt = time.time()

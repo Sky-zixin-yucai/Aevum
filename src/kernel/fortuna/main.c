@@ -417,6 +417,55 @@ static u32 s31_reward_pending;    /* 串口收到的 reward，下一拍结账 */
  */
 static u32 s31_isr_ext_hold;
 
+/*
+ * 任务点：行为层的靶子。
+ *
+ * 板上没有 atan2，也不需要——这台机器的两个关节本身就是极坐标（0 号轴是
+ * 半径、1 号轴是方位），所以外面把世界点换成 (r, θ) 再发进来，板子只管
+ * 两个减法和一个折角。有了它，行为层才第一次有"要去的地方"：距离和方位
+ * 进 drives（ch2/3/4），心情决定使多大劲，靶子决定往哪边。
+ *
+ *   task <毫米> <毫度>   设靶（r, θ）
+ *   free                撤靶，交回给行为层自己逛
+ *   punish              罚上一拍的选择（负侧 credit）
+ */
+static geom_i32 s31_task_r;        /* Q16.16 米 */
+static geom_i32 s31_task_th;       /* Q16.16 弧度 */
+static u32 s31_task_on;
+static u32 s31_task_arrived;       /* 到点只记一次账 */
+static u32 s31_task_hits;          /* 板子自己记了几次到点 */
+static u32 s31_punish_pending;
+static u32 s31_punish_count;
+
+/* 最近的树（桥按场地算好发下来）：r 为 0 表示视野里没有。
+   可不是装饰——它进 drives（ch5 多近、ch6 正不正对），也进瞄准那一支。 */
+static geom_i32 s31_obs_r;
+static geom_i32 s31_obs_th;
+static u32 s31_avoid_on;
+
+/* π 与 2π 的 Q16.16 值；角度差必须折回 ±π 再比，否则 359° 会被当成 -1° 的反面 */
+#define S31_PI 205887
+#define S31_TAU 411775
+
+static geom_i32 s31_wrap_pi(geom_i32 a)
+{
+    while (a > S31_PI)
+        a -= S31_TAU;
+    while (a < -S31_PI)
+        a += S31_TAU;
+    return a;
+}
+
+static void s31_put_int(geom_i32 v)
+{
+    if (v < 0) {
+        uart_puts("-");
+        uart_put_u32((u32)(-v));
+    } else {
+        uart_put_u32((u32)v);
+    }
+}
+
 
 static mem_fx s31_mem_pct(mem_fx v)
 {
@@ -448,6 +497,40 @@ static void s31_mem_fill(struct mem_input *in, u32 tick, u32 dt)
 
     /* 11 bias：恒 1，核的默认驱动 */
     in->ch[11] = MEM_FX_ONE;
+
+    /*
+     * 2/3/4 是靶子，不是装饰：2 是还差多远（±2 m 折成 ±1），3/4 是目标方位的
+     * 余弦/正弦。没有任务时这三路留 0——和以前一样不制造假世界，但一旦有靶，
+     * 核的输入里就第一次出现了"世界"，心情才可能学成"该往哪边使劲"。
+     */
+    if (s31_task_on != 0u) {
+        geom_i32 dr = s31_task_r - s31_joint_shadow[0];
+        geom_i32 dth = s31_wrap_pi(s31_task_th - s31_joint_shadow[1]);
+
+        if (dr > 2 * FXONE)
+            dr = 2 * FXONE;
+        if (dr < -2 * FXONE)
+            dr = -2 * FXONE;
+        in->ch[2] = (mem_fx)(dr / 2);
+        in->ch[3] = (mem_fx)fx_cos(dth);
+        in->ch[4] = (mem_fx)fx_sin(dth);
+    }
+
+    /*
+     * 5/6 是树：5 是"多近"（1 m 以外为 0，贴脸为 1），6 是"正不正对"
+     * （cos 方位差）。架子上的林地不再是画给人看的布景——离得近、又正对着，
+     * 核的输入里就多一路压迫，它躲的时候是真看见了东西。
+     */
+    if (s31_obs_r > 0) {
+        geom_i32 near = FXONE - s31_obs_r;
+
+        if (near < 0)
+            near = 0;
+        if (near > FXONE)
+            near = FXONE;
+        in->ch[5] = (mem_fx)near;
+        in->ch[6] = (mem_fx)fx_cos(s31_obs_th);
+    }
 }
 
 static void s31_mem_tick(u32 tick, u32 dt)
@@ -463,6 +546,9 @@ static void s31_mem_tick(u32 tick, u32 dt)
      */
     if (s31_reward_pending != 0u)
         s31_mem_in.ch[11] = MEM_FX_ONE + 32768;
+    /* 罚是同一根线上的负向脉冲：0.5 让 over = -0.5，credit 走负侧 */
+    else if (s31_punish_pending != 0u)
+        s31_mem_in.ch[11] = MEM_FX_ONE - 32768;
 
     c0 = s31_cycles32();
     mem_step(&s31_mem_in, &s31_mem_rep);
@@ -477,6 +563,7 @@ static void s31_mem_tick(u32 tick, u32 dt)
      */
     mem_npc_credit(s31_mem_in.ch[11]);
     s31_reward_pending = 0u;
+    s31_punish_pending = 0u;
 
     if (s31_mem_cyc < s31_mem_cyc_min)
         s31_mem_cyc_min = s31_mem_cyc;
@@ -511,6 +598,13 @@ static void s31_mem_report(void)
     uart_put_u32(s31_mem_pct(s31_mem_rep.drives[0]));
     uart_puts(" ca ");
     uart_put_u32(s31_mem_pct(s31_mem_rep.drives[4]));
+    /* 靶子在不在、到了几次、罚了几次：这三个数回答"它有没有事干、干成没有" */
+    uart_puts(" tk ");
+    uart_put_u32(s31_task_on);
+    uart_puts(" arr ");
+    uart_put_u32(s31_task_hits);
+    uart_puts(" pun ");
+    uart_put_u32(s31_punish_count);
     uart_puts("\n");
 
     s31_mem_cyc_min = 0xffffffffu;
@@ -713,10 +807,56 @@ static void s31_rx_run(const char *line)
         s31_reward_pending = 1u;
         s31_rewards++;
         s31_rx_cmds++;
+    } else if (s31_starts(s, "punish")) {
+        s31_punish_pending = 1u;
+        s31_punish_count++;
+        s31_rx_cmds++;
+    } else if (s31_starts(s, "task")) {
+        geom_i32 r;
+        geom_i32 th;
+
+        s += 4;
+        if (!s31_parse_i32(&s, &r))
+            return;
+        if (!s31_parse_i32(&s, &th))
+            return;
+        /* 量程之外的点不是命令错误，是它去不了：夹到限位内，别再骗它 */
+        if (r > 3900)
+            r = 3900;
+        if (r < -3900)
+            r = -3900;
+        s31_task_r = s31_mm_to_fx(r);
+        s31_task_th = s31_mdeg_to_fx(th);
+        s31_task_on = 1u;
+        s31_task_arrived = 0u;
+        s31_rx_cmds++;
+    } else if (s31_starts(s, "obs")) {
+        geom_i32 r;
+        geom_i32 th;
+
+        s += 3;
+        if (!s31_parse_i32(&s, &r))
+            return;
+        if (!s31_parse_i32(&s, &th))
+            return;
+        /* 板子上没有雷达：树是桥按场地算出来"喂"进来的。0 表示视野里没有树，
+           负值当没有——它不该因为一条坏线去躲一片不存在的林子。 */
+        if (r <= 0) {
+            s31_obs_r = 0;
+            s31_obs_th = 0;
+        } else {
+            if (r > 6000)
+                r = 6000;
+            s31_obs_r = s31_mm_to_fx(r);
+            s31_obs_th = s31_wrap_pi(s31_mdeg_to_fx(th));
+        }
+        s31_rx_cmds++;
     } else if (s31_starts(s, "free")) {
         /* 把外部序号抬到中断已取的位置，并且松手，行为层立刻接回去 */
         s31_isr_ext_seq = s31_ext_seq;
         s31_isr_ext_hold = 0u;
+        s31_task_on = 0u;
+        s31_task_arrived = 0u;
         s31_rx_cmds++;
     } else if (s31_starts(s, "status")) {
         uart_puts("s31: uart st ");
@@ -805,16 +945,55 @@ static void s31_mood_pick(void)
     geom_i32 base;
     geom_i32 lim;
     geom_i32 value;
+    geom_i32 dr = 0;
+    geom_i32 dth = 0;
     unsigned char kind;
 
     npc = mem_npc_step(s31_mem_rep.drives);
     s31_mood_mood = npc->mood;
     s31_mood_turns = npc->turns;
 
-    if (npc->mood == MEM_NPC_REST)
-        return; /* 力竭：不出目标，控制环把手上这个做完就停 */
+    /*
+     * 到点判定放在板上：靶子本来就在这儿，几何也在，没必要再绕一圈回 PC 问
+     * "到了没有"。到点由板子自己记一分（reward 脉冲走同一条 credit），
+     * 于是一个人不必一直盯着屏幕点——他只要负责"说去哪"。
+     */
+    if (s31_task_on != 0u) {
+        dr = s31_task_r - s31_joint_shadow[0];
+        dth = s31_wrap_pi(s31_task_th - s31_joint_shadow[1]);
+        /* 到点口径：0.25 m、10°。原来的 3 cm/1.7° 是"数学上到了"，可它是按
+           0.15~0.6 m 一步走的机器，实测会停在差 32 mm 的地方不动——程序认为
+           没到、人看着就在点上。圈画多大就算多大，别让两个数各说各的。 */
+        if (s31_task_arrived == 0u && dr < 16384 && dr > -16384 &&
+            dth < 11438 && dth > -11438) {
+            s31_task_arrived = 1u;
+            s31_task_hits++;
+            s31_reward_pending = 1u;
+            /* 这行是证据行，负数必须带号：早先按无符号打，-29 mm 打成了
+               4294967267，看着像天文数字 */
+            uart_puts("s31: arrived r ");
+            s31_put_int((geom_i32)((dr * 1000) >> 16));
+            uart_puts("mm th ");
+            s31_put_int((geom_i32)((dth * 57296) >> 16));
+            uart_puts("mdeg arr ");
+            uart_put_u32(s31_task_hits);
+            uart_puts("\n");
+            return;    /* 到了就站住，别再自己走开 */
+        }
+        if (s31_task_arrived != 0u)
+            return;    /* 靶子还在、已经到位：站着等新命令 */
+    }
 
     switch (npc->mood) {
+    case MEM_NPC_REST:
+        /* 力竭时没人叫它就真休息；有人指了地方还是得去，只是慢。
+           原来这里直接 return，实测表现是"点了目的地它一动不动"——
+           在页面上那就是没接上，不叫休息。 */
+        if (s31_task_on == 0u)
+            return;
+        kind = GOAL_KIND_MOVE;
+        base = 9830; /* 0.15 m：一半的步子 */
+        break;
     case MEM_NPC_SEEK:
         kind = GOAL_KIND_MOVE;
         base = 39322; /* 0.6 m */
@@ -839,8 +1018,55 @@ static void s31_mood_pick(void)
         return;
     }
 
-    if (kind == GOAL_KIND_MOVE) {
-        lim = FXONE * 2;
+    if (s31_task_on != 0u) {
+        /*
+         * 有靶子：方向由靶子说了算，心情只决定这一步迈多大、敢不敢迈。
+         * 方位差先修，修到 ±20° 之内再往前——两个轴一起发会互相顶掉，
+         * 而且这台机器转向是绕中心转的，先转再走才落得准。
+         * 距离已经够近但方位还差着（3°..20° 这一段）也必须转：只看 20° 的话，
+         * 半径到位、方位差 3° 时会既不走也不转，站着卡死（实测 r=2.236、
+         * 方位差 3.3°，v 恒 0）。
+         */
+        if (s31_obs_r > 0 && s31_obs_r < 58982 &&
+            s31_obs_th < 46604 && s31_obs_th > -46604) {
+            /* 树就在前面 0.9 m 内：这一步先绕，靶子等它过去。
+               往树的另一侧掉头 45°，下一拍方位差变了就不再触发，不会抖。 */
+            if (s31_avoid_on == 0u) {
+                uart_puts("s31: go around tree r ");
+                s31_put_int((geom_i32)((s31_obs_r * 1000) >> 16));
+                uart_puts("mm th ");
+                s31_put_int((geom_i32)((s31_obs_th * 57296) >> 16));
+                uart_puts("mdeg\n");
+                s31_avoid_on = 1u;
+            }
+            kind = GOAL_KIND_TURN;
+            value = (s31_obs_th > 0) ? -51471 : 51471;
+        } else if (dth > 22874 || dth < -22874 || (dr < 3266 && dr > -3266)) {
+            s31_avoid_on = 0u;
+            kind = GOAL_KIND_TURN;
+            value = dth;
+            if (value > 68555)
+                value = 68555;
+            if (value < -68555)
+                value = -68555;
+            if (npc->mood == MEM_NPC_AVOID)
+                value = -value;   /* 怕的时候反着躲，靶子也拉不回来 */
+        } else {
+            geom_i32 cap = (npc->mood == MEM_NPC_SEEK) ? 39322 : 19661;
+
+            s31_avoid_on = 0u;
+            kind = GOAL_KIND_MOVE;
+            value = dr;
+            if (value > cap)
+                value = cap;
+            if (value < -cap)
+                value = -cap;
+        }
+    } else if (kind == GOAL_KIND_MOVE) {
+        /* 没有靶子时才是老样子：在量程里来回，撞到边界换向。
+           原来这里写的是 ±2 m，比机器的 4 m 量程小一半——外部命令把它带到
+           2.15 m 之后，它下一步就只能往回走，表现为原地来回蹭。改成贴着量程。 */
+        lim = 0x3E8000;   /* 3.9 m，离 4 m 的夹取还有余量 */
         if (s31_joint_shadow[0] >= lim)
             value = -base;
         else if (s31_joint_shadow[0] <= -lim)
@@ -996,6 +1222,9 @@ static void s31_irq_loop(void)
     motion_init();
     joint_init();
     (void)joint_bind(s31_joint_table, 2u);
+    /* 0.005 Q16.16 每拍 = 0.5 m/s、28.6°/s：默认的 0.1 相当于 10 m/s，
+       在页面上是瞬移，看不清"它正在走过去"，人也来不及判断这一步好不好。 */
+    joint_set_slew(327);
 
     /*
      * 表绑好、状态清好之后才开门：从这一刻起，每 10 ms 的中断自己推进控制。
@@ -1055,7 +1284,7 @@ static void s31_irq_loop(void)
     uart_puts(" rxst ");
     uart_put_hex(uart_reg_read(0x40u));
     uart_puts("\n");
-    uart_puts("s31: rx ready (move/turn/reward/free/status)\n");
+    uart_puts("s31: rx ready (move/turn/reward/punish/task/free/status)\n");
 
     for (;;) {
         u32 beat;
