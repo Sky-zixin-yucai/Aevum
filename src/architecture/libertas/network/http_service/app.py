@@ -47,7 +47,10 @@ def create_app(runtime: Optional[ServiceRuntime] = None) -> FastAPI:
 
     repo_root = find_repo_root()
     app.mount("/interface", StaticFiles(directory=str(repo_root / "interface"), html=True), name="interface")
-    app.mount("/engine", StaticFiles(directory=str(repo_root / "engine"), html=True), name="engine")
+    # follow_symlink 必须开：engine/assets 在本机是指向忽略目录的联接（junction），
+    # 里面是体积大、不入库的真实模型。Starlette 默认不跟随符号链接，于是
+    # /engine/assets/* 全都是 404，world.html 第一帧就卡在 LOAD FAILED / GLB HTTP 404。
+    app.mount("/engine", StaticFiles(directory=str(repo_root / "engine"), html=True, follow_symlink=True), name="engine")
 
     @app.middleware("http")
     async def same_origin_headers(request: Request, call_next):
