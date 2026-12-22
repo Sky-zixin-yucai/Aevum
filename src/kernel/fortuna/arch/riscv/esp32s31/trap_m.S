@@ -90,6 +90,34 @@ m_trap_common:
 
 /* ---------------- 中断：清中断 -> 重挂 -> 计数 -> 返回 ---------------- */
 
+    /*
+     * 中断侧时间戳：这里读的 mcycle 是"中断刚进来"的时刻（相对入口只差
+     * 十几条存寄存器的指令），和主循环侧算出来的 dt 不是一回事。
+     * 间隔 = now - prev，80 MHz 下 10 ms 是 800000 周期，远小于 2^32，
+     * 所以 32 位无符号减法在 53.7 秒回绕处也不会出错。
+     */
+    csrr  a5, mcycle
+
+    la    a4, s31_irq_prev
+    lw    t1, 0(a4)
+    sw    a5, 0(a4)
+    sub   a3, a5, t1
+
+    la    a4, s31_irq_dt_min      /* if (dt < min) min = dt */
+    lw    t1, 0(a4)
+    bgeu  t1, a3, 1f
+    j     2f
+1:
+    sw    a3, 0(a4)
+2:
+    la    a4, s31_irq_dt_max      /* if (dt > max) max = dt */
+    lw    t1, 0(a4)
+    bleu  t1, a3, 3f
+    j     4f
+3:
+    sw    a3, 0(a4)
+4:
+
     li    a3, 0x2058007c        /* TIMG0 INT_CLR_TIMERS */
     li    a4, 1
     sw    a4, 0(a3)

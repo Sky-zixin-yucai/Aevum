@@ -34,6 +34,15 @@ void s31_timg_t0_irq_start(u32 divider, u32 alarm, u32 cpu_int);
 /* 中断里累加的计数，供主循环对账。 */
 u32 s31_timg_irq_count(void);
 
+/*
+ * 中断侧的时间戳统计（trap_m.S 直接维护）：
+ * 差值 = 相邻两次进入中断之间的 mcycle 数，反映"中断到中断"的真实间隔。
+ * 主循环读走之后自己写回初值（min=0xffffffff, max=0）重新开一个窗口。
+ */
+extern volatile u32 s31_irq_prev;
+extern volatile u32 s31_irq_dt_min;
+extern volatile u32 s31_irq_dt_max;
+
 /* 取证用：TIMG0 的 INT_ST 原值（bit0 = T0）。 */
 u32 s31_timg_int_st(void);
 

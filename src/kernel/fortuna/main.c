@@ -280,6 +280,12 @@ static void s31_irq_loop(void)
 
         ticks++;
         if ((ticks % S31_HEARTBEAT_TICKS) == 0u) {
+            u32 imin = s31_irq_dt_min;
+            u32 imax = s31_irq_dt_max;
+
+            s31_irq_dt_min = 0xffffffffu;
+            s31_irq_dt_max = 0;
+
             uart_puts("s31: tick ");
             uart_put_u32(ticks);
             uart_puts(" ms ");
@@ -290,8 +296,10 @@ static void s31_irq_loop(void)
             uart_put_u32(dt_min / S31_CYC_PER_US);
             uart_puts("..");
             uart_put_u32(dt_max / S31_CYC_PER_US);
-            uart_puts(" us st ");
-            uart_put_hex(s31_timg_int_st());
+            uart_puts(" irqcyc ");
+            uart_put_u32(imin);
+            uart_puts("..");
+            uart_put_u32(imax);
             uart_puts("\n");
 
             dt_min = 0xffffffffu;

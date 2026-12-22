@@ -1,6 +1,7 @@
 #include "timg_s31.h"
 
 #include "platform.h"
+#include "time_s31.h"
 
 /*
  * TIMG T0 的最小驱动：只跑计数器，不开中断。
@@ -56,6 +57,16 @@
 /* trap_m.S 的中断分支直接 +1，符号名必须一致 */
 volatile u32 s31_trap_irq_count;
 
+/*
+ * 中断侧的时间戳统计，由 trap_m.S 在中断里直接维护：
+ * s31_irq_prev 是上一拍进入中断时的 mcycle，差值即"中断到中断"的真实间隔；
+ * min/max 由汇编里几条比较更新，不带除法、不出 UART。
+ * 和主循环侧算出来的 dt 不是一回事：那边还包含循环体的工作量。
+ */
+volatile u32 s31_irq_prev;
+volatile u32 s31_irq_dt_min;
+volatile u32 s31_irq_dt_max;
+
 static u32 timg_read(u32 reg)
 {
     return *(volatile u32 *)reg;
@@ -107,9 +118,8 @@ void s31_timg_t0_stop(void)
  *    所以 1 MHz 用 field=40，10 ms 周期就用 alarm=10000。
  * 2. 中断矩阵每路一个 6 位映射寄存器，默认 0；这里显式写成 cpu_int，
  *    不赌默认值。
- * 3. CPU 侧开中断走标准 mie/mstatus；这颗核的核内实际是 CLIC 语义
- *    （mtvec 低两位被强制为 3），若 mie 位号与映射号不一致，症状是
- *    "TIMG 侧 INT_ST 置起来但 CPU 不响应"——心跳仍在，中断行不出现。
+ * 3. CPU 侧使能不靠 mie 靠 CLIC（见文件头注释）：mie 写不进去，
+ *    实测写 1<<8 回读仍是 0；改走 CLIC 控制字的 IE 位之后中断才进来。
  */
 void s31_timg_t0_irq_start(u32 divider, u32 alarm, u32 cpu_int)
 {
@@ -138,6 +148,12 @@ void s31_timg_t0_irq_start(u32 divider, u32 alarm, u32 cpu_int)
     word = timg_read(CLIC_CTRL_BASE + cpu_int * 4u);
     word &= ~(0xffu << CLIC_CTL_S);
     word |= 0xe0u << CLIC_CTL_S; /* NLBITS=3 → 0xe0 表示最高优先级 7 */
+
+    /* 统计基线要在开中断之前立好，否则第一拍的差值会从开机算起 */
+    s31_irq_prev = s31_cycles32();
+    s31_irq_dt_min = 0xffffffffu;
+    s31_irq_dt_max = 0;
+
     timg_write(CLIC_CTRL_BASE + cpu_int * 4u, word | CLIC_IE);
 
     __asm__ volatile("csrs mstatus, %0" ::"r"(0x8u)); /* MIE */
