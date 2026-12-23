@@ -3954,7 +3954,7 @@ const win = document.getElementById('win-' + id);
                             const dossier = fp.dossier || {};
                             html += '<div style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">'
                                  + '<span style="font-size:0.72rem;color:#555;">候选 <b>' + rows.length + '</b> 条'
-                                 + '<span style="color:#bfbfbf;">（顺序＝版本对上→证据→在野利用→CVSS，仅供参考）</span></span>';
+                                 + '<span style="color:#bfbfbf;">（顺序＝版本对上→证据→在野利用→区间贴合→高危优先→早发布在前，仅供参考）</span></span>';
                             if (dossier && dossier.path) {
                                 html += '<button type="button" data-dossier="' + fpIndex + '" data-product="'
                                      + toolEsc(fp.product || '') + '" data-version="' + toolEsc(fp.version || '')

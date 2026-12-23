@@ -46,7 +46,8 @@ def write(product: str, version: str, rows: List[Dict[str, Any]],
     if meta.get("note"):
         lines.append(f"- 版本判定：{meta['note']}")
     lines.append(f"- 候选条数：{len(rows)}")
-    lines.append("- 排序口径：版本落在区间里 → 证据等级（官方区间优先）→ 已知在野利用 → CVSS")
+    lines.append("- 排序口径：版本落在区间里 → 证据等级（官方区间优先）→ 已知在野利用 → 区间贴合度"
+                 " → 高危（CVSS≥7）优先 → 同档内早发布在前")
     lines.append("")
     lines.append("| # | 编号 | CVSS | 严重度 | 版本 | KEV | 发布 |")
     lines.append("|---|---|---|---|---|---|---|")

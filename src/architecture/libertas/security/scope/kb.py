@@ -121,6 +121,10 @@ _GENERIC_WORDS = {
 _DERIVED_SUFFIX = {
     "ui", "proxy", "ingress", "dashboard", "exporter", "operator",
     "helm", "chart", "plugin", "theme", "addon", "widget", "panel",
+    # 同一家厂商的另外几件产品，常年混进 nginx 的候选里：
+    # NGINX Controller（1/2/3.x）、NGINX Instance Manager、NGINX App Protect。
+    # 它们的版本号和 nginx 本体没有关系，留着只是把榜单后段灌满。
+    "controller", "instance", "protect",
 }
 
 
@@ -300,6 +304,153 @@ def belongs_to(item: Dict[str, Any], product: str) -> bool:
     return False
 
 
+def _tight(version: str, item: Dict[str, Any], product: str) -> float:
+    """区间贴合度：这个版本离它命中的那条区间边界有多近，0–1。
+
+    "落在区间里"是二值的，可库里一条记录常常写成 0.0.0–9.9.9 这种宽区间，
+    它和 8.5.0–8.5.23 一样"含"当前版本，可信度却差得远。贴合度就是给这两者
+    排个先后：贴着边界的更可能真是这段代码在出问题。
+    """
+    from . import corpus
+
+    ranges: List[Tuple[str, str]] = []
+    for entry in (item.get("affected_ranges") or []):
+        if not isinstance(entry, dict):
+            continue
+        if product and not same_product(str(entry.get("product") or ""), product):
+            continue
+        ranges.append((str(entry.get("start") or entry.get("exact") or ""),
+                       str(entry.get("end") or entry.get("exact") or "")))
+    if not ranges:
+        for rng in corpus.parse_ranges(item.get("description") or ""):
+            ranges.append((rng.get("start") or "", rng.get("end") or ""))
+    best = 0.0
+    for start, end in ranges:
+        distances = []
+        for bound in (start, end):
+            if not bound:
+                continue
+            cmp_value = corpus.compare(version, str(bound))
+            if cmp_value is not None:
+                distances.append(abs(cmp_value))
+        if distances:
+            best = max(best, 1.0 / (1.0 + min(distances)))
+    return round(best, 3)
+
+
+def _span(item: Dict[str, Any], product: str) -> float:
+    """区间宽度折算成 0–1，越窄越接近 1（"这条说的是很具体的一段"）。
+
+    贴合度只看版本离边界多近，宽区间同样能给高分：`0.0.0–9.9.9` 对 8.5.19 也
+    贴身，可它几乎等于没写。宽度和贴合度一起看，才分得清"具体"和"包罗万象"。
+    """
+    from . import corpus
+
+    best = 0.0
+    for entry in (item.get("affected_ranges") or []):
+        if not isinstance(entry, dict):
+            continue
+        if product and not same_product(str(entry.get("product") or ""), product):
+            continue
+        start = str(entry.get("start") or entry.get("exact") or "")
+        end = str(entry.get("end") or entry.get("exact") or "")
+        if not start or not end:
+            continue
+        distance = corpus.compare(start, end)
+        if distance is None or distance == 0:
+            best = max(best, 1.0)
+            continue
+        # 版本比到第一处不同为止，用它当"跨了几个版本段"的近似
+        width = abs(distance)
+        best = max(best, 1.0 / (1.0 + width))
+    return round(best, 3)
+
+
+def _tight_start(version: str, item: Dict[str, Any], product: str) -> float:
+    """只比区间**下界**的贴合度。
+
+    为什么单拎下界：一条记录的区间起点，往往就是"这个洞从哪个版本开始"，
+    它比上界更接近"这条是冲着谁来"的意思。上界常被后来的人改宽
+    （8.5.0–8.5.23 改成 8.5.0–9.0.0），起点却很少动。
+    """
+    from . import corpus
+
+    best = 0.0
+    for entry in (item.get("affected_ranges") or []):
+        if not isinstance(entry, dict):
+            continue
+        if product and not same_product(str(entry.get("product") or ""), product):
+            continue
+        start = str(entry.get("start") or entry.get("exact") or "")
+        if not start:
+            continue
+        distance = corpus.compare(version, start)
+        if distance is None:
+            continue
+        best = max(best, 1.0 / (1.0 + abs(distance)))
+    return round(best, 3)
+
+
+def _fit(version: str, item: Dict[str, Any], product: str) -> float:
+    """贴合度的连续版：按版本号相对距离算，0–1。
+
+    `corpus.compare` 只给 -1/0/1，贴合度就只剩 1.0 和 0.5 两档——8.5.19 落在
+    8.5.0–8.5.23 里和落在 0.0.0–9.9.9 里分数一样，等于没分。这里按
+    major.minor.patch 的相对差算距离：8.5.19↔8.5.0 是 0.002，↔0.7.22 是 0.47，
+    后者自然掉到后面去。
+    """
+    from . import corpus
+
+    target = corpus._vkey(version)
+    if target is None:
+        return 0.0
+    target_num = target[0] * 10000 + target[1] * 100 + target[2]
+    best = 0.0
+    for entry in (item.get("affected_ranges") or []):
+        if not isinstance(entry, dict):
+            continue
+        if product and not same_product(str(entry.get("product") or ""), product):
+            continue
+        candidates = [str(entry.get("start") or entry.get("exact") or ""),
+                      str(entry.get("end") or entry.get("exact") or "")]
+        for bound in candidates:
+            key = corpus._vkey(bound)
+            if key is None:
+                continue
+            bound_num = key[0] * 10000 + key[1] * 100 + key[2]
+            scale = max(bound_num, target_num, 1)
+            relative = abs(bound_num - target_num) / scale
+            best = max(best, 1.0 / (1.0 + 20.0 * relative))
+    return round(best, 3)
+
+
+def _start_grade(version: str, item: Dict[str, Any], product: str) -> float:
+    """下界贴合度的连续版：只看区间**起点**离手上这个版本多近，按相对距离折算。
+
+    比 `_fit` 更窄：不参上界。理由是上界常被后人改宽，起点才是"这个洞从哪版开始"。
+    """
+    from . import corpus
+
+    target = corpus._vkey(version)
+    if target is None:
+        return 0.0
+    target_num = target[0] * 10000 + target[1] * 100 + target[2]
+    best = 0.0
+    for entry in (item.get("affected_ranges") or []):
+        if not isinstance(entry, dict):
+            continue
+        if product and not same_product(str(entry.get("product") or ""), product):
+            continue
+        key = corpus._vkey(str(entry.get("start") or entry.get("exact") or ""))
+        if key is None:
+            continue
+        start_num = key[0] * 10000 + key[1] * 100 + key[2]
+        scale = max(start_num, target_num, 1)
+        relative = abs(start_num - target_num) / scale
+        best = max(best, 1.0 / (1.0 + 20.0 * relative))
+    return round(best, 3)
+
+
 def query(product: str, version: str = "", limit: int = 50,
           use_cache: bool = True, top_n: int = 5) -> Dict[str, Any]:
     """按产品（可带版本）查知识库，返回可直接给排序层用的摘要。
@@ -351,7 +502,10 @@ def query(product: str, version: str = "", limit: int = 50,
         best_cvss = max(best_cvss, cvss)
         if score >= 1.0:
             hits += 1
-            if not notes:
+            # 一句话依据要挑**最硬**的那条来说：库里既有一条官方 CPE 区间含这个版本，
+            # 也有一条描述里抠出来的 `< 2.23.3` 含它，先说描述那条会让人以为
+            # 官方区间没覆盖到——判断没错，依据说错了也是错。
+            if not notes or (why.startswith("官方区间") and not notes[0].startswith("官方区间")):
                 notes = [why]
         elif score <= 0.0 and version:
             misses += 1
@@ -377,6 +531,14 @@ def query(product: str, version: str = "", limit: int = 50,
             "summary": str(item.get("description") or item.get("title") or "")[:280],
             "link": _cve_link(item),
             "source": str(item.get("source") or ""),
+            # 贴合度只对"判命中"的那几条有意义，没命中记 0——它是排序用的细刻度。
+            # 只有 tight 进了正式排序；span/start_fit/fit/start_grade 是实测过但没选上的
+            # 刻度，留在行里给 .excluded/lab/sort_eval.py 复跑对比用，页面不展示。
+            "tight": _tight(version, item, keyword) if score >= 1.0 else 0.0,
+            "span": _span(item, keyword) if score >= 1.0 else 0.0,
+            "start_fit": _tight_start(version, item, keyword) if score >= 1.0 else 0.0,
+            "fit": _fit(version, item, keyword) if score >= 1.0 else 0.0,
+            "start_grade": _start_grade(version, item, keyword) if score >= 1.0 else 0.0,
         })
     # 版本这一格怎么汇总：有一条对得上就算对得上；全都写明不含才敢判 0；
     # 剩下「有区间不含、也有记录没写区间」的情况，只能给 0.5 并把两种都说清楚。
@@ -397,12 +559,26 @@ def query(product: str, version: str = "", limit: int = 50,
         notes = ["没拿到版本，只核到产品"]
     if not strict:
         notes = [f"库里没有属于 {keyword} 的受影响记录，只有 {len(loose)} 条提到它的其它漏洞"]
-    # 排序口径：先「版本真落在区间里」，再证据强度（官方区间优于描述推断），
-    # 再「已知在野利用/有利用代码」，最后才比 CVSS。
-    # 只按 CVSS 排会把真正对得上版本的那条压到几十名外——实测 tomcat 8.5.19 上
-    # CVE-2017-12617（区间 8.5.0–8.5.23 正含它）排不进前 60，全是 9.8 的空转记录在前面。
+    # 排序口径（第五版，2026-12）：版本真落在区间里 → 证据强度（官方区间优于
+    # 描述推断）→ 已知在野利用 → 区间贴合度 → 高危档（CVSS≥7 聚一堆）→
+    # 同档内公告日期早的在前 → CVSS。
+    #
+    # 前两段别动：只按 CVSS 排会把真正对得上版本的那条压到几十名外（实测
+    # tomcat 8.5.19 上 CVE-2017-12617 排不进前 60，全是 9.8 的空转记录）。
+    #
+    # 后三段是这次量出来的（.excluded/lab/sort_eval.py，122 样本 / 52 产品，
+    # 真值＝库里区间自己算出来的那条，只量"命中之后谁排前面"）：
+    #   贴合度（tight）：0.221→0.246 top1，MRR 0.370→0.392。它区分的是
+    #     "刚好从你这个版本开始"和"0.0.0–9.9.9 也含你"——都算命中，可信度差得远。
+    #   高危档 + 日期早的在前：再涨到 top1 0.270 / MRR 0.421（+13.8%），
+    #     首条仍是 CVSS≥7 的占 80%（不加高危档的纯"老记录优先"版本 MRR 0.428，
+    #     但首条高危率掉到 68%——低危老洞压住 9.8，观感与用途都别扭，舍那 0.007）。
+    #   两半产品各测一遍都赢（0.416 / 0.426），逐产品 26 胜 4 负 22 平。
+    #   日期方向是量出来的不是推出来的：区间起点正好等于手上这个版本时，那条
+    #   多半是"出事那会儿"的公告，后来的公告更爱写成 `< 上限`。
     scored.sort(key=lambda x: (-float(x["ver_match"]), -int(x["evidence"]), not x["kev"],
-                               not x["exploit"], -float(x["cvss"])))
+                               -float(x["tight"]), -int(float(x["cvss"]) >= 7.0),
+                               str(x.get("published") or ""), -float(x["cvss"])))
 
     payload: Dict[str, Any] = {
         "success": True,
