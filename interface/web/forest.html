@@ -46,12 +46,9 @@
     <dt>odometer</dt><dd id="odo">0.0</dd>
     <dt>hits</dt><dd id="hits">0</dd>
     <dt>reward</dt><dd id="rw">0</dd>
-    <dt>punish</dt><dd id="pu">0</dd>
-    <dt>credit</dt><dd id="cr">0</dd>
-    <dt>arrived</dt><dd id="ar">0</dd>
   </dl>
 </div>
-<div class="hud" id="core"><i id="dot"></i><span id="linkText">connecting</span></div>`n<div id="hint">点地面 钉一个目标　按住拖 牵车　从车上拖 摆身体　点车 +1　右键点车 −1</div>
+<div class="hud" id="core"><i id="dot"></i><span id="linkText">connecting</span></div>`n<div id="hint">按住地面牵车　点车 +1　右键转视角　滚轮 远近</div>
 <div id="boot">LOADING FOREST</div>
 
 <script src="js/scene/gltf-mesh.js"></script>
@@ -294,14 +291,12 @@
 
   function empty() { return { pos: [], nor: [], col: [], idx: [] }; }
 
-  /* 一棵简笔松树：一根干，两层宽锥。顶层收窄，别做成尖塔。
-     亮度要明显离地：原来 (0.104,0.140,0.110) 和地面 (0.140,0.152,0.112)
-     几乎同色，画了十四棵也像没画——屏幕上只有一辆车在草地上转。 */
+  /* 一棵简笔松树：一根干，两层宽锥。顶层收窄，别做成尖塔。 */
   function pine(r, seed) {
     var o = empty();
     var h = 3.0 + r * 1.3;
-    var dark = seed % 2 ? [0.205, 0.300, 0.190] : [0.245, 0.350, 0.220];
-    var bark = [0.360, 0.250, 0.160];
+    var dark = seed % 2 ? [0.104, 0.140, 0.110] : [0.118, 0.158, 0.122];
+    var bark = [0.240, 0.158, 0.108];
     trunk(o, r * 0.14, h * 0.36, bark, 6);
     cone(o, h * 0.30, r * 0.96, h * 0.64, dark, 9);
     cone(o, h * 0.63, r * 0.70, h * 0.42, dark, 9);
@@ -354,10 +349,10 @@
     }
   }
 
-  /* 目标：一圈细环 + 圆心一个实心点。环半径就是内核的到点阈值（0.25 m），
+  /* 目标：一圈细环 + 圆心一个实心点。环半径就是内核的到点阈值（0.35 m），
      车一进圈就算够到，不会出现"人在圈里却不算数"。 */
   function buildRing() {
-    var seg = 40, radius = 0.25;
+    var seg = 40, radius = 0.65;
     var data = new Float32Array(seg * 3);
     for (var i = 0; i < seg; i++) {
       var a = i / seg * Math.PI * 2;
@@ -487,13 +482,11 @@
   }
 
   /* ---------------- 鼠标：绳子牵着走 ---------------- */
-  var mode = null;      /* 'rope' 牵 | 'pat' 点车 | 'pin' 摆身体 | 'orbit' 转视角 */
+  var mode = null;      /* 'rope' 牵 | 'pat' 点车 | 'orbit' 转视角 */
   var px = 0, py = 0, moved = 0;
-  var hitCar = false;
   var rope = { on: false, mx: 0, my: 0 };
   var floaters = [];
   var lastGoal = 0;
-  var lastPin = 0;
 
   function carScreen() {
     if (!pose) return null;
@@ -503,29 +496,8 @@
   function pat() {
     sendCmd({ op: 'reward' });
     var s = carScreen();
-    if (s) floaters.push({ t: performance.now(), x: s[0], y: s[1] - 26, txt: '+1', col: '#8fe3b4' });
+    if (s) floaters.push({ t: performance.now(), x: s[0], y: s[1] - 26 });
     if (floaters.length > 8) floaters.shift();
-  }
-
-  /* 右键点车：罚。板上走的是同一条 credit 的负侧，不是"什么都不给"。 */
-  function scold() {
-    sendCmd({ op: 'punish' });
-    var s = carScreen();
-    if (s) floaters.push({ t: performance.now(), x: s[0], y: s[1] - 26, txt: '−1', col: '#e8834f' });
-    if (floaters.length > 8) floaters.shift();
-  }
-
-  /* 把身体直接摆到那个点：关节级，不经过脑子。
-     q0 是半径、q1 是方位，所以一个世界点就是一组关节目标——内核那个最小
-     可编程关节接口在板上就是这个形状。目标是"它该去哪儿"，关节是"身体怎么
-     摆"，两件事分开，人才能亲手试这个身体落得准不准。 */
-  function pinBody(x, y) {
-    var g = screenToGround(x, y);
-    if (!g) return;
-    var now = performance.now();
-    if (now - lastPin < 70) return;
-    lastPin = now;
-    sendCmd({ op: 'joint', x: +g[0].toFixed(3), z: +g[1].toFixed(3) });
   }
 
   function pull(x, y) {
@@ -539,7 +511,7 @@
     if (pose) {
       var dx = x2 - pose.x, dz = z2 - pose.z;
       var d = Math.hypot(dx, dz);
-      var LIM = 3.9;
+      var LIM = 3.2;
       if (d > LIM) { x2 = pose.x + dx / d * LIM; z2 = pose.z + dz / d * LIM; }
     }
     sendCmd({ op: 'goal', x: +x2.toFixed(3), z: +z2.toFixed(3) });
@@ -548,16 +520,13 @@
   canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
 
   canvas.addEventListener('pointerdown', function (e) {
-    px = e.clientX; py = e.clientY; moved = 0; hitCar = false;
-    var sc = carScreen();
-    if (sc && Math.hypot(e.clientX - sc[0], e.clientY - sc[1]) < 64) hitCar = true;
+    px = e.clientX; py = e.clientY; moved = 0;
     if (e.button === 2) {
-      /* 右键点车是"罚"，右键拖是转视角：一按下去就分清楚，别等松手 */
-      if (hitCar) scold();
       mode = 'orbit';
     } else if (e.button === 0) {
-      if (hitCar) {
-        /* 点在车上，不是在拉它：拍一下，给一分。往下拖才转成"摆身体"。 */
+      var s = carScreen();
+      if (s && Math.hypot(e.clientX - s[0], e.clientY - s[1]) < 64) {
+        /* 点在车上，不是在拉它：拍一下，给一分。 */
         mode = 'pat';
         pat();
       } else if (screenToGround(e.clientX, e.clientY)) {
@@ -576,37 +545,21 @@
     if (!mode) return;
     var dx = e.clientX - px, dy = e.clientY - py;
     moved += Math.abs(dx) + Math.abs(dy);
-    /* 从车上按下再拖：不是拍它，是把身体摆到拖到的地方（关节级） */
-    if (mode === 'pat' && moved > 12) {
-      mode = 'pin';
-      pinBody(e.clientX, e.clientY);
-    }
     if (mode === 'orbit') {
       view.yaw -= dx * 0.005;
       view.pitch = Math.max(0.30, Math.min(1.40, view.pitch - dy * 0.004));
     } else if (mode === 'rope') {
       rope.mx = e.clientX; rope.my = e.clientY;
       pull(e.clientX, e.clientY);
-    } else if (mode === 'pin') {
-      pinBody(e.clientX, e.clientY);
     }
     px = e.clientX; py = e.clientY;
   });
 
   window.addEventListener('pointerup', function (e) {
-    /* 绳有两种收法：
-       - 拖过（moved 大）：牵着走完了，松手＝放开，它自己接着逛；
-       - 只是点一下：那是"钉一个目标"给它，靶子留在板上，它得自己走过去、
-         自己记账。原来一律 free，单击等于白点——目标刚下就被撤了（实测
-         task 2979 -76785 紧跟一条 free）。 */
-    if (mode === 'rope') {
-      rope.on = false;
-      if (moved > 12) sendCmd({ op: 'free' });
-    }
-    /* 摆完身体交回去：手一松，方向盘还给行为层 */
-    if (mode === 'pin') sendCmd({ op: 'free' });
-    /* 右键没拖动、也不在车上，也算拍一下。 */
-    if (mode === 'orbit' && e.button === 2 && moved < 6 && !hitCar) pat();
+    /* 松手：绳交回去，它自己接着走。 */
+    if (mode === 'rope') { rope.on = false; sendCmd({ op: 'free' }); }
+    /* 右键没拖动，也算拍一下。 */
+    if (mode === 'orbit' && e.button === 2 && moved < 6) pat();
     mode = null;
     canvas.classList.remove('drag');
     try { canvas.releasePointerCapture(e.pointerId); } catch (err) {}
@@ -662,10 +615,10 @@
       var f = floaters[i];
       var k = (now - f.t) / 900;
       uig.globalAlpha = 1 - k;
-      uig.fillStyle = f.col || '#8fe3b4';
+      uig.fillStyle = '#8fe3b4';
       uig.font = '600 16px "Segoe UI", system-ui, sans-serif';
       uig.textAlign = 'center';
-      uig.fillText(f.txt || '+1', f.x, f.y - k * 34);
+      uig.fillText('+1', f.x, f.y - k * 34);
       uig.globalAlpha = 1;
     }
   }
@@ -697,9 +650,6 @@
   var odoEl = document.getElementById('odo');
   var hitsEl = document.getElementById('hits');
   var rwEl = document.getElementById('rw');
-  var puEl = document.getElementById('pu');
-  var crEl = document.getElementById('cr');
-  var arEl = document.getElementById('ar');
   var dotEl = document.getElementById('dot');
   var linkEl = document.getElementById('linkText');
   var bootEl = document.getElementById('boot');
@@ -710,7 +660,6 @@
 
   var goal = [0, 0];
   var goalReady = false;
-  var taskOn = 0;     /* 1 = 板上现在挂着一个靶子（外部给的），0 = 它自己在逛 */
 
   function coreDown(text) {
     coreLive = false;
@@ -773,11 +722,6 @@
       spdEl.textContent = Number(msg.v || 0).toFixed(2);
       hitsEl.textContent = msg.hits == null ? 0 : msg.hits;
       rwEl.textContent = msg.rw == null ? 0 : msg.rw;
-      /* reward/punish 是"你按了几下"，credit 是"板上真记了几笔"——两回事 */
-      puEl.textContent = msg.pu == null ? 0 : msg.pu;
-      crEl.textContent = msg.c == null ? 0 : msg.c;
-      arEl.textContent = msg.arr == null ? 0 : msg.arr;
-      taskOn = msg.tk ? 1 : 0;
 
       var mv = NaN;
       if (hasLast) {
@@ -900,14 +844,11 @@
       var gm = m4model(goal[0], 0.05, goal[1], 0, 1, 1, 1);
       gl.useProgram(progLine);
       gl.uniformMatrix4fv(uni.line.vp, false, vp);
-      /* 有靶是亮的绿，没靶（它自己在逛）压暗：一眼看出这步是谁的主意 */
-      if (taskOn) gl.uniform4f(uni.line.color, 0.45, 0.92, 0.70, 1.0);
-      else gl.uniform4f(uni.line.color, 0.26, 0.42, 0.34, 1.0);
+      gl.uniform4f(uni.line.color, 0.45, 0.92, 0.70, 1.0);
       gl.uniformMatrix4fv(uni.line.model, false, gm);
       gl.bindVertexArray(goalRing.vao);
       gl.drawArrays(gl.LINE_LOOP, 0, goalRing.count);
-      if (taskOn) gl.uniform4f(uni.line.color, 0.72, 1.0, 0.86, 1.0);
-      else gl.uniform4f(uni.line.color, 0.34, 0.50, 0.42, 1.0);
+      gl.uniform4f(uni.line.color, 0.72, 1.0, 0.86, 1.0);
       gl.bindVertexArray(goalDot.vao);
       gl.drawArrays(gl.TRIANGLE_FAN, 0, goalDot.count);
     }
