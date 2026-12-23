@@ -12130,8 +12130,17 @@ const results = asArray(data.results);
                               + (h.elapsed_ms != null ? ' · ' + h.elapsed_ms + ' ms' : '') + '</span></div>'
                               + (extras.length ? '<div style="font-size:0.75rem;color:#595959;margin-top:2px;">'
                                                  + extras.join('<br>') + '</div>' : '')
-                              + (h.snippet ? '<div style="font-size:0.72rem;color:#8c8c8c;margin-top:2px;word-break:break-all;">'
-                                            + slashEscape(h.snippet) + '</div>' : '')
+                              + ((h.snippet && !(h.strings && h.strings.length))
+                                  ? '<div style="font-size:0.72rem;color:#8c8c8c;margin-top:2px;word-break:break-all;">'
+                                    + slashEscape(h.snippet) + '</div>' : '')
+                              // 二进制回包：片段压成一行后等于看不清，这里按条列出可打印串
+                              + ((h.strings && h.strings.length)
+                                  ? '<div style="margin-top:3px;font-size:0.74rem;color:#595959;">'
+                                    + '可打印串 ' + h.strings.length + ' 条：'
+                                    + '<div style="white-space:pre-wrap;font-family:monospace;background:#fafafa;'
+                                    + 'padding:6px 8px;border-radius:6px;max-height:160px;overflow:auto;word-break:break-all;">'
+                                    + slashEscape(h.strings.slice(0, 40).join('\n')) + '</div></div>'
+                                  : '')
                               + '</div>';
                      }).join('')
                      + '</div>';

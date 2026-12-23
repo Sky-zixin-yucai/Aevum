@@ -57,6 +57,47 @@ _BODY_CAP = 65536          # 最多读 64KB，够认 flag 与口令，不用整�
 _SNIPPET = 320             # 回给前端的命中片段长度
 _BODY_KEEP = 16000         # 整段回包回给前端的字符数（保留换行，源码题要能读代码）
 _METHOD_RE = re.compile(r"^[A-Z][A-Z0-9_-]{0,19}$")   # 请求方法 token：挡住空白与控制符
+_CTRL_RE = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")     # 除 \t\n\r 外的控制符：卡片里显示会成乱码
+
+
+def _clean_snippet(data: str, n: int = _SNIPPET) -> str:
+    """把回包压成一行可读片段：先剔控制符，再折空白。
+
+    二进制回包（.DS_Store 等）里夹着 \x01\x02\x10 这类分隔字节，原样贴进卡片就是
+    一行乱码，看不出任何东西；可打印串另由 _printable_strings 单独给。
+    """
+    s = _CTRL_RE.sub("", data or "")
+    return re.sub(r"\s+", " ", s)[:n]
+
+
+def _printable_strings(data: str, min_len: int = 4, limit: int = 40) -> List[str]:
+    """从二进制回包里捞可打印 ASCII 串（同 strings(1) 的思路）。
+
+    只在确实带 NUL 的内容上跑：文本回包直接返回空，避免噪声。
+    """
+    if "\x00" not in data:
+        return []
+    flat = data.replace("\x00", "")
+    out: List[str] = []
+    seen = set()
+    cur: List[str] = []
+    for ch in flat:
+        if 32 <= ord(ch) < 127:
+            cur.append(ch)
+            continue
+        if len(cur) >= min_len:
+            s = "".join(cur)
+            if s not in seen:
+                seen.add(s)
+                out.append(s)
+                if len(out) >= limit:
+                    return out
+        cur = []
+    if len(cur) >= min_len:
+        s = "".join(cur)
+        if s not in seen:
+            out.append(s)
+    return out
 _ledger_lock = threading.Lock()
 
 # ---------------------------------------------------------------- 路径清单
@@ -797,7 +838,7 @@ async def exposure_sweep(request: Request):
             elif found["listing"]:
                 verdict = "medium"
                 title = f"{path} 可列举目录"
-            snippet = re.sub(r"\s+", " ", (probe.get("text") or ""))[:_SNIPPET]
+            snippet = _clean_snippet(probe.get("text") or "")
             hits.append({
                 "group": group,
                 "path": path,
@@ -812,6 +853,9 @@ async def exposure_sweep(request: Request):
                 "emails": found["emails"],
                 "links": found["links"],
                 "snippet": snippet,
+                # 二进制回包（.DS_Store 这类）压成一行片段后基本读不出东西，
+                # 单独给出可打印串，卡里按条列，文件名才看得见。
+                "strings": _printable_strings(probe.get("text") or ""),
             })
 
     order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
@@ -959,7 +1003,7 @@ async def request_once(request: Request):
         "flags": found["flags"],
         "creds": found["creds"],
         "emails": found["emails"],
-        "snippet": re.sub(r"\s+", " ", text)[:_SNIPPET],
+        "snippet": _clean_snippet(text),
         # 整段回包（保留换行，源码泄漏题要能读代码）。只截不丢换行。
         "body_text": text[:_BODY_KEEP],
         "body_truncated": len(text) > _BODY_KEEP,
