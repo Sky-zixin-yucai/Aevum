@@ -3934,8 +3934,11 @@ const win = document.getElementById('win-' + id);
                         }
                         html += '</div>';
                         if (kb.in_kb && kb.ver_note) {
+                            // 三种结论要分开说，别把"版本不在区间"写成"只核到产品"。
+                            const vtag = kb.ver_match >= 1 ? '（对得上）'
+                                       : (kb.ver_match <= 0 ? '（版本对不上）' : '（只核到产品）');
                             html += '<div style="font-size:0.72rem;color:#666;margin-top:2px;">版本：'
-                                 + toolEsc(kb.ver_note) + (kb.ver_match >= 1 ? '（对得上）' : '（只核到产品）') + '</div>';
+                                 + toolEsc(kb.ver_note) + vtag + '</div>';
                         }
                         if (kb.in_kb && (kb.top || []).length) {
                             html += '<div style="font-size:0.72rem;color:#555;margin-top:2px;">'
@@ -3958,7 +3961,7 @@ const win = document.getElementById('win-' + id);
                 const candRow = intel.candidate;
                 if (candRow) {
                     html += '<div style="margin-top:8px;font-size:0.74rem;color:#555;">'
-                         + '排序候选：命中 ' + (candRow.vuln_hits || 0) + ' 条　最高 ' + (candRow.best_cvss || 0)
+                         + '排序候选：库里 ' + (candRow.vuln_hits || 0) + ' 条　最高 CVSS ' + (candRow.best_cvss || 0)
                          + '　版本对上 ' + (candRow.ver_match || 0) + '　暴露 ' + (candRow.exposure || 0) + '</div>';
                     html += '<div id="aim-cand-slot" style="margin-top:6px;"></div>';
                 }
@@ -3982,6 +3985,7 @@ const win = document.getElementById('win-' + id);
                              + (s.enabled ? '' : '停用 ') + synced + '</span>';
                     });
                     html += '</div>';
+                    html += '<div id="aim-corpus-line" style="margin-top:6px;font-size:0.7rem;color:#8c8c8c;"></div>';
                     html += '<div style="margin-top:4px;font-size:0.68rem;color:#bfbfbf;">'
                          + '指纹核查只读本地库，不联网；库里没有的产品标「库里暂无」。'
                          + '「条数」只统计批量同步，按编号直查进来的记录不计入——'
@@ -3995,6 +3999,30 @@ const win = document.getElementById('win-' + id);
                 // 不等这次瞄准的结论——它在候选文件里，不在这一张卡里。
                 html += '<div id="aim-queue-slot" style="margin-top:10px;"></div>';
                 ui.innerHTML = html;
+
+                // 指纹语料：库里能被整理成「产品 + 版本区间 + 出处」的有几张，
+                // 其中几张真能判版本。这一行是给排序层看的口粮够不够，不是结论。
+                const corpusLine = ui.querySelector('#aim-corpus-line');
+                if (corpusLine) {
+                    try {
+                        const cr = await fetch(API_BASE + '/api/scope/corpus?limit=0', {credentials: 'include'});
+                        const c = await cr.json();
+                        if (c && c.success) {
+                            const kbBytes = c.burn_bytes || 0;
+                            const kbText = kbBytes >= 1024 ? (kbBytes / 1024).toFixed(1) + ' KB' : kbBytes + ' B';
+                            corpusLine.innerHTML = '🧩 指纹语料　'
+                                + '库里能整理成指纹卡的 <b style="color:#595959;">' + (c.cards || 0) + '</b> 张，'
+                                + '其中 <b style="color:#595959;">' + (c.with_range || 0) + '</b> 张写了版本区间（能判版本），'
+                                + '其余只有产品名（只能核到产品）'
+                                + '<span style="color:#bfbfbf;">；烧录紧凑表 ' + (c.burn_rows || 0)
+                                + ' 行 / ' + kbText + '</span>';
+                        } else {
+                            corpusLine.textContent = '🧩 指纹语料　取不到：' + toolEsc((c && c.error) || '未知原因');
+                        }
+                    } catch (err) {
+                        corpusLine.textContent = '🧩 指纹语料　取不到：' + toolEsc(err.message);
+                    }
+                }
 
                 // 排序队列：读候选文件，按分数排先后，只列出来，不执行。
                 // 当前这个目标在队里就标一颗星，人一眼看得出它排第几。

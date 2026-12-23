@@ -41,14 +41,26 @@ def _version_tokens(version: str) -> List[str]:
 def version_match(version: str, item: Dict[str, Any]) -> Tuple[float, str]:
     """这条记录和手上这个版本对得上多少。返回 (0|0.5|1.0, 说明)。
 
-    只认两种硬证据：
-    - 受影响产品字符串里带着这个版本号（NVD 的 CPE 写法会有，虽然不多）；
-    - 标题/描述里出现完整版本号。
-    其余一律 0.5 并写明「库里只有产品名」，让人知道这半格是怎么来的。
+    三类硬证据，按可信度从高到低：
+    - 描述里写了明确的版本区间（corpus 解析出的，有上界才算），本机版本落在里面 → 1.0；
+      落在外面 → 0.0，并写明区间——这一格最重要，它能把"产品对了但版本早修好了"的假命中挡掉；
+    - 受影响产品字符串里带着这个版本号 → 1.0；
+    - 标题/描述里出现完整版本号 → 1.0。
+    都没有就 0.5，写明「库里这条没写版本区间」，让人知道这半格是怎么来的。
     """
+    from . import corpus
+
     tokens = _version_tokens(version)
     if not tokens:
         return 0.0, "版本未知，只核到产品"
+
+    rng = corpus.parse_range(item.get("description") or "")
+    inside = corpus.in_range(version, rng)
+    if inside is True:
+        return 1.0, f"描述区间 {corpus.describe_range(rng)} 内含 {version}"
+    if inside is False:
+        return 0.0, f"描述区间 {corpus.describe_range(rng)} 不含 {version}（版本这一格不记命中）"
+
     products = [str(p).lower() for p in (item.get("affected_products") or [])]
     for product in products:
         for token in tokens:
@@ -93,13 +105,21 @@ def query(product: str, version: str = "", limit: int = 50,
     best_match = 0.0
     notes: List[str] = []
     scored: List[Dict[str, Any]] = []
+    hits = misses = unknowns = 0
+    miss_note = ""
     for item in items:
         score, why = version_match(version, item)
         cvss = float(item.get("cvss_score") or 0)
         best_cvss = max(best_cvss, cvss)
-        if score > best_match:
-            best_match = score
-            notes = [why]
+        if score >= 1.0:
+            hits += 1
+            if not notes:
+                notes = [why]
+        elif score <= 0.0 and version:
+            misses += 1
+            miss_note = miss_note or why
+        else:
+            unknowns += 1
         scored.append({
             "vuln_id": item.get("vuln_id") or item.get("local_id") or "",
             "title": (item.get("title") or "")[:120],
@@ -109,6 +129,23 @@ def query(product: str, version: str = "", limit: int = 50,
             "ver_match": score,
             "ver_note": why,
         })
+    # 版本这一格怎么汇总：有一条对得上就算对得上；全都写明不含才敢判 0；
+    # 剩下「有区间不含、也有记录没写区间」的情况，只能给 0.5 并把两种都说清楚。
+    if hits:
+        best_match = 1.0
+    elif items and version and misses and not unknowns:
+        best_match = 0.0
+        notes = [f"库里 {misses} 条写了受影响区间，都不含 {version}"]
+    elif items and version and misses and unknowns:
+        best_match = 0.5
+        notes = [f"库里 {misses} 条区间不含 {version}，另有 {unknowns} 条没写区间"]
+    elif items and version:
+        best_match = 0.5
+        notes = [f"库里 {unknowns or len(items)} 条都没写版本区间，只核到产品"]
+    elif items:
+        best_match = 0.5
+    if not notes and items and not version:
+        notes = ["没拿到版本，只核到产品"]
     scored.sort(key=lambda x: (-float(x["cvss"]), -float(x["ver_match"])))
 
     payload: Dict[str, Any] = {

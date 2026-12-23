@@ -144,3 +144,30 @@ def scope_candidates_list(limit: int = Query(50, ge=1, le=500)):
         "total": len(deduped),
         "rows": deduped[-limit:],
     }
+
+
+@router.get("/corpus")
+def scope_corpus(limit: int = Query(10, ge=0, le=200), product: Optional[str] = Query(None)):
+    """指纹语料：把库里记录整理成「产品 + 版本区间 + 出处」的指纹卡。
+
+    只读本地库，不联网。limit=0 只要汇总，页面上那一行「能判几张」就靠它。
+    """
+    cards = scope.corpus.build()
+    if product:
+        needle = str(product).lower()
+        cards = [c for c in cards
+                 if any(needle in (p.get("product") or "").lower() or needle in (p.get("vendor") or "").lower()
+                        for p in c.get("products") or [])]
+    payload = scope.corpus.summary(cards)
+    payload["rows"] = cards[:limit] if limit else []
+    payload["requested"] = limit
+    return payload
+
+
+@router.post("/corpus/rebuild")
+def scope_corpus_rebuild():
+    """把指纹卡落到数据目录：语料 jsonl + 烧录用的紧凑表（附带体积）。"""
+    cards = scope.corpus.build()
+    out = scope.corpus.write_outputs(cards)
+    out["summary"] = scope.corpus.summary(cards)
+    return out

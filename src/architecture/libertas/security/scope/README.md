@@ -24,13 +24,22 @@
 | `kb.py` | 拿产品与版本查 `feed_sync`，版本对得上 1.0、库里只有产品名 0.5 并写明原因；带 60 秒缓存 |
 | `verify.py` | 汇总核查结论；`exposure_from_aim()` 按检查结论密度折算暴露程度 |
 | `feed.py` | 压成候选行、写 jsonl、按目标去重（同目标留证据更硬的那次，都相同才认新的） |
+| `corpus.py` | 指纹语料：库里记录 → 「产品 + 版本区间 + 出处」的指纹卡，按完整度排序；另出烧录用紧凑表 |
 | `rank.py` | 排序：候选行 → 一条队列（五数加权 + 板子状态微调），只说先后，不执行 |
 
 对外接口在 `network/http_service/routes/scope.py`：`GET /api/scope/sources`、
-`POST /api/scope/verify`、`POST|GET /api/scope/candidates`、`GET /api/scope/queue`。
+`POST /api/scope/verify`、`POST|GET /api/scope/candidates`、`GET /api/scope/queue`、
+`GET /api/scope/corpus`、`POST /api/scope/corpus/rebuild`。
 
 `GET /api/scope/queue` 把候选文件直接排成队列给页面用，参数 `limit/ar/ca/credits`；
 不传板子参数就按纯五数排，回包里 `board: null` 表示板子没接入。
+
+## 版本区间怎么来的
+
+`corpus.parse_range()` 只从记录自己的英文描述里摘明确写法（`before X`、`through X`、
+`X to Y`、`starting with X … to Y`），并且**必须有上界**才算能判：只写「5.6.0 起」的记录
+往往后面还有修复版本没提到，拿它去判会把修好的机器也报成受影响。
+摘不到就留空，不按产品名猜——所以库里多数记录只能核到产品（0.5），这是事实，不是缺陷。
 
 ## 一条边界
 
