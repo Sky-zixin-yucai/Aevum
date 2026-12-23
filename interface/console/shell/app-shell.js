@@ -4437,6 +4437,18 @@ const win = document.getElementById('win-' + id);
                 ui.appendChild(row);
             }
 
+            // 发完就把输入框收回原样：值、高度、斜杠候选、历史游标一体复位。
+            // 以前各处只清 value 不清高度与候选，点「发送」发完，候选条会一直压在
+            // 输入框上面（它挂在 .input-row 里），看起来就像对话窗坏了。
+            function chatResetInput() {
+                if (!chatInput) return;
+                chatInput.value = '';
+                chatInput.style.height = '';
+                if (cmdSuggest) cmdSuggest.style.display = 'none';
+                cmdHistoryPos = -1;
+                cmdHistoryDraft = '';
+            }
+
             async function sendChatStream(message) {
                 if (isWaiting) return;
                 if (!message || !message.trim()) return;
@@ -4446,20 +4458,20 @@ const win = document.getElementById('win-' + id);
                 // 只认明确写法，避免误触发产生费用。
                 if (mrIsGenListCommand(trimmed)) {
                     appendChatMessage('user', trimmed);
-                    if (chatInput) { chatInput.value = ''; chatInput.style.height = 'auto'; }
+                    chatResetInput();
                     await mrRunGenList();
                     return;
                 }
                 const genCmd = mrParseGenCommand(trimmed);
                 if (genCmd && genCmd.prompt) {
                     appendChatMessage('user', trimmed);
-                    if (chatInput) { chatInput.value = ''; chatInput.style.height = 'auto'; }
+                    chatResetInput();
                     await mrRunGeneration(genCmd.kind, genCmd.prompt);
                     return;
                 }
 
                 appendChatMessage('user', trimmed);
-                if (chatInput) { chatInput.value = ''; chatInput.style.height = 'auto'; }
+                chatResetInput();
 
                 // 同一目标的瞄准结论要跟着这句话一起过去：模型看不到界面上的卡片，
                 // 不给它结论，它只能猜要查什么（上一轮就猜成了扫宿主端口）。
@@ -12222,7 +12234,7 @@ const results = asArray(data.results);
                     } else {
                         runReadonlyCard(arg);
                         if (chatMessages) appendChatMessage('user', line);
-                        if (chatInput) { chatInput.value = ''; chatInput.style.height = 'auto'; }
+                        chatResetInput();
                         return true;
                     }
                 }
@@ -12233,7 +12245,7 @@ const results = asArray(data.results);
                 else if (name === '/反馈') html = await slashFeedback(arg);
                 else if (name === '/清空') {
                     // 先把输入框腾空，再清屏——否则清完屏这一行命令还赖在输入框里
-                    if (chatInput) { chatInput.value = ''; chatInput.style.height = 'auto'; }
+                    chatResetInput();
                     slashClear();
                     return true;
                 }
@@ -12252,7 +12264,7 @@ const results = asArray(data.results);
                     if (chatMessages) appendChatMessage('user', line);
                     slashCard(line.split(' ')[0], html);
                 }
-                if (chatInput) { chatInput.value = ''; chatInput.style.height = 'auto'; }
+                chatResetInput();
                 return true;
             }
 
@@ -12276,7 +12288,7 @@ const results = asArray(data.results);
                         } else if (typeof openWindow === 'function') {
                             openWindow('browser');
                         }
-                        chatInput.value = ''; chatInput.style.height = 'auto';
+                        chatResetInput();
                         return;
                     }
                     if (text.startsWith('/采集')) {
@@ -12288,7 +12300,7 @@ const results = asArray(data.results);
                             const cu = document.getElementById('kb-collect-url');
                             if (cu && url) { cu.value = url; const cb = document.getElementById('kb-collect-btn'); if (cb) cb.click(); }
                         }, 300);
-                        chatInput.value = ''; chatInput.style.height = 'auto';
+                        chatResetInput();
                         return;
                     }
                     if (attachedFileContent) {
@@ -12368,7 +12380,7 @@ const results = asArray(data.results);
                 if (isWaiting) return;
                 const msg = userMessage || '请分析这个文件';
                 appendChatMessage('user', msg + '\n📎 [文件: ' + attachedFileName + ']');
-                if (chatInput) { chatInput.value = ''; chatInput.style.height = 'auto'; }
+                chatResetInput();
                 isWaiting = true;
                 showLoading();
                 showStatus('读取文件并思考中', 'thinking');
