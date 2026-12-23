@@ -56,6 +56,7 @@ _UA = "MrHua-Readonly/1.0 (self-asset check)"
 _BODY_CAP = 65536          # 最多读 64KB，够认 flag 与口令，不用整份拉下来
 _SNIPPET = 320             # 回给前端的命中片段长度
 _BODY_KEEP = 16000         # 整段回包回给前端的字符数（保留换行，源码题要能读代码）
+_METHOD_RE = re.compile(r"^[A-Z][A-Z0-9_-]{0,19}$")   # 请求方法 token：挡住空白与控制符
 _ledger_lock = threading.Lock()
 
 # ---------------------------------------------------------------- 路径清单
@@ -862,9 +863,12 @@ async def request_once(request: Request):
     if not allowed:
         return JSONResponse({"success": False, "error": why}, status_code=403)
 
-    method = str(payload.get("method") or "GET").upper()
-    if method not in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"):
-        return JSONResponse({"success": False, "error": f"不支持的方法 {method}"}, status_code=400)
+    method = str(payload.get("method") or "GET").strip().upper()
+    # 请求方法按 RFC 9110 只是一个 token，标准方法之外允许自定义（CTF 有「请用 NSSCTF 方法访问」这类题）。
+    # 仍然限制形状：大写字母开头，之后只允许大写字母/数字/-/_，最长 20 —— 挡住空格、换行、
+    # 冒号等能改写请求行的字符，避免这里变成请求行注入的入口。
+    if not _METHOD_RE.match(method):
+        return JSONResponse({"success": False, "error": f"方法名不合法 {method!r}"}, status_code=400)
     identity = str(payload.get("identity") or "匿名").strip()[:60]
     note = str(payload.get("note") or "").strip()[:200]
     headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}

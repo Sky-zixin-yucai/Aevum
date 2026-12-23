@@ -1006,6 +1006,7 @@
             const registerBtn = document.getElementById('register-btn');
 
             const httpMethod = document.getElementById('http-method');
+            const httpMethodCustom = document.getElementById('http-method-custom');
             const httpUrl = document.getElementById('http-url');
             const httpHeaders = document.getElementById('http-headers');
             const httpBody = document.getElementById('http-body');
@@ -8317,7 +8318,17 @@ const results = asArray(data.results || data.memories);
                     try { if (httpHeaders && httpHeaders.value.trim()) { headers = JSON.parse(httpHeaders.value); } } catch (
                         e) { alert('请求头格式错误，请检查 JSON'); return; }
                     const body = httpBody ? httpBody.value : '';
-                    const method = httpMethod ? httpMethod.value : 'GET';
+                    let method = httpMethod ? httpMethod.value : 'GET';
+                    // 自定义方法：方法名本质只是请求行里的一个 token，靶场里有「请用 NSSCTF 方法」这种题，
+                    // 固定下拉框会把这类需求堵死。选到 __custom__ 时读旁边那个输入框。
+                    if (method === '__custom__') {
+                        method = httpMethodCustom ? httpMethodCustom.value.trim().toUpperCase() : '';
+                        if (!method) { alert('请在自定义方法输入框里填方法名'); return; }
+                        if (!/^[A-Z][A-Z0-9_-]{0,19}$/.test(method)) {
+                            alert('方法名只能是大写字母开头，含大写字母/数字/-/_，最长 20 字符');
+                            return;
+                        }
+                    }
                     const followRedirects = httpFollowRedirect ? httpFollowRedirect.checked : true;
                     if (httpSend) { httpSend.disabled = true;
                         httpSend.textContent = '发送中…'; }
@@ -8334,6 +8345,13 @@ const results = asArray(data.results || data.memories);
                         if (httpSend) { httpSend.disabled = false;
                             httpSend.textContent = '发送请求'; }
                     }
+                });
+            }
+
+            if (httpMethod && httpMethodCustom) {
+                httpMethod.addEventListener('change', function() {
+                    httpMethodCustom.style.display = httpMethod.value === '__custom__' ? 'block' : 'none';
+                    if (httpMethod.value === '__custom__') httpMethodCustom.focus();
                 });
             }
 
