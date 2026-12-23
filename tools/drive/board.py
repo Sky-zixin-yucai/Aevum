@@ -373,8 +373,9 @@ class Board(object):
             'arr': self.arrived,
             'tk': 1 if self.target is not None else 0,
             'pin': 1 if self.pinned else 0,
-            'tx': round(self.disp[3], 2),
-            'tz': round(self.disp[4], 2),
+            # 目标点是要去的那一点，不是关节现在指向哪儿
+            'tx': round(self.target[0], 2) if self.target else round(self.disp[0], 2),
+            'tz': round(self.target[1], 2) if self.target else round(self.disp[1], 2),
         }
         sys.stdout.write(json.dumps(msg, ensure_ascii=False) + '\n')
         sys.stdout.flush()

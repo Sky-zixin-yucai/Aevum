@@ -1,6 +1,7 @@
 # 唯一编译入口：一份口径，编所有程序。
 #
 #   .\build.ps1 -What driver        编核（19 项清单），产出 build\driver.exe
+#   .\build.ps1 -What board         编 C 版的桥，产出 build\board.exe（它 #include driver.c）
 #   .\build.ps1 -What initbig       编"造新模型"的小工具，产出 build\initbig.exe
 #   .\build.ps1 -What fresh        编 initbig 并跑一次，产出一份全新 .state（随机初值，不继承旧件）
 #   .\build.ps1 -What train         编 GPU 训练器（train.cu），产出 build\train12m.exe
@@ -9,7 +10,7 @@
 #
 # 形状与词表只写在这一段：改宽度、改词表就改这里，别再靠记命令行。
 param(
-    [ValidateSet('driver', 'initbig', 'fresh', 'train', 'merge', 'langput', 'gram', 'all')][string]$What = 'driver',
+    [ValidateSet('driver', 'board', 'initbig', 'fresh', 'train', 'merge', 'langput', 'gram', 'all')][string]$What = 'driver',
     [int]$Vocab = 50257,      # 子词表尺寸
     [int]$Hid = 3328,         # 12M 那份的隐藏宽度
     [int]$Dim = 128,          # 注意力/嵌入宽度
@@ -82,6 +83,19 @@ function Build-Driver {
     "编好 build\driver.exe  {0} 字节  词表 {1}  形状 {2}" -f $sz, $Vocab, $tag
 }
 
+# board.exe：board.c 里 #include "driver.c"，所以清单里把 driver.c 去掉、换成 board.c。
+function Build-Board {
+    New-Item -ItemType Directory -Force -Path build | Out-Null
+    $srcs = $kernelSources | Where-Object { $_ -ne 'tools/drive/driver.c' }
+    $srcs += 'tools/drive/board.c'
+    & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria -Isrc/kernel/common/skill `
+        -Isrc/kernel/common/control_proto -Isrc/kernel/common/geometry `
+        -Itools/probe "-DBP_VOCAB=$Vocab" `
+        @srcs -lm -lws2_32 -o build\board.exe
+    if ($LASTEXITCODE -ne 0) { throw "编 board 失败，退出码 $LASTEXITCODE" }
+    "编好 build\board.exe  {0} 字节  （桥：build\board.exe COM7）" -f (Get-Item build\board.exe).Length
+}
+
 function Build-InitBig {
     New-Item -ItemType Directory -Force -Path build | Out-Null
     & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria -Isrc/kernel/common/skill `
@@ -148,6 +162,7 @@ function Build-Gram {
 
 switch ($What) {
     'driver'  { Build-Driver }
+    'board'   { Build-Board }
     'initbig' { Build-InitBig }
     'fresh'   { Build-Fresh }
     'train'   { Build-Train }

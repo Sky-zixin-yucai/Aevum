@@ -25,12 +25,19 @@
 #include "gpio_s31.h"
 
 /*
- * 行为核（memoria）。板上没有分片机、没有线程，所以不开 MEM_W_DYNAMIC：
+ * 认知核（memoria）。板上没有分片机、没有线程，所以不开 MEM_W_DYNAMIC：
  * 权重体落静态区（.bss），由链接脚本的 512 KB SRAM 装；语言网与思考环
  * 由 memoria_stub.c 答成"没有"。核跑在节拍循环里，每 10 拍一步。
  */
 #include "ring.h"
 #include "score_mood.h"
+
+/*
+ * 随身的那份权重：训练机存下来的行为网快照，body_s31.S 把它 incbin 进镜像。
+ * 板子上没有文件系统，所以"带着走的那份个体"只能是镜像的一段。
+ */
+extern const unsigned char fortuna_body_blob[];
+extern const unsigned char fortuna_body_end[];
 
 #ifndef FORTUNA_BUILD_STAMP
 #define FORTUNA_BUILD_STAMP "unknown"
@@ -255,56 +262,10 @@ static void s31_report_absent(void)
 }
 
 /*
- * joint 层留了一个弱钩子 joint_hw_write，这里给 S31 提供强实现。
- *
- * 关键取舍：钩子只写影子变量，不直接推 WS2812。因为钩子是在控制拍里被
- * 调用的，而推一帧 WS2812 要 30 us（2400 周期）并且必须关中断，
- * 放在拍内会把节拍质量直接毁掉（现在的整拍才 1287 周期）。
- * 所以拍内只记账，真正的输出放在节拍之外的空闲时间做。
+ * 这块板子不提供 joint_hw_write 的强实现：joint 层的弱钩子是空操作。
+ * 执行器怎么动、有几根轴、量程多大，属于“这台机器是什么”，由绑定表声明、
+ * 由 BSP 决定往哪写。内核既不认识轴数，也不替任何一台机器挑灯色。
  */
-static volatile geom_i32 s31_joint_shadow[2];
-static volatile u32 s31_joint_dirty;
-
-/* 执行器侧记账：推了多少帧、最后一帧的 grb 与耗时，供心跳回显 */
-static u32 s31_led_frames;
-static u32 s31_led_grb;
-static u32 s31_led_cyc;
-
-void joint_hw_write(unsigned int id, geom_i32 q)
-{
-    if (id < 2u) {
-        s31_joint_shadow[id] = q;
-        s31_joint_dirty = 1u;
-    }
-}
-
-/* q 是 Q16.16，量程 [-0x400000, 0x400000]，线性压到 0..255 给灯用 */
-static u32 s31_q_to_level(geom_i32 q)
-{
-    geom_i32 span = 0x400000;
-    u32 t;
-
-    if (q < -span)
-        q = -span;
-    if (q > span)
-        q = span;
-
-    t = (u32)(q + span); /* 0 .. 0x800000 */
-    return (t * 255u) / 0x800000u;
-}
-
-/* 一帧：绿=关节 0，红=关节 1。GRB 顺序是灯珠自己规定的 */
-static u32 s31_show_joints(void)
-{
-    u32 grb;
-
-    grb = (s31_q_to_level(s31_joint_shadow[0]) << 16) |
-          (s31_q_to_level(s31_joint_shadow[1]) << 8);
-    s31_ws2812_send(S31_WS2812_PIN, &grb, 1u);
-    s31_joint_dirty = 0u;
-    return grb;
-}
-
 /*
  * 100 Hz 控制节拍，由 TIMG0 T0 的 10 ms 周期中断驱动。
  *
@@ -325,15 +286,12 @@ static u32 s31_show_joints(void)
 #define S31_CYC_PER_US (S31_CPU_HZ / 1000000u)
 
 /*
- * 两台关节的声明式表（与 QEMU 线同一套结构体）：0 号是直线轴、1 号是转动轴。
- * forward/turn 是"每米/每弧度对应多少关节增量"的标定值，这里都取 1.0，
- * 只为了把 joint 层的换算路径真实跑起来，不代表任何实机标定。
+ * 内核不带任何关节表。
+ *
+ * 轴数、轴型、量程、标定增益都是“这台机器是什么”，按 joint.h 的契约由外面
+ * 声明（joint_bind / joint_bind_wire）。没人声明就是零关节，move/turn/joint
+ * 没有落点——这不是故障，是内核在等它的机器被描述。
  */
-static const struct joint_desc s31_joint_table[2] = {
-    {0u, JOINT_AXIS_LINEAR, 0u, 0u, 0, -0x400000, 0x400000, FXONE, 0},
-    {1u, JOINT_AXIS_ROTARY, 0u, 0u, 0, -0x400000, 0x400000, 0, FXONE},
-};
-
 /*
  * 提交一个单参数目标。id 必须递增（motion 用它做 latest-wins 判重），
  * 这里由调用方自己数。
@@ -384,12 +342,12 @@ static void s31_submit_goal(u32 id, unsigned char kind, unsigned char ptype,
  * 前者回答"算一次要多久"，后者回答"算的时候会不会把节拍挤歪"。
  */
 /*
- * 行为核在板上的一拍。
+ * 核在板上的一拍。
  *
  * 与 QEMU 那条线同一个核、同一份公式，只换了喂法：那边是 fair 类线程喂
  * 线程表负载与链路状态；这里没有线程表、没有网，喂的是这台机器真正有的
  * 三个量——时间锯齿（0）、这一拍晚了多少（1）、偏置（11）。宁可真喂三个
- * 也不拿占位值凑满十八个：占位值会让核"记得"一个不存在的世界。
+ * 也不拿占位值凑满十八个：占位值会让核把假输入当成真的一直在记。
  */
 #define MEM_S31_TICKS 10u    /* 时基 100 Hz，10 拍 = 10 Hz：与训练口径一致 */
 #define MEM_S31_MINUTE 6000u /* 一分钟锯齿，跟 QEMU 那条线同一个周期 */
@@ -402,78 +360,41 @@ static u32 s31_mem_cyc;         /* 最近一步的周期 */
 static u32 s31_mem_cyc_min = 0xffffffffu;
 static u32 s31_mem_cyc_max;
 
-/* 行为层状态：先声明，串口行（下面）和交接格都要用 */
+/* 核的选择器输出：先声明，串口行和位姿行都要用 */
 static u32 s31_mood_mood = 0xffu; /* 本拍心情（0xff = 还没选过） */
 static u32 s31_mood_turns;
-volatile u32 s31_goal_taken;      /* 中断真正执行了几个行为目标 */
+volatile u32 s31_goal_taken;      /* 中断真正执行了几个外部目标 */
 static u32 s31_reward_pending;    /* 串口收到的 reward，下一拍结账 */
 /*
- * 外部意图的闩：1 = 现在由外部攥着，行为层不许递目标。
+ * 外部意图的闩：1 = 现在由外部攥着，动作层不许被别的东西插进来。
  *
- * 第一版是"来了新目标就抢一次，之后交回行为层"，于是外部这条命令做完的那
- * 一刹，后台立刻按自己的心情挑下一个目标。人想把"先转向、再前进"两步连起来
- * 做，中间那一拍就会被后台插进去，两边的参照系都变了。现在只要外部没喊
- * free 就一直攥着；到位后不重复提交（动作层本来就停在目标上），不花算力。
+ * 这条闩的来历是"两步连做"（先转向、再前进）：只要外部没喊 free 就一直攥着；
+ * 到位后不重复提交（动作层本来就停在目标上），不花算力。
  */
 static u32 s31_isr_ext_hold;
 
 /*
- * 任务点：行为层的靶子。
+ * 内核不带任何一路输入含义。
  *
- * 板上没有 atan2，也不需要——这台机器的两个关节本身就是极坐标（0 号轴是
- * 半径、1 号轴是方位），所以外面把世界点换成 (r, θ) 再发进来，板子只管
- * 两个减法和一个折角。有了它，行为层才第一次有"要去的地方"：距离和方位
- * 进 drives（ch2/3/4），心情决定使多大劲，靶子决定往哪边。
+ * 核的输入里，内核只填与机器无关的两路：时间差和常量 1，其余留 0。不是忘
+ * 了接——“什么量算近、什么量算在那边”属于某台机器的读法，一旦写进内核，
+ * 就等于把内核钉死在那一种读法上。谁要喂自己的量，是给自己加输入通道的事。
  *
- *   task <毫米> <毫度>   设靶（r, θ）
- *   free                撤靶，交回给行为层自己逛
- *   punish              罚上一拍的选择（负侧 credit）
+ * 内核只认三样东西：关节怎么绑（joint.h 的 BIND 契约）、往哪动
+ * （move/turn/joint）、刚才那一下是好是坏（reward/punish）。
  */
-static geom_i32 s31_task_r;        /* Q16.16 米 */
-static geom_i32 s31_task_th;       /* Q16.16 弧度 */
-static u32 s31_task_on;
-static u32 s31_task_arrived;       /* 到点只记一次账 */
-static u32 s31_task_hits;          /* 板子自己记了几次到点 */
 static u32 s31_punish_pending;
 static u32 s31_punish_count;
-
-/* 最近的树（桥按场地算好发下来）：r 为 0 表示视野里没有。
-   可不是装饰——它进 drives（ch5 多近、ch6 正不正对），也进瞄准那一支。 */
-static geom_i32 s31_obs_r;
-static geom_i32 s31_obs_th;
-static u32 s31_avoid_on;
+static u32 s31_reward_hits;        /* reward 打了几下，只用于心跳自报 */
 
 /*
- * 钉住关节：`joint <毫米> <毫度>` 直接把两个关节的绝对目标写下去，
- * 不经过行为层、也不经过 motion。人想亲手摆这个身体时走这条——
- * 目标在前面、身体被固定成某个姿态，看它还准不准，就是这条路。
+ * 外面递给内核的一组关节绝对目标。几根轴由命令里给几个数决定（最多
+ * JOINT_MAX），内核不预设台数、不预设量程——它只是把这组数按绑定表钳位后
+ * 写下去，并且在"外面攥着"的时候不再让动作层插进来。
  */
 static u32 s31_pin_on;
-static geom_i32 s31_pin_target[2];
-
-/* π 与 2π 的 Q16.16 值；角度差必须折回 ±π 再比，否则 359° 会被当成 -1° 的反面 */
-#define S31_PI 205887
-#define S31_TAU 411775
-
-static geom_i32 s31_wrap_pi(geom_i32 a)
-{
-    while (a > S31_PI)
-        a -= S31_TAU;
-    while (a < -S31_PI)
-        a += S31_TAU;
-    return a;
-}
-
-static void s31_put_int(geom_i32 v)
-{
-    if (v < 0) {
-        uart_puts("-");
-        uart_put_u32((u32)(-v));
-    } else {
-        uart_put_u32((u32)v);
-    }
-}
-
+static u32 s31_pin_count;
+static geom_i32 s31_pin_target[JOINT_MAX];
 
 static mem_fx s31_mem_pct(mem_fx v)
 {
@@ -507,38 +428,10 @@ static void s31_mem_fill(struct mem_input *in, u32 tick, u32 dt)
     in->ch[11] = MEM_FX_ONE;
 
     /*
-     * 2/3/4 是靶子，不是装饰：2 是还差多远（±2 m 折成 ±1），3/4 是目标方位的
-     * 余弦/正弦。没有任务时这三路留 0——和以前一样不制造假世界，但一旦有靶，
-     * 核的输入里就第一次出现了"世界"，心情才可能学成"该往哪边使劲"。
+     * ch2..ch6 留 0：内核不替任何一台机器定义输入含义。
+     * 这几格该填什么（谁多近、谁朝哪边、是不是障碍），属于具体机器的读法；
+     * 谁要喂自己的量，是给自己加输入通道的事，不能在核里预设。
      */
-    if (s31_task_on != 0u) {
-        geom_i32 dr = s31_task_r - s31_joint_shadow[0];
-        geom_i32 dth = s31_wrap_pi(s31_task_th - s31_joint_shadow[1]);
-
-        if (dr > 2 * FXONE)
-            dr = 2 * FXONE;
-        if (dr < -2 * FXONE)
-            dr = -2 * FXONE;
-        in->ch[2] = (mem_fx)(dr / 2);
-        in->ch[3] = (mem_fx)fx_cos(dth);
-        in->ch[4] = (mem_fx)fx_sin(dth);
-    }
-
-    /*
-     * 5/6 是树：5 是"多近"（1 m 以外为 0，贴脸为 1），6 是"正不正对"
-     * （cos 方位差）。架子上的林地不再是画给人看的布景——离得近、又正对着，
-     * 核的输入里就多一路压迫，它躲的时候是真看见了东西。
-     */
-    if (s31_obs_r > 0) {
-        geom_i32 near = FXONE - s31_obs_r;
-
-        if (near < 0)
-            near = 0;
-        if (near > FXONE)
-            near = FXONE;
-        in->ch[5] = (mem_fx)near;
-        in->ch[6] = (mem_fx)fx_cos(s31_obs_th);
-    }
 }
 
 static void s31_mem_tick(u32 tick, u32 dt)
@@ -573,6 +466,17 @@ static void s31_mem_tick(u32 tick, u32 dt)
     s31_reward_pending = 0u;
     s31_punish_pending = 0u;
 
+    /*
+     * 心情在这里取一次，只用于回报（心跳和位姿行里那两个字）。
+     * 它不参与任何决策：出目标、判成败、记账都在外面。
+     */
+    {
+        const struct mem_npc *npc = mem_npc_step(s31_mem_rep.drives);
+
+        s31_mood_mood = npc->mood;
+        s31_mood_turns = npc->turns;
+    }
+
     if (s31_mem_cyc < s31_mem_cyc_min)
         s31_mem_cyc_min = s31_mem_cyc;
     if (s31_mem_cyc > s31_mem_cyc_max)
@@ -597,7 +501,7 @@ static void s31_mem_report(void)
     uart_puts(mem_npc_mood_name(s31_mood_mood));
     uart_puts(" t ");
     uart_put_u32(s31_mood_turns);
-    /* c 是行为层的奖励结算次数：串口 reward 有没有真落到权重上，看它 */
+    /* c 是核的奖励结算次数：串口 reward 有没有真落到权重上，看它 */
     uart_puts(" c ");
     uart_put_u32(mem_npc_credit_steps());
     uart_puts(" g ");
@@ -606,16 +510,11 @@ static void s31_mem_report(void)
     uart_put_u32(s31_mem_pct(s31_mem_rep.drives[0]));
     uart_puts(" ca ");
     uart_put_u32(s31_mem_pct(s31_mem_rep.drives[4]));
-    /* 靶子在不在、到了几次、罚了几次：这三个数回答"它有没有事干、干成没有" */
-    uart_puts(" tk ");
-    uart_put_u32(s31_task_on);
-    uart_puts(" arr ");
-    uart_put_u32(s31_task_hits);
+    /* 只报板子自己的账：外面给了几下奖、挨了几下罚 */
+    uart_puts(" rw ");
+    uart_put_u32(s31_reward_hits);
     uart_puts(" pun ");
     uart_put_u32(s31_punish_count);
-    /* 钉住没有：人把身体固定成某个姿态时，这个数是 1 */
-    uart_puts(" pin ");
-    uart_put_u32(s31_pin_on);
     uart_puts("\n");
 
     s31_mem_cyc_min = 0xffffffffu;
@@ -623,60 +522,62 @@ static void s31_mem_report(void)
 }
 
 /*
- * 位姿行：给外面那层"桥"看的，20 Hz。
+ * 位姿行：给外面那层看的，20 Hz。
  *
- * 板上没有世界坐标，也没有里程计，只有两个关节：0 是直线轴（Q16.16 米），
- * 1 是转动轴（Q16.16 弧度）。这两个量在极坐标里正好是"半径 + 方位"，外面拿
- * r·cosθ / r·sinθ 就落成平面上的一个点——世界那侧由文件提供，板子只管自己
- * 的关节，不去假装知道树在哪。
+ * 只报绑了几根轴、每根轴现在在哪、正要去哪。这几根轴怎么解释、要不要拼成
+ * 别的东西（平面上的点、极角、姿态），是外面的读法，不在内核里。
  *
- * 行里带两组：q 是现在在哪，t 是关节层正要去哪（joint_status 里的 target）。
- * 有 t 页面才画得出"它想去哪"——行为层自己挑的目标也在里面，不用另开一条口子。
- *
- * 20 Hz 是按行为核的节拍定的：核一步 40 ms，位姿再快也只是同一拍的复读。
- * 最后一位是闩：1 表示现在由外部攥着，0 表示行为层自己在选目标。
+ * 20 Hz 是按核的节拍定的：核一步 40 ms，位姿再快也只是同一拍的复读。
+ * 最后一位是闩：1 表示现在由外部攥着，0 表示没人攥着——两种都不代表板子
+ * 会自己动，动只有外面发命令这一条路。
  */
 static void s31_pose_line(void)
 {
     struct joint_status js;
+    unsigned int i;
 
     joint_status_get(&js);
     uart_puts("s31: p ");
-    uart_put_hex((u32)js.q[0]);
-    uart_puts(" ");
-    uart_put_hex((u32)js.q[1]);
-    uart_puts(" ");
-    uart_put_hex((u32)js.target[0]);
-    uart_puts(" ");
-    uart_put_hex((u32)js.target[1]);
+    uart_put_u32(js.count);
+    /* 有几根轴就报几对（q 现在在哪，t 关节层正要去哪），一根都没绑就只报 0 */
+    for (i = 0; i < js.count && i < JOINT_MAX; i++) {
+        uart_puts(" ");
+        uart_put_hex((u32)js.q[i]);
+        uart_puts(" ");
+        uart_put_hex((u32)js.target[i]);
+    }
     uart_puts(" ");
     uart_puts(mem_npc_mood_name(s31_mood_mood));
     uart_puts(" ");
     uart_put_u32(s31_isr_ext_hold);
+    /* 关节层自己走了多少拍：只用来分辨"没在推"和"推了但走不动" */
+    uart_puts(" jt ");
+    uart_put_u32(js.tick);
     uart_puts("\n");
 }
 
 /*
- * ---------------- 串口：外部意图进来 ----------------
+ * ---------------- 串口：外面怎么让它动 ----------------
  *
- * 背景：板上原来只能自己说了算（行为层出目标），外面一个字都进不来 ——
- * UART 只有发送。现在补接收，但分工要守规矩：
+ * 分工要守规矩：
  *
- *   中断里只搬字节，不解析、不打印。原因很实际：行为核一步占住后台 40 ms，
+ *   中断里只搬字节，不解析、不打印。原因很实际：核一步占住后台 40 ms，
  *   40 ms 在 115200 下是 460 个字符，FIFO 只有 128 字节，等主循环去取就晚了。
  *   中断每 10 ms 取一次，一次最多 128 字节（128 字节/10 ms = 11520 字符/秒，
- *   正好压住线路速率 115200/10，FIFO 追得上），存进 256 字节环。
+ *   正好压住线路速率 115200/10，FIFO 相得上），存进 256 字节环。
  *
  *   解析在主循环：那里可以打印、可以慢，说错的行整行丢掉，不算命令。
  *
  * 一行一条，'\n' 结束，全整数（板上没有 FPU，口径也该是整数口径）：
- *   move <毫米>    走多远，负数是反向
- *   turn <毫度>    转多少，负数是反向
- *   reward         给上一拍的选择记一分（行为层权重 + 核的偏置脉冲）
- *   free           清掉外部目标，交还给行为层自己选
- *   status         打一行串口寄存器，确认接收路径还是活的
+ *   move <毫米>      走多远，负数是反向（经绑定表的 forward 折算）
+ *   turn <毫度>      转多少，负数是反向（经绑定表的 turn 折算）
+ *   joint <hex>...   直接给各轴绝对目标
+ *   reward           给上一拍记一个好（权重 + 核的偏置脉冲）
+ *   punish           给上一拍记一个坏
+ *   free             松手，动作层回到没人管的状态
+ *   status           打一行串口寄存器，确认接收路径还是活的
  */
-#define S31_RX_RING 256u
+#define S31_RX_RING 512u
 #define S31_RX_RING_MASK (S31_RX_RING - 1u)
 /*
  * 一次进中断最多搬多少字节。115200 8N1 的线路速率是 11520 字节/秒，
@@ -693,15 +594,20 @@ static volatile u32 s31_rx_tail; /* 后台写 */
 volatile u32 s31_rx_drops;
 volatile u32 s31_rx_lines;   /* 完整行数 */
 volatile u32 s31_rx_cmds;    /* 认得并执行的命令数 */
-volatile u32 s31_rewards;    /* reward 次数 */
 
-/* 外部目标：与行为层用同一套交接方式，中断优先取外部 */
+/* 外部目标：主循环填、中断取一次（单写单读，中断是唯一提交者） */
 static volatile u32 s31_ext_seq;
 static volatile unsigned char s31_ext_kind;
 static volatile geom_i32 s31_ext_value;
 static u32 s31_isr_ext_seq;
 
-static char s31_rx_line[32];
+/*
+ * 一行最多多长。最短的命令几个字符就够；绑机器那一包是指数级的
+ * （"bind " 加 2+8*24 字节的两倍十六进制 = 393 个字符），所以按最长的开。
+ */
+#define S31_RX_LINE 400u
+
+static char s31_rx_line[S31_RX_LINE];
 static u32 s31_rx_len;
 static u32 s31_rx_discard; /* 超长行：从溢出到换行整段丢掉，别把尾巴当命令 */
 
@@ -775,6 +681,41 @@ static geom_u32 s31_parse_hex32(const char **ps)
     return v;
 }
 
+/* 一串十六进制字符解成字节（两字符一字节）：bind 那一包按线上格式原样传 */
+static int s31_hexval(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static unsigned int s31_parse_hex_bytes(const char *p, unsigned char *out,
+                                        unsigned int cap)
+{
+    unsigned int n = 0;
+
+    while (n < cap) {
+        int hi;
+        int lo;
+
+        while (*p == ' ')
+            p++;
+        hi = s31_hexval(*p);
+        if (hi < 0)
+            break;
+        lo = s31_hexval(p[1]);
+        if (lo < 0)
+            break;
+        out[n++] = (unsigned char)((hi << 4) | lo);
+        p += 2;
+    }
+    return n;
+}
+
 static int s31_parse_i32(const char **ps, geom_i32 *out)
 {
     const char *s = *ps;
@@ -840,65 +781,24 @@ static void s31_rx_run(const char *line)
         s31_rx_cmds++;
     } else if (s31_starts(s, "reward")) {
         s31_reward_pending = 1u;
-        s31_rewards++;
+        s31_reward_hits++;
         s31_rx_cmds++;
     } else if (s31_starts(s, "punish")) {
         s31_punish_pending = 1u;
         s31_punish_count++;
         s31_rx_cmds++;
-    } else if (s31_starts(s, "task")) {
-        geom_i32 r;
-        geom_i32 th;
-
-        s += 4;
-        if (!s31_parse_i32(&s, &r))
-            return;
-        if (!s31_parse_i32(&s, &th))
-            return;
-        /* 量程之外的点不是命令错误，是它去不了：夹到限位内，别再骗它 */
-        if (r > 3900)
-            r = 3900;
-        if (r < -3900)
-            r = -3900;
-        s31_task_r = s31_mm_to_fx(r);
-        s31_task_th = s31_mdeg_to_fx(th);
-        s31_task_on = 1u;
-        s31_task_arrived = 0u;
-        s31_rx_cmds++;
-    } else if (s31_starts(s, "obs")) {
-        geom_i32 r;
-        geom_i32 th;
-
-        s += 3;
-        if (!s31_parse_i32(&s, &r))
-            return;
-        if (!s31_parse_i32(&s, &th))
-            return;
-        /* 板子上没有雷达：树是桥按场地算出来"喂"进来的。0 表示视野里没有树，
-           负值当没有——它不该因为一条坏线去躲一片不存在的林子。 */
-        if (r <= 0) {
-            s31_obs_r = 0;
-            s31_obs_th = 0;
-        } else {
-            if (r > 6000)
-                r = 6000;
-            s31_obs_r = s31_mm_to_fx(r);
-            s31_obs_th = s31_wrap_pi(s31_mdeg_to_fx(th));
-        }
-        s31_rx_cmds++;
     } else if (s31_starts(s, "joint")) {
         /*
-         * 对外最小编程接口。内核不认识这台机器的形状——半径、方位、正反手、
-         * 哪个轴接哪个电机，全是外面算的；内核只收一组关节的绝对目标
-         * （Q16.16 十六进制，和位姿行同一口径），按绑定表钳位后写下去，
-         * 并且记住"外部现在攥着关节"。所以这里没有极坐标、没有量程常数，
-         * 换一台机器也不用改这行代码。
+         * 对外最小编程接口：一组关节的绝对目标（Q16.16 十六进制，和位姿行同
+         * 一口径）。给几个就是几根轴，最多 JOINT_MAX；内核不问来历、不看量程、
+         * 不知道谁是哪根轴——按绑定表钳位后写下去，并且记住"外面现在攥着"。
          */
         const char *p = s + 5;
-        geom_i32 t[2];
+        geom_i32 t[JOINT_MAX];
         unsigned int k = 0;
+        unsigned int i;
 
-        while (k < 2u) {
+        while (k < JOINT_MAX) {
             while (*p == ' ')
                 p++;
             if (*p == '\0')
@@ -906,24 +806,43 @@ static void s31_rx_run(const char *line)
             t[k] = (geom_i32)s31_parse_hex32(&p);
             k++;
         }
-        if (k != 2u)
+        if (k == 0u)
             return;
-        s31_pin_target[0] = t[0];
-        s31_pin_target[1] = t[1];
+        for (i = 0; i < k; i++)
+            s31_pin_target[i] = t[i];
+        s31_pin_count = k;
         s31_pin_on = 1u;
-        /* 攥着方向盘：行为层的目标不再下发，靶子也撤掉，
-           否则它一边被钉着一边还在往靶子那儿使劲。 */
+        /* 攥着：动作层不再出目标，否则它会把旧目标继续往这儿推 */
         s31_isr_ext_hold = 1u;
-        s31_task_on = 0u;
-        s31_task_arrived = 0u;
+        s31_rx_cmds++;
+    } else if (s31_starts(s, "bind")) {
+        /*
+         * 这台机器长什么样，由外面说，内核不猜：一包就是 joint.h 里那串
+         * 线上格式（轴数、一个保留字节、每根轴 24 字节：id/axis/flags/
+         * home/min/max/forward/turn），十六进制写进来。内核只把它交给关节
+         * 层，不认识任何一根轴的含义，也不留一份表。
+         */
+        unsigned char buf[2u + JOINT_MAX * JOINT_DESC_WIRE];
+        unsigned int n = s31_parse_hex_bytes(s + 4, buf, (unsigned int)sizeof buf);
+
+        if (joint_bind_wire(buf, n) == 0) {
+            s31_pin_on = 0u;
+            s31_pin_count = 0u;
+        }
+        s31_rx_cmds++;
+    } else if (s31_starts(s, "slew")) {
+        /* 每拍最多走多少（Q16.16）：这台机器能跑多快，不是命令折算出来的 */
+        const char *p = s + 4;
+
+        while (*p == ' ')
+            p++;
+        joint_set_slew((geom_i32)s31_parse_hex32(&p));
         s31_rx_cmds++;
     } else if (s31_starts(s, "free")) {
-        /* 把外部序号抬到中断已取的位置，并且松手，行为层立刻接回去 */
+        /* 把外部序号抬到中断已取的位置，并且松手 */
         s31_isr_ext_seq = s31_ext_seq;
         s31_isr_ext_hold = 0u;
         s31_pin_on = 0u;
-        s31_task_on = 0u;
-        s31_task_arrived = 0u;
         s31_rx_cmds++;
     } else if (s31_starts(s, "status")) {
         uart_puts("s31: uart st ");
@@ -979,196 +898,23 @@ static void s31_rx_poll(void)
         }
     }
 }
-
 /*
- * ---------------- 行为 → 目标 的交接 ----------------
+ * 内核不给自己出目标。
  *
- * 板上原来目标来自中断里写死的 +2 m / +90° / -2 m / -90° 轮转：那只是把
- * motion/joint 这条换算路径跑通的自测，不是行为。现在改由行为层出目标。
- *
- * 分工不能混：中断是唯一的目标提交者（主循环写 goal 会被中断读到半截结构），
- * 行为核一步 40 ms 又只能留在后台。所以中间放一个单写单读的交接格：
- * 后台把"我想做什么"连序号一起写上，中断在目标做完的那一刻取走并清序号。
- * 读的时候若序号变了（后台正在改），这一份作废，下一拍再取——宁可晚 10 ms，
- * 也不要让中断看见半截值。
+ * 谁想让它动，谁发 move / turn / joint；中断是唯一的提交者，交给它的是
+ * 外面递进来的意图，不是后台某处挑出来的“下一步想干什么”。
  */
-static volatile u32 s31_bg_seq;             /* 后台每选出一个目标就 +1 */
-static volatile unsigned char s31_bg_kind;
-static volatile geom_i32 s31_bg_value;
-static u32 s31_isr_seq;                     /* 中断侧已取到的序号 */
 
-/*
- * 心情 → 目标。没有世界坐标、没有里程计，所以这里只在关节空间里出题：
- * 直线轴在 ±2 m 之内来回，转动轴在 ±90° 之内来回，撞到边界就换向。
- * 幅度按核给的 gain（0.85..1.15）缩放，这样"注意力"在硬件上是看得见的。
- *
- * 六个心情对应六种动作，方向不是硬编码的极性，而是"此刻身体在哪"算出来的：
- *   seek  往前探 0.6 m      work  稳着走 0.3 m     scan  左右看 ±45°
- *   idle  小幅转 ±15°       avoid 反向退 ±60°      rest  不出目标，站着
- */
-static void s31_mood_pick(void)
-{
-    const struct mem_npc *npc;
-    geom_i32 base;
-    geom_i32 lim;
-    geom_i32 value;
-    geom_i32 dr = 0;
-    geom_i32 dth = 0;
-    unsigned char kind;
-
-    npc = mem_npc_step(s31_mem_rep.drives);
-    s31_mood_mood = npc->mood;
-    s31_mood_turns = npc->turns;
-
-    /*
-     * 到点判定放在板上：靶子本来就在这儿，几何也在，没必要再绕一圈回 PC 问
-     * "到了没有"。到点由板子自己记一分（reward 脉冲走同一条 credit），
-     * 于是一个人不必一直盯着屏幕点——他只要负责"说去哪"。
-     */
-    if (s31_task_on != 0u) {
-        dr = s31_task_r - s31_joint_shadow[0];
-        dth = s31_wrap_pi(s31_task_th - s31_joint_shadow[1]);
-        /* 到点口径：0.25 m、10°。原来的 3 cm/1.7° 是"数学上到了"，可它是按
-           0.15~0.6 m 一步走的机器，实测会停在差 32 mm 的地方不动——程序认为
-           没到、人看着就在点上。圈画多大就算多大，别让两个数各说各的。 */
-        if (s31_task_arrived == 0u && dr < 16384 && dr > -16384 &&
-            dth < 11438 && dth > -11438) {
-            s31_task_arrived = 1u;
-            s31_task_hits++;
-            s31_reward_pending = 1u;
-            /* 这行是证据行，负数必须带号：早先按无符号打，-29 mm 打成了
-               4294967267，看着像天文数字 */
-            uart_puts("s31: arrived r ");
-            s31_put_int((geom_i32)((dr * 1000) >> 16));
-            uart_puts("mm th ");
-            s31_put_int((geom_i32)((dth * 57296) >> 16));
-            uart_puts("mdeg arr ");
-            uart_put_u32(s31_task_hits);
-            uart_puts("\n");
-            return;    /* 到了就站住，别再自己走开 */
-        }
-        if (s31_task_arrived != 0u)
-            return;    /* 靶子还在、已经到位：站着等新命令 */
-    }
-
-    switch (npc->mood) {
-    case MEM_NPC_REST:
-        /* 力竭时没人叫它就真休息；有人指了地方还是得去，只是慢。
-           原来这里直接 return，实测表现是"点了目的地它一动不动"——
-           在页面上那就是没接上，不叫休息。 */
-        if (s31_task_on == 0u)
-            return;
-        kind = GOAL_KIND_MOVE;
-        base = 9830; /* 0.15 m：一半的步子 */
-        break;
-    case MEM_NPC_SEEK:
-        kind = GOAL_KIND_MOVE;
-        base = 39322; /* 0.6 m */
-        break;
-    case MEM_NPC_WORK:
-        kind = GOAL_KIND_MOVE;
-        base = 19661; /* 0.3 m */
-        break;
-    case MEM_NPC_SCAN:
-        kind = GOAL_KIND_TURN;
-        base = 51471; /* pi/4 */
-        break;
-    case MEM_NPC_AVOID:
-        kind = GOAL_KIND_TURN;
-        base = 68555; /* pi/3，取反向 */
-        break;
-    case MEM_NPC_IDLE:
-        kind = GOAL_KIND_TURN;
-        base = 10294; /* pi/12 */
-        break;
-    default:
-        return;
-    }
-
-    if (s31_task_on != 0u) {
-        /*
-         * 有靶子：方向由靶子说了算，心情只决定这一步迈多大、敢不敢迈。
-         * 方位差先修，修到 ±20° 之内再往前——两个轴一起发会互相顶掉，
-         * 而且这台机器转向是绕中心转的，先转再走才落得准。
-         * 距离已经够近但方位还差着（3°..20° 这一段）也必须转：只看 20° 的话，
-         * 半径到位、方位差 3° 时会既不走也不转，站着卡死（实测 r=2.236、
-         * 方位差 3.3°，v 恒 0）。
-         */
-        if (s31_obs_r > 0 && s31_obs_r < 58982 &&
-            s31_obs_th < 46604 && s31_obs_th > -46604) {
-            /* 树就在前面 0.9 m 内：这一步先绕，靶子等它过去。
-               往树的另一侧掉头 45°，下一拍方位差变了就不再触发，不会抖。 */
-            if (s31_avoid_on == 0u) {
-                uart_puts("s31: go around tree r ");
-                s31_put_int((geom_i32)((s31_obs_r * 1000) >> 16));
-                uart_puts("mm th ");
-                s31_put_int((geom_i32)((s31_obs_th * 57296) >> 16));
-                uart_puts("mdeg\n");
-                s31_avoid_on = 1u;
-            }
-            kind = GOAL_KIND_TURN;
-            value = (s31_obs_th > 0) ? -51471 : 51471;
-        } else if (dth > 22874 || dth < -22874 || (dr < 3266 && dr > -3266)) {
-            s31_avoid_on = 0u;
-            kind = GOAL_KIND_TURN;
-            value = dth;
-            if (value > 68555)
-                value = 68555;
-            if (value < -68555)
-                value = -68555;
-            if (npc->mood == MEM_NPC_AVOID)
-                value = -value;   /* 怕的时候反着躲，靶子也拉不回来 */
-        } else {
-            geom_i32 cap = (npc->mood == MEM_NPC_SEEK) ? 39322 : 19661;
-
-            s31_avoid_on = 0u;
-            kind = GOAL_KIND_MOVE;
-            value = dr;
-            if (value > cap)
-                value = cap;
-            if (value < -cap)
-                value = -cap;
-        }
-    } else if (kind == GOAL_KIND_MOVE) {
-        /* 没有靶子时才是老样子：在量程里来回，撞到边界换向。
-           原来这里写的是 ±2 m，比机器的 4 m 量程小一半——外部命令把它带到
-           2.15 m 之后，它下一步就只能往回走，表现为原地来回蹭。改成贴着量程。 */
-        lim = 0x3E8000;   /* 3.9 m，离 4 m 的夹取还有余量 */
-        if (s31_joint_shadow[0] >= lim)
-            value = -base;
-        else if (s31_joint_shadow[0] <= -lim)
-            value = base;
-        else
-            value = (npc->mood == MEM_NPC_AVOID) ? -base : base;
-    } else {
-        lim = 102943; /* pi/2 */
-        if (s31_joint_shadow[1] >= lim)
-            value = -base;
-        else if (s31_joint_shadow[1] <= -lim)
-            value = base;
-        else if (npc->mood == MEM_NPC_AVOID)
-            value = -base;
-        else
-            value = ((npc->turns & 1u) != 0u) ? -base : base;
-    }
-
-    /* gain 是 Q16.16，乘法走 M 扩展的 mulh，不引 libgcc */
-    value = (geom_i32)(((geom_i64)value * (geom_i64)npc->gain) >> 16);
-
-    s31_bg_kind = kind;
-    s31_bg_value = value;
-    s31_bg_seq++;   /* 最后一步才公布：前面写的值此时一并可见 */
-}
 
 /*
  * ---------------- 中断侧控制环（硬实时） ----------------
  *
  * 这一段由 trap_m.S 在 TIMG0 T0 中断里 `call` 进来，每 10 ms 一次。它只做
  * 三件事：推进动作层、换算关节、发下一个目标。**不许打印、不许等串口、
- * 不许关中断、不许调行为核**——一旦这里慢了，节拍就没了，而节拍是这台
+ * 不许关中断、不许调核**——一旦这里慢了，节拍就没了，而节拍是这台
  * 机器唯一硬的东西。
  *
- * 主循环里剩的都是"后台"：行为核一步 40 ms、一行串口 9 ms、WS2812 一帧
+ * 主循环里剩的都是"后台"：核一步 40 ms、一行串口 9 ms、WS2812 一帧
  * 115 us。它们慢只会让后台自己慢，中断到点照进，这就是 S31 上的优先级
  * 分配方式：不靠调度器，靠"谁在中断里"。
  */
@@ -1215,9 +961,9 @@ void s31_irq_control(void)
 
     cost = now;
     if (s31_pin_on != 0u) {
-        /* 钉住：两个关节的绝对目标每拍重写一次，motion 不跑——否则它会把
+        /* 攥着：外面给的那组目标每拍重写一次，motion 不跑——否则它会把
            我们刚写的目标当成它的旧目标再往前推一步。 */
-        joint_set_targets(s31_pin_target, 2u);
+        joint_set_targets(s31_pin_target, s31_pin_count);
     } else {
         motion_tick();
     }
@@ -1242,7 +988,10 @@ void s31_irq_control(void)
                              st.state == GOAL_STATE_REJECTED)) {
         u32 seq = s31_ext_seq;
 
-        /* 外部意图优先：人牵着的时候，行为层不许抢方向盘 */
+        /*
+         * 只有外面来的目标。内核不给自己出题：谁想让它动，谁就发
+         * move / turn / joint。
+         */
         if (seq != s31_isr_ext_seq) {
             unsigned char kind = s31_ext_kind;
             geom_i32 value = s31_ext_value;
@@ -1256,24 +1005,6 @@ void s31_irq_control(void)
                                                          : GOAL_PARAM_ANGLE,
                                 value);
                 s31_goal_taken++;
-            }
-        } else if (s31_isr_ext_hold == 0u) {
-            seq = s31_bg_seq;
-
-            if (seq != s31_isr_seq) {
-                unsigned char kind = s31_bg_kind;
-                geom_i32 value = s31_bg_value;
-
-                /* 取的过程中后台又改过：这一份作废，下一拍再取 */
-                if (seq == s31_bg_seq) {
-                    s31_isr_seq = seq;
-                    s31_ctl_goal++;
-                    s31_submit_goal(s31_ctl_goal, kind,
-                                    (kind == GOAL_KIND_MOVE) ? GOAL_PARAM_DISTANCE
-                                                             : GOAL_PARAM_ANGLE,
-                                    value);
-                    s31_goal_taken++;
-                }
             }
         }
     }
@@ -1294,24 +1025,52 @@ static void s31_irq_loop(void)
 
     motion_init();
     joint_init();
-    (void)joint_bind(s31_joint_table, 2u);
-    /* 0.005 Q16.16 每拍 = 0.5 m/s、28.6°/s：默认的 0.1 相当于 10 m/s，
-       在页面上是瞬移，看不清"它正在走过去"，人也来不及判断这一步好不好。 */
-    joint_set_slew(327);
+    /*
+     * 这里不绑任何关节表：这台机器是什么形状，由外面声明。零关节时
+     * joint_move/joint_turn 没有落点，move/turn/joint 会被动作层拒掉——
+     * 内核在等它的机器被描述。
+     */
 
     /*
-     * 表绑好、状态清好之后才开门：从这一刻起，每 10 ms 的中断自己推进控制。
+     * 门闩必须在 motion_init/joint_init 之后才开：中断里会用到它们的状态，
+     * 早开过一次就是 load access fault（mepc 0x2f000278、mtval 0x23）。
      */
     s31_ctl_prev = s31_cycles32();
     s31_ctl_ready = 1u;
 
     /*
-     * 行为核起势：权重体在 .bss 里（静态 462 KiB），mem_init 把它写成
+     * 核起势：权重体在 .bss 里（静态 462 KiB），mem_init 把它写成
      * 确定性初值，可塑性打开——不打开就只会算不会长。
      */
     mem_init();
+    /*
+     * 装上随身权重：装上就接着训练机停下的那一步走（steps 5,6xx,xxx），
+     * 装不上就照旧按初值起势。这一行如实报出来，别让人猜。
+     */
+    {
+        mem_u32 body = (mem_u32)(fortuna_body_end - fortuna_body_blob);
+        int rc = mem_restore(fortuna_body_blob, body);
+
+        uart_puts("s31: mem body ");
+        uart_put_u32(body);
+        uart_puts("B rc ");
+        uart_put_u32((u32)rc);
+        if (rc == 0) {
+            const struct mem_restore_info *ri = mem_restore_last();
+
+            uart_puts(" units ");
+            uart_put_u32(mem_units());
+            uart_puts(" hid ");
+            uart_put_u32(mem_hid());
+            uart_puts(" carried ");
+            uart_put_u32(ri->carried_status);
+            uart_puts(" v ");
+            uart_put_u32(ri->version_in);
+        }
+        uart_puts("\n");
+    }
     mem_plasticity_set(1u);
-    mem_npc_init(); /* 行为层：drives → 心情的选择器，初值确定性 */
+    mem_npc_init();  /* 核的选择器：drives → 心情，初值确定性 */
     uart_puts("s31: mem init dim ");
     uart_put_u32(MEM_DIM);
     uart_puts(" w ");
@@ -1357,7 +1116,7 @@ static void s31_irq_loop(void)
     uart_puts(" rxst ");
     uart_put_hex(uart_reg_read(0x40u));
     uart_puts("\n");
-    uart_puts("s31: rx ready (move/turn/reward/punish/task/joint/free/status)\n");
+    uart_puts("s31: rx ready (bind/slew/move/turn/joint/reward/punish/free/status)\n");
 
     for (;;) {
         u32 beat;
@@ -1370,7 +1129,7 @@ static void s31_irq_loop(void)
          * 控制环已经在中断里推进了：这里只等"拍数变了"，再干后台的活。
          * 等待期间什么都不做，被 mem_step 或打印拖住多久，节拍照样准。
          *
-         * 注意拍数可能一次跳好几格（行为核一步 40 ms = 4 拍），所以下面
+         * 注意拍数可能一次跳好几格（核一步 40 ms = 4 拍），所以下面
          * 两处排程都用"上次之后"而不是"拍号取模"——取模在跳拍时会把整格
          * 错过，实测表现为心跳行忽然不出现。
          */
@@ -1381,9 +1140,8 @@ static void s31_irq_loop(void)
 
         if ((s32)(ticks - next_mem) >= 0) {
             s31_mem_tick(ticks, s31_ctl_dt);
-            /* 行为层紧跟在核后面读这一拍的 drives：心情是"对已经发生的那一
-             * 拍"的判断，先结算再选下一步，和主机侧 driver 同一个顺序。 */
-            s31_mood_pick();
+            /* 核一步 40 ms；心情在 s31_mem_tick 里取一次，只用于回报，
+             * 不在这里出任何目标。 */
             next_mem = ticks + MEM_S31_TICKS;
         }
 
@@ -1391,8 +1149,8 @@ static void s31_irq_loop(void)
         s31_rx_poll();
 
         /*
-         * 位姿行不跟 1 秒的心跳走：画面要 20 Hz，外面那层桥靠它算世界坐标。
-         * 排程同样用"上次之后"——行为核一步占 4 拍，取模会把整格错过。
+         * 位姿行不跟 1 秒的心跳走：外面要 20 Hz 才画得顺。
+         * 排程同样用"上次之后"——核一步占 4 拍，取模会把整格错过。
          */
         if ((s32)(ticks - next_pose) >= 0) {
             s31_pose_line();
@@ -1405,7 +1163,7 @@ static void s31_irq_loop(void)
         last_beat = beat;
 
         /*
-         * 一拍只出一行：整行约 90 字符在 115200 下要 8 ms。行为核行、
+         * 一拍只出一行：整行约 90 字符在 115200 下要 8 ms。核行、
          * 节拍行、执行器行三种轮流占位。
          */
         cmin = s31_ctl_cyc_min;
@@ -1447,32 +1205,9 @@ static void s31_irq_loop(void)
             struct motion_status st;
 
             motion_status_get(&st);
-            uart_puts("s31: led f");
-            uart_put_u32(s31_led_frames);
-            uart_puts(" grb ");
-            uart_put_hex(s31_led_grb);
-            uart_puts(" frame ");
-            uart_put_u32(s31_led_cyc);
-            uart_puts(" q ");
-            uart_put_hex((u32)s31_joint_shadow[0]);
-            uart_puts("/");
-            uart_put_hex((u32)s31_joint_shadow[1]);
-            uart_puts(" mv ");
+            uart_puts("s31: mv ");
             uart_put_u32(st.state);
             uart_puts("\n");
-        }
-
-        /*
-         * 输出放在节拍之外：一帧 115 us。帧照推，回显交给下一拍的
-         * 执行器行，这里不打字。
-         */
-        if (s31_joint_dirty != 0u) {
-            u32 lc0 = s31_cycles32();
-
-            s31_led_grb = s31_show_joints();
-            /* 必须在返回后立刻取：放进打印里会把串口时间也算进帧长 */
-            s31_led_cyc = s31_cycles32() - lc0;
-            s31_led_frames++;
         }
     }
 }

@@ -942,7 +942,8 @@ S31_OBJS := $(S31_BUILD)/start.o $(S31_BUILD)/trap_m.o $(S31_BUILD)/time_s31.o \
             $(S31_BUILD)/div64.o \
             $(S31_BUILD)/memoria_ring.o $(S31_BUILD)/memoria_project_math.o \
             $(S31_BUILD)/memoria_score_predict.o \
-            $(S31_BUILD)/memoria_score_mood.o $(S31_BUILD)/memoria_stub.o
+            $(S31_BUILD)/memoria_score_mood.o $(S31_BUILD)/memoria_stub.o \
+            $(S31_BUILD)/body_s31.o
 
 S31_ELF := $(S31_BUILD)/fortuna-s31.elf
 S31_BIN := $(S31_BUILD)/fortuna-s31.bin
@@ -987,6 +988,14 @@ $(S31_BUILD)/memoria_project_math.o: ../common/memoria/project_math.c | $(S31_BU
 $(S31_BUILD)/memoria_score_predict.o: ../common/memoria/score_predict.c | $(S31_BUILD)
 $(S31_BUILD)/memoria_score_mood.o: ../common/memoria/score_mood.c | $(S31_BUILD)
 $(S31_BUILD)/memoria_stub.o: memoria_stub.c | $(S31_BUILD)
+# 随身权重：训练机那份 behavior.state 由 tools/gpu/s31pack.py 压到板核容量，
+# 再 incbin 进 .rodata 与内核同一个镜像。
+S31_BODY_BIN := $(S31_BUILD)/body_s31.bin
+S31_BODY_SRC := ../../../dist/models/behavior.state
+$(S31_BODY_BIN): $(S31_BODY_SRC) ../../../tools/gpu/s31pack.py | $(S31_BUILD)
+	python3 ../../../tools/gpu/s31pack.py $(S31_BODY_SRC) $@
+$(S31_BUILD)/body_s31.o: body_s31.S $(S31_BODY_BIN) | $(S31_BUILD)
+	$(CC) $(S31_CFLAGS) -c $< -o $@
 
 $(S31_BUILD)/%.o:
 	$(CC) $(S31_CFLAGS) -c $< -o $@

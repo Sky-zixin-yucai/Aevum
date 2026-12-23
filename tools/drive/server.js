@@ -25,6 +25,9 @@ const ROOT = path.resolve(__dirname, '..', '..', 'interface', 'web');
 const ENGINE = path.resolve(__dirname, '..', '..', 'engine');
 const DRIVER = path.resolve(__dirname, '..', '..', 'build', 'driver.exe');
 const BOARD = path.resolve(__dirname, 'board.py');
+/* C 版的桥：和 board.py 说同一套话，但它直接调 driver.c 的世界与技能。
+   有 build\board.exe 就用它，没有才退回 python 那份。 */
+const BOARD_EXE = path.resolve(__dirname, '..', '..', 'build', 'board.exe');
 
 /*
  * 核也可以不在这个进程里：S31 那块板子上跑着一份行为核，串口那头由
@@ -196,8 +199,11 @@ function coreUp() {
  */
 function startBoard(port) {
   if (boardLink) return;
-  const py = process.env.AEVUM_PY || 'python';
-  boardLink = spawn(py, [BOARD, port], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const useC = fs.existsSync(BOARD_EXE) && process.env.AEVUM_BOARD !== 'py';
+  const cmd = useC ? BOARD_EXE : (process.env.AEVUM_PY || 'python');
+  const args = useC ? [port] : [BOARD, port];
+  boardLink = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  console.error('board: ' + (useC ? 'board.exe' : 'board.py') + ' ' + port);
   readline.createInterface({ input: boardLink.stdout }).on('line', broadcast);
   boardLink.stderr.on('data', (d) => process.stderr.write('[board] ' + d));
   boardLink.on('exit', (code) => {
