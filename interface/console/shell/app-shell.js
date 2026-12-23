@@ -11752,6 +11752,7 @@ const results = asArray(data.results);
             //   有接口的 → 直接出卡（不经过模型，不花钱，也不给模型编的空间）；
             //   没接口的 → 不假装，从菜单撤下并在 /帮助 里写明为什么。
             const SLASH_HELP_ROWS = [
+                {cmd: '/读取 <目标>', desc: '只读读一遍 54 条路径，命中后读内容认 flag/凭据，卡里可发单步请求', on: true},
                 {cmd: '/瞄准 <目标>', desc: '只读查一遍目标，出有依据的问题清单', on: true},
                 {cmd: '/网页 <网址>', desc: '内置浏览器打开', on: true},
                 {cmd: '/采集 <网址或关键词>', desc: '采到知识库', on: true},
@@ -11987,6 +11988,224 @@ const results = asArray(data.results);
                 return null;
             }
 
+            // ---------------------------------------------------------------- 只读读取层
+            // /读取 目标：把 54 条路径的普查结果画成卡，命中项直接带内容片段；
+            // 卡里再嵌一个"单步请求"表单——改哪个字段、用谁的凭据、什么算命中，
+            // 全由人填，工具只发一次、只对比。这是越权类题目的作业面。
+            const PROBE_LEVEL_STYLE = {
+                critical: {label: '疑似 flag', color: '#cf1322', bg: '#fff1f0', border: '#ffa39e'},
+                high:     {label: '高',       color: '#d4380d', bg: '#fff2e8', border: '#ffbb96'},
+                medium:   {label: '中',       color: '#d46b08', bg: '#fff7e6', border: '#ffd591'},
+                low:      {label: '低',       color: '#1d39c4', bg: '#f0f5ff', border: '#adc6ff'},
+                info:     {label: '说明',     color: '#595959', bg: '#fafafa', border: '#d9d9d9'}
+            };
+
+            function probeHostOf(target) {
+                let t = String(target || '').trim();
+                t = t.replace(/^https?:\/\//i, '');
+                t = t.split('/')[0];
+                return t.toLowerCase();
+            }
+
+            function renderProbeHits(data) {
+                const hits = data.hits || [];
+                if (!hits.length) {
+                    return '<div style="font-size:0.8rem;color:#8c8c8c;">'
+                         + '按 ' + data.checked + ' 条路径读了一遍，没有命中'
+                         + '（基线状态 ' + ((data.baseline || {}).status || '?') + '，软 404 排除 '
+                         + (data.excluded || 0) + ' 条）。</div>';
+                }
+                return '<div style="font-size:0.74rem;color:#8c8c8c;margin-bottom:5px;">'
+                     + '读了 ' + data.checked + ' 条路径，命中 ' + hits.length + ' 条'
+                     + ((data.flag_hits) ? '，其中 <b style="color:#cf1322;">' + data.flag_hits + ' 条疑似 flag</b>' : '')
+                     + '（软 404 排除 ' + (data.excluded || 0) + ' 条）</div>'
+                     + '<div style="max-height:260px;overflow:auto;">'
+                     + hits.map(function (h) {
+                         const st = PROBE_LEVEL_STYLE[h.level] || PROBE_LEVEL_STYLE.info;
+                         const extras = [];
+                         if (h.flags && h.flags.length) extras.push('内容里读到：<b>' + slashEscape(h.flags.join(' / ')) + '</b>');
+                         if (h.creds && h.creds.length) extras.push('疑似凭据：' + slashEscape(h.creds.join('　')));
+                         if (h.links && h.links.length) extras.push('目录列举：' + slashEscape(h.links.slice(0, 5).join('  ')));
+                         return '<div style="padding:6px 0;border-bottom:1px solid #f5f5f5;">'
+                              + '<div style="display:flex;gap:6px;align-items:baseline;flex-wrap:wrap;">'
+                              + '<span style="font-size:0.7rem;padding:0 6px;border-radius:8px;color:' + st.color
+                              + ';background:' + st.bg + ';border:1px solid ' + st.border + ';">' + st.label + '</span>'
+                              + '<code style="font-size:0.78rem;color:#262626;">' + slashEscape(h.path) + '</code>'
+                              + '<span style="font-size:0.72rem;color:#bfbfbf;">' + (h.bytes != null ? h.bytes + ' 字节' : '')
+                              + (h.elapsed_ms != null ? ' · ' + h.elapsed_ms + ' ms' : '') + '</span></div>'
+                              + (extras.length ? '<div style="font-size:0.75rem;color:#595959;margin-top:2px;">'
+                                                 + extras.join('<br>') + '</div>' : '')
+                              + (h.snippet ? '<div style="font-size:0.72rem;color:#8c8c8c;margin-top:2px;word-break:break-all;">'
+                                            + slashEscape(h.snippet) + '</div>' : '')
+                              + '</div>';
+                     }).join('')
+                     + '</div>';
+            }
+
+            function renderProbeForm(base) {
+                const inputStyle = 'width:100%;font-size:0.76rem;padding:4px 6px;border:1px solid #d9d9d9;border-radius:6px;';
+                return '<div style="margin-top:10px;padding-top:8px;border-top:1px dashed #e8e8e8;">'
+                     + '<div style="font-size:0.8rem;color:#262626;font-weight:600;">🔓 单步请求（判定条件由你写）</div>'
+                     + '<div style="font-size:0.72rem;color:#8c8c8c;margin:2px 0 6px;">'
+                     + '改哪个字段就改在地址里；用谁的凭据写清楚；什么算命中也写清楚。'
+                     + '<b>200 不算成功</b>，只有命中你写的条件才算。</div>'
+                     + '<div style="display:flex;gap:6px;margin-bottom:6px;">'
+                     + '<select data-probe="method" style="' + inputStyle + 'width:88px;">'
+                     + '<option>GET</option><option>POST</option><option>PUT</option><option>DELETE</option></select>'
+                     + '<input data-probe="identity" placeholder="身份：账号A / 账号B / 匿名" style="' + inputStyle + 'width:150px;">'
+                     + '</div>'
+                     + '<input data-probe="url" value="' + slashEscape(base + '/') + '" style="' + inputStyle + 'margin-bottom:6px;">'
+                     + '<input data-probe="expect" placeholder="判定条件：响应里应出现什么（如 flag{ 或 别人的用户名）" style="' + inputStyle + 'margin-bottom:6px;">'
+                     + '<input data-probe="body" placeholder="POST body（可选；JSON 直接粘贴）" style="' + inputStyle + 'margin-bottom:6px;">'
+                     + '<textarea data-probe="headers" rows="2" placeholder="请求头（可选，一行一个，如 Cookie: admin=1）" '
+                     + 'style="' + inputStyle + 'margin-bottom:6px;resize:vertical;"></textarea>'
+                     + '<button data-probe-send="1" style="font-size:0.76rem;padding:4px 14px;border:1px solid #6a4c93;'
+                     + 'border-radius:6px;background:#6a4c93;color:#fff;cursor:pointer;">发送一次</button>'
+                     + '<div data-probe-out="1" style="margin-top:8px;"></div>'
+                     + '</div>';
+            }
+
+            function probeVerdictBlock(d) {
+                let color = '#595959';
+                let bg = '#fafafa';
+                if (/^命中/.test(d.verdict || '')) { color = '#237804'; bg = '#f6ffed'; }
+                else if (/^被挡/.test(d.verdict || '')) { color = '#d46b08'; bg = '#fff7e6'; }
+                else if (/不符/.test(d.verdict || '') || /没有证据/.test(d.verdict || '')) { color = '#8c8c8c'; bg = '#fafafa'; }
+                else if (/没拿到/.test(d.verdict || '')) { color = '#cf1322'; bg = '#fff1f0'; }
+                const lines = [];
+                lines.push('<div><b>' + slashEscape(d.verdict || '?') + '</b>'
+                           + '<span style="color:#8c8c8c;">　' + slashEscape(d.method || '') + ' '
+                           + slashEscape(d.url || '') + '　状态 ' + (d.status || 0)
+                           + (d.bytes != null ? '，' + d.bytes + ' 字节' : '') + '</span></div>');
+                if (d.identity) lines.push('<div style="font-size:0.72rem;color:#8c8c8c;">身份：' + slashEscape(d.identity) + '</div>');
+                if (d.matched && d.matched.length) lines.push('<div style="color:#237804;">命中条件：' + slashEscape(d.matched.join('；')) + '</div>');
+                if (d.missing && d.missing.length) lines.push('<div style="color:#8c8c8c;">没找到：' + slashEscape(d.missing.join('、')) + '</div>');
+                if (d.leftover && d.leftover.length) lines.push('<div style="color:#d4380d;">不该出现却出现了：' + slashEscape(d.leftover.join('、')) + '</div>');
+                if (d.flags && d.flags.length) lines.push('<div style="color:#cf1322;">读到疑似 flag：<b>' + slashEscape(d.flags.join(' / ')) + '</b></div>');
+                if (d.creds && d.creds.length) lines.push('<div style="color:#d4380d;">疑似凭据：' + slashEscape(d.creds.join('　')) + '</div>');
+                if (d.snippet) lines.push('<div style="font-size:0.72rem;color:#8c8c8c;margin-top:2px;word-break:break-all;">'
+                                          + slashEscape(d.snippet) + '</div>');
+                let html = '<div style="font-size:0.78rem;padding:6px 8px;border-radius:6px;border:1px solid #f0f0f0;'
+                     + 'background:' + bg + ';color:' + color + ';">' + lines.join('') + '</div>';
+                // 整段回包：源码泄漏类题目，只有读代码才知道下一步看哪个文件
+                if (d.body_text) {
+                    const head = '<summary style="cursor:pointer;font-size:0.74rem;color:#6a4c93;outline:none;">'
+                               + '回包正文 ' + d.body_text.length + ' 字'
+                               + (d.body_truncated ? '（后面截掉了）' : '') + '　点开读</summary>';
+                    html += '<details open style="margin-top:4px;border:1px solid #f0f0f0;border-radius:6px;'
+                          + 'background:#fff;padding:4px 6px;">' + head
+                          + '<pre style="margin:4px 0 0;max-height:300px;overflow:auto;white-space:pre-wrap;'
+                          + 'word-break:break-all;font-size:0.72rem;line-height:1.45;color:#262626;">'
+                          + slashEscape(d.body_text) + '</pre></details>';
+                }
+                return html;
+            }
+
+            async function runReadonlyCard(target) {
+                const body = toolCardShell('📖 只读读取层');
+                const host = probeHostOf(target);
+                const base = /^https?:\/\//i.test(target) ? target.replace(/\/+$/, '') : ('http://' + target.replace(/\/+$/, ''));
+                body.innerHTML = '<div style="font-size:0.8rem;color:#8c8c8c;">⏳ 正在按 54 条路径只读 '
+                                 + slashEscape(base) + ' …（只读 GET）</div>';
+                let d = null;
+                try {
+                    const r = await fetch(API_BASE + '/api/tools/exposure_sweep', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({target: base}),
+                        credentials: 'include'
+                    });
+                    d = await r.json();
+                } catch (err) {
+                    body.innerHTML = '<div style="color:#c0392b;font-size:0.8rem;">❌ 请求失败：'
+                                     + slashEscape(err.message) + '</div>';
+                    return;
+                }
+                if (!d || !d.success) {
+                    const err = (d && d.error) || '没有结果';
+                    body.innerHTML = '<div style="color:#c0392b;font-size:0.8rem;">❌ ' + slashEscape(err) + '</div>';
+                    if (/公网/.test(err) || /白名单/.test(err)) {
+                        const btn = document.createElement('button');
+                        btn.textContent = '把 ' + host + ' 加进靶点白名单，然后重试';
+                        btn.style.cssText = 'margin-top:8px;font-size:0.76rem;padding:4px 12px;border:1px solid #6a4c93;'
+                                          + 'border-radius:6px;background:#fff;color:#6a4c93;cursor:pointer;';
+                        btn.addEventListener('click', async function () {
+                            btn.disabled = true;
+                            btn.textContent = '加白名单中…';
+                            try {
+                                const r2 = await fetch(API_BASE + '/api/tools/ctf_allow', {
+                                    method: 'POST',
+                                    headers: {'Content-Type': 'application/json'},
+                                    body: JSON.stringify({host: host}),
+                                    credentials: 'include'
+                                });
+                                const d2 = await r2.json();
+                                if (!d2 || !d2.success) throw new Error((d2 && d2.error) || '加不进去');
+                                await runReadonlyCard(base);
+                            } catch (e2) {
+                                btn.disabled = false;
+                                btn.textContent = '❌ ' + e2.message + '（再点一次重试）';
+                            }
+                        });
+                        body.appendChild(btn);
+                    }
+                    return;
+                }
+                body.innerHTML = renderProbeHits(d) + renderProbeForm(base);
+
+                const sendBtn = body.querySelector('[data-probe-send]');
+                const out = body.querySelector('[data-probe-out]');
+                if (sendBtn && out) {
+                    sendBtn.addEventListener('click', async function () {
+                        const val = function (name) {
+                            const el = body.querySelector('[data-probe="' + name + '"]');
+                            return el ? el.value.trim() : '';
+                        };
+                        const url = val('url');
+                        if (!url) { out.innerHTML = '<div style="color:#c0392b;font-size:0.78rem;">先填地址</div>'; return; }
+                        const expect = val('expect');
+                        const hdrRaw = val('headers');
+                        const headers = {};
+                        hdrRaw.split(/\r?\n/).forEach(function (row) {
+                            const cut = row.indexOf(':');
+                            if (cut > 0) headers[row.slice(0, cut).trim()] = row.slice(cut + 1).trim();
+                        });
+                        const payload = {
+                            url: url,
+                            method: val('method') || 'GET',
+                            identity: val('identity') || '匿名',
+                            expect: expect ? {contains: [expect]} : {},
+                            body: val('body') || undefined,
+                            headers: Object.keys(headers).length ? headers : undefined
+                        };
+                        sendBtn.disabled = true;
+                        sendBtn.textContent = '发送中…';
+                        out.innerHTML = '<div style="font-size:0.76rem;color:#8c8c8c;">⏳ 发一次，等回…</div>';
+                        try {
+                            const r3 = await fetch(API_BASE + '/api/tools/request_once', {
+                                method: 'POST',
+                                headers: {'Content-Type': 'application/json'},
+                                body: JSON.stringify(payload),
+                                credentials: 'include'
+                            });
+                            const d3 = await r3.json();
+                            if (!d3 || !d3.success) {
+                                out.innerHTML = '<div style="color:#c0392b;font-size:0.78rem;">❌ '
+                                                + slashEscape((d3 && d3.error) || ('HTTP ' + r3.status)) + '</div>';
+                            } else {
+                                out.innerHTML = probeVerdictBlock(d3);
+                            }
+                        } catch (e3) {
+                            out.innerHTML = '<div style="color:#c0392b;font-size:0.78rem;">❌ '
+                                            + slashEscape(e3.message) + '</div>';
+                        } finally {
+                            sendBtn.disabled = false;
+                            sendBtn.textContent = '发送一次';
+                        }
+                    });
+                }
+            }
+
             // 返回 true 表示"这条命令我接了"，不再往模型那边发
             async function runSlashCommand(text) {
                 const line = String(text || '').trim();
@@ -11996,6 +12215,17 @@ const results = asArray(data.results);
                 const arg = space === -1 ? '' : line.slice(space + 1).trim();
                 let html = null;
                 if (name === '/帮助') html = slashHelp();
+                else if (name === '/读取') {
+                    if (!arg) {
+                        html = '<div style="font-size:0.8rem;color:#8c8c8c;">用法：/读取 目标（host:port 或网址）。'
+                             + '只读 GET，54 条路径，命中后读回内容认 flag 与凭据。</div>';
+                    } else {
+                        runReadonlyCard(arg);
+                        if (chatMessages) appendChatMessage('user', line);
+                        if (chatInput) { chatInput.value = ''; chatInput.style.height = 'auto'; }
+                        return true;
+                    }
+                }
                 else if (name === '/状态') html = await slashStatus();
                 else if (name === '/联网') html = await slashOnline(arg);
                 else if (name === '/搜索') html = await slashMemorySearch(arg);
@@ -12196,6 +12426,7 @@ const results = asArray(data.results);
             }
             const cmdSuggest = document.getElementById('cmd-suggest');
             const SLASH_COMMANDS = [
+                {cmd: '/读取', desc: '只读读 54 条路径，认 flag 与凭据（/读取 host:port）'},
                 {cmd: '/反馈', desc: '提交反馈帮助花先生改进'},
                 {cmd: '/笔记', desc: '存进笔记窗（本地便签）'},
                 {cmd: '/搜索', desc: '搜索历史记忆'},

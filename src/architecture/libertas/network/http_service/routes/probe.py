@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import socket
 import threading
@@ -53,6 +54,7 @@ router = APIRouter(prefix="/api", tags=["probe"])
 _UA = "MrHua-Readonly/1.0 (self-asset check)"
 _BODY_CAP = 65536          # 最多读 64KB，够认 flag 与口令，不用整份拉下来
 _SNIPPET = 320             # 回给前端的命中片段长度
+_BODY_KEEP = 16000         # 整段回包回给前端的字符数（保留换行，源码题要能读代码）
 _ledger_lock = threading.Lock()
 
 # ---------------------------------------------------------------- 路径清单
@@ -125,7 +127,20 @@ PATH_GROUPS: List[Tuple[str, List[Tuple[str, str, str]]]] = [
 ]
 
 # ---------------------------------------------------------------- 识别规则
-_FLAG_RE = re.compile(r"(?i)\b(?:flag|ctf)\{[^}\r\n]{1,200}\}")
+# 平台前缀不只有 flag/ctf：NSSCTF{}、DASCTF{}、hgame{} 都是真 flag。
+# 但不能见到 `xxx{...}` 就报——CSS 的 body{margin:0} 也长这样。
+_FLAG_RE = re.compile(r"(?i)\b([a-z0-9_]{2,20})\{([^}\r\n]{8,200})\}")
+# 明显不是 flag 的前缀（样式/脚本/文档里的常见记号）
+_FLAG_JUNK_PREFIX = {
+    "body", "html", "head", "div", "span", "table", "tr", "td", "th", "ul", "ol", "li",
+    "form", "input", "button", "select", "option", "textarea", "script", "style", "link",
+    "meta", "title", "iframe", "img", "video", "audio", "canvas", "svg", "path", "rect",
+    "color", "background", "margin", "padding", "border", "font", "width", "height",
+    "display", "position", "content", "transform", "transition", "animation", "filter",
+    "url", "var", "function", "return", "class", "id", "json", "xml", "http", "https",
+}
+# flag 内容里不该出现这些：出现了基本是 CSS/JS 字面量
+_FLAG_BAD_CHARS = set(';:"\'#&%<>\\')
 _CRED_RE = re.compile(
     # 前缀要允许字母数字下划线：真实变量名多是 DB_PASSWORD / MYSQL_PWD / REDIS_PASS，
     # 只用 \b(password)\b 会漏掉——"_" 和 "P" 之间没有词边界（踩过）。
@@ -157,10 +172,43 @@ def _ip_ok(addr: str) -> bool:
     return ip.is_loopback or ip.is_private or ip.is_link_local
 
 
-def _host_allowed(host: str) -> Tuple[bool, str]:
+def _allowlist() -> set:
+    """本次明确点名要打的靶点（host 或 host:port），逐条列出，不是"放开公网"。
+
+    两个来源，都是人写进去的：
+      1. 环境变量 MRHUA_CTF_HOSTS，逗号分隔；
+      2. 数据目录里的 ctf_allow.json，形如 ["node4.anna.nssnode.cn:29365"]。
+    白名单里的条目也要照规则来：一个条目一个靶点，不带动网段、不支持通配。
+    """
+    hosts = set()
+    for item in (os.environ.get("MRHUA_CTF_HOSTS") or "").split(","):
+        item = item.strip().lower()
+        if item:
+            hosts.add(item)
+    try:
+        with open(data_path("ctf_allow.json"), "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, str) and item.strip():
+                    hosts.add(item.strip().lower())
+    except (FileNotFoundError, ValueError, OSError):
+        pass
+    return hosts
+
+
+def _host_allowed(host: str, port: Optional[int] = None) -> Tuple[bool, str]:
     host = (host or "").strip().strip("[]").lower()
     if not host:
         return False, "缺少主机名"
+
+    # 先看白名单：人对人点名的那一个靶点，命中就放行（域名不再做私网解析）
+    allowed = _allowlist()
+    if allowed:
+        entry = host + ((":" + str(port)) if port else "")
+        if entry in allowed or host in allowed:
+            return True, ""
+
     if host in ("localhost",):
         return True, ""
     if host.endswith(".localhost"):
@@ -181,7 +229,8 @@ def _host_allowed(host: str) -> Tuple[bool, str]:
         return False, "域名没有解析出地址"
     bad = [a for a in addrs if not _ip_ok(a)]
     if bad:
-        return False, "解析到公网地址 " + ", ".join(sorted(bad)[:3]) + "：公网目标一律不接"
+        return False, ("解析到公网地址 " + ", ".join(sorted(bad)[:3]) + "：公网目标一律不接。"
+                       "要打某个靶点，把它按 host:port 写进数据目录的 ctf_allow.json（一个条目一个靶点）")
     return True, ""
 
 
@@ -192,7 +241,8 @@ def _url_allowed(url: str) -> Tuple[bool, str]:
         return False, f"地址解析失败：{exc}"
     if parts.scheme not in ("http", "https"):
         return False, "只接受 http/https"
-    return _host_allowed(parts.hostname or "")
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return _host_allowed(parts.hostname or "", port)
 
 
 def _same_site(url: str, host: str) -> bool:
@@ -264,10 +314,25 @@ def _fetch(url: str, method: str = "GET", headers: Optional[Dict[str, str]] = No
         }
 
 
+def _find_flags(body: str) -> List[str]:
+    """把 `前缀{内容}` 里明显不是 flag 的（CSS/JS/文档记号）剔掉，剩下的按顺序去重。"""
+    out: List[str] = []
+    for prefix, inner in _FLAG_RE.findall(body or ""):
+        low = prefix.lower()
+        if low in _FLAG_JUNK_PREFIX:
+            continue
+        if any(ch in _FLAG_BAD_CHARS for ch in inner):
+            continue
+        token = f"{prefix}{{{inner}}}"
+        if token not in out:
+            out.append(token)
+    return out
+
+
 def _recognize(text: str, extra_prefixes: Optional[List[str]] = None) -> Dict[str, Any]:
     """在读到的东西里找四类东西：flag、凭据、邮箱、目录列举。"""
     body = text or ""
-    flags = _FLAG_RE.findall(body)
+    flags = _find_flags(body)
     if extra_prefixes:
         for prefix in extra_prefixes:
             prefix = str(prefix or "").strip()
@@ -312,6 +377,75 @@ def _append_ledger(row: Dict[str, Any]) -> None:
                 fp.write(json.dumps(row, ensure_ascii=False) + "\n")
     except OSError:
         pass      # 证据写不进去不该让这次读取作废，前端仍拿得到结果
+
+
+# ---------------------------------------------------------------- 0. 靶点白名单
+def _allow_file() -> str:
+    return data_path("ctf_allow.json")
+
+
+def _allow_read() -> List[str]:
+    try:
+        with open(_allow_file(), "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+        return [str(x) for x in data] if isinstance(data, list) else []
+    except (FileNotFoundError, ValueError, OSError):
+        return []
+
+
+def _allow_write(rows: List[str]) -> None:
+    with _ledger_lock:
+        with open(_allow_file(), "w", encoding="utf-8") as fp:
+            json.dump(rows, fp, ensure_ascii=False, indent=2)
+
+
+@router.get("/tools/ctf_allow")
+async def ctf_allow_list(request: Request):
+    if _current_user(request) is None:
+        return _unauthorized()
+    rows = _allow_read()
+    return {"success": True, "hosts": rows, "count": len(rows)}
+
+
+@router.post("/tools/ctf_allow")
+async def ctf_allow_add(request: Request):
+    """把人点名要打的靶点加进白名单。一个条目一个 host[:port]，不接网段、不接通配。"""
+    user = _current_user(request)
+    if user is None:
+        return _unauthorized()
+    try:
+        payload: Dict[str, Any] = await request.json()
+    except Exception:
+        payload = {}
+    payload = payload or {}
+
+    entry = str(payload.get("host") or "").strip().lower()
+    remove = bool(payload.get("remove"))
+    rows = _allow_read()
+
+    if remove:
+        if entry and entry in rows:
+            rows.remove(entry)
+            _allow_write(rows)
+            return {"success": True, "hosts": rows, "removed": entry}
+        return {"success": False, "error": f"白名单里没有 {entry}", "hosts": rows}
+
+    if not entry:
+        return JSONResponse({"success": False, "error": "缺少 host"}, status_code=400)
+    if "/" in entry or "*" in entry or " " in entry:
+        return JSONResponse({"success": False, "error": "只能写 host 或 host:port，不支持网段与通配"}, status_code=400)
+    host_part, _, port_part = entry.partition(":")
+    if port_part and not port_part.isdigit():
+        return JSONResponse({"success": False, "error": "端口不是数字"}, status_code=400)
+    if not re.fullmatch(r"[a-z0-9._\-]+", host_part):
+        return JSONResponse({"success": False, "error": "主机名不合法"}, status_code=400)
+    if entry not in rows:
+        rows.append(entry)
+        _allow_write(rows)
+        _append_ledger({"time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "actor": getattr(user, "username", "") or "",
+                        "kind": "ctf_allow_add", "host": entry})
+    return {"success": True, "hosts": rows, "added": entry}
 
 
 # ---------------------------------------------------------------- 1. 暴露面普查
@@ -504,6 +638,9 @@ async def request_once(request: Request):
         verdict = "命中：人写的条件成立"
     elif leftover:
         verdict = "不符：出现了本该没有的东西"
+    elif found["flags"]:
+        # flag 本身就是别人写好的归属证据；但仍要人认一下是不是这道题那把
+        verdict = "读到疑似 flag：需要你确认是不是这道题的那把"
     elif status == 200:
         verdict = "200 但没有证据：不代表越权成功"
     else:
@@ -545,6 +682,9 @@ async def request_once(request: Request):
         "creds": found["creds"],
         "emails": found["emails"],
         "snippet": re.sub(r"\s+", " ", text)[:_SNIPPET],
+        # 整段回包（保留换行，源码泄漏题要能读代码）。只截不丢换行。
+        "body_text": text[:_BODY_KEEP],
+        "body_truncated": len(text) > _BODY_KEEP,
         "error": probe.get("error") or "",
         "note": "判定条件由人给；工具只对比，不猜下一个 payload。200 不等于越权成功。",
     }
