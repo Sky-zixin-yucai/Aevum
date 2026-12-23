@@ -12101,6 +12101,18 @@ const results = asArray(data.results);
                 if (d.creds && d.creds.length) lines.push('<div style="color:#d4380d;">疑似凭据：' + slashEscape(d.creds.join('　')) + '</div>');
                 if (d.snippet) lines.push('<div style="font-size:0.72rem;color:#8c8c8c;margin-top:2px;word-break:break-all;">'
                                           + slashEscape(d.snippet) + '</div>');
+                // 响应头往往才是答案所在（自定义头、Location）；默认展开，
+                // 省得人以为"正文只有一句话"就等于没有。
+                if (d.resp_headers && d.resp_headers.length) {
+                    lines.push('<details open style="margin-top:4px;">'
+                               + '<summary style="cursor:pointer;font-size:0.74rem;color:#6a4c93;outline:none;">'
+                               + '响应头 ' + d.resp_headers.length + ' 条　点开收</summary>'
+                               + '<pre style="margin:4px 0 0;max-height:200px;overflow:auto;white-space:pre-wrap;'
+                               + 'word-break:break-all;font-size:0.72rem;line-height:1.5;background:#fafafa;color:#262626;'
+                               + 'font-family:ui-monospace,Menlo,Consolas,monospace;">'
+                               + slashEscape(d.resp_headers.map(function(p){ return p[0] + ': ' + p[1]; }).join('\n'))
+                               + '</pre></details>');
+                }
                 let html = '<div style="font-size:0.78rem;padding:6px 8px;border-radius:6px;border:1px solid #f0f0f0;'
                      + 'background:' + bg + ';color:' + color + ';">' + lines.join('') + '</div>';
                 // 整段回包：源码泄漏类题目，只有读代码才知道下一步看哪个文件。

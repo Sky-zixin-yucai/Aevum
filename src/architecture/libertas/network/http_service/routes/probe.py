@@ -346,6 +346,7 @@ def _fetch_h2_line(url: str, method: str, headers: Optional[Dict[str, str]],
             "final_url": url,
             "ctype": resp_headers.get("content-type", ""),
             "server": resp_headers.get("server", ""),
+            "headers": list(resp_headers.items()),
             "text": payload.decode("utf-8", "ignore"),
             "elapsed_ms": int((time.time() - started) * 1000),
             "error": "" if status else "没读到状态行",
@@ -478,6 +479,7 @@ def _fetch_h2(url: str, method: str, headers: Optional[Dict[str, str]],
             "final_url": url,
             "ctype": resp_headers.get("content-type", ""),
             "server": resp_headers.get("server", ""),
+            "headers": list(resp_headers.items()),
             "text": raw.decode("utf-8", "ignore"),
             "elapsed_ms": int((time.time() - started) * 1000),
             "error": "" if status else "没拿到 :status",
@@ -534,6 +536,7 @@ def _fetch(url: str, method: str = "GET", headers: Optional[Dict[str, str]] = No
                 "final_url": resp.geturl() or url,
                 "ctype": resp.headers.get("Content-Type", ""),
                 "server": resp.headers.get("Server", ""),
+                "headers": [(str(k), str(v)) for k, v in resp.headers.items()],
                 "text": raw.decode("utf-8", "ignore"),
                 "elapsed_ms": int((time.time() - started) * 1000),
                 "error": "",
@@ -552,6 +555,7 @@ def _fetch(url: str, method: str = "GET", headers: Optional[Dict[str, str]] = No
             "final_url": url,
             "ctype": exc.headers.get("Content-Type", "") if exc.headers else "",
             "server": exc.headers.get("Server", "") if exc.headers else "",
+            "headers": [(str(k), str(v)) for k, v in (exc.headers.items() if exc.headers else [])],
             "text": raw.decode("utf-8", "ignore"),
             "elapsed_ms": int((time.time() - started) * 1000),
             "error": f"HTTP {exc.code}",
@@ -881,7 +885,10 @@ async def request_once(request: Request):
     probe = _fetch(url, method=method, headers=headers, body=body,
                    http2=bool(payload.get("http2")))
     text = probe.get("text") or ""
-    found = _recognize(text)
+    # 响应头也是证据：有的题把答案写在 header（自定义头、Location），正文只有一句问话
+    hdr_pairs = probe.get("headers") or []
+    hdr_blob = "\n".join("%s: %s" % (k, v) for k, v in hdr_pairs)
+    found = _recognize(text + ("\n" + hdr_blob if hdr_blob else ""))
 
     matched: List[str] = []
     for token in contains:
@@ -955,6 +962,8 @@ async def request_once(request: Request):
         # 再给一份去掉标签的纯文本：靶点回包常是 highlight_file 的彩色 HTML，
         # 直接铺进卡片看到的全是 <span style=...>，人得自己扒标签才读得到代码。
         "body_plain": _plain(text)[:_BODY_KEEP],
+        # 响应头单独给一份：答案可能根本不在正文里
+        "resp_headers": hdr_pairs[:60],
         # 实际用的是哪个协议：有的靶点只认 HTTP/2，1.1 只回一句话
         "proto": probe.get("proto") or ("h2" if payload.get("http2") else "h1.1"),
         "error": probe.get("error") or "",
