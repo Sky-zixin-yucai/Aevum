@@ -1,0 +1,119 @@
+"""瞄准镜的接管层接口：/api/scope/*。
+
+三件事，正好对上这条链路的三个环节：
+    /api/scope/sources     信息流的源接口——这次判断背后有哪些库、同步到哪
+    /api/scope/verify      指纹核查——给产品或一份 aim 结果，回答"库里怎么说"
+    /api/scope/candidates  候选行——把一次瞄准压成排序层要的那一行，落 jsonl
+
+只读为主；唯一会写盘的是 candidates，写的是本项目数据目录下的候选文件，
+不碰知识库本体，也不碰任何目标。
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any, Dict, List
+
+from fastapi import APIRouter, Query, Request
+from fastapi.responses import JSONResponse
+
+from libertas.foundation.config import get_data_dir
+from libertas.security import scope
+
+router = APIRouter(prefix="/api/scope", tags=["scope"])
+
+
+def _bad(message: str, status: int = 400, **extra: Any):
+    payload: Dict[str, Any] = {"success": False, "error": message}
+    payload.update(extra)
+    return JSONResponse(payload, status_code=status)
+
+
+def candidate_path() -> str:
+    return os.path.join(get_data_dir(), "scope", "candidates.jsonl")
+
+
+@router.get("/sources")
+def scope_sources():
+    """信息流的源清单：知识库的源注册表 + 本地库现状。"""
+    return scope.kb.sources()
+
+
+@router.post("/verify")
+async def scope_verify(request: Request):
+    """核一条指纹：{product, version}；或整份 aim：{aim: {...}}。"""
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    payload = payload or {}
+    aim = payload.get("aim")
+    if isinstance(aim, dict):
+        return scope.verify_aim(aim)
+    product = str(payload.get("product") or "").strip()
+    if not product:
+        return _bad("需要 product，或直接给 aim 结果")
+    return scope.verify_one(
+        product,
+        str(payload.get("version") or ""),
+        str(payload.get("evidence") or ""),
+    )
+
+
+@router.post("/candidates")
+async def scope_candidates(request: Request):
+    """把一次瞄准写成候选行（排序层的输入）。"""
+    try:
+        payload = await request.json()
+    except Exception:
+        return _bad("请求体不是合法 JSON")
+    payload = payload or {}
+    aim = payload.get("aim") if isinstance(payload.get("aim"), dict) else payload
+    if not isinstance(aim, dict) or not (aim.get("target") or aim.get("asset")):
+        return _bad("需要 aim 结果（至少要有 target）")
+
+    rows: List[Dict[str, Any]] = []
+    try:
+        verified = scope.verify_aim(aim)
+        row = scope.feed.candidate_from_aim(aim, verified.get("fingerprints") or [])
+        rows.append(row)
+    except Exception as exc:  # noqa: BLE001
+        return _bad(f"生成候选行失败: {type(exc).__name__}: {exc}", 500)
+
+    path = candidate_path()
+    written = scope.feed.append_jsonl(path, rows)
+    if not written.get("success"):
+        return _bad(written.get("error") or "写候选文件失败", 500)
+    return {
+        "success": True,
+        "path": written["path"],
+        "written": written["written"],
+        "row": rows[0],
+    }
+
+
+@router.get("/candidates")
+def scope_candidates_list(limit: int = Query(50, ge=1, le=500)):
+    """回读候选文件（按 id 去重，同一目标取最新一次），排序预览用。"""
+    path = candidate_path()
+    if not os.path.exists(path):
+        return {"success": True, "path": path, "total": 0, "rows": []}
+    rows: List[Dict[str, Any]] = []
+    with open(path, "r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                import json
+
+                rows.append(json.loads(line))
+            except Exception:
+                continue
+    deduped = scope.feed.dedupe(rows)
+    return {
+        "success": True,
+        "path": path,
+        "total": len(deduped),
+        "rows": deduped[-limit:],
+    }

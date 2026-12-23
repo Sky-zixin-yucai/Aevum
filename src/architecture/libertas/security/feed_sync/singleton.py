@@ -20,6 +20,12 @@ from libertas.foundation.terminal import terminal
 from .manager import FeedSyncManager
 from .models import FeedSource, Severity, Vulnerability
 
+# 进程内的那一个实例。storage 层的 __new__ 已经保证 FeedSyncManager 只有一份，
+# 这里只是先把它建出来——不建，下面三个 getter 会直接 NameError，
+# 表现就是「知识库这个窗口接不上、什么都检索不到」。
+_feed_sync_manager = FeedSyncManager()
+
+
 def get_feed_sync_manager() -> FeedSyncManager:
     return _feed_sync_manager
 

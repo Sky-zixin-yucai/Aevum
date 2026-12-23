@@ -24,6 +24,22 @@ from .models import FeedSource, Severity, Vulnerability
 class FeedLookupMixin:
     """编号直查：本地精确、HTTP JSON、请求缓存与情报汇总。"""
 
+    # 编号格式。拆文件时这两条正则掉了，lookup 一进第 2 步就 AttributeError。
+    # CVE 单独一条：CVE-YYYY-NNNN（编号至少 4 位）。
+    _CVE_ID_RE = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
+    # 其余公开编号：GHSA-xxxx-xxxx-xxxx / OSV-YYYY-NNNN / PYSEC-YYYY-NNNN
+    _OTHER_ID_RE = re.compile(
+        r"^(GHSA(-[0-9a-z]{4}){3}|OSV-\d{4}-\d+|PYSEC-\d{4}-\d+)$", re.IGNORECASE)
+
+    # 单条直查的三个时限，同样是拆文件时掉的：
+    # 正常结果缓存 5 分钟（对应下面「同一编号 5 分钟内不重复打上游」），
+    # 出错只记 1 分钟，免得一个坏编号把这条街道堵五分钟。
+    # 超时给 20 秒：NVD 不带 key 时会限速排队，同一条实测 1.2s / 1.6s / 9.2s 都有，
+    # 8 秒那版会把正常请求判成超时（页面上就是「请求超时（8s）」）。
+    _LOOKUP_TIMEOUT = 20.0
+    _LOOKUP_TTL = 300.0
+    _LOOKUP_ERR_TTL = 60.0
+
     def _find_local_exact(self, query: str) -> Optional[Vulnerability]:
         """本地精确命中：local_id / 完整编号（大小写不敏感）/ 标题完全一致。
     

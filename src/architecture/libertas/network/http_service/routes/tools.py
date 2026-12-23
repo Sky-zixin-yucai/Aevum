@@ -1244,7 +1244,7 @@ def _aim_sync(request: Request, user, target: str, scheme: str = "https") -> Dic
         findings.sort(key=lambda item: _LEVEL_ORDER.get(item.get("level", "info"), 9))
         counts = {level: sum(1 for f in findings if f.get("level") == level)
                   for level in ("high", "medium", "low", "info")}
-        return {
+        result = {
             "success": True,
             "target": target,
             "ips": ips,
@@ -1253,6 +1253,24 @@ def _aim_sync(request: Request, user, target: str, scheme: str = "https") -> Dic
             "checks": checks,
             "scope_note": "只检查了这一个目标；确认它是你自己的资产再往下看结论。",
         }
+        # 指纹核查：把上面认出来的组件/版本拿去问知识库「有多少条、版本对不对得上」，
+        # 顺手压成排序层要的那一行。这一步只读本地库，不会再碰目标；
+        # 它出错也绝不能把瞄准本身弄挂，所以整块吞掉异常单列一条。
+        try:
+            from libertas.security import scope as scope_mod
+
+            block = scope_mod.annotate_aim(result)
+            result["fingerprints"] = block.get("fingerprints") or []
+            result["intel"] = {
+                "summary": block.get("summary") or {},
+                "sources": block.get("sources") or {},
+                "candidate": block.get("candidate"),
+                "error": block.get("error") or "",
+            }
+        except Exception as exc:  # noqa: BLE001
+            result["fingerprints"] = []
+            result["intel"] = {"error": f"指纹核查没跑起来: {type(exc).__name__}: {exc}"}
+        return result
 
     # 1. 解析：目标到底落在哪个 IP 上
     ips: List[str] = []

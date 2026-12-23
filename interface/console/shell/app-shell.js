@@ -3858,7 +3858,22 @@ const win = document.getElementById('win-' + id);
                         at: Date.now(),
                         findings: (data.findings || []).map(function (f) {
                             return {level: f.level, title: f.title};
-                        })
+                        }),
+                        // 指纹核查的结论也一起带上：下一句问「那个 tomcat 怎么说」时，
+                        // 模型得知道认出了什么、库里怎么说，不然它只能重复问一遍。
+                        fingerprints: (data.fingerprints || []).map(function (fp) {
+                            const kb = fp.kb || {};
+                            return {
+                                product: fp.product,
+                                version: fp.version || '',
+                                in_kb: !!kb.in_kb,
+                                total: kb.total || 0,
+                                best_cvss: kb.best_cvss || 0,
+                                ver_match: kb.ver_match || 0,
+                                top: (kb.top || []).slice(0, 3).map(function (r) { return r.vuln_id; })
+                            };
+                        }),
+                        candidate: (data.intel && data.intel.candidate) || null
                     };
                 } catch (e) {}
                 let html = '<div style="font-size:0.82rem;color:#6b5b95;margin-bottom:6px;">'
@@ -3887,10 +3902,93 @@ const win = document.getElementById('win-' + id);
                     html += '</div>';
                 });
                 html += '</div>';
+                // 指纹核查：把上面认出来的组件拿去问知识库，回答「有多少条、版本对不对得上」。
+                // 这里只摆事实和依据，不给"有没有洞"的结论——命中与否是确定性匹配的事。
+                const prints = data.fingerprints || [];
+                const intel = data.intel || {};
+                if (prints.length) {
+                    const summary = intel.summary || {};
+                    html += '<div style="margin-top:12px;padding-top:10px;border-top:1px dashed #e8e8e8;">';
+                    html += '<div style="font-size:0.82rem;font-weight:600;color:#262626;">🔍 指纹核查　'
+                         + '<span style="font-weight:400;color:#8c8c8c;">认出来 ' + prints.length + ' 个组件，'
+                         + (summary.in_kb || 0) + ' 个在库里有过记录'
+                         + (summary.best_cvss ? '，最高 CVSS ' + summary.best_cvss : '') + '</span></div>';
+                    html += '<div style="margin-top:6px;display:flex;flex-direction:column;gap:5px;">';
+                    prints.forEach(function (fp) {
+                        const kb = fp.kb || {};
+                        const tone = !kb.in_kb
+                            ? {color: '#8c8c8c', bg: '#fafafa', label: '库里暂无'}
+                            : (kb.best_cvss >= 9 ? {color: '#ff4d4f', bg: '#fff1f0', label: '库有 ' + kb.total + ' 条'}
+                                                 : {color: '#d46b08', bg: '#fff7e6', label: '库有 ' + kb.total + ' 条'});
+                        html += '<div style="padding:5px 8px;background:' + tone.bg + ';border-left:3px solid ' + tone.color + ';border-radius:4px;">';
+                        html += '<div style="font-size:0.78rem;color:#262626;">'
+                             + '<b>' + toolEsc(fp.product || '?') + '</b>'
+                             + (fp.version ? '　' + toolEsc(fp.version) : '　<span style="color:#bfbfbf;">版本未认出版本</span>')
+                             + '　<span style="font-size:0.7rem;color:' + tone.color + ';">' + toolEsc(tone.label) + '</span>';
+                        if (fp.source) {
+                            html += '　<span style="font-size:0.7rem;color:#bfbfbf;">依据：' + toolEsc(fp.source) + '</span>';
+                        }
+                        html += '</div>';
+                        if (kb.in_kb && kb.ver_note) {
+                            html += '<div style="font-size:0.72rem;color:#666;margin-top:2px;">版本：'
+                                 + toolEsc(kb.ver_note) + (kb.ver_match >= 1 ? '（对得上）' : '（只核到产品）') + '</div>';
+                        }
+                        if (kb.in_kb && (kb.top || []).length) {
+                            html += '<div style="font-size:0.72rem;color:#555;margin-top:2px;">'
+                                 + (kb.top || []).slice(0, 3).map(function (row) {
+                                       return toolEsc(row.vuln_id) + '　' + (row.cvss || '-') + '　' + toolEsc(row.severity || '');
+                                   }).join('　·　') + '</div>';
+                        }
+                        if (fp.evidence) {
+                            html += '<div style="font-size:0.7rem;color:#bfbfbf;margin-top:2px;word-break:break-all;">'
+                                 + toolEsc(fp.evidence.slice(0, 160)) + '</div>';
+                        }
+                        html += '</div>';
+                    });
+                    html += '</div>';
+
+                    // 排序候选行：排序层只认这五个数，人看的是它的来源。
+                    const cand = intel.candidate;
+                    if (cand) {
+                        html += '<div style="margin-top:8px;font-size:0.74rem;color:#555;">'
+                             + '排序候选：命中 ' + (cand.vuln_hits || 0) + ' 条　最高 ' + (cand.best_cvss || 0)
+                             + '　版本对上 ' + (cand.ver_match || 0) + '　暴露 ' + (cand.exposure || 0) + '</div>';
+                        html += '<div id="aim-cand-slot" style="margin-top:6px;"></div>';
+                    }
+                    html += '</div>';
+                }
                 if (data.scope_note) {
                     html += '<div style="margin-top:8px;font-size:0.72rem;color:#999;">' + toolEsc(data.scope_note) + '</div>';
                 }
                 ui.innerHTML = html;
+
+                // 「写入排序候选」按钮：人按一下才写，工具不自己攒队列。
+                const candSlot = ui.querySelector('#aim-cand-slot');
+                if (candSlot && intel && intel.candidate) {
+                    const saveBtn = document.createElement('button');
+                    saveBtn.textContent = '📥 写入排序候选';
+                    saveBtn.style.cssText = 'padding:3px 10px;font-size:0.74rem;cursor:pointer;'
+                        + 'border:1px solid #d9d9d9;border-radius:6px;background:#fff;color:#595959;';
+                    saveBtn.onclick = async function () {
+                        saveBtn.disabled = true;
+                        saveBtn.textContent = '写入中…';
+                        try {
+                            const resp = await fetch(API_BASE + '/api/scope/candidates', {
+                                method: 'POST',
+                                headers: {'Content-Type': 'application/json'},
+                                body: JSON.stringify({aim: data}),
+                                credentials: 'include'
+                            });
+                            const out = await resp.json();
+                            saveBtn.textContent = (out && out.success) ? '✅ 已写入' : '❌ 写入失败';
+                            if (out && out.path) saveBtn.title = out.path;
+                        } catch (err) {
+                            saveBtn.textContent = '❌ 写入失败';
+                            saveBtn.title = err.message;
+                        }
+                    };
+                    candSlot.appendChild(saveBtn);
+                }
 
                 // 证据层：想看原始输出就展开，不看也不打扰
                 const details = document.createElement('details');

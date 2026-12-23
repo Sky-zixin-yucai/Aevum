@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from libertas.foundation.terminal import terminal
 
-from .routes import auth, browse, chat, desk, files, inbox, loop, media, memory, netprobe, packinfo, plugins, records, release, rulewriter, sandbox, snapshots, system, tasks, toolinstaller, tools, wan
+from .routes import auth, browse, chat, desk, feeds, files, inbox, loop, media, memory, netprobe, packinfo, plugins, records, release, rulewriter, sandbox, scope, snapshots, system, tasks, toolinstaller, tools, wan
 from .runtime import ServiceRuntime, find_repo_root
 
 ENTRY_PATH = "/interface/web/mrhua/"
@@ -104,6 +104,10 @@ def create_app(runtime: Optional[ServiceRuntime] = None) -> FastAPI:
     app.include_router(plugins.router)
     app.include_router(wan.router)
     app.include_router(browse.router)
+    # 知识库窗口的「漏洞情报」页签：情报源开关/同步、关键词检索、按编号直查、收藏
+    app.include_router(feeds.router)
+    # 瞄准镜的接管层：指纹核查、信息流源清单、排序候选行
+    app.include_router(scope.router)
 
     @app.post("/api/system/shutdown")
     async def shutdown(request: Request):
