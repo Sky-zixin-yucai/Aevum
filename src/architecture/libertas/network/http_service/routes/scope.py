@@ -39,6 +39,21 @@ def scope_sources():
     return scope.kb.sources()
 
 
+@router.get("/dossier")
+def scope_dossier(product: str = Query(""), version: str = Query("")):
+    """读回某个组件的本地整理件（我们生成的 Markdown）。
+
+    只按产品/版本拼文件名读，不接受任意路径——这条路由是给页面点开看的，
+    不是文件浏览器。
+    """
+    name = str(product or "").strip()
+    if not name:
+        return _bad("需要 product")
+    from libertas.security.scope import dossier
+
+    return dossier.read(name, str(version or ""))
+
+
 @router.post("/verify")
 async def scope_verify(request: Request):
     """核一条指纹：{product, version}；或整份 aim：{aim: {...}}。"""

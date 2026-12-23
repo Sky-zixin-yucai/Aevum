@@ -25,6 +25,11 @@ _BANNER_SIGNS = (
     (re.compile(r"\bmariadb\b.*?(\d+\.\d+\.\d+)", re.I), "mariadb"),
     (re.compile(r"RFB\s+(\d{3}\.\d{3})", re.I), "vnc"),
     (re.compile(r"^220[ -].*?\b(?:Microsoft FTP Service|FileZilla|Serv-U)\b", re.I), "ftp"),
+    # HTTP 服务的 banner / Server 头里最常见的那几个。Tomcat 尤其重要：
+    # 首页没有指纹命中时，只有 Server 头还带着版本，不认就整块丢了。
+    (re.compile(r"\bApache[- ]Tomcat/([\d.]+)", re.I), "tomcat"),
+    (re.compile(r"\bJetty\(?\s*v?([\d.]+)", re.I), "jetty"),
+    (re.compile(r"\bnginx/([\d.]+)", re.I), "nginx"),
 )
 
 # ---------------------------------------------------------------- 响应头
@@ -39,6 +44,18 @@ _FP_LINE_RE = re.compile(r"^(?P<product>[^\s　]+(?:\s+[^\s　]+)*?)(?:\s+(?P<ve
 
 def _clean_version(text: str) -> str:
     return str(text or "").strip().strip(".,;)】]").rstrip("-")
+
+
+# 连接器/引擎别名：Server 头写的是它们，但漏洞库里的条目挂在宿主产品名下。
+# 只换名字，不搬版本——`Apache-Coyote/1.1` 的 1.1 是连接器版本，当成 Tomcat
+# 版本去对区间会凭空判"不含"，那比认不出更糟。
+_PRODUCT_ALIAS = {
+    "coyote": "tomcat",
+    "tomcat-coyote": "tomcat",
+    "coyote-connector": "tomcat",
+}
+# 这些产品的版本只在自家 banner 里可信，Server 头里的数字不算它的版本。
+_VERSION_LOST = {"tomcat"}
 
 
 def normalize_product(name: str) -> str:
@@ -57,7 +74,11 @@ def normalize_product(name: str) -> str:
     parts = [p for p in text.split(" ") if p]
     if not parts:
         return ""
-    return parts[-1]
+    tail = parts[-1]
+    # 去掉厂商词之后可能剩下 "-coyote" 这种带分隔符的残渣（"Apache-Coyote/1.1"）。
+    # 不修的话知识库里会多出一个叫 "-coyote" 的产品，一查 0 条。
+    tail = re.sub(r"^[^a-z0-9]+|[^a-z0-9]+$", "", tail)
+    return _PRODUCT_ALIAS.get(tail, tail)
 
 
 class Fingerprint:
@@ -105,9 +126,13 @@ def _from_server_header(raw_head: str) -> List[Fingerprint]:
     out: List[Fingerprint] = []
     for line in _SERVER_HEADER_RE.findall(str(raw_head or "")):
         for product, version in _SERVER_TOKEN_RE.findall(line):
-            name = normalize_product(product)
-            if not name or name in ("http", "https"):
+            raw_name = normalize_product(product)
+            if not raw_name or raw_name in ("http", "https"):
                 continue
+            name = raw_name
+            if name in _VERSION_LOST:
+                # 只证明"是它"，版本留给 banner / 首页去说。
+                version = ""
             out.append(Fingerprint(name, version, "header", f"server: {line.strip()[:160]}"))
     return out
 
@@ -180,7 +205,11 @@ def extract(aim_result: Dict[str, Any]) -> List[Fingerprint]:
             continue
         seen.add(key)
         out.append(fp)
-    return out
+
+    # 同一个产品既有"带版本"又有"只认得出身份"的两条时，只留带版本的。
+    # 否则页面上会并排出现 tomcat 8.5.19 和 tomcat（空），人要自己判断哪条算数。
+    with_ver = {fp.product for fp in out if fp.version}
+    return [fp for fp in out if fp.version or fp.product not in with_ver]
 
 
 def _server_raw(aim_result: Dict[str, Any]) -> str:

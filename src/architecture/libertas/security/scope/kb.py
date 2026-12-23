@@ -69,6 +69,20 @@ def _index():
         return by_token
 
 
+def _cve_link(item: Dict[str, Any]) -> str:
+    """给人点的那一个链接：优先官方编号页，其次记录里自带的参考。"""
+    vid = str(item.get("vuln_id") or "").strip().upper()
+    if vid.startswith("CVE-"):
+        return f"https://nvd.nist.gov/vuln/detail/{vid}"
+    refs = item.get("references") or []
+    for ref in refs:
+        if isinstance(ref, str) and ref.startswith("http"):
+            return ref
+        if isinstance(ref, dict) and str(ref.get("url") or "").startswith("http"):
+            return str(ref["url"])
+    return ""
+
+
 def candidates_for(product: str) -> List[Dict[str, Any]]:
     """这个产品的候选记录（已按产品词命中，不按 CVSS 截断）。"""
     tokens = _name_tokens(product)
@@ -100,6 +114,15 @@ _GENERIC_WORDS = {
     "enterprise", "platform", "service", "services", "software", "tool", "suite",
 }
 
+# 这些词缀跟在产品名后面时，指的是"另一个项目"，不是本体。
+# `nginx_ui` 是管理面板、`nginx_proxy_manager` 是 jc21 的转发面板、
+# `ingress_nginx` 是 k8s 控制器——它们的 2.x 不是 nginx 的 2.x。
+# 不拦的话，nginx 1.27.5 会被判进 "< 2.3.3" 的区间，前九名全是别人的洞。
+_DERIVED_SUFFIX = {
+    "ui", "proxy", "ingress", "dashboard", "exporter", "operator",
+    "helm", "chart", "plugin", "theme", "addon", "widget", "panel",
+}
+
 
 def _name_tokens(name: str) -> List[str]:
     """产品名切成有意义的小词：CPE 写法 weblogic_server 与口语 weblogic 要能对上。"""
@@ -121,6 +144,11 @@ def same_product(cpe_name: str, product: str) -> bool:
         return False
     if left == right:
         return True
+    # 谁比谁多出来的词，全是"派生项目"词缀就不认：nginx_ui ≠ nginx。
+    if set(right) <= set(left) and (set(left) - set(right)) & _DERIVED_SUFFIX:
+        return False
+    if set(left) <= set(right) and (set(right) - set(left)) & _DERIVED_SUFFIX:
+        return False
     return bool(set(left) & set(right))
 
 
@@ -344,6 +372,11 @@ def query(product: str, version: str = "", limit: int = 50,
             "kev": bool(item.get("known_exploited")
                         or str(item.get("source") or "").upper().startswith("CISA")),
             "exploit": bool(item.get("exploit_available")),
+            # 人能自己翻的那部分：一句摘要、一个官方页、以及本地有没有整理过。
+            # 排序只给顺序，不该替人把材料藏起来。
+            "summary": str(item.get("description") or item.get("title") or "")[:280],
+            "link": _cve_link(item),
+            "source": str(item.get("source") or ""),
         })
     # 版本这一格怎么汇总：有一条对得上就算对得上；全都写明不含才敢判 0；
     # 剩下「有区间不含、也有记录没写区间」的情况，只能给 0.5 并把两种都说清楚。

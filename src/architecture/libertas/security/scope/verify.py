@@ -50,14 +50,28 @@ def _kb_block(result: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def verify_aim(aim_result: Dict[str, Any]) -> Dict[str, Any]:
-    """核一份 aim 结果里的全部指纹。"""
+def verify_aim(aim_result: Dict[str, Any], top_n: int = 40) -> Dict[str, Any]:
+    """核一份 aim 结果里的全部指纹。
+
+    top_n 一次给到 40：页面要让人自己翻，只递前 3 条等于替人做了剪裁。
+    同时给每个组件落一份本地整理件（Markdown），页面可以直接打开看原文。
+    """
     prints = fp_mod.extract(aim_result or {})
     checked: List[Dict[str, Any]] = []
     for fp in prints:
-        result = kb.query(fp.product, fp.version)
+        result = kb.query(fp.product, fp.version, top_n=top_n)
         item = fp.to_dict()
         item["kb"] = _kb_block(result)
+        rows = item["kb"].get("top") or []
+        try:
+            from . import dossier
+
+            item["dossier"] = dossier.write(
+                fp.product, fp.version, rows,
+                {"note": item["kb"].get("ver_note") or ""},
+            )
+        except Exception as exc:  # noqa: BLE001
+            item["dossier"] = {"error": f"{type(exc).__name__}: {exc}"}
         checked.append(item)
 
     in_kb = [c for c in checked if c["kb"]["in_kb"]]

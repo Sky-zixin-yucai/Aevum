@@ -3918,7 +3918,7 @@ const win = document.getElementById('win-' + id);
                          + (summary.in_kb || 0) + ' 个在库里有过记录'
                          + (summary.best_cvss ? '，最高 CVSS ' + summary.best_cvss : '') + '</span></div>';
                     html += '<div style="margin-top:6px;display:flex;flex-direction:column;gap:5px;">';
-                    prints.forEach(function (fp) {
+                    prints.forEach(function (fp, fpIndex) {
                         const kb = fp.kb || {};
                         // 条数只说"真属于这个产品"的：按关键词检索会把只是提到它的记录也捞上来，
                         // 那种数字一摆出来，人就会以为这个产品有几百个洞。
@@ -3947,11 +3947,57 @@ const win = document.getElementById('win-' + id);
                             html += '<div style="font-size:0.72rem;color:#666;margin-top:2px;">版本：'
                                  + toolEsc(kb.ver_note) + vtag + '</div>';
                         }
+                        // 候选不再只递前 3 条：排序给的是顺序，不是答案。
+                        // 人可以照着顺序看，也可以自己过滤、自己翻、点官方页。
                         if (kb.in_kb && (kb.top || []).length) {
-                            html += '<div style="font-size:0.72rem;color:#555;margin-top:2px;">'
-                                 + (kb.top || []).slice(0, 3).map(function (row) {
-                                       return toolEsc(row.vuln_id) + '　' + (row.cvss || '-') + '　' + toolEsc(row.severity || '');
-                                   }).join('　·　') + '</div>';
+                            const rows = kb.top || [];
+                            const dossier = fp.dossier || {};
+                            html += '<div style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">'
+                                 + '<span style="font-size:0.72rem;color:#555;">候选 <b>' + rows.length + '</b> 条'
+                                 + '<span style="color:#bfbfbf;">（顺序＝版本对上→证据→在野利用→CVSS，仅供参考）</span></span>';
+                            if (dossier && dossier.path) {
+                                html += '<button type="button" data-dossier="' + fpIndex + '" data-product="'
+                                     + toolEsc(fp.product || '') + '" data-version="' + toolEsc(fp.version || '')
+                                     + '" style="font-size:0.7rem;padding:1px 7px;border:1px solid #d9d9d9;'
+                                     + 'background:#fafafa;border-radius:9px;cursor:pointer;color:#595959;">'
+                                     + '📄 本地整理件</button>';
+                            }
+                            html += '<input data-fpfilter="' + fpIndex + '" placeholder="过滤 编号 / 关键词 / 严重度" '
+                                 + 'style="font-size:0.7rem;padding:1px 7px;border:1px solid #e8e8e8;border-radius:9px;'
+                                 + 'outline:none;width:180px;">';
+                            html += '</div>';
+                            html += '<div id="aim-fp-rows-' + fpIndex + '" '
+                                 + 'style="margin-top:4px;max-height:210px;overflow:auto;border:1px solid #f2f2f2;border-radius:4px;">';
+                            rows.forEach(function (row, idx) {
+                                const vm = Number(row.ver_match || 0);
+                                const vtag = vm >= 1 ? {t: '对上', c: '#389e0d', b: '#f6ffed'}
+                                           : vm <= 0 ? {t: '不含', c: '#8c8c8c', b: '#fafafa'}
+                                                     : {t: '半格', c: '#d46b08', b: '#fff7e6'};
+                                const text = (String(row.vuln_id || '') + ' ' + String(row.summary || '') + ' '
+                                            + String(row.severity || '')).toLowerCase();
+                                html += '<div class="aim-fp-row" data-text="' + toolEsc(text) + '" '
+                                     + 'style="display:flex;align-items:center;gap:6px;padding:3px 6px;font-size:0.72rem;'
+                                     + 'border-bottom:1px solid #fafafa;">'
+                                     + '<span style="color:#bfbfbf;min-width:20px;text-align:right;">' + (idx + 1) + '</span>'
+                                     + '<a href="' + toolEsc(row.link || '#') + '" target="_blank" rel="noopener" '
+                                     + 'style="color:#1677ff;text-decoration:none;min-width:120px;">'
+                                     + toolEsc(row.vuln_id || '-') + '</a>'
+                                     + '<span style="color:' + (Number(row.cvss || 0) >= 9 ? '#ff4d4f' : '#595959')
+                                     + ';min-width:30px;">' + (row.cvss || '-') + '</span>'
+                                     + '<span style="font-size:0.68rem;color:' + vtag.c + ';background:' + vtag.b
+                                     + ';border-radius:8px;padding:0 6px;" title="' + toolEsc(row.ver_note || '') + '">'
+                                     + vtag.t + '</span>'
+                                     + (row.kev ? '<span style="font-size:0.66rem;color:#cf1322;background:#fff1f0;'
+                                        + 'border-radius:8px;padding:0 5px;">KEV</span>' : '')
+                                     + '<span style="flex:1;color:#8c8c8c;overflow:hidden;text-overflow:ellipsis;'
+                                     + 'white-space:nowrap;">' + toolEsc(row.summary || row.title || '') + '</span>'
+                                     + '</div>';
+                            });
+                            html += '</div>';
+                            html += '<pre id="aim-fp-dossier-' + fpIndex + '" style="display:none;margin-top:4px;'
+                                 + 'max-height:260px;overflow:auto;background:#fafafa;border:1px solid #f0f0f0;'
+                                 + 'border-radius:4px;padding:6px;font-size:0.7rem;color:#595959;'
+                                 + 'white-space:pre-wrap;word-break:break-word;"></pre>';
                         }
                         if (fp.evidence) {
                             html += '<div style="font-size:0.7rem;color:#bfbfbf;margin-top:2px;word-break:break-all;">'
@@ -4006,6 +4052,49 @@ const win = document.getElementById('win-' + id);
                 // 不等这次瞄准的结论——它在候选文件里，不在这一张卡里。
                 html += '<div id="aim-queue-slot" style="margin-top:10px;"></div>';
                 ui.innerHTML = html;
+
+                // 候选列表的两个交互：就地过滤、点开本地整理件。
+                // 都用事件挂在渲染后拿到的元素上，不往 html 字符串里塞 onclick
+                // （塞字符串会把产品名里的引号带进属性，早晚炸一次）。
+                ui.querySelectorAll('[data-fpfilter]').forEach(function (input) {
+                    input.addEventListener('input', function () {
+                        const key = (input.value || '').trim().toLowerCase();
+                        const box = ui.querySelector('#aim-fp-rows-' + input.getAttribute('data-fpfilter'));
+                        if (!box) return;
+                        box.querySelectorAll('.aim-fp-row').forEach(function (row) {
+                            const hit = !key || (row.getAttribute('data-text') || '').indexOf(key) >= 0;
+                            row.style.display = hit ? '' : 'none';
+                        });
+                    });
+                });
+                ui.querySelectorAll('[data-dossier]').forEach(function (btn) {
+                    btn.addEventListener('click', async function () {
+                        const idx = btn.getAttribute('data-dossier');
+                        const box = ui.querySelector('#aim-fp-dossier-' + idx);
+                        if (!box) return;
+                        if (box.style.display !== 'none') {
+                            box.style.display = 'none';
+                            return;
+                        }
+                        btn.disabled = true;
+                        box.style.display = 'block';
+                        box.textContent = '读取中……';
+                        try {
+                            const product = btn.getAttribute('data-product') || '';
+                            const version = btn.getAttribute('data-version') || '';
+                            const resp = await fetch(API_BASE + '/api/scope/dossier?product='
+                                + encodeURIComponent(product) + '&version=' + encodeURIComponent(version),
+                                {credentials: 'include'});
+                            const d = await resp.json();
+                            box.textContent = d.success ? (d.text || '(空)')
+                                : ('读不到：' + (d.error || '未知原因'));
+                        } catch (err) {
+                            box.textContent = '读不到：' + err.message;
+                        } finally {
+                            btn.disabled = false;
+                        }
+                    });
+                });
 
                 // 指纹语料：库里能被整理成「产品 + 版本区间 + 出处」的有几张，
                 // 其中几张真能判版本。这一行是给排序层看的口粮够不够，不是结论。
