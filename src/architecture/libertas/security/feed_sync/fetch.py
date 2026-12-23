@@ -49,15 +49,34 @@ class FeedFetchMixin:
             return "low"
         return "medium"
 
+    def _merge_duplicate(self, existing: "Vulnerability", vuln: "Vulnerability") -> None:
+        """同一条漏洞从另一个源又进来一次：把「这条更容易被打」的证据并进去。
+
+        原来只更新 last_updated 就丢掉，等于把 CISA KEV 的「已知在野被利用」
+        整个丢掉——NVD 先入库，KEV 后到，全被判重复，标注在库里一条都看不到。
+        """
+        existing.last_updated = time.time()
+        if str(vuln.source or "").upper().startswith("CISA") or "KEV" in str(vuln.source or "").upper():
+            existing.known_exploited = True
+            existing.kev_date = existing.kev_date or str(vuln.published_date or "")
+        if vuln.tags:
+            for tag in vuln.tags:
+                if tag and tag not in existing.tags:
+                    existing.tags.append(tag)
+        # 产品名两边都收：KEV 的「厂商 产品」组合常常比 NVD 的 CPE 更贴近人话
+        for prod in (vuln.affected_products or []):
+            if prod and prod not in existing.affected_products:
+                existing.affected_products.append(prod)
+
     def _deduplicate(self, vuln: Vulnerability) -> bool:
         """去重检查，返回True表示是新漏洞"""
         vuln.hash = vuln.compute_hash()
         for existing in self._vulnerabilities.values():
             if existing.vuln_id and vuln.vuln_id and existing.vuln_id == vuln.vuln_id:
-                existing.last_updated = time.time()
+                self._merge_duplicate(existing, vuln)
                 return False
             if existing.hash == vuln.hash:
-                existing.last_updated = time.time()
+                self._merge_duplicate(existing, vuln)
                 return False
         return True
 
@@ -360,8 +379,14 @@ class FeedFetchMixin:
                     # 只拿扫描器真会撞见的那批产品，板子上那张表才有意义。
                     keywords = [k.strip() for k in (os.environ.get("MHF_NVD_KEYWORDS", "") or "").split(",") if k.strip()]
                     if keywords:
+                        # 每个产品抓多少条：产品清单一宽（上百个），2000/个 会把库撑到
+                        # 二十万条，而重载上限只有 4 万，等于抓了也白抓。
+                        try:
+                            per_kw = max(50, min(2000, int(os.environ.get("MHF_NVD_PER_KEYWORD", "2000"))))
+                        except ValueError:
+                            per_kw = 2000
                         base = ("https://services.nvd.nist.gov/rest/json/cves/2.0"
-                                "?resultsPerPage=2000")
+                                f"?resultsPerPage={per_kw}")
                         fetched = 0
                         for kw in keywords:
                             url = base + "&keywordSearch=" + urllib.parse.quote(kw)
@@ -436,7 +461,9 @@ class FeedFetchMixin:
             elif "CISA" in source_name or "KEV" in source_name:
                 try:
                     data = json.loads(raw)
-                    for v in data.get("vulnerabilities", [])[:200]:
+                    # 整个目录都要，不截 200：这是「哪些洞真的在被用」的唯一来源，
+                    # 截掉的部分等于在对真实资产说"没被利用过"。
+                    for v in data.get("vulnerabilities", []):
                         # KEV 的 vendorProject 与 product 要合成一条「厂商 产品」，
                         # 只写厂商的话指纹层匹配不到任何组件（曾经就是这样丢的）。
                         vendor = str(v.get("vendorProject", "") or "").strip()

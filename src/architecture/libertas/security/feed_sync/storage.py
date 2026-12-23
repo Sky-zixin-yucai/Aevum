@@ -202,6 +202,8 @@ class FeedStorageMixin:
                         vuln.exploit_urls = v_data.get("exploit_urls", []) or []
                         vuln.patch_available = bool(v_data.get("patch_available", False))
                         vuln.patch_urls = v_data.get("patch_urls", []) or []
+                        vuln.known_exploited = bool(v_data.get("known_exploited", False))
+                        vuln.kev_date = str(v_data.get("kev_date", "") or "")
                         vuln.hash = v_data.get("hash", "") or ""
                         self._vulnerabilities[vuln.local_id] = vuln
                     except Exception:

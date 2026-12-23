@@ -58,6 +58,10 @@ class Vulnerability:
         self.notes = ""
         self.exploit_available = False
         self.exploit_urls: List[str] = []
+        # CISA KEV：已知在野被利用。同一条 CVE 先由 NVD 入库、KEV 后来又来时
+        # 会走"重复"分支，如果不在那里把这两个字段并进去，这个信号就彻底丢了。
+        self.known_exploited = False
+        self.kev_date = ""
         self.patch_available = False
         self.patch_urls: List[str] = []
         self.hash = ""
@@ -87,6 +91,8 @@ class Vulnerability:
             "status": self.status,
             "exploit_available": self.exploit_available,
             "patch_available": self.patch_available,
+            "known_exploited": self.known_exploited,
+            "kev_date": self.kev_date,
         }
 
     def to_detail_dict(self) -> Dict[str, Any]:

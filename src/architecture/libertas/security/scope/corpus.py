@@ -74,42 +74,89 @@ _EXCLUDE_RE = re.compile(
 )
 
 
-def parse_range(description: str) -> Dict[str, Any]:
-    """从描述里摘一个版本区间。摘不到返回空 dict（不编）。
+_DATE_LIKE = re.compile(r"^\d{4}[-/.]\d{1,2}([-/.]\d{1,2})?$|^\d{4}$")
+
+
+def _looks_like_version(text: str) -> bool:
+    """这串东西像不像版本号。
+
+    描述里常出现 "before 066e83c (2024-05-20)" 这种提交号/日期，被当成版本上界就会
+    把 4.0.4 判成"≤ 2024-05-20 命中"——误报，而且看着还挺合理。
+    """
+    raw = str(text or "").strip()
+    if not raw or _DATE_LIKE.match(raw):
+        return False
+    if not re.search(r"\d", raw):
+        return False
+    # 光秃秃一个小整数多半不是版本："≤ 255 字节"、"≤ 7 天"、"TLS 1.2" 里的 1.2 才是版本。
+    # 真版本上界几乎都带点（3.0.11）或长到像构建号（20240101）。
+    if re.fullmatch(r"\d{1,3}", raw):
+        return False
+    return True
+
+
+def parse_ranges(description: str) -> List[Dict[str, Any]]:
+    """从描述里把所有版本区间都摘出来（可能不止一段）。摘不到返回空列表（不编）。
+
+    一段不够用：NVD 的 CPE 常常只给一段，另一段只写在描述里。实测
+    CVE-2017-12615 的官方区间只有 7.0.0–7.0.79，8.5.0–8.5.19 只在描述里
+    「7.0.0 through 7.0.79 and 8.5.0 through 8.5.19」，只取第一段就会把
+    真受影响的 8.5.19 判成不受影响。
 
     返回里带 usable：只有上界明确（含「早于 X」「直到 X」）才算能判断；
     只有下界的（「5.6.0 起」）留作参考，不参与判断。
     """
     text = str(description or "")
     if not text:
-        return {}
+        return []
     low = text.lower()
+    exclude: List[str] = []
+    em = _EXCLUDE_RE.search(text)
+    if em:
+        exclude = [t.strip() for t in re.split(r",|\band\b", em.group("list")) if t.strip()]
+
+    out: List[Dict[str, Any]] = []
+    seen_text: List[str] = []
+    used: List[Tuple[int, int]] = []
     for pattern, kind in _RANGE_PATTERNS:
-        match = re.search(pattern, low, re.I)
-        if not match:
-            continue
-        groups = match.groupdict()
-        start = groups.get("a") or ""
-        end = groups.get("b") or ""
-        if kind == "lt":
-            start = ""
-        if not end:
-            continue  # 只有下界：换下一个写法找，找不到就当没有
-        exclude: List[str] = []
-        em = _EXCLUDE_RE.search(text)
-        if em:
-            exclude = [t.strip() for t in re.split(r",|\band\b", em.group("list")) if t.strip()]
-        return {
-            "start": start,
-            "end": end,
-            "start_inclusive": True,
-            "end_inclusive": (kind != "lt"),
-            "exclude": exclude,
-            "usable": True,
-            "range_from": "description",
-            "range_text": match.group(0).strip(),
-        }
-    return {}
+        for match in re.finditer(pattern, low, re.I):
+            # 「7.0.0 through 7.0.79」会同时被 range 和 le 两种写法各命中一次：
+            # 后一种只剩「through 7.0.79」（≤ 7.0.79），当成独立区间会把
+            # 7.0.80 这种其实修好的版本也算进去。同一段文字只算一次。
+            span_key = (match.start(), match.end())
+            if any(span_key[0] < b and a < span_key[1] for a, b in used):
+                continue
+            groups = match.groupdict()
+            start = groups.get("a") or ""
+            end = groups.get("b") or ""
+            if kind == "lt":
+                start = ""
+            if not end:
+                continue  # 只有下界：不算能判的区间
+            if not _looks_like_version(end) or (start and not _looks_like_version(start)):
+                continue  # 日期 / 提交号 / 纯年份：不是版本，别拿来判
+            span = match.group(0).strip()
+            if span in seen_text:
+                continue
+            seen_text.append(span)
+            used.append(span_key)
+            out.append({
+                "start": start,
+                "end": end,
+                "start_inclusive": True,
+                "end_inclusive": (kind != "lt"),
+                "exclude": exclude,
+                "usable": True,
+                "range_from": "description",
+                "range_text": span,
+            })
+    return out
+
+
+def parse_range(description: str) -> Dict[str, Any]:
+    """取描述里的第一段区间（老接口，保留兼容）。要多段用 parse_ranges。"""
+    ranges = parse_ranges(description)
+    return ranges[0] if ranges else {}
 
 
 def in_range(version: str, rng: Dict[str, Any]) -> Optional[bool]:
