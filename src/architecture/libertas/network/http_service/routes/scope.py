@@ -92,6 +92,33 @@ async def scope_candidates(request: Request):
     }
 
 
+@router.get("/queue")
+def scope_queue(limit: int = Query(5, ge=1, le=50),
+                ar: Optional[float] = Query(None), ca: Optional[float] = Query(None),
+                credits: Optional[float] = Query(None)):
+    """已排好的队列：读候选文件，按权重排先后。
+
+    只排先后，不执行；板子状态从查询参数来（页面有就带上，没有就按纯五数排）。
+    板子的结算次数只报不用，理由写在 rank.py 里。
+    """
+    path = candidate_path()
+    rows = scope.rank.load_rows(path)
+    if not rows:
+        return {"success": True, "path": path, "rows": 0, "queue": [], "board": None}
+    board = None
+    if ar is not None or ca is not None or credits is not None:
+        board = {"ar": ar, "ca": ca, "c": credits}
+    gain = scope.rank.normalize_gain(board)
+    queue = scope.rank.rank(rows, gain)
+    return {
+        "success": True,
+        "path": path,
+        "rows": len(rows),
+        "board": gain,
+        "queue": queue[:limit],
+    }
+
+
 @router.get("/candidates")
 def scope_candidates_list(limit: int = Query(50, ge=1, le=500)):
     """回读候选文件（按 id 去重，同一目标取最新一次），排序预览用。"""

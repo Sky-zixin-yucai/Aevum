@@ -3951,15 +3951,16 @@ const win = document.getElementById('win-' + id);
                     });
                     html += '</div>';
 
-                    // 排序候选行：排序层只认这五个数，人看的是它的来源。
-                    const cand = intel.candidate;
-                    if (cand) {
-                        html += '<div style="margin-top:8px;font-size:0.74rem;color:#555;">'
-                             + '排序候选：命中 ' + (cand.vuln_hits || 0) + ' 条　最高 ' + (cand.best_cvss || 0)
-                             + '　版本对上 ' + (cand.ver_match || 0) + '　暴露 ' + (cand.exposure || 0) + '</div>';
-                        html += '<div id="aim-cand-slot" style="margin-top:6px;"></div>';
-                    }
-                    html += '</div>';
+                }
+                // 排序候选行：排序层只认这五个数，人看的是它的来源。
+                // 这一段不能挂在"有没有指纹"下面——没有指纹的目标也有候选行，
+                // 挂进去按钮就跟着一起消失了（踩过一次）。
+                const candRow = intel.candidate;
+                if (candRow) {
+                    html += '<div style="margin-top:8px;font-size:0.74rem;color:#555;">'
+                         + '排序候选：命中 ' + (candRow.vuln_hits || 0) + ' 条　最高 ' + (candRow.best_cvss || 0)
+                         + '　版本对上 ' + (candRow.ver_match || 0) + '　暴露 ' + (candRow.exposure || 0) + '</div>';
+                    html += '<div id="aim-cand-slot" style="margin-top:6px;"></div>';
                 }
                 // 情报源：这条结论背后有哪几个库、同步到哪一步。
                 // 同一个"库里有 3 条"，背后是一个刚从 NVD 取的源还是四个从没同步过的空壳，
@@ -3990,7 +3991,47 @@ const win = document.getElementById('win-' + id);
                 if (data.scope_note) {
                     html += '<div style="margin-top:8px;font-size:0.72rem;color:#999;">' + toolEsc(data.scope_note) + '</div>';
                 }
+                // 排序队列的占位：队列要跨目标才看得出先后，所以单独取一次，
+                // 不等这次瞄准的结论——它在候选文件里，不在这一张卡里。
+                html += '<div id="aim-queue-slot" style="margin-top:10px;"></div>';
                 ui.innerHTML = html;
+
+                // 排序队列：读候选文件，按分数排先后，只列出来，不执行。
+                // 当前这个目标在队里就标一颗星，人一眼看得出它排第几。
+                // 抽成一个函数：写完一条候选要就地重画，不然页面还停在旧队列上。
+                const queueSlot = ui.querySelector('#aim-queue-slot');
+                const paintQueue = async function () {
+                    if (!queueSlot) return;
+                    try {
+                        const qr = await fetch(API_BASE + '/api/scope/queue?limit=5', {credentials: 'include'});
+                        const q = await qr.json();
+                        let qh = '<div style="padding-top:8px;border-top:1px dashed #e8e8e8;">'
+                               + '<div style="font-size:0.74rem;color:#595959;">📋 排序队列　'
+                               + '<span style="color:#8c8c8c;">共 ' + (q.rows || 0) + ' 条候选'
+                               + (q.board ? '，已带板子状态' : '，板子未接入') + '</span></div>';
+                        if (!q.rows) {
+                            qh += '<div style="font-size:0.72rem;color:#bfbfbf;margin-top:4px;">'
+                                + '还没有候选行：点上面那个「写入排序候选」，下次瞄准就会进队列。</div>';
+                        } else {
+                            qh += '<div style="margin-top:4px;display:flex;flex-direction:column;gap:3px;">';
+                            (q.queue || []).forEach(function (e) {
+                                const here = (e.asset === data.target);
+                                qh += '<div style="font-size:0.74rem;color:' + (here ? '#262626' : '#595959') + ';">'
+                                    + (here ? '★ ' : '　') + e.rank + '. [' + toolEsc(e.tier) + '] '
+                                    + e.score.toFixed(3) + '　' + toolEsc(e.asset) + '</div>';
+                            });
+                            qh += '</div>';
+                            qh += '<div style="font-size:0.68rem;color:#bfbfbf;margin-top:4px;">'
+                                + '队列只排先后，不执行；查哪一条、查哪一步由人点。</div>';
+                        }
+                        qh += '</div>';
+                        queueSlot.innerHTML = qh;
+                    } catch (err) {
+                        queueSlot.innerHTML = '<div style="font-size:0.72rem;color:#c0392b;">队列取不到：'
+                            + toolEsc(err.message) + '</div>';
+                    }
+                };
+                await paintQueue();
 
                 // 「写入排序候选」按钮：人按一下才写，工具不自己攒队列。
                 const candSlot = ui.querySelector('#aim-cand-slot');
@@ -4012,6 +4053,7 @@ const win = document.getElementById('win-' + id);
                             const out = await resp.json();
                             saveBtn.textContent = (out && out.success) ? '✅ 已写入' : '❌ 写入失败';
                             if (out && out.path) saveBtn.title = out.path;
+                            if (out && out.success) await paintQueue();
                         } catch (err) {
                             saveBtn.textContent = '❌ 写入失败';
                             saveBtn.title = err.message;

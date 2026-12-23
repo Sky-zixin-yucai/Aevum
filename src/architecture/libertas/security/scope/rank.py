@@ -65,27 +65,25 @@ def default_path() -> str:
 
 
 def load_rows(path: str) -> List[Dict[str, Any]]:
-    """读候选行，同一目标以最后一次为准（瞄两次不该在队列里占两个位）。"""
+    """读候选行，同一目标只留一行。
+
+    去重口径不放这里——直接借 feed.dedupe：留"证据更硬"的那一次，而不是最新那次。
+    按新旧去重会把一次连不上的空结果盖到前面的指纹证据上，队列跟着掉档。
+    """
     if not os.path.exists(path):
         return []
-    latest: Dict[str, Dict[str, Any]] = {}
-    order: List[str] = []
+    rows: List[Dict[str, Any]] = []
     with open(path, "r", encoding="utf-8") as handle:
         for line in handle:
             line = line.strip()
             if not line:
                 continue
             try:
-                row = json.loads(line)
+                rows.append(json.loads(line))
             except Exception:
                 continue
-            key = str(row.get("id") or row.get("asset") or "")
-            if not key:
-                continue
-            if key not in latest:
-                order.append(key)
-            latest[key] = row
-    return [latest[k] for k in order]
+    from . import feed  # 延迟导入，避免与 feed 的导入顺序纠缠
+    return feed.dedupe(rows)
 
 
 def normalize_gain(board: Optional[Dict[str, Any]]) -> Optional[Dict[str, float]]:

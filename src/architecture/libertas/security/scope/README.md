@@ -23,11 +23,14 @@
 | `fingerprint.py` | 从 aim 的 checks 里取指纹（端口 banner、`Server:` 头、首页命中、Shiro cookie），认不出就不产出 |
 | `kb.py` | 拿产品与版本查 `feed_sync`，版本对得上 1.0、库里只有产品名 0.5 并写明原因；带 60 秒缓存 |
 | `verify.py` | 汇总核查结论；`exposure_from_aim()` 按检查结论密度折算暴露程度 |
-| `feed.py` | 压成候选行、写 jsonl、按目标去重（同目标取最新一次） |
+| `feed.py` | 压成候选行、写 jsonl、按目标去重（同目标留证据更硬的那次，都相同才认新的） |
 | `rank.py` | 排序：候选行 → 一条队列（五数加权 + 板子状态微调），只说先后，不执行 |
 
 对外接口在 `network/http_service/routes/scope.py`：`GET /api/scope/sources`、
-`POST /api/scope/verify`、`POST|GET /api/scope/candidates`。
+`POST /api/scope/verify`、`POST|GET /api/scope/candidates`、`GET /api/scope/queue`。
+
+`GET /api/scope/queue` 把候选文件直接排成队列给页面用，参数 `limit/ar/ca/credits`；
+不传板子参数就按纯五数排，回包里 `board: null` 表示板子没接入。
 
 ## 一条边界
 

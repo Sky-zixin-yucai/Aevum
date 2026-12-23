@@ -13,7 +13,7 @@
 
 from __future__ import annotations
 
-from . import feed, fingerprint, kb, verify
+from . import feed, fingerprint, kb, rank, verify
 from .verify import annotate_aim, exposure_from_aim, verify_aim, verify_one
 
 __all__ = [
@@ -22,6 +22,7 @@ __all__ = [
     "feed",
     "fingerprint",
     "kb",
+    "rank",
     "verify",
     "verify_aim",
     "verify_one",

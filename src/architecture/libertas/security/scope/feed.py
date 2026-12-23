@@ -100,14 +100,34 @@ def append_jsonl(path: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def dedupe(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """按 id 去重，后出现的覆盖先出现的——同一目标瞄准两次就用新的那次。"""
-    latest: Dict[str, Dict[str, Any]] = {}
+    """按 id 去重：同一目标留下"证据更硬"的那一次，不按新旧。
+
+    「后写覆盖先写」看着自然，实际会把好数据冲掉：第一次瞄到 nginx 1.18.0 + 两条
+    CVE，第二次目标正好连不上（DNS 挂了、服务停了），指纹全空、命中 0——按新旧
+    去重就会用这份空结果盖掉前面的证据，队列里那条从"先看"掉到"先放着"。
+    所以比的是证据强度（命中条数、最高 CVSS、版本核对、暴露），都相同时才认新的。
+    """
+    best: Dict[str, Dict[str, Any]] = {}
     order: List[str] = []
     for row in rows:
         key = str(row.get("id") or row.get("asset") or "")
         if not key:
             continue
-        if key not in latest:
+        if key not in best:
             order.append(key)
-        latest[key] = row
-    return [latest[k] for k in order]
+            best[key] = row
+            continue
+        if _strength(row) >= _strength(best[key]):
+            best[key] = row
+    return [best[k] for k in order]
+
+
+def _strength(row: Dict[str, Any]) -> tuple:
+    """证据强度：越硬越靠后比。完全同强度时，checked_at 新的胜。"""
+    return (
+        int(row.get("vuln_hits") or 0),
+        float(row.get("best_cvss") or 0.0),
+        float(row.get("ver_match") or 0.0),
+        float(row.get("exposure") or 0.0),
+        float(row.get("checked_at") or 0.0),
+    )
