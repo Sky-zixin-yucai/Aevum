@@ -107,6 +107,8 @@ const server = http.createServer((req, res) => {
         const j = JSON.parse(body);
         if (j.op === 'grab' && isFinite(j.x) && isFinite(j.z)) line = 'grab ' + j.x + ' ' + j.z + '\n';
         else if (j.op === 'goal' && isFinite(j.x) && isFinite(j.z)) line = 'goal ' + j.x + ' ' + j.z + '\n';
+        /* 关节级：把身体直接摆到那个点（内核那个最小可编程接口在板上的形状） */
+        else if (j.op === 'joint' && isFinite(j.x) && isFinite(j.z)) line = 'joint ' + j.x + ' ' + j.z + '\n';
         else if (j.op === 'free') line = 'free\n';
         else if (j.op === 'reward') line = 'reward\n';
         else if (j.op === 'punish') line = 'punish\n';

@@ -136,6 +136,7 @@ class Board(object):
         self.closing = False
         self.n_emit = 0
         self.obs_on = False    # 上一拍有没有把树报下去（0 = 视野里没有）
+        self.pinned = False    # 关节被外部钉住（人手摆身体）
 
         # 板子那 20 Hz 的样本，只留最近几条；吐帧时朝最新的一条靠近
         self.hist = collections.deque(maxlen=4)
@@ -222,6 +223,11 @@ class Board(object):
                         # 板子到自己记了账：靶子作废，让它站住，别让页面还画着环
                         with self.lock:
                             self.target = None
+                elif tok == 'pin' and i + 1 < len(f):
+                    try:
+                        self.pinned = int(f[i + 1]) != 0
+                    except ValueError:
+                        pass
         elif body.startswith('arrived '):
             sys.stderr.write('%s\n' % (s,))
         elif body.startswith('rx '):
@@ -259,9 +265,27 @@ class Board(object):
         self.punished += 1
         self.send('punish')
 
+    def joint(self, x, z):
+        """把身体摆到那个点：外壳算好关节目标，内核只负责钳位并攥住。
+
+        这就是那个最小可编程接口：q0 是半径（米）、q1 是方位（弧度），
+        两个都是 Q16.16，按位姿行同一口径写成十六进制下去。极坐标换算、
+        量程、正反手全在这边——内核不认识这台机器的形状，只被告知
+        "外部现在攥着关节"，动作层就不抢方向盘了。
+        """
+        r = math.hypot(x, z)
+        if r > 3.9:
+            r = 3.9
+        th = math.atan2(z, x)
+        self.send('joint %08x %08x' % (int(round(r * 65536.0)) & 0xFFFFFFFF,
+                                       int(round(th * 65536.0)) & 0xFFFFFFFF))
+        with self.lock:
+            self.pinned = True
+
     def free(self):
         with self.lock:
             self.target = None
+            self.pinned = False
         self.send('free')
 
     def sight(self):
@@ -348,6 +372,7 @@ class Board(object):
             'c': self.credit,
             'arr': self.arrived,
             'tk': 1 if self.target is not None else 0,
+            'pin': 1 if self.pinned else 0,
             'tx': round(self.disp[3], 2),
             'tz': round(self.disp[4], 2),
         }
@@ -391,6 +416,11 @@ def udp_loop(board):
         elif op in ('goal', 'grab') and len(f) >= 3:
             try:
                 board.goto(float(f[1]), float(f[2]))
+            except ValueError:
+                pass
+        elif op == 'joint' and len(f) >= 3:
+            try:
+                board.joint(float(f[1]), float(f[2]))
             except ValueError:
                 pass
         elif op in ('move', 'turn', 'status'):

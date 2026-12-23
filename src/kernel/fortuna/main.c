@@ -443,6 +443,14 @@ static geom_i32 s31_obs_r;
 static geom_i32 s31_obs_th;
 static u32 s31_avoid_on;
 
+/*
+ * 钉住关节：`joint <毫米> <毫度>` 直接把两个关节的绝对目标写下去，
+ * 不经过行为层、也不经过 motion。人想亲手摆这个身体时走这条——
+ * 目标在前面、身体被固定成某个姿态，看它还准不准，就是这条路。
+ */
+static u32 s31_pin_on;
+static geom_i32 s31_pin_target[2];
+
 /* π 与 2π 的 Q16.16 值；角度差必须折回 ±π 再比，否则 359° 会被当成 -1° 的反面 */
 #define S31_PI 205887
 #define S31_TAU 411775
@@ -605,6 +613,9 @@ static void s31_mem_report(void)
     uart_put_u32(s31_task_hits);
     uart_puts(" pun ");
     uart_put_u32(s31_punish_count);
+    /* 钉住没有：人把身体固定成某个姿态时，这个数是 1 */
+    uart_puts(" pin ");
+    uart_put_u32(s31_pin_on);
     uart_puts("\n");
 
     s31_mem_cyc_min = 0xffffffffu;
@@ -740,6 +751,30 @@ static int s31_starts(const char *s, const char *p)
     return 1;
 }
 
+/* 十六进制 32 位（位姿行就是这么打的）：关掉文本接口时，外面按同一口径写字 */
+static geom_u32 s31_parse_hex32(const char **ps)
+{
+    const char *s = *ps;
+    geom_u32 v = 0;
+
+    for (;;) {
+        u32 d;
+
+        if (*s >= '0' && *s <= '9')
+            d = (u32)(*s - '0');
+        else if (*s >= 'a' && *s <= 'f')
+            d = (u32)(*s - 'a' + 10);
+        else if (*s >= 'A' && *s <= 'F')
+            d = (u32)(*s - 'A' + 10);
+        else
+            break;
+        v = (v << 4) | d;
+        s++;
+    }
+    *ps = s;
+    return v;
+}
+
 static int s31_parse_i32(const char **ps, geom_i32 *out)
 {
     const char *s = *ps;
@@ -851,10 +886,42 @@ static void s31_rx_run(const char *line)
             s31_obs_th = s31_wrap_pi(s31_mdeg_to_fx(th));
         }
         s31_rx_cmds++;
+    } else if (s31_starts(s, "joint")) {
+        /*
+         * 对外最小编程接口。内核不认识这台机器的形状——半径、方位、正反手、
+         * 哪个轴接哪个电机，全是外面算的；内核只收一组关节的绝对目标
+         * （Q16.16 十六进制，和位姿行同一口径），按绑定表钳位后写下去，
+         * 并且记住"外部现在攥着关节"。所以这里没有极坐标、没有量程常数，
+         * 换一台机器也不用改这行代码。
+         */
+        const char *p = s + 5;
+        geom_i32 t[2];
+        unsigned int k = 0;
+
+        while (k < 2u) {
+            while (*p == ' ')
+                p++;
+            if (*p == '\0')
+                break;
+            t[k] = (geom_i32)s31_parse_hex32(&p);
+            k++;
+        }
+        if (k != 2u)
+            return;
+        s31_pin_target[0] = t[0];
+        s31_pin_target[1] = t[1];
+        s31_pin_on = 1u;
+        /* 攥着方向盘：行为层的目标不再下发，靶子也撤掉，
+           否则它一边被钉着一边还在往靶子那儿使劲。 */
+        s31_isr_ext_hold = 1u;
+        s31_task_on = 0u;
+        s31_task_arrived = 0u;
+        s31_rx_cmds++;
     } else if (s31_starts(s, "free")) {
         /* 把外部序号抬到中断已取的位置，并且松手，行为层立刻接回去 */
         s31_isr_ext_seq = s31_ext_seq;
         s31_isr_ext_hold = 0u;
+        s31_pin_on = 0u;
         s31_task_on = 0u;
         s31_task_arrived = 0u;
         s31_rx_cmds++;
@@ -1147,7 +1214,13 @@ void s31_irq_control(void)
         s31_ctl_dt_max = dt;
 
     cost = now;
-    motion_tick();
+    if (s31_pin_on != 0u) {
+        /* 钉住：两个关节的绝对目标每拍重写一次，motion 不跑——否则它会把
+           我们刚写的目标当成它的旧目标再往前推一步。 */
+        joint_set_targets(s31_pin_target, 2u);
+    } else {
+        motion_tick();
+    }
     joint_tick();
     cost = s31_cycles32() - cost;
 
@@ -1165,8 +1238,8 @@ void s31_irq_control(void)
      * IDLE 也要算"空闲"：开机时动作层就是这个状态，只等 DONE 的话第一目标
      * 永远发不出去（实测 g 恒 0、q 恒 0、mv 恒 0）。
      */
-    if (st.state == GOAL_STATE_IDLE || st.state == GOAL_STATE_DONE ||
-        st.state == GOAL_STATE_REJECTED) {
+    if (s31_pin_on == 0u && (st.state == GOAL_STATE_IDLE || st.state == GOAL_STATE_DONE ||
+                             st.state == GOAL_STATE_REJECTED)) {
         u32 seq = s31_ext_seq;
 
         /* 外部意图优先：人牵着的时候，行为层不许抢方向盘 */
@@ -1284,7 +1357,7 @@ static void s31_irq_loop(void)
     uart_puts(" rxst ");
     uart_put_hex(uart_reg_read(0x40u));
     uart_puts("\n");
-    uart_puts("s31: rx ready (move/turn/reward/punish/task/free/status)\n");
+    uart_puts("s31: rx ready (move/turn/reward/punish/task/joint/free/status)\n");
 
     for (;;) {
         u32 beat;

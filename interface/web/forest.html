@@ -51,7 +51,7 @@
     <dt>arrived</dt><dd id="ar">0</dd>
   </dl>
 </div>
-<div class="hud" id="core"><i id="dot"></i><span id="linkText">connecting</span></div>`n<div id="hint">点地面 钉一个目标　按住拖 牵车　点车 +1　右键点车 −1　右键拖=视角</div>
+<div class="hud" id="core"><i id="dot"></i><span id="linkText">connecting</span></div>`n<div id="hint">点地面 钉一个目标　按住拖 牵车　从车上拖 摆身体　点车 +1　右键点车 −1</div>
 <div id="boot">LOADING FOREST</div>
 
 <script src="js/scene/gltf-mesh.js"></script>
@@ -487,12 +487,13 @@
   }
 
   /* ---------------- 鼠标：绳子牵着走 ---------------- */
-  var mode = null;      /* 'rope' 牵 | 'pat' 点车 | 'orbit' 转视角 */
+  var mode = null;      /* 'rope' 牵 | 'pat' 点车 | 'pin' 摆身体 | 'orbit' 转视角 */
   var px = 0, py = 0, moved = 0;
   var hitCar = false;
   var rope = { on: false, mx: 0, my: 0 };
   var floaters = [];
   var lastGoal = 0;
+  var lastPin = 0;
 
   function carScreen() {
     if (!pose) return null;
@@ -512,6 +513,19 @@
     var s = carScreen();
     if (s) floaters.push({ t: performance.now(), x: s[0], y: s[1] - 26, txt: '−1', col: '#e8834f' });
     if (floaters.length > 8) floaters.shift();
+  }
+
+  /* 把身体直接摆到那个点：关节级，不经过脑子。
+     q0 是半径、q1 是方位，所以一个世界点就是一组关节目标——内核那个最小
+     可编程关节接口在板上就是这个形状。目标是"它该去哪儿"，关节是"身体怎么
+     摆"，两件事分开，人才能亲手试这个身体落得准不准。 */
+  function pinBody(x, y) {
+    var g = screenToGround(x, y);
+    if (!g) return;
+    var now = performance.now();
+    if (now - lastPin < 70) return;
+    lastPin = now;
+    sendCmd({ op: 'joint', x: +g[0].toFixed(3), z: +g[1].toFixed(3) });
   }
 
   function pull(x, y) {
@@ -543,7 +557,7 @@
       mode = 'orbit';
     } else if (e.button === 0) {
       if (hitCar) {
-        /* 点在车上，不是在拉它：拍一下，给一分。 */
+        /* 点在车上，不是在拉它：拍一下，给一分。往下拖才转成"摆身体"。 */
         mode = 'pat';
         pat();
       } else if (screenToGround(e.clientX, e.clientY)) {
@@ -562,12 +576,19 @@
     if (!mode) return;
     var dx = e.clientX - px, dy = e.clientY - py;
     moved += Math.abs(dx) + Math.abs(dy);
+    /* 从车上按下再拖：不是拍它，是把身体摆到拖到的地方（关节级） */
+    if (mode === 'pat' && moved > 12) {
+      mode = 'pin';
+      pinBody(e.clientX, e.clientY);
+    }
     if (mode === 'orbit') {
       view.yaw -= dx * 0.005;
       view.pitch = Math.max(0.30, Math.min(1.40, view.pitch - dy * 0.004));
     } else if (mode === 'rope') {
       rope.mx = e.clientX; rope.my = e.clientY;
       pull(e.clientX, e.clientY);
+    } else if (mode === 'pin') {
+      pinBody(e.clientX, e.clientY);
     }
     px = e.clientX; py = e.clientY;
   });
@@ -582,6 +603,8 @@
       rope.on = false;
       if (moved > 12) sendCmd({ op: 'free' });
     }
+    /* 摆完身体交回去：手一松，方向盘还给行为层 */
+    if (mode === 'pin') sendCmd({ op: 'free' });
     /* 右键没拖动、也不在车上，也算拍一下。 */
     if (mode === 'orbit' && e.button === 2 && moved < 6 && !hitCar) pat();
     mode = null;
