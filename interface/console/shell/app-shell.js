@@ -3873,7 +3873,11 @@ const win = document.getElementById('win-' + id);
                                 top: (kb.top || []).slice(0, 3).map(function (r) { return r.vuln_id; })
                             };
                         }),
-                        candidate: (data.intel && data.intel.candidate) || null
+                        candidate: (data.intel && data.intel.candidate) || null,
+                        // 源清单也带上：下一句问"这个结论可靠吗"，我得说得出背后是哪几个库。
+                        sources: ((data.intel && data.intel.sources && data.intel.sources.sources) || []).map(function (s) {
+                            return {name: s.name, count: s.count || 0, enabled: !!s.enabled, synced: !!s.last_sync};
+                        })
                     };
                 } catch (e) {}
                 let html = '<div style="font-size:0.82rem;color:#6b5b95;margin-bottom:6px;">'
@@ -3955,6 +3959,32 @@ const win = document.getElementById('win-' + id);
                              + '　版本对上 ' + (cand.ver_match || 0) + '　暴露 ' + (cand.exposure || 0) + '</div>';
                         html += '<div id="aim-cand-slot" style="margin-top:6px;"></div>';
                     }
+                    html += '</div>';
+                }
+                // 情报源：这条结论背后有哪几个库、同步到哪一步。
+                // 同一个"库里有 3 条"，背后是一个刚从 NVD 取的源还是四个从没同步过的空壳，
+                // 分量完全不同——所以源的状态要跟结论摆在一起，而不是藏在设置页。
+                const srcInfo = (intel.sources || {});
+                if (srcInfo.success) {
+                    const lib = srcInfo.library || {};
+                    html += '<div style="margin-top:10px;padding-top:8px;border-top:1px dashed #e8e8e8;">';
+                    html += '<div style="font-size:0.74rem;color:#595959;">🗂 情报源　'
+                         + '<span style="color:#8c8c8c;">本地库 ' + (lib.total || 0) + ' 条'
+                         + (lib.critical ? '，其中严重 ' + lib.critical + ' 条' : '') + '</span></div>';
+                    html += '<div style="margin-top:4px;display:flex;gap:6px;flex-wrap:wrap;">';
+                    (srcInfo.sources || []).forEach(function (s) {
+                        const synced = s.last_sync ? '已同步' : '从未同步';
+                        const tone = !s.enabled ? '#bfbfbf' : (s.count ? '#595959' : '#8c8c8c');
+                        html += '<span style="padding:1px 7px;border-radius:9px;font-size:0.7rem;'
+                             + 'background:#fafafa;color:' + tone + ';">'
+                             + toolEsc(s.name || s.id || '源') + '　' + (s.count || 0) + ' 条　'
+                             + (s.enabled ? '' : '停用 ') + synced + '</span>';
+                    });
+                    html += '</div>';
+                    html += '<div style="margin-top:4px;font-size:0.68rem;color:#bfbfbf;">'
+                         + '指纹核查只读本地库，不联网；库里没有的产品标「库里暂无」。'
+                         + '「条数」只统计批量同步，按编号直查进来的记录不计入——'
+                         + '要联网取某一条，去知识库窗口按编号直查（会标出取到的源）。</div>';
                     html += '</div>';
                 }
                 if (data.scope_note) {
