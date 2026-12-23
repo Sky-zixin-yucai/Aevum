@@ -11746,6 +11746,286 @@ const results = asArray(data.results);
                 });
             }
 
+            // ---------------------------------------------------------------- 斜杠命令
+            // 以前这排命令只在输入框里"提示"，点了/发了还是原句丢给模型——等于菜单
+            // 上写着有菜、后厨没开火。这里把每一条真接到本机已有的接口上：
+            //   有接口的 → 直接出卡（不经过模型，不花钱，也不给模型编的空间）；
+            //   没接口的 → 不假装，从菜单撤下并在 /帮助 里写明为什么。
+            const SLASH_HELP_ROWS = [
+                {cmd: '/瞄准 <目标>', desc: '只读查一遍目标，出有依据的问题清单', on: true},
+                {cmd: '/网页 <网址>', desc: '内置浏览器打开', on: true},
+                {cmd: '/采集 <网址或关键词>', desc: '采到知识库', on: true},
+                {cmd: '/联网 <关键词>', desc: '走本机后端联网搜索，结果带原始链接', on: true},
+                {cmd: '/搜索 <关键词>', desc: '搜历史记忆（本地记忆库）', on: true},
+                {cmd: '/笔记 <内容>', desc: '存进笔记窗（本地便签，关掉还在）', on: true},
+                {cmd: '/反馈 <内容>', desc: '提交反馈（本地留档）', on: true},
+                {cmd: '/状态', desc: '当前系统状态：模型、记忆条数、模块', on: true},
+                {cmd: '/清空', desc: '清掉这一屏对话（记忆库和命令历史不动）', on: true},
+                {cmd: '/帮助', desc: '这张表', on: true}
+            ];
+
+            function slashEscape(text) {
+                return String(text == null ? '' : text)
+                    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            }
+            function slashLink(url) {
+                const safe = slashEscape(url);
+                return /^https?:\/\//i.test(String(url || ''))
+                    ? '<a href="' + safe + '" target="_blank" rel="noopener" '
+                      + 'style="color:#1d39c4;word-break:break-all;">' + safe + '</a>'
+                    : safe;
+            }
+            function slashOpenButton(label, win) {
+                if (typeof openWindow !== 'function') return '';
+                return '<button type="button" data-slashwin="' + slashEscape(win) + '" '
+                     + 'style="margin-top:8px;font-size:0.76rem;padding:3px 10px;border:1px solid #d9d9d9;'
+                     + 'border-radius:6px;background:#fff;color:#555;cursor:pointer;">' + slashEscape(label) + '</button>';
+            }
+            function slashCard(title, html) {
+                const body = toolCardShell(title);
+                body.innerHTML = html;
+                body.querySelectorAll('[data-slashwin]').forEach(function (btn) {
+                    btn.addEventListener('click', function () {
+                        if (typeof openWindow === 'function') openWindow(this.getAttribute('data-slashwin'));
+                    });
+                });
+                return body;
+            }
+
+            function slashHelp() {
+                const rows = SLASH_HELP_ROWS.map(function (r) {
+                    return '<div style="display:flex;gap:8px;padding:2px 0;align-items:baseline;">'
+                         + '<code style="color:#6a4c93;font-size:0.78rem;white-space:nowrap;">'
+                         + slashEscape(r.cmd) + '</code>'
+                         + '<span style="color:#8c8c8c;font-size:0.76rem;">' + slashEscape(r.desc) + '</span></div>';
+                }).join('');
+                return '<div style="font-size:0.78rem;color:#262626;">' + rows + '</div>'
+                     + '<div style="margin-top:6px;font-size:0.74rem;color:#8c8c8c;">'
+                     + '输入框里按 <b>↑ / ↓</b> 翻发过的命令，<b>Tab</b> 补全。<br>'
+                     + '「/实验」没有后端，已从菜单撤下——不想留一个点了没反应的菜单项。<br>'
+                     + '镜像舱窗口那排按钮（/api/mirror/*）也还没接后端，所以 /笔记 写的是笔记窗。</div>';
+            }
+
+            async function slashStatus() {
+                let d = null;
+                try {
+                    const r = await fetch(API_BASE + '/api/status', {credentials: 'include'});
+                    d = await r.json();
+                } catch (err) {
+                    return '<div style="color:#c0392b;font-size:0.8rem;">❌ 拿不到状态：'
+                         + slashEscape(err.message) + '</div>';
+                }
+                const modules = d.modules || {};
+                const total = Object.keys(modules).length;
+                const ok = Object.keys(modules).filter(function (k) {
+                    const v = modules[k];
+                    return v === true || (v && v.status === 'running') || (v && v.ok);
+                }).length;
+                return '<div style="font-size:0.8rem;line-height:1.7;color:#262626;">'
+                     + '状态：<b>' + slashEscape(d.status || '?') + '</b><br>'
+                     + '模型：' + slashEscape(d.model_mode || '?') + '<br>'
+                     + '记忆：' + (d.memory_count != null ? d.memory_count : '?') + ' 条　'
+                     + '对话轮次：' + (d.dialogue_count != null ? d.dialogue_count : '?') + '<br>'
+                     + '模块：' + ok + '/' + total + ' 正常'
+                     + (d.started_at ? '　启动于 ' + slashEscape(String(d.started_at).slice(0, 19)) : '')
+                     + '</div>'
+                     + (d.errors && d.errors.length
+                        ? '<div style="margin-top:4px;font-size:0.76rem;color:#c0392b;">最近错误：'
+                          + slashEscape(String(d.errors[d.errors.length - 1]).slice(0, 160)) + '</div>'
+                        : '')
+                     + slashOpenButton('打开状态窗口', 'status');
+            }
+
+            async function slashOnline(keyword) {
+                if (!keyword) {
+                    return '<div style="font-size:0.8rem;color:#8c8c8c;">用法：/联网 关键词。'
+                         + '走本机后端搜，结果带原始链接，点开是人自己看。</div>';
+                }
+                let d = null;
+                try {
+                    const r = await fetch(API_BASE + '/api/web_search', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({query: keyword, max_results: 6}),
+                        credentials: 'include'
+                    });
+                    d = await r.json();
+                } catch (err) {
+                    return '<div style="color:#c0392b;font-size:0.8rem;">❌ 搜索失败：'
+                         + slashEscape(err.message) + '</div>';
+                }
+                const list = Array.isArray(d && d.results) ? d.results : [];
+                const usable = list.filter(function (x) { return x && !x.error; });
+                if (!usable.length) {
+                    return '<div style="font-size:0.8rem;color:#8c8c8c;">没搜到（'
+                         + slashEscape((d && d.error) || (list[0] && list[0].error) || '空结果') + '）。</div>';
+                }
+                const rows = usable.map(function (item, i) {
+                    return '<div style="padding:5px 0;border-bottom:1px solid #f5f5f5;">'
+                         + '<div style="font-size:0.78rem;"><b>' + (i + 1) + '.</b> '
+                         + slashEscape(item.title || '(无标题)') + '</div>'
+                         + '<div style="font-size:0.74rem;">' + slashLink(item.url || '') + '</div>'
+                         + (item.snippet
+                            ? '<div style="font-size:0.74rem;color:#737373;">'
+                              + slashEscape(String(item.snippet).slice(0, 160)) + '</div>'
+                            : '')
+                         + '</div>';
+                }).join('');
+                return '<div style="font-size:0.74rem;color:#8c8c8c;margin-bottom:4px;">'
+                     + '搜“' + slashEscape(keyword) + '”，' + usable.length + ' 条（链接是原站，本人点开看）</div>'
+                     + '<div style="max-height:260px;overflow:auto;">' + rows + '</div>'
+                     + '<div style="margin-top:4px;font-size:0.74rem;color:#8c8c8c;">'
+                     + '要正文就说 /采集 &lt;网址&gt;，存进库再读。</div>';
+            }
+
+            async function slashMemorySearch(keyword) {
+                if (!keyword) {
+                    return '<div style="font-size:0.8rem;color:#8c8c8c;">用法：/搜索 关键词（搜的是本地记忆库）。</div>';
+                }
+                let d = null;
+                try {
+                    const r = await fetch(API_BASE + '/api/memory/search?keyword=' + encodeURIComponent(keyword)
+                                          + '&quantity=6', {credentials: 'include'});
+                    d = await r.json();
+                } catch (err) {
+                    return '<div style="color:#c0392b;font-size:0.8rem;">❌ 搜索失败：'
+                         + slashEscape(err.message) + '</div>';
+                }
+                if (!d || !d.success) {
+                    return '<div style="color:#c0392b;font-size:0.8rem;">❌ '
+                         + slashEscape((d && d.error) || '记忆系统不可用') + '</div>';
+                }
+                const rows = (d.results || []);
+                if (!rows.length) {
+                    return '<div style="font-size:0.8rem;color:#8c8c8c;">记忆库里没找到“'
+                         + slashEscape(keyword) + '”。</div>';
+                }
+                return '<div style="font-size:0.74rem;color:#8c8c8c;margin-bottom:4px;">'
+                     + '记忆库里命中 ' + (d.count != null ? d.count : rows.length) + ' 条，列前 ' + rows.length + ' 条</div>'
+                     + '<div style="max-height:240px;overflow:auto;font-size:0.78rem;">'
+                     + rows.map(function (row) {
+                         return '<div style="padding:4px 0;border-bottom:1px solid #f5f5f5;">'
+                              + '<span style="color:#bfbfbf;font-size:0.72rem;">'
+                              + slashEscape(String(row.time || '').slice(0, 19)) + '</span>　'
+                              + slashEscape(String(row.content || '').slice(0, 120)) + '</div>';
+                     }).join('')
+                     + '</div>'
+                     + slashOpenButton('打开记忆窗口', 'memory');
+            }
+
+            async function slashNote(text) {
+                if (!text) {
+                    return '<div style="font-size:0.8rem;color:#8c8c8c;">用法：/笔记 要存的内容。</div>';
+                }
+                // 走笔记窗那条真接口（/api/notes 落盘，关掉浏览器还在）。
+                // 镜像舱窗口里的 /api/mirror/* 还没接后端，这里不能往那儿写，
+                // 否则就是"回一句存好了、其实 501"。
+                const title = text.length > 20 ? text.slice(0, 20) + '…' : text;
+                try {
+                    const r = await fetch(API_BASE + '/api/notes', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({title: title, content: text}),
+                        credentials: 'include'
+                    });
+                    const d = await r.json();
+                    if (!d || !d.success) {
+                        return '<div style="color:#c0392b;font-size:0.8rem;">❌ 没存上：'
+                             + slashEscape((d && d.error) || ('HTTP ' + r.status)) + '</div>';
+                    }
+                } catch (err) {
+                    return '<div style="color:#c0392b;font-size:0.8rem;">❌ 没存上：'
+                         + slashEscape(err.message) + '</div>';
+                }
+                return '<div style="font-size:0.8rem;color:#262626;">✅ 已存进笔记窗。'
+                     + '<div style="color:#8c8c8c;font-size:0.76rem;margin-top:2px;">'
+                     + slashEscape(title) + '</div></div>'
+                     + slashOpenButton('打开笔记窗', 'notes');
+            }
+
+            async function slashFeedback(text) {
+                if (!text) {
+                    return '<div style="font-size:0.8rem;color:#8c8c8c;">用法：/反馈 要提的意见。</div>';
+                }
+                let saved = 0;
+                try {
+                    const r = await fetch(API_BASE + '/api/feedback', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({content: text, user_id: userId}),
+                        credentials: 'include'
+                    });
+                    const d = await r.json();
+                    if (d && d.success === false) {
+                        return '<div style="color:#c0392b;font-size:0.8rem;">❌ '
+                             + slashEscape(d.error || '提交失败') + '</div>';
+                    }
+                    saved = (d && d.count) || 0;
+                } catch (err) {
+                    return '<div style="color:#c0392b;font-size:0.8rem;">❌ 提交失败：'
+                         + slashEscape(err.message) + '</div>';
+                }
+                return '<div style="font-size:0.8rem;color:#262626;">✅ 反馈已留档（'
+                     + (saved || '?') + ' 条）。'
+                     + '<div style="color:#8c8c8c;font-size:0.76rem;margin-top:2px;">'
+                     + '只记录原话，不改模型参数——要它影响回答得真接学习链路。</div></div>'
+                     + slashOpenButton('打开反馈窗口', 'feedback');
+            }
+
+            function slashClear() {
+                if (isWaiting) {
+                    return '<div style="font-size:0.8rem;color:#c0392b;">'
+                         + '正在回话，等这一轮说完再清。</div>';
+                }
+                if (chatMessages) chatMessages.innerHTML = '';
+                // 上一轮的瞄准结论也要一起扔，否则下一句话还会被塞给模型
+                try { window.__mrhuaAim = null; } catch (err) {}
+                const body = toolCardShell('🧹 已清屏');
+                body.innerHTML = '<div style="font-size:0.8rem;color:#262626;">'
+                     + '这一屏对话清掉了。<b>记忆库、命令行历史、证据文件都没动</b>——'
+                     + '要删记忆去「记忆」窗口按条删，那才是删。</div>';
+                return null;
+            }
+
+            // 返回 true 表示"这条命令我接了"，不再往模型那边发
+            async function runSlashCommand(text) {
+                const line = String(text || '').trim();
+                if (line.charAt(0) !== '/') return false;
+                const space = line.indexOf(' ');
+                const name = space === -1 ? line : line.slice(0, space);
+                const arg = space === -1 ? '' : line.slice(space + 1).trim();
+                let html = null;
+                if (name === '/帮助') html = slashHelp();
+                else if (name === '/状态') html = await slashStatus();
+                else if (name === '/联网') html = await slashOnline(arg);
+                else if (name === '/搜索') html = await slashMemorySearch(arg);
+                else if (name === '/笔记') html = await slashNote(arg);
+                else if (name === '/反馈') html = await slashFeedback(arg);
+                else if (name === '/清空') {
+                    // 先把输入框腾空，再清屏——否则清完屏这一行命令还赖在输入框里
+                    if (chatInput) { chatInput.value = ''; chatInput.style.height = 'auto'; }
+                    slashClear();
+                    return true;
+                }
+                else if (name === '/实验') {
+                    html = '<div style="font-size:0.8rem;color:#262626;">A/B 实验没有后端接口，'
+                         + '这条命令先撤了。<br><span style="color:#8c8c8c;font-size:0.76rem;">'
+                         + '要做对照实验，现在能用的路子是 /瞄准 两个目标、各自留证据，人自己对。</span></div>';
+                } else {
+                    // 不认识的斜杠不能悄悄吞掉：说清没有这条，给人两条路
+                    html = '<div style="font-size:0.8rem;color:#262626;">没有 <code>'
+                         + slashEscape(name) + '</code> 这条命令。<br>'
+                         + '<span style="color:#8c8c8c;font-size:0.76rem;">/帮助 看清单；'
+                         + '想把它当普通消息发给模型，把开头的 / 去掉再发。</span></div>';
+                }
+                if (html) {
+                    if (chatMessages) appendChatMessage('user', line);
+                    slashCard(line.split(' ')[0], html);
+                }
+                if (chatInput) { chatInput.value = ''; chatInput.style.height = 'auto'; }
+                return true;
+            }
+
             if (chatSend) {
                 chatSend.addEventListener('click', function() {
                     const text = chatInput ? chatInput.value.trim() : '';
@@ -11753,6 +12033,11 @@ const results = asArray(data.results);
                     // 发出去的每一行都进本地历史（含 /网页、/采集 这类早退的斜杠命令），
                     // 下次按 ↑ 就能翻回来，不用重敲目标名
                     cmdHistoryPush(text);
+                    // 斜杠命令：接了就不往下走（/网页、/采集 在下面各自处理）
+                    if (text.charAt(0) === '/' && !text.startsWith('/网页') && !text.startsWith('/采集')) {
+                        runSlashCommand(text);
+                        return;
+                    }
                     // 斜杠命令处理
                     if (text.startsWith('/网页')) {
                         const url = text.substring(3).trim();
@@ -11912,12 +12197,11 @@ const results = asArray(data.results);
             const cmdSuggest = document.getElementById('cmd-suggest');
             const SLASH_COMMANDS = [
                 {cmd: '/反馈', desc: '提交反馈帮助花先生改进'},
-                {cmd: '/笔记', desc: '保存笔记到镜像舱'},
+                {cmd: '/笔记', desc: '存进笔记窗（本地便签）'},
                 {cmd: '/搜索', desc: '搜索历史记忆'},
                 {cmd: '/联网', desc: '让AI联网搜索（/联网 关键词）'},
                 {cmd: '/网页', desc: '打开内置浏览器（/网页 网址或关键词）'},
                 {cmd: '/采集', desc: '采集网页到知识库（/采集 网址或关键词）'},
-                {cmd: '/实验', desc: '创建A/B实验'},
                 {cmd: '/帮助', desc: '查看帮助信息'},
                 {cmd: '/状态', desc: '查看系统状态'},
                 {cmd: '/清空', desc: '清空当前对话上下文'}
