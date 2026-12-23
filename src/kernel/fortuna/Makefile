@@ -925,7 +925,7 @@ S31_CFLAGS := --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 \
               -Wall -Wextra -Werror -DBOARD_ESP32S31 \
               -MMD -MP \
               -I. -I$(S31_ARCH) -I../common/geometry -I../common/control_proto \
-              -I../common/motion -I../common/memoria \
+              -I../common/motion -I../common/memoria -I../common/skill \
               -DMEM_UNITS_MAX=2 -DMEM_HID_MAX=32 \
               -DFORTUNA_BUILD_STAMP='"$(S31_STAMP)"'
 
@@ -943,6 +943,7 @@ S31_OBJS := $(S31_BUILD)/start.o $(S31_BUILD)/trap_m.o $(S31_BUILD)/time_s31.o \
             $(S31_BUILD)/memoria_ring.o $(S31_BUILD)/memoria_project_math.o \
             $(S31_BUILD)/memoria_score_predict.o \
             $(S31_BUILD)/memoria_score_mood.o $(S31_BUILD)/memoria_stub.o \
+            $(S31_BUILD)/rank_skill.o \
             $(S31_BUILD)/body_s31.o
 
 S31_ELF := $(S31_BUILD)/fortuna-s31.elf
@@ -957,7 +958,7 @@ S31_DEPS := $(S31_OBJS:.o=.d)
 
 # 新增对象第一次编时 .d 还不存在，make 会顺着内建规则去"链式"造它（表现为
 # clang: no input files）。给依赖文件本身一条空规则，把隐式规则链掐断。
-$(S31_DEPS):
+$(S31_DEPS): ;
 
 $(S31_BUILD):
 	mkdir -p $@
@@ -988,6 +989,7 @@ $(S31_BUILD)/memoria_project_math.o: ../common/memoria/project_math.c | $(S31_BU
 $(S31_BUILD)/memoria_score_predict.o: ../common/memoria/score_predict.c | $(S31_BUILD)
 $(S31_BUILD)/memoria_score_mood.o: ../common/memoria/score_mood.c | $(S31_BUILD)
 $(S31_BUILD)/memoria_stub.o: memoria_stub.c | $(S31_BUILD)
+$(S31_BUILD)/rank_skill.o: ../common/skill/rank/rank_skill.c | $(S31_BUILD)
 # 随身权重：训练机那份 behavior.state 由 tools/gpu/s31pack.py 压到板核容量，
 # 再 incbin 进 .rodata 与内核同一个镜像。
 S31_BODY_BIN := $(S31_BUILD)/body_s31.bin

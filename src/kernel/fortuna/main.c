@@ -24,6 +24,9 @@
 
 #include "gpio_s31.h"
 
+/* 排序技能：机器无关的那部分在 common/skill/rank，这里只接命令。 */
+#include "rank/rank_skill.h"
+
 /*
  * 认知核（memoria）。板上没有分片机、没有线程，所以不开 MEM_W_DYNAMIC：
  * 权重体落静态区（.bss），由链接脚本的 512 KB SRAM 装；语言网与思考环
@@ -356,6 +359,17 @@ static void s31_submit_goal(u32 id, unsigned char kind, unsigned char ptype,
 static struct mem_input s31_mem_in;
 static struct mem_report s31_mem_rep;
 static u32 s31_mem_steps;
+
+/*
+ * 排序技能：外面把一条候选压成七个 Q16.16 的数塞进来，核看一遍，
+ * 把十三样读出量打回去；排错了就 reward/punish，奖惩走原来那根
+ * ch[11] 偏置线，核的可塑性自己长。
+ *
+ * 特征的含义、通道落在哪几格、奖惩闩怎么取，都在技能模块里：
+ * common/skill/rank/rank_skill.c。这里只留命令解析与打印——命令是这台
+ * 机器的接口，技能是核的能力，两件事分开，换一台机器不用动技能。
+ */
+static struct rank_skill s31_rank;
 static u32 s31_mem_cyc;         /* 最近一步的周期 */
 static u32 s31_mem_cyc_min = 0xffffffffu;
 static u32 s31_mem_cyc_max;
@@ -782,10 +796,12 @@ static void s31_rx_run(const char *line)
     } else if (s31_starts(s, "reward")) {
         s31_reward_pending = 1u;
         s31_reward_hits++;
+        rank_skill_credit(&s31_rank, 1);
         s31_rx_cmds++;
     } else if (s31_starts(s, "punish")) {
         s31_punish_pending = 1u;
         s31_punish_count++;
+        rank_skill_credit(&s31_rank, -1);
         s31_rx_cmds++;
     } else if (s31_starts(s, "joint")) {
         /*
@@ -814,6 +830,50 @@ static void s31_rx_run(const char *line)
         s31_pin_on = 1u;
         /* 攥着：动作层不再出目标，否则它会把旧目标继续往这儿推 */
         s31_isr_ext_hold = 1u;
+        s31_rx_cmds++;
+    } else if (s31_starts(s, "cand")) {
+        /*
+         * 一条候选的七个特征：十六进制 Q16.16，和 joint/status 同一口径。
+         * 少给就是少给——只填进来的那几格，没给的留 0。
+         */
+        const char *p = s + 4;
+        unsigned int k = 0u;
+
+        rank_skill_init(&s31_rank);
+        while (k < RANK_FEATURES) {
+            while (*p == ' ')
+                p++;
+            if (*p == '\0')
+                break;
+            rank_skill_set(&s31_rank, k, (mem_fx)s31_parse_hex32(&p));
+            k++;
+        }
+        s31_rx_cmds++;
+    } else if (s31_starts(s, "rank")) {
+        /*
+         * 打分：核看这一条候选，回十三样读出量。主机按其中一维或加权排序，
+         * 排完按真值发 reward/punish——那一下走 ch[11]，可塑性才有东西可跟。
+         */
+        mem_fx out[RANK_OUT];
+        unsigned int i;
+        unsigned int got;
+
+        if (s31_rank.n == 0u) {
+            uart_puts("r none\n");
+            s31_rx_cmds++;
+            return;
+        }
+        rank_skill_fill_input(&s31_rank, s31_mem_in.ch, MEM_IN_EXT);
+        mem_step(&s31_mem_in, &s31_mem_rep);
+        rank_skill_consume_credit(&s31_rank);
+
+        got = rank_skill_read(&s31_mem_rep, out);
+        uart_puts("r");
+        for (i = 0u; i < got; i++) {
+            uart_putc(' ');
+            uart_put_hex((u32)out[i]);
+        }
+        uart_putc('\n');
         s31_rx_cmds++;
     } else if (s31_starts(s, "bind")) {
         /*
