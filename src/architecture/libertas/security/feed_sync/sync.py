@@ -70,6 +70,7 @@ class FeedSyncMixin:
                     )
                     if not vuln.vuln_id and not vuln.title:
                         continue
+                    vuln.affected_ranges = item.get("affected_ranges", []) or []
                     if self._deduplicate(vuln):
                         with self._lock:
                             self._vulnerabilities[vuln.local_id] = vuln

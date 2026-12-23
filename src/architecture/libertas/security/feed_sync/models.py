@@ -45,6 +45,9 @@ class Vulnerability:
         self.source = source
         self.published_date = published_date
         self.affected_products = affected_products or []
+        # NVD 的 CPE 区间：官方字段，比从描述里猜版本靠得住得多。
+        # 每条形如 {vendor, product, start, start_incl, end, end_incl, exact}
+        self.affected_ranges: List[Dict[str, Any]] = []
         self.cwe_ids = cwe_ids or []
         self.references = references or []
         self.tags = tags or []
@@ -75,6 +78,7 @@ class Vulnerability:
             "source": self.source,
             "published_date": self.published_date,
             "affected_products": self.affected_products,
+            "affected_ranges": self.affected_ranges,
             "cwe_ids": self.cwe_ids,
             "references": self.references,
             "tags": self.tags,

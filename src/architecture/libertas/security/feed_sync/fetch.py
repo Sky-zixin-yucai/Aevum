@@ -11,6 +11,7 @@ import uuid
 import hashlib
 import threading
 import re
+import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 from datetime import datetime, timedelta
 from enum import Enum
@@ -108,8 +109,12 @@ class FeedFetchMixin:
                 if value.startswith("CWE-") and value not in cwe_ids:
                     cwe_ids.append(value)
     
-        # 受影响产品：从 configurations 的 cpeMatch.criteria 里取厂商+产品名
+        # 受影响产品：从 configurations 的 cpeMatch.criteria 里取厂商+产品名，
+        # 同时把 CPE 自带的版本区间（versionStartIncluding / versionEndExcluding 等）
+        # 一起留下来——这是官方字段，比从描述文字里猜区间可靠得多，
+        # 板子那张指纹表主要就靠它填。
         products: List[str] = []
+        ranges: List[Dict[str, Any]] = []
         try:
             for config_item in cve.get("configurations", []) or []:
                 for node in config_item.get("nodes", []) or []:
@@ -123,8 +128,31 @@ class FeedFetchMixin:
                             label = f"{vendor} {name}".strip()
                             if label and label not in products:
                                 products.append(label)
+                            if not str(cpe_match.get("vulnerable", True)):
+                                continue
+                            exact = parts[5].replace(chr(92), "").strip() if len(parts) > 5 else ""
+                            start = str(cpe_match.get("versionStartIncluding")
+                                        or cpe_match.get("versionStartExcluding") or "").strip()
+                            end = str(cpe_match.get("versionEndIncluding")
+                                      or cpe_match.get("versionEndExcluding") or "").strip()
+                            if exact in ("", "*", "-"):
+                                exact = ""
+                            if not (start or end or exact):
+                                continue
+                            entry = {
+                                "vendor": vendor,
+                                "product": name,
+                                "start": start,
+                                "start_incl": bool(cpe_match.get("versionStartIncluding")),
+                                "end": end,
+                                "end_incl": bool(cpe_match.get("versionEndIncluding")),
+                                "exact": exact,
+                            }
+                            if entry not in ranges:
+                                ranges.append(entry)
         except Exception:
             products = []
+            ranges = []
     
         # 参考链接 + 利用/补丁标记（NVD 的 references[].tags 里有 Exploit / Patch）
         references: List[str] = []
@@ -157,6 +185,7 @@ class FeedFetchMixin:
             "link": f"https://nvd.nist.gov/vuln/detail/{cve_id}",
             "source": "NVD", "date": published,
             "cwe": cwe_ids, "products": products,
+            "affected_ranges": ranges,
             "references": references,
             "exploit_available": bool(exploit_urls), "exploit_urls": exploit_urls,
             "patch_available": bool(patch_urls), "patch_urls": patch_urls,
@@ -310,14 +339,96 @@ class FeedFetchMixin:
             source_name = source.name.upper()
     
             # NVD API 格式解析
+            # 只抓一页（200 条）等于只看到 30 天窗口的头一小截，板子上那张指纹表
+            # 永远填不满。这里按 startIndex 翻页，页数由 MHF_NVD_MAX_PAGES 控制；
+            # 没有 apiKey 时 NVD 限速 5 次/30 秒，所以每页之间等 6.5 秒。
             if "NVD" in source_name:
                 try:
-                    data = json.loads(raw)
-                    for vuln in data.get("vulnerabilities", [])[:200]:
-                        from .manager import FeedSyncManager
-                        parsed = FeedSyncManager._parse_nvd_cve(vuln.get("cve", {}))
-                        if parsed:
-                            items.append(parsed)
+                    from .manager import FeedSyncManager
+                    try:
+                        max_pages = max(1, int(os.environ.get("MHF_NVD_MAX_PAGES", "10")))
+                    except ValueError:
+                        max_pages = 10
+                    api_key = _nvd_api_key()
+                    import ssl as _ssl
+                    nvd_ctx = _ssl.create_default_context()
+                    nvd_ctx.check_hostname = False
+                    nvd_ctx.verify_mode = _ssl.CERT_NONE
+                    base = self._build_fetch_url(source)
+                    # 按产品定向抓取：近 30 天窗口里的记录大多还没被 NVD 补全 CPE，
+                    # 抓下来几乎都是空区间；反过来按产品查历史，CPE 早就补齐了。
+                    # 只拿扫描器真会撞见的那批产品，板子上那张表才有意义。
+                    keywords = [k.strip() for k in (os.environ.get("MHF_NVD_KEYWORDS", "") or "").split(",") if k.strip()]
+                    if keywords:
+                        base = ("https://services.nvd.nist.gov/rest/json/cves/2.0"
+                                "?resultsPerPage=2000")
+                        fetched = 0
+                        for kw in keywords:
+                            url = base + "&keywordSearch=" + urllib.parse.quote(kw)
+                            payload = None
+                            import urllib.request
+                            headers = {
+                                "User-Agent": "Libertas-FeedSync/1.0",
+                                "Accept": "application/json",
+                            }
+                            if api_key:
+                                headers["apiKey"] = api_key
+                            try:
+                                req = urllib.request.Request(url, headers=headers)
+                                with urllib.request.urlopen(req, timeout=120, context=nvd_ctx) as resp:
+                                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                            except Exception as e:
+                                terminal.warn(f"NVD 关键词 {kw} 抓取失败: {e}", "feed_sync")
+                                payload = None
+                            if payload:
+                                vulns = payload.get("vulnerabilities") or []
+                                got = 0
+                                for vuln in vulns:
+                                    parsed = FeedSyncManager._parse_nvd_cve(vuln.get("cve", {}))
+                                    if parsed:
+                                        items.append(parsed)
+                                        got += 1
+                                fetched += got
+                                terminal.info(f"NVD 关键词 {kw}：{got} 条 / 共 {payload.get('totalResults')}，累计 {fetched}", "feed_sync")
+                            time.sleep(0.7 if api_key else 6.5)
+                        return items
+                    fetched = 0
+                    total = None
+                    for page in range(max_pages):
+                        url = base + ("&" if "?" in base else "?") + f"startIndex={page * 200}"
+                        payload = None
+                        if page == 0 and raw:
+                            try:
+                                payload = json.loads(raw)
+                            except Exception:
+                                payload = None
+                        if payload is None:
+                            import urllib.request
+                            headers = {
+                                "User-Agent": "Libertas-FeedSync/1.0",
+                                "Accept": "application/json",
+                            }
+                            if api_key:
+                                headers["apiKey"] = api_key
+                            req = urllib.request.Request(url, headers=headers)
+                            with urllib.request.urlopen(req, timeout=60, context=nvd_ctx) as resp:
+                                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        vulns = payload.get("vulnerabilities") or []
+                        if total is None:
+                            total = payload.get("totalResults")
+                        if not vulns:
+                            break
+                        for vuln in vulns:
+                            parsed = FeedSyncManager._parse_nvd_cve(vuln.get("cve", {}))
+                            if parsed:
+                                items.append(parsed)
+                        fetched += len(vulns)
+                        terminal.info(f"NVD 第 {page + 1} 页：累计 {fetched} 条"
+                                      + (f" / 共 {total}" if total else ""), "feed_sync")
+                        if total and fetched >= int(total):
+                            break
+                        if page + 1 < max_pages:
+                            time.sleep(0.7 if api_key else 6.5)
                 except Exception as e:
                     terminal.warn(f"NVD解析失败: {e}", "feed_sync")
     
@@ -326,6 +437,11 @@ class FeedFetchMixin:
                 try:
                     data = json.loads(raw)
                     for v in data.get("vulnerabilities", [])[:200]:
+                        # KEV 的 vendorProject 与 product 要合成一条「厂商 产品」，
+                        # 只写厂商的话指纹层匹配不到任何组件（曾经就是这样丢的）。
+                        vendor = str(v.get("vendorProject", "") or "").strip()
+                        prod = str(v.get("product", "") or "").strip()
+                        combo = " ".join(x for x in (vendor, prod) if x).strip()
                         items.append({
                             "id": v.get("cveID", ""),
                             "title": v.get("vulnerabilityName", v.get("cveID", "")),
@@ -333,7 +449,9 @@ class FeedFetchMixin:
                             "score": 0, "severity": "critical",
                             "link": f"https://nvd.nist.gov/vuln/detail/{v.get('cveID','')}",
                             "source": "CISA-KEV", "date": v.get("dateAdded", ""),
-                            "products": [v.get("vendorProject", "")],
+                            "products": [combo] if combo else [],
+                            "cwe": list(v.get("cwes") or []),
+                            "references": [f"https://nvd.nist.gov/vuln/detail/{v.get('cveID','')}"],
                         })
                 except Exception as e:
                     terminal.warn(f"CISA解析失败: {e}", "feed_sync")

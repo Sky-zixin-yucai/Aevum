@@ -25,18 +25,29 @@ def verify_one(product: str, version: str = "", evidence: str = "",
         return {"success": False, "error": "产品名认不出来"}
     result = kb.query(fp.product, fp.version, limit=limit)
     payload = fp.to_dict()
-    payload["kb"] = {
+    payload["kb"] = _kb_block(result)
+    payload["success"] = True
+    return payload
+
+
+def _kb_block(result: Dict[str, Any]) -> Dict[str, Any]:
+    """把 kb.query 的结果收成卡片要用的那一小块。
+
+    条数分两种：belongs 是真属于这个产品的，mentions_only 只是提到它。
+    两处调用都要这一份，复制粘贴迟早走岔，所以抽出来。
+    """
+    return {
         "success": bool(result.get("success")),
         "in_kb": bool(result.get("in_kb")),
         "total": int(result.get("total") or 0),
+        "belongs": int(result.get("belongs") or 0),
+        "mentions_only": int(result.get("mentions_only") or 0),
         "best_cvss": float(result.get("best_cvss") or 0),
         "ver_match": float(result.get("ver_match") or 0),
         "ver_note": result.get("ver_note") or result.get("error") or "",
         "top": result.get("top") or [],
         "cached": bool(result.get("cached")),
     }
-    payload["success"] = True
-    return payload
 
 
 def verify_aim(aim_result: Dict[str, Any]) -> Dict[str, Any]:
@@ -46,16 +57,7 @@ def verify_aim(aim_result: Dict[str, Any]) -> Dict[str, Any]:
     for fp in prints:
         result = kb.query(fp.product, fp.version)
         item = fp.to_dict()
-        item["kb"] = {
-            "success": bool(result.get("success")),
-            "in_kb": bool(result.get("in_kb")),
-            "total": int(result.get("total") or 0),
-            "best_cvss": float(result.get("best_cvss") or 0),
-            "ver_match": float(result.get("ver_match") or 0),
-            "ver_note": result.get("ver_note") or result.get("error") or "",
-            "top": result.get("top") or [],
-            "cached": bool(result.get("cached")),
-        }
+        item["kb"] = _kb_block(result)
         checked.append(item)
 
     in_kb = [c for c in checked if c["kb"]["in_kb"]]

@@ -52,8 +52,10 @@ def candidate_from_aim(aim_result: Dict[str, Any],
                 "version": item.get("version") or "",
                 "ver_match": float(row.get("ver_match") or 0),
             })
-        # 命中条数按「产品级 total」算：一个产品被库里记了 30 条，也是指向同一个组件版本
-        hits += int(kb_block.get("total") or 0)
+        # 命中条数按「真属于这个产品」的条数算：按关键词检索会把只是提到它的
+        # 记录也捞上来（nginx 537 条里只有 53 条真属于 nginx），拿总数会虚高十倍。
+        own = kb_block.get("belongs")
+        hits += int(own if own is not None else (kb_block.get("total") or 0))
         best_cvss = max(best_cvss, float(kb_block.get("best_cvss") or 0))
         best_ver = max(best_ver, float(kb_block.get("ver_match") or 0))
 

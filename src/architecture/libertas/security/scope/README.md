@@ -36,10 +36,35 @@
 
 ## 版本区间怎么来的
 
-`corpus.parse_range()` 只从记录自己的英文描述里摘明确写法（`before X`、`through X`、
-`X to Y`、`starting with X … to Y`），并且**必须有上界**才算能判：只写「5.6.0 起」的记录
+两个来源，官方优先：
+
+1. **NVD 的 CPE 区间**（`Vulnerability.affected_ranges`，字段
+   `versionStartIncluding / versionEndExcluding …`）：明确到「厂商 + 产品 + 上下界」，
+   是能直接判断的硬证据。同步时按产品定向抓（`MHF_NVD_KEYWORDS`，逗号分隔产品名），
+   不要只抓「最近 30 天」——近 30 天那种窗口里的记录大多还没被 NVD 补全 CPE，
+   抓下来几乎全是空区间；按产品查历史反而几乎条条带区间。
+2. **描述文字里解析**（`corpus.parse_range()`）只在没有 CPE 区间时兜底，并且要
+   同时满足：有上界、产品已经在 `affected_products` 里写明。按关键词检索会把
+   「只是提到这个名字」的记录捞上来，拿它们的描述区间判断，等于把别家的洞算到这个产品头上。
+
+`corpus.parse_range()` 只从描述里摘明确写法（`before X`、`through X`、`X to Y`、
+`starting with X … to Y`），并且**必须有上界**才算能判：只写「5.6.0 起」的记录
 往往后面还有修复版本没提到，拿它去判会把修好的机器也报成受影响。
-摘不到就留空，不按产品名猜——所以库里多数记录只能核到产品（0.5），这是事实，不是缺陷。
+
+## 检索与判定口径
+
+- `kb.belongs_to()` 分两类：真属于这个产品的（CPE 有同名产品，或受影响产品字段写着它），
+  和只是提到它的。结论只用前者下，后者单独计数（`mentions_only`），不参与判定。
+  实测 nginx 的 537 条关键词命中里只有 53 条真属于 nginx。
+- 产品名必须同名，不做子串匹配：`nginx` 与 `nginx_ingress_controller` 是两件东西。
+- 命中条数（`vuln_hits`）只算「真属于」的条数，避免虚高十倍。
+
+## 板子装得下多少
+
+`GET /api/scope/corpus?limit=0` 回 `burn_rows`（候选总行）、`fit_rows`（预算内装得下）、
+`fit_bytes`、`budget`（读 `fortuna-s31.elf` 段占用算出来的剩余预算）。
+超预算的行按 CVSS 从低到高截掉；`fingerprint_burn.json/.bin` 落的就是截完的那批，
+不是全量——两者行数现在一致，别拿全量去量镜像体积。
 
 ## 一条边界
 

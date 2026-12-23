@@ -3920,10 +3920,14 @@ const win = document.getElementById('win-' + id);
                     html += '<div style="margin-top:6px;display:flex;flex-direction:column;gap:5px;">';
                     prints.forEach(function (fp) {
                         const kb = fp.kb || {};
+                        // 条数只说"真属于这个产品"的：按关键词检索会把只是提到它的记录也捞上来，
+                        // 那种数字一摆出来，人就会以为这个产品有几百个洞。
+                        const own = (kb.belongs !== undefined && kb.belongs !== null) ? kb.belongs : (kb.total || 0);
+                        const mention = (kb.mentions_only || 0);
                         const tone = !kb.in_kb
                             ? {color: '#8c8c8c', bg: '#fafafa', label: '库里暂无'}
-                            : (kb.best_cvss >= 9 ? {color: '#ff4d4f', bg: '#fff1f0', label: '库有 ' + kb.total + ' 条'}
-                                                 : {color: '#d46b08', bg: '#fff7e6', label: '库有 ' + kb.total + ' 条'});
+                            : (kb.best_cvss >= 9 ? {color: '#ff4d4f', bg: '#fff1f0', label: '库有 ' + own + ' 条'}
+                                                 : {color: '#d46b08', bg: '#fff7e6', label: '库有 ' + own + ' 条'});
                         html += '<div style="padding:5px 8px;background:' + tone.bg + ';border-left:3px solid ' + tone.color + ';border-radius:4px;">';
                         html += '<div style="font-size:0.78rem;color:#262626;">'
                              + '<b>' + toolEsc(fp.product || '?') + '</b>'
@@ -3931,6 +3935,9 @@ const win = document.getElementById('win-' + id);
                              + '　<span style="font-size:0.7rem;color:' + tone.color + ';">' + toolEsc(tone.label) + '</span>';
                         if (fp.source) {
                             html += '　<span style="font-size:0.7rem;color:#bfbfbf;">依据：' + toolEsc(fp.source) + '</span>';
+                        }
+                        if (mention) {
+                            html += '　<span style="font-size:0.7rem;color:#bfbfbf;">另有 ' + mention + ' 条只是提到它</span>';
                         }
                         html += '</div>';
                         if (kb.in_kb && kb.ver_note) {
@@ -4010,12 +4017,23 @@ const win = document.getElementById('win-' + id);
                         if (c && c.success) {
                             const kbBytes = c.burn_bytes || 0;
                             const kbText = kbBytes >= 1024 ? (kbBytes / 1024).toFixed(1) + ' KB' : kbBytes + ' B';
+                            // 板子那一层的数要单独说清楚：候选多少行、装得下多少行、预算多少。
+                            const fitBytes = c.fit_bytes || 0;
+                            const fitText = fitBytes >= 1024 ? (fitBytes / 1024).toFixed(1) + ' KB' : fitBytes + ' B';
+                            const budText = (c.budget || 0) >= 1024
+                                ? ((c.budget || 0) / 1024).toFixed(1) + ' KB'
+                                : (c.budget || 0) + ' B';
                             corpusLine.innerHTML = '🧩 指纹语料　'
                                 + '库里能整理成指纹卡的 <b style="color:#595959;">' + (c.cards || 0) + '</b> 张，'
                                 + '其中 <b style="color:#595959;">' + (c.with_range || 0) + '</b> 张写了版本区间（能判版本），'
                                 + '其余只有产品名（只能核到产品）'
-                                + '<span style="color:#bfbfbf;">；烧录紧凑表 ' + (c.burn_rows || 0)
-                                + ' 行 / ' + kbText + '</span>';
+                                + '<span style="color:#bfbfbf;">；烧录候选 ' + (c.burn_rows || 0)
+                                + ' 行 / ' + kbText + '</span>'
+                                + '<br><span style="color:#8c8c8c;">📦 板子：装得下 <b style="color:#595959;">'
+                                + (c.fit_rows || 0) + '</b> 行 / ' + fitText
+                                + '，预算 ' + budText
+                                + '（多出来的 ' + Math.max(0, (c.burn_rows || 0) - (c.fit_rows || 0))
+                                + ' 行按 CVSS 从低到高截掉）</span>';
                         } else {
                             corpusLine.textContent = '🧩 指纹语料　取不到：' + toolEsc((c && c.error) || '未知原因');
                         }

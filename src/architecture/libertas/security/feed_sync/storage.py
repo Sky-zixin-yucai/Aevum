@@ -20,6 +20,10 @@ from libertas.foundation.terminal import terminal
 from .config import _nvd_api_key
 from .models import FeedSource, Severity, Vulnerability
 
+# 启动时最多恢复多少条：早先写死 2000，库一涨到 2000 以上就等于每次重启砍掉旧数据，
+# 而板子那块指纹表要靠历史全量（近期窗口的 CPE 还没补全，反而是老数据更完整）。
+MAX_LOAD = 40000
+
 
 class FeedStorageMixin:
     """共享实例、默认源、加载保存与源增删。"""
@@ -172,7 +176,7 @@ class FeedStorageMixin:
     
             # 漏洞条目：字段全量恢复（详情字段曾经不落盘，等于重启后丢详情）
             try:
-                for v_data in data.get("vulnerabilities", [])[-2000:]:
+                for v_data in data.get("vulnerabilities", [])[-MAX_LOAD:]:
                     try:
                         vuln = Vulnerability(
                             vuln_id=v_data.get("vuln_id", ""),
@@ -191,6 +195,7 @@ class FeedStorageMixin:
                         vuln.status = v_data.get("status", "new")
                         vuln.notes = v_data.get("notes", "") or ""
                         vuln.cvss_vector = v_data.get("cvss_vector", "") or ""
+                        vuln.affected_ranges = v_data.get("affected_ranges", []) or []
                         vuln.first_seen = float(v_data.get("first_seen", vuln.first_seen) or vuln.first_seen)
                         vuln.last_updated = float(v_data.get("last_updated", vuln.last_updated) or vuln.last_updated)
                         vuln.exploit_available = bool(v_data.get("exploit_available", False))
@@ -214,7 +219,7 @@ class FeedStorageMixin:
                 "version": "1.0", "updated_at": time.time(),
                 # 存全量详情：to_dict() 会把 description 截断到 500 字符，
                 # 用它落盘等于重启后详情永久丢失。
-                "vulnerabilities": [v.to_detail_dict() for v in list(self._vulnerabilities.values())[-2000:]],
+                "vulnerabilities": [v.to_detail_dict() for v in list(self._vulnerabilities.values())[-MAX_LOAD:]],
                 "sources": [s.to_dict() for s in self._sources.values()],
             }
             with open(vuln_file, "w", encoding="utf-8") as f:
