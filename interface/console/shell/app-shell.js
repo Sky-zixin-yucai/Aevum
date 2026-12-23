@@ -12119,6 +12119,20 @@ const results = asArray(data.results);
                           // 否则黑字落在深底上＝整块看不见（源码题等于白读）
                           + 'background:#fafafa;color:#262626;font-family:ui-monospace,Menlo,Consolas,monospace;">'
                           + slashEscape(shown) + '</pre></details>';
+                    // 读源码的题，光有去标签的文本不够：form 的 action、method、
+                    // input 的 name 全在标签属性里，纯文本一去掉就没了。
+                    // 原文单独再挂一块（默认收着），要抄参数名就点开。
+                    if (stripped) {
+                        html += '<details style="margin-top:4px;border:1px solid #f0f0f0;border-radius:6px;'
+                              + 'background:#fff;padding:4px 6px;">'
+                              + '<summary style="cursor:pointer;font-size:0.74rem;color:#8c8c8c;outline:none;">'
+                              + '原始 HTML ' + d.body_text.length + ' 字（标签、属性都在里面）　点开看'
+                              + '</summary>'
+                              + '<pre style="margin:4px 0 0;max-height:300px;overflow:auto;white-space:pre-wrap;'
+                              + 'word-break:break-all;font-size:0.72rem;line-height:1.45;'
+                              + 'background:#fafafa;color:#262626;font-family:ui-monospace,Menlo,Consolas,monospace;">'
+                              + slashEscape(d.body_text) + '</pre></details>';
+                    }
                 }
                 return html;
             }
