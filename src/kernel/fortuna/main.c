@@ -797,11 +797,13 @@ static void s31_rx_run(const char *line)
         s31_reward_pending = 1u;
         s31_reward_hits++;
         rank_skill_credit(&s31_rank, 1);
+        rank_skill_learn(&s31_rank, 1);
         s31_rx_cmds++;
     } else if (s31_starts(s, "punish")) {
         s31_punish_pending = 1u;
         s31_punish_count++;
         rank_skill_credit(&s31_rank, -1);
+        rank_skill_learn(&s31_rank, -1);
         s31_rx_cmds++;
     } else if (s31_starts(s, "joint")) {
         /*
@@ -839,7 +841,7 @@ static void s31_rx_run(const char *line)
         const char *p = s + 4;
         unsigned int k = 0u;
 
-        rank_skill_init(&s31_rank);
+        rank_skill_clear_feat(&s31_rank);
         while (k < RANK_FEATURES) {
             while (*p == ' ')
                 p++;
@@ -851,28 +853,53 @@ static void s31_rx_run(const char *line)
         s31_rx_cmds++;
     } else if (s31_starts(s, "rank")) {
         /*
-         * 打分：核看这一条候选，回十三样读出量。主机按其中一维或加权排序，
-         * 排完按真值发 reward/punish——那一下走 ch[11]，可塑性才有东西可跟。
+         * 打分：技能拿这一条候选去问核，回一个数，后面跟着十三样读出量
+         * （诊断用）。排序在主机侧做，判错就发 reward/punish，那一下同时
+         * 喂核的余味与技能的权重。
          */
         mem_fx out[RANK_OUT];
         unsigned int i;
         unsigned int got;
+        mem_fx score;
 
         if (s31_rank.n == 0u) {
             uart_puts("r none\n");
             s31_rx_cmds++;
             return;
         }
-        rank_skill_fill_input(&s31_rank, s31_mem_in.ch, MEM_IN_EXT);
-        mem_step(&s31_mem_in, &s31_mem_rep);
-        rank_skill_consume_credit(&s31_rank);
+        score = rank_skill_run(&s31_rank);
+        got = rank_skill_out(&s31_rank, out);
 
-        got = rank_skill_read(&s31_mem_rep, out);
-        uart_puts("r");
+        uart_puts("r ");
+        uart_put_hex((u32)score);
         for (i = 0u; i < got; i++) {
             uart_putc(' ');
             uart_put_hex((u32)out[i]);
         }
+        uart_putc('\n');
+        s31_rx_cmds++;
+    } else if (s31_starts(s, "wzero")) {
+        /* 必须在 "w" 前面：w 是前缀匹配，放后面就永远进不来。 */
+        rank_skill_init(&s31_rank);
+        s31_rx_cmds++;
+    } else if (s31_starts(s, "w")) {
+        /*
+         * 权重视图。这一行是"学到了什么"的唯一证据：u 全 0 表示还没学过；
+         * 学过之后每一维的符号说明核的哪一路反应被判成"值得先看"。
+         */
+        unsigned int i;
+
+        uart_puts("w");
+        for (i = 0u; i < RANK_OUT; i++) {
+            uart_putc(' ');
+            uart_put_hex((u32)rank_skill_weight(&s31_rank, i));
+        }
+        uart_putc(' ');
+        uart_put_u32(s31_rank.scored);
+        uart_putc(' ');
+        uart_put_u32(s31_rank.rewarded);
+        uart_putc(' ');
+        uart_put_u32(s31_rank.punished);
         uart_putc('\n');
         s31_rx_cmds++;
     } else if (s31_starts(s, "bind")) {
@@ -1177,6 +1204,7 @@ static void s31_irq_loop(void)
     uart_put_hex(uart_reg_read(0x40u));
     uart_puts("\n");
     uart_puts("s31: rx ready (bind/slew/move/turn/joint/reward/punish/free/status)\n");
+    uart_puts("s31: rx skill rank (cand/rank/reward/punish/w/wzero)\n");
 
     for (;;) {
         u32 beat;
