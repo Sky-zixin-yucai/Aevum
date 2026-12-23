@@ -24,6 +24,7 @@
 | `kb.py` | 拿产品与版本查 `feed_sync`，版本对得上 1.0、库里只有产品名 0.5 并写明原因；带 60 秒缓存 |
 | `verify.py` | 汇总核查结论；`exposure_from_aim()` 按检查结论密度折算暴露程度 |
 | `feed.py` | 压成候选行、写 jsonl、按目标去重（同目标取最新一次） |
+| `rank.py` | 排序：候选行 → 一条队列（五数加权 + 板子状态微调），只说先后，不执行 |
 
 对外接口在 `network/http_service/routes/scope.py`：`GET /api/scope/sources`、
 `POST /api/scope/verify`、`POST|GET /api/scope/candidates`。
