@@ -1156,7 +1156,7 @@
                     });
                 },
 
-                openWindow(id) {
+                openWindow(id, params) {
                                         // 未登入时不允许打开其它窗口，一律转到身份认证。
                     // 放在 openWindow 这一层：所有入口（灵体、启动器、命令面板、任务栏、
                     // Exposé、AI 调用）就都覆盖到了 —— 只堵灵体是堵不住的。
@@ -1174,8 +1174,35 @@
                         _preloginOK = !!window.MR_PUBLIC_PAGE || !!window.MR_EMBED_WANSHARE || !!_st.isLoggedIn || _st.checked !== true;
                     } catch (e) { _preloginOK = true; }
                     if (!_preloginOK && MR_PRELOGIN_WINDOWS.indexOf(id) === -1) {
-                        // 记住「本来想开哪个窗口」，登录成功后自动补开。
-                        // 否则重启服务后点任何窗口都跳到认证页，看着像窗口坏了。
+                        // 这份前端登录态只在启动时查过一次，会旧：别的标签页登录、
+                        // 走接口登录、会话续期，都会让 MR_AUTH 停在「未登录」，
+                        // 表现就是点任何窗口都只弹身份认证，看着像窗口坏了。
+                        // 所以拦之前先问一次服务器；真未登录才去认证，真登录就照原请求开。
+                        if (!this._authRecheck) {
+                            this._authRecheck = true;
+                            fetch(API_CURRENT_USER, { credentials: 'include' })
+                                .then(r => r.json())
+                                .then(d => {
+                                    this._authRecheck = false;
+                                    if (d && d.logged_in) {
+                                        try { if (typeof updateUserInfo === 'function') updateUserInfo(d.username); } catch (e) {}
+                                        window.MR_AUTH = window.MR_AUTH || {};
+                                        window.MR_AUTH.isLoggedIn = true;
+                                        window.MR_AUTH.checked = true;
+                                        this.openWindow(id, params);
+                                    } else {
+                                        window.__mrPendingWindow = id;
+                                        this.openWindow('identity');
+                                    }
+                                })
+                                .catch(() => {
+                                    this._authRecheck = false;
+                                    window.__mrPendingWindow = id;
+                                    this.openWindow('identity');
+                                });
+                            return;
+                        }
+                        // 复核仍在途中又点了一次：这一发按原逻辑落到认证页，不排队
                         window.__mrPendingWindow = id;
                         id = 'identity';
                     }
