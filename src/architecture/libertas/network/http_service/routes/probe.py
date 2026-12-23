@@ -255,9 +255,259 @@ def _same_site(url: str, host: str) -> bool:
 
 
 # ---------------------------------------------------------------- 单次读取
+def _fetch_h2_line(url: str, method: str, headers: Optional[Dict[str, str]],
+                   body: Optional[bytes], timeout: float) -> Dict[str, Any]:
+    """真 h2 谈不成时的退路：照 HTTP/1.1 的样子写，但请求行写 HTTP/2.0。
+
+    有些靶点的「HTTP/2」是模拟出来的：页面上写「请用 HTTP/2」，实际靠
+    ``$_SERVER['SERVER_PROTOCOL']`` 里的协议记号判断，背后是 Apache 没开 mod_http2，
+    preface 直接被 400 掉。这种情况下只有请求行能被它认。**用没用、为什么用，
+    都会写在 proto 与 note 里，不冒充真协商。**
+    """
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    port = parts.port or 80
+    path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+    started = time.time()
+    sock = None
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        sock.settimeout(timeout)
+        lines = ["%s %s HTTP/2.0" % (method.upper(), path),
+                 "Host: %s" % (host if port == 80 else "%s:%d" % (host, port))]
+        for key, val in (headers or {}).items():
+            if key.lower() in ("host", "content-length", "connection"):
+                continue
+            lines.append("%s: %s" % (key, val))
+        if not any(l.lower().startswith("user-agent:") for l in lines):
+            lines.append("User-Agent: %s" % _UA)
+        if body:
+            lines.append("Content-Length: %d" % len(body))
+        raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + (body or b"")
+        sock.sendall(raw_req)
+
+        chunks = bytearray()
+        while len(chunks) < _BODY_CAP + 65536:
+            pkt = sock.recv(65535)
+            if not pkt:
+                break
+            chunks += pkt
+            head_end = chunks.find(b"\r\n\r\n")
+            if head_end > 0:
+                head_blob = bytes(chunks[:head_end]).decode("latin-1")
+                clen = 0
+                for line in head_blob.split("\r\n")[1:]:
+                    if line.lower().startswith("content-length:"):
+                        try:
+                            clen = int(line.split(":", 1)[1].strip())
+                        except ValueError:
+                            clen = 0
+                if clen and len(chunks) - (head_end + 4) >= clen:
+                    break
+                if not clen and b"chunked" not in head_blob.lower():
+                    break
+        blob = bytes(chunks)
+        head_end = blob.find(b"\r\n\r\n")
+        if head_end < 0:
+            raise RuntimeError("没收到完整的响应头")
+        head_lines = blob[:head_end].decode("latin-1").split("\r\n")
+        status = 0
+        m = re.match(r"HTTP/\d(?:\.\d)?\s+(\d{3})", head_lines[0] or "")
+        if m:
+            status = int(m.group(1))
+        resp_headers: Dict[str, str] = {}
+        for line in head_lines[1:]:
+            if ":" in line:
+                key, val = line.split(":", 1)
+                resp_headers[key.strip().lower()] = val.strip()
+        payload = blob[head_end + 4:]
+        if "chunked" in (resp_headers.get("transfer-encoding", "") or "").lower():
+            dechunked = bytearray()
+            rest = payload
+            while rest:
+                cut = rest.find(b"\r\n")
+                if cut < 0:
+                    break
+                try:
+                    size = int(rest[:cut].split(b";")[0] or b"0", 16)
+                except ValueError:
+                    break
+                if size == 0:
+                    break
+                dechunked += rest[cut + 2:cut + 2 + size]
+                rest = rest[cut + 2 + size + 2:]
+            payload = bytes(dechunked)
+        payload = payload[:_BODY_CAP]
+        return {
+            "ok": 200 <= status < 400,
+            "status": status,
+            "len": len(payload),
+            "hash": hashlib.sha256(payload).hexdigest()[:16] if payload else "",
+            "final_url": url,
+            "ctype": resp_headers.get("content-type", ""),
+            "server": resp_headers.get("server", ""),
+            "text": payload.decode("utf-8", "ignore"),
+            "elapsed_ms": int((time.time() - started) * 1000),
+            "error": "" if status else "没读到状态行",
+            "proto": "HTTP/2.0 请求行（对方不是真 h2，preface 被拒）",
+        }
+    except Exception as exc:
+        return {"ok": False, "status": 0, "len": 0, "hash": "", "final_url": url,
+                "ctype": "", "server": "", "text": "",
+                "elapsed_ms": int((time.time() - started) * 1000),
+                "error": str(exc) or exc.__class__.__name__, "proto": "HTTP/2 没谈成"}
+    finally:
+        try:
+            if sock is not None:
+                sock.close()
+        except Exception:
+            pass
+
+
+def _fetch_h2(url: str, method: str, headers: Optional[Dict[str, str]],
+              body: Optional[bytes], timeout: float) -> Dict[str, Any]:
+    """HTTP/2 那一支：有的靶点直接在页面上写「请用 HTTP/2」，1.1 只拿到这句话。
+
+    注意坑：靶点多半是 ``http://``（明文），而 httpx 的 http2 只走 TLS ALPN，
+    对明文站点会静默退回 1.1，看上去像"选了 HTTP/2 还是 1.1"。
+    所以这里直接用 h2 库做 h2c（明文，prior knowledge）：
+    明文按 h2c 先发 preface；https 就先 ALPN 谈 h2 再发 preface。
+    规则跟 1.1 那支完全一致：只发一次、不跟跳转、不存 cookie、只读 64KB。
+    """
+    try:
+        import h2.config
+        import h2.connection
+        import h2.events
+    except ImportError:
+        return {"ok": False, "status": 0, "len": 0, "hash": "", "final_url": url,
+                "ctype": "", "server": "", "text": "", "elapsed_ms": 0,
+                "error": "本机没装 h2 库，发不了 HTTP/2", "proto": ""}
+
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    tls = (parts.scheme or "http").lower() == "https"
+    port = parts.port or (443 if tls else 80)
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    authority = host if port in (80, 443) else "%s:%d" % (host, port)
+
+    req_headers = {"user-agent": _UA, "accept": "*/*"}
+    for key, val in (headers or {}).items():
+        low = key.lower()
+        if low.startswith(":") or low in ("host", "content-length", "connection",
+                                          "transfer-encoding", "upgrade", "keep-alive"):
+            continue
+        req_headers[low] = str(val)
+
+    started = time.time()
+    sock = None
+    try:
+        raw_sock = socket.create_connection((host, port), timeout=timeout)
+        sock = raw_sock
+        if tls:
+            import ssl
+            ctx = ssl._create_unverified_context()      # noqa: SLF001 —— 自签靶点要能连
+            ctx.set_alpn_protocols(["h2"])
+            sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+            if sock.selected_alpn_protocol() not in ("h2", None):
+                raise RuntimeError("对方不接受 h2（ALPN=%s）" % sock.selected_alpn_protocol())
+        sock.settimeout(timeout)
+
+        cfg = h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
+        conn = h2.connection.H2Connection(config=cfg)
+        conn.initiate_connection()
+        sock.sendall(conn.data_to_send())
+
+        hdrs = [
+            (":method", method.upper()),
+            (":authority", authority),
+            (":scheme", "https" if tls else "http"),
+            (":path", path),
+        ]
+        for key, val in req_headers.items():
+            hdrs.append((key, val))
+        if body:
+            hdrs.append(("content-length", str(len(body))))
+
+        stream_id = conn.get_next_available_stream_id()
+        conn.send_headers(stream_id, hdrs, end_stream=not body)
+        sock.sendall(conn.data_to_send())
+        if body:
+            # 大于 16KB 的 body 要按窗口切片；靶点上的单步请求都很小，仍按规矩切
+            offset = 0
+            while offset < len(body):
+                chunk = body[offset:offset + 16384]
+                conn.send_data(stream_id, chunk, end_stream=(offset + len(chunk) >= len(body)))
+                sock.sendall(conn.data_to_send())
+                offset += len(chunk)
+
+        status = 0
+        resp_headers: Dict[str, str] = {}
+        buf = bytearray()
+        ended = False
+        while not ended and len(buf) < _BODY_CAP:
+            packet = sock.recv(65535)
+            if not packet:
+                break
+            for event in conn.receive_data(packet):
+                if isinstance(event, h2.events.ResponseReceived):
+                    for key, val in event.headers:
+                        if key == b":status" or key == ":status":
+                            status = int(val)
+                        elif not (key.startswith(":") if isinstance(key, str) else key.startswith(b":")):
+                            resp_headers[(key.decode() if isinstance(key, bytes) else key)] = (
+                                val.decode("utf-8", "ignore") if isinstance(val, bytes) else val)
+                elif isinstance(event, h2.events.DataReceived):
+                    buf += event.data
+                    conn.acknowledge_received_data(event.flow_controlled_length, stream_id)
+                elif isinstance(event, (h2.events.StreamEnded, h2.events.StreamReset)):
+                    ended = True
+            out = conn.data_to_send()
+            if out:
+                sock.sendall(out)
+        raw = bytes(buf)[:_BODY_CAP]
+        if not status:
+            # preface 被拒（对方不是真的 h2）：退回「HTTP/2.0 请求行」那条路
+            return _fetch_h2_line(url, method, headers, body, timeout)
+        return {
+            "ok": 200 <= status < 400,
+            "status": status,
+            "len": len(raw),
+            "hash": hashlib.sha256(raw).hexdigest()[:16] if raw else "",
+            "final_url": url,
+            "ctype": resp_headers.get("content-type", ""),
+            "server": resp_headers.get("server", ""),
+            "text": raw.decode("utf-8", "ignore"),
+            "elapsed_ms": int((time.time() - started) * 1000),
+            "error": "" if status else "没拿到 :status",
+            "proto": "HTTP/2" + (" (h2c)" if not tls else ""),
+        }
+    except Exception as exc:
+        if not tls:
+            alt = _fetch_h2_line(url, method, headers, body, timeout)
+            if alt.get("status"):
+                return alt
+        return {"ok": False, "status": 0, "len": 0, "hash": "", "final_url": url,
+                "ctype": "", "server": "", "text": "",
+                "elapsed_ms": int((time.time() - started) * 1000),
+                "error": str(exc) or exc.__class__.__name__, "proto": "HTTP/2 没谈成"}
+    finally:
+        try:
+            if sock is not None:
+                sock.close()
+        except Exception:
+            pass
+
+
 def _fetch(url: str, method: str = "GET", headers: Optional[Dict[str, str]] = None,
-           body: Optional[bytes] = None, timeout: float = 6.0) -> Dict[str, Any]:
+           body: Optional[bytes] = None, timeout: float = 6.0,
+           http2: bool = False) -> Dict[str, Any]:
     """发一次请求，读回有限长度。不跟到别的站的跳转，不保存 cookie。"""
+    if http2:
+        out = _fetch_h2(url, method, headers, body, timeout)
+        out.setdefault("proto", "h2")
+        return out
     req_headers = {"User-Agent": _UA, "Accept": "*/*"}
     for key, val in (headers or {}).items():
         if key.lower() in ("host", "content-length", "connection"):
@@ -628,7 +878,8 @@ async def request_once(request: Request):
     absent = [str(x) for x in (expect.get("absent") or []) if str(x).strip()]
     regexes = [str(x) for x in (expect.get("regex") or []) if str(x).strip()]
 
-    probe = _fetch(url, method=method, headers=headers, body=body)
+    probe = _fetch(url, method=method, headers=headers, body=body,
+                   http2=bool(payload.get("http2")))
     text = probe.get("text") or ""
     found = _recognize(text)
 
@@ -704,6 +955,8 @@ async def request_once(request: Request):
         # 再给一份去掉标签的纯文本：靶点回包常是 highlight_file 的彩色 HTML，
         # 直接铺进卡片看到的全是 <span style=...>，人得自己扒标签才读得到代码。
         "body_plain": _plain(text)[:_BODY_KEEP],
+        # 实际用的是哪个协议：有的靶点只认 HTTP/2，1.1 只回一句话
+        "proto": probe.get("proto") or ("h2" if payload.get("http2") else "h1.1"),
         "error": probe.get("error") or "",
         "note": "判定条件由人给；工具只对比，不猜下一个 payload。200 不等于越权成功。",
     }

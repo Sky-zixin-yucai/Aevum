@@ -12061,10 +12061,13 @@ const results = asArray(data.results);
                      + '<div style="font-size:0.72rem;color:#8c8c8c;margin:2px 0 6px;">'
                      + '改哪个字段就改在地址里；用谁的凭据写清楚；什么算命中也写清楚。'
                      + '<b>200 不算成功</b>，只有命中你写的条件才算。</div>'
-                     + '<div style="display:flex;gap:6px;margin-bottom:6px;">'
+                     + '<div style="display:flex;gap:6px;margin-bottom:6px;align-items:center;">'
                      + '<select data-probe="method" style="' + inputStyle + 'width:88px;">'
                      + '<option>GET</option><option>POST</option><option>PUT</option><option>DELETE</option></select>'
                      + '<input data-probe="identity" placeholder="身份：账号A / 账号B / 匿名" style="' + inputStyle + 'width:150px;">'
+                     // 有的靶点只认 HTTP/2，HTTP/1.1 只回一句「请用 HTTP/2」
+                     + '<label style="font-size:0.74rem;color:#595959;white-space:nowrap;cursor:pointer;">'
+                     + '<input type="checkbox" data-probe="http2" style="vertical-align:-1px;"> HTTP/2</label>'
                      + '</div>'
                      + '<input data-probe="url" value="' + slashEscape(base + '/') + '" style="' + inputStyle + 'margin-bottom:6px;">'
                      + '<input data-probe="expect" placeholder="判定条件：响应里应出现什么（如 flag{ 或 别人的用户名）" style="' + inputStyle + 'margin-bottom:6px;">'
@@ -12088,7 +12091,8 @@ const results = asArray(data.results);
                 lines.push('<div><b>' + slashEscape(d.verdict || '?') + '</b>'
                            + '<span style="color:#8c8c8c;">　' + slashEscape(d.method || '') + ' '
                            + slashEscape(d.url || '') + '　状态 ' + (d.status || 0)
-                           + (d.bytes != null ? '，' + d.bytes + ' 字节' : '') + '</span></div>');
+                           + (d.bytes != null ? '，' + d.bytes + ' 字节' : '')
+                           + (d.proto ? '，' + slashEscape(d.proto) : '') + '</span></div>');
                 if (d.identity) lines.push('<div style="font-size:0.72rem;color:#8c8c8c;">身份：' + slashEscape(d.identity) + '</div>');
                 if (d.matched && d.matched.length) lines.push('<div style="color:#237804;">命中条件：' + slashEscape(d.matched.join('；')) + '</div>');
                 if (d.missing && d.missing.length) lines.push('<div style="color:#8c8c8c;">没找到：' + slashEscape(d.missing.join('、')) + '</div>');
@@ -12214,6 +12218,8 @@ const results = asArray(data.results);
                             body: val('body') || undefined,
                             headers: Object.keys(headers).length ? headers : undefined
                         };
+                        const h2box = body.querySelector('[data-probe="http2"]');
+                        if (h2box && h2box.checked) payload.http2 = true;
                         sendBtn.disabled = true;
                         sendBtn.textContent = '发送中…';
                         out.innerHTML = '<div style="font-size:0.76rem;color:#8c8c8c;">⏳ 发一次，等回…</div>';
