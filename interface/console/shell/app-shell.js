@@ -8341,6 +8341,44 @@ const results = asArray(data.results || data.memories);
                         });
                         const data = await resp.json();
                         if (httpResponse) httpResponse.textContent = JSON.stringify(data, null, 2);
+                        // 二进制回包（.DS_Store、图片、压缩包）在 JSON 里是一串 \u0000 转义，
+                        // 肉眼没法读，而这类题要的恰恰是里面的文件名字符串。这里抽一段可打印串补在下面。
+                        const strBox = document.getElementById('http-strings');
+                        if (strBox) {
+                            strBox.textContent = '';
+                            strBox.style.display = 'none';
+                            const raw = (data && typeof data.body === 'string') ? data.body : '';
+                            const zeros = (raw.match(/\u0000/g) || []).length;
+                            if (zeros > 20) {
+                                // 两种排布都覆盖：美式二进制里 ASCII 常以 0x00 隔位出现（UTF-16BE 风格），
+                                // 也有纯 0x00 填充后接连续 ASCII 的写法，所以先去掉 0x00 再切可打印串。
+                                const flat = raw.split('\u0000').join('');
+                                const found = [];
+                                let cur = '';
+                                for (let i = 0; i < flat.length; i++) {
+                                    const c = flat.charCodeAt(i);
+                                    if (c >= 32 && c < 127) { cur += flat[i]; } else {
+                                        if (cur.length >= 4) found.push(cur);
+                                        cur = '';
+                                    }
+                                }
+                                if (cur.length >= 4) found.push(cur);
+                                const uniq = [];
+                                const seen = new Set();
+                                found.forEach(s => { if (!seen.has(s)) { seen.add(s); uniq.push(s); } });
+                                if (uniq.length) {
+                                    const head = document.createElement('div');
+                                    head.textContent = '🧩 可打印串 ' + uniq.length + ' 条（二进制回包，供找文件名/路径用）';
+                                    head.style.cssText = 'font-size:12px;color:#666;margin-bottom:6px;';
+                                    const pre = document.createElement('div');
+                                    pre.style.cssText = 'white-space:pre-wrap;font-family:monospace;background:#f8f8f8;padding:10px;border-radius:8px;max-height:220px;overflow-y:auto;';
+                                    pre.textContent = uniq.slice(0, 300).join('\n');
+                                    strBox.appendChild(head);
+                                    strBox.appendChild(pre);
+                                    strBox.style.display = 'block';
+                                }
+                            }
+                        }
                     } catch (err) { if (httpResponse) httpResponse.textContent = '❌ 请求失败: ' + err.message; } finally {
                         if (httpSend) { httpSend.disabled = false;
                             httpSend.textContent = '发送请求'; }
