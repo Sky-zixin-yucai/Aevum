@@ -28,6 +28,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import html
 import ipaddress
@@ -523,6 +524,7 @@ def _fetch_h2(url: str, method: str, headers: Optional[Dict[str, str]],
             "server": resp_headers.get("server", ""),
             "headers": list(resp_headers.items()),
             "text": raw.decode("utf-8", "ignore"),
+                "_raw": raw,
             "elapsed_ms": int((time.time() - started) * 1000),
             "error": "" if status else "没拿到 :status",
             "proto": "HTTP/2" + (" (h2c)" if not tls else ""),
@@ -580,6 +582,7 @@ def _fetch(url: str, method: str = "GET", headers: Optional[Dict[str, str]] = No
                 "server": resp.headers.get("Server", ""),
                 "headers": [(str(k), str(v)) for k, v in resp.headers.items()],
                 "text": raw.decode("utf-8", "ignore"),
+                "_raw": raw,
                 "elapsed_ms": int((time.time() - started) * 1000),
                 "error": "",
             }
@@ -599,6 +602,7 @@ def _fetch(url: str, method: str = "GET", headers: Optional[Dict[str, str]] = No
             "server": exc.headers.get("Server", "") if exc.headers else "",
             "headers": [(str(k), str(v)) for k, v in (exc.headers.items() if exc.headers else [])],
             "text": raw.decode("utf-8", "ignore"),
+                "_raw": raw,
             "elapsed_ms": int((time.time() - started) * 1000),
             "error": f"HTTP {exc.code}",
         }
@@ -933,6 +937,21 @@ async def request_once(request: Request):
     probe = _fetch(url, method=method, headers=headers, body=body,
                    http2=bool(payload.get("http2")))
     text = probe.get("text") or ""
+    # 二进制回包的原始字节要能落地：赵 UTF-8 解码带 ignore，替换字符会吃掉真实内容
+    # （.git/objects 的 zlib 流就是这样，丢了字节就再也解不开）。
+    _raw_bytes = probe.get("_raw") or b""
+    body_b64 = ""
+    if _raw_bytes:
+        # 判定"二进制"要看原始字节，不能看解码后的文本：解码用的是 errors="ignore"，
+        # 非法字节被静默丢掉，文本里既不剩 NUL 也不剩替换字符，看起来"很正常"。
+        _looks_binary = b"\x00" in _raw_bytes
+        if not _looks_binary:
+            try:
+                _raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                _looks_binary = True
+        if _looks_binary:
+            body_b64 = base64.b64encode(_raw_bytes[:_BODY_CAP]).decode("ascii")
     # 响应头也是证据：有的题把答案写在 header（自定义头、Location），正文只有一句问话
     hdr_pairs = probe.get("headers") or []
     hdr_blob = "\n".join("%s: %s" % (k, v) for k, v in hdr_pairs)
@@ -1012,6 +1031,9 @@ async def request_once(request: Request):
         "body_plain": _plain(text)[:_BODY_KEEP],
         # 响应头单独给一份：答案可能根本不在正文里
         "resp_headers": hdr_pairs[:60],
+        # 二进制回包（.git 对象、图片、压缩包）按 UTF-8 解码会丢字节，
+        # 光靠转义文本没法还原。这里额外给一份 base64 原件，让「拿到字节」这件事成立。
+        "body_b64": body_b64,
         # 实际用的是哪个协议：有的靶点只认 HTTP/2，1.1 只回一句话
         "proto": probe.get("proto") or ("h2" if payload.get("http2") else "h1.1"),
         "error": probe.get("error") or "",

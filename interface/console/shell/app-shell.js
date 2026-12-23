@@ -8349,8 +8349,7 @@ const results = asArray(data.results || data.memories);
                             strBox.style.display = 'none';
                             const raw = (data && typeof data.body === 'string') ? data.body : '';
                             const zeros = (raw.match(/\u0000/g) || []).length;
-                            if (zeros > 20) {
-                                // 两种排布都覆盖：美式二进制里 ASCII 常以 0x00 隔位出现（UTF-16BE 风格），
+                            if (zeros > 20) {                                // 两种排布都覆盖：美式二进制里 ASCII 常以 0x00 隔位出现（UTF-16BE 风格），
                                 // 也有纯 0x00 填充后接连续 ASCII 的写法，所以先去掉 0x00 再切可打印串。
                                 const flat = raw.split('\u0000').join('');
                                 const found = [];
@@ -8378,11 +8377,53 @@ const results = asArray(data.results || data.memories);
                                     strBox.style.display = 'block';
                                 }
                             }
+                            // 二进制原件（body_b64）在时，给一个「就地解压」按钮：
+                            // .git/objects、.zip 里的 deflate 流，人不必另找工具就能读。
+                            const inflateBtn = document.getElementById('http-inflate');
+                            if (inflateBtn) {
+                                window.__mrLastB64 = (data && typeof data.body_b64 === 'string') ? data.body_b64 : '';
+                                inflateBtn.style.display = window.__mrLastB64 ? 'inline-block' : 'none';
+                            }
                         }
                     } catch (err) { if (httpResponse) httpResponse.textContent = '❌ 请求失败: ' + err.message; } finally {
                         if (httpSend) { httpSend.disabled = false;
                             httpSend.textContent = '发送请求'; }
                     }
+                });
+            }
+
+            // 就地解压：把 body_b64 解回字节再走 zlib；失败再试裸 deflate。
+            const httpInflate = document.getElementById('http-inflate');
+            if (httpInflate) {
+                httpInflate.addEventListener('click', async function() {
+                    const b64 = window.__mrLastB64 || '';
+                    if (!b64) return;
+                    const box = document.getElementById('http-strings');
+                    const show = function(label, txt) {
+                        box.textContent = '';
+                        box.style.display = 'block';
+                        const head = document.createElement('div');
+                        head.textContent = label;
+                        head.style.cssText = 'font-size:12px;color:#666;margin-bottom:6px;';
+                        const pre = document.createElement('div');
+                        pre.style.cssText = 'white-space:pre-wrap;font-family:monospace;background:#f8f8f8;padding:10px;border-radius:8px;max-height:260px;overflow:auto;';
+                        pre.textContent = txt;
+                        box.appendChild(head);
+                        box.appendChild(pre);
+                    };
+                    const bytes = Uint8Array.from(atob(b64), function(c) { return c.charCodeAt(0); });
+                    const tries = [['deflate', 'zlib'], ['deflate-raw', 'deflate-raw']];
+                    for (let i = 0; i < tries.length; i++) {
+                        try {
+                            const buf = await new Response(
+                                new Blob([bytes]).stream().pipeThrough(new DecompressionStream(tries[i][0]))
+                            ).arrayBuffer();
+                            let txt = new TextDecoder('utf-8').decode(new Uint8Array(buf));
+                            show('🔓 解压成功（' + tries[i][1] + '，' + buf.byteLength + ' 字节）', txt.slice(0, 8000));
+                            return;
+                        } catch (e) { /* 换下一种 */ }
+                    }
+                    show('⚠️ 这段不是 zlib/deflate 流（已试 zlib 与 raw deflate），原样不是压缩数据', '');
                 });
             }
 

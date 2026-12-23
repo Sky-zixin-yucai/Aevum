@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import base64
 import time
 from typing import Any, Dict
 
@@ -87,6 +88,17 @@ async def http_request(request: Request):
     decoded = headers.pop("content-encoding", None)
     headers.pop("content-length", None)
     ok = 200 <= response.status_code < 400
+    # 二进制回包要能落地原始字节：body 是按 UTF-8 errors=replace 解的，替换字符一进来
+    # .git/objects 的 zlib 流就再也解不开了。这里另给一份 base64，供页面侧还原。
+    body_b64 = ""
+    looks_binary = b"\x00" in raw
+    if raw and not looks_binary:
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError:
+            looks_binary = True
+    if looks_binary:
+        body_b64 = base64.b64encode(raw).decode("ascii")
     # 每一次代发都留一条记录：这是 L1 的地基，上面几层（通知/告警/知识/报告）
     # 都靠它，不靠窗口自己各记一份。
     records.append_record(
@@ -104,6 +116,7 @@ async def http_request(request: Request):
         "status_code": response.status_code,
         "headers": headers,
         "body": text[:_MAX_BODY],
+        "body_b64": body_b64,
         "size": len(raw),
         "truncated": truncated,
         "decoded_from": decoded,
