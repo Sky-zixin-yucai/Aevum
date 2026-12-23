@@ -1804,6 +1804,7 @@ const win = document.getElementById('win-' + id);
                 // ---- Chat ----
                 '输入您的心声…': 'Type a message...',
                 '输入您的心声…（Enter发送，Shift+Enter换行，输入/查看命令）': 'Type a message... (Enter to send, Shift+Enter for newline, / for commands)',
+                '输入您的心声…（Enter发送，Shift+Enter换行，输入/查看命令，↑ 翻历史，Tab 补全）': 'Type a message... (Enter to send, Shift+Enter newline, / for commands, ↑ for history, Tab to complete)',
                 '输入消息...': 'Type a message...',
                 '思考过程': 'Thinking Process',
                 '对方暂时没有回应': 'No response',
@@ -11749,6 +11750,9 @@ const results = asArray(data.results);
                 chatSend.addEventListener('click', function() {
                     const text = chatInput ? chatInput.value.trim() : '';
                     if (!text) return;
+                    // 发出去的每一行都进本地历史（含 /网页、/采集 这类早退的斜杠命令），
+                    // 下次按 ↑ 就能翻回来，不用重敲目标名
+                    cmdHistoryPush(text);
                     // 斜杠命令处理
                     if (text.startsWith('/网页')) {
                         const url = text.substring(3).trim();
@@ -11937,6 +11941,132 @@ const results = asArray(data.results);
                     item.addEventListener('mouseleave', function() { this.style.background = ''; });
                 });
             }
+
+            // ---------------------------------------------------------------- 命令行历史
+            // 为什么要有：这个输入框已经是一台"命令台"（瞄准 / 派工 / 斜杠命令 /
+            // 生成指令），可命令只能现打，打过一遍就没了。人一天里反复敲的是同一批
+            // 目标，记下来比让模型猜省事——历史是可查的事实，猜不是。
+            // 只存本地（localStorage），不上报、不进对话上下文。
+            const CMD_HISTORY_KEY = 'mrhua.cmdhist.v1';
+            const CMD_HISTORY_MAX = 300;
+            let cmdHistory = [];
+            let cmdHistoryPos = -1;   // -1 表示没在翻，输入框里是人自己写的草稿
+            let cmdHistoryDraft = '';
+
+            function cmdHistoryLoad() {
+                try {
+                    const list = JSON.parse(localStorage.getItem(CMD_HISTORY_KEY) || '[]');
+                    cmdHistory = Array.isArray(list)
+                        ? list.filter(function (x) { return typeof x === 'string' && x.trim(); })
+                              .slice(0, CMD_HISTORY_MAX)
+                        : [];
+                } catch (err) {
+                    cmdHistory = [];
+                }
+                cmdHistoryPos = -1;
+                cmdHistoryDraft = '';
+            }
+            function cmdHistorySave() {
+                try { localStorage.setItem(CMD_HISTORY_KEY, JSON.stringify(cmdHistory)); } catch (err) {}
+            }
+            function cmdHistoryPush(text) {
+                const line = String(text || '').replace(/\s+$/, '');
+                if (!line.trim()) return;
+                // 同一句连着发两遍只记一条，否则翻历史要连按五次才动一格
+                if (cmdHistory[0] !== line) {
+                    cmdHistory = [line].concat(cmdHistory.filter(function (x) { return x !== line; }))
+                                           .slice(0, CMD_HISTORY_MAX);
+                    cmdHistorySave();
+                }
+                cmdHistoryPos = -1;
+                cmdHistoryDraft = '';
+            }
+            function cmdSetInput(value, toEnd) {
+                if (!chatInput) return;
+                chatInput.value = value;
+                chatInput.style.height = 'auto';
+                chatInput.style.height = Math.min(chatInput.scrollHeight, 120) + 'px';
+                if (toEnd !== false) {
+                    const n = chatInput.value.length;
+                    try { chatInput.setSelectionRange(n, n); } catch (err) {}
+                }
+            }
+            // 历史补全的候选：命令行本身，加上"命令 + 参数"的整行写法。
+            // 空输入按 Tab 就直接把最近几条摊开，省得先按↑再挑。
+            function cmdHistoryCandidates(prefix) {
+                const needle = String(prefix || '');
+                const out = [];
+                const seen = {};
+                cmdHistory.forEach(function (line) {
+                    if (!line.startsWith(needle)) return;
+                    if (line === needle) return;
+                    if (seen[line]) return;
+                    seen[line] = 1;
+                    out.push(line);
+                });
+                if (needle.startsWith('/')) {
+                    SLASH_COMMANDS.forEach(function (c) {
+                        if (c.cmd.startsWith(needle) && c.cmd !== needle && !seen[c.cmd]) {
+                            seen[c.cmd] = 1;
+                            out.push(c.cmd);
+                        }
+                    });
+                }
+                return out.slice(0, 12);
+            }
+            function showHistorySuggest(list, prefix) {
+                if (!cmdSuggest) return;
+                if (!list.length) { cmdSuggest.style.display = 'none'; return; }
+                cmdSuggest.innerHTML = list.map(function (line) {
+                    const head = prefix && line.startsWith(prefix) ? prefix : '';
+                    const rest = head ? line.slice(head.length) : line;
+                    return '<div class="cmd-item" data-cmd="' + toolEsc(line) + '" data-history="1" '
+                         + 'style="padding:6px 14px;cursor:pointer;border-bottom:1px solid #f0f0f0;'
+                         + 'font-size:0.86rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">'
+                         + '<span style="color:#bfbfbf;font-weight:600;">' + toolEsc(head) + '</span>'
+                         + '<span style="color:#333;">' + toolEsc(rest) + '</span></div>';
+                }).join('');
+                cmdSuggest.style.display = 'block';
+                cmdSuggest.querySelectorAll('.cmd-item').forEach(function (item) {
+                    item.addEventListener('click', function() {
+                        cmdSetInput(this.dataset.cmd + ' ');
+                        cmdSuggest.style.display = 'none';
+                        if (chatInput) chatInput.focus();
+                    });
+                    item.addEventListener('mouseenter', function() { this.style.background = '#f5f0ff'; });
+                    item.addEventListener('mouseleave', function() { this.style.background = ''; });
+                });
+            }
+            // 补全：前缀只有一个候选就直接落进去，多个就把候选摆出来给人挑。
+            // 补的是"人自己写过的那一行"，不猜语义。
+            function cmdHistoryComplete() {
+                if (!chatInput) return;
+                const caret = chatInput.selectionStart || 0;
+                const whole = chatInput.value;
+                const prefix = whole.slice(0, caret);
+                const list = cmdHistoryCandidates(prefix);
+                if (!list.length) { if (cmdSuggest) cmdSuggest.style.display = 'none'; return; }
+                if (list.length === 1) {
+                    cmdSetInput(list[0] + (list[0].indexOf(' ') === -1 ? ' ' : ''));
+                    if (cmdSuggest) cmdSuggest.style.display = 'none';
+                    return;
+                }
+                // 公共前缀能再往前走一格就先走，走不动才列表；这是命令行的老脾气
+                let common = list[0];
+                list.forEach(function (line) {
+                    let i = 0;
+                    while (i < common.length && i < line.length && common[i] === line[i]) i += 1;
+                    common = common.slice(0, i);
+                });
+                if (common.length > prefix.length) {
+                    cmdSetInput(common);
+                    if (cmdSuggest) cmdSuggest.style.display = 'none';
+                    return;
+                }
+                showHistorySuggest(list, prefix);
+            }
+            cmdHistoryLoad();
+
             if (chatInput) {
                 chatInput.addEventListener('input', function() {
                     // 自动高度
@@ -11957,6 +12087,51 @@ const results = asArray(data.results);
                         e.preventDefault();
                         if (chatSend) chatSend.click();
                         this.style.height = 'auto';
+                        return;
+                    }
+                    // Tab = 补全（补的是历史里人自己写过的那一行）
+                    if (e.key === 'Tab' && !e.shiftKey && !e.isComposing) {
+                        e.preventDefault();
+                        cmdHistoryComplete();
+                        return;
+                    }
+                    // ↑ / ↓ 翻历史。只在"这一行还没换行、光标在头/尾"时接管，
+                    // 否则人想在多行草稿里上下移动光标就会被抢键。
+                    const caret = this.selectionStart === this.selectionEnd ? this.selectionStart : -1;
+                    if (e.key === 'ArrowUp' && !e.isComposing && !e.altKey && !e.ctrlKey && !e.metaKey) {
+                        if (!cmdHistory.length) return;
+                        const singleLine = this.value.indexOf('\n') === -1;
+                        if (!singleLine && caret !== 0) return;
+                        e.preventDefault();
+                        if (cmdHistoryPos === -1) {
+                            cmdHistoryDraft = this.value;
+                            cmdHistoryPos = 0;
+                        } else if (cmdHistoryPos < cmdHistory.length - 1) {
+                            cmdHistoryPos += 1;
+                        }
+                        cmdSetInput(cmdHistory[cmdHistoryPos]);
+                        if (cmdSuggest) cmdSuggest.style.display = 'none';
+                        return;
+                    }
+                    if (e.key === 'ArrowDown' && !e.isComposing && !e.altKey && !e.ctrlKey && !e.metaKey) {
+                        if (cmdHistoryPos === -1) return;
+                        const singleLine = this.value.indexOf('\n') === -1;
+                        if (!singleLine && caret !== this.value.length) return;
+                        e.preventDefault();
+                        cmdHistoryPos -= 1;
+                        if (cmdHistoryPos < 0) {
+                            cmdSetInput(cmdHistoryDraft);
+                            cmdHistoryPos = -1;
+                            cmdHistoryDraft = '';
+                        } else {
+                            cmdSetInput(cmdHistory[cmdHistoryPos]);
+                        }
+                        if (cmdSuggest) cmdSuggest.style.display = 'none';
+                        return;
+                    }
+                    // 一旦手动改字，就不再算"在翻历史"，免得↑↓和输入打架
+                    if (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete') {
+                        cmdHistoryPos = -1;
                     }
                 });
             }
