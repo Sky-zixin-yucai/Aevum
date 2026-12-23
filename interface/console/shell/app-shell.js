@@ -12099,16 +12099,26 @@ const results = asArray(data.results);
                                           + slashEscape(d.snippet) + '</div>');
                 let html = '<div style="font-size:0.78rem;padding:6px 8px;border-radius:6px;border:1px solid #f0f0f0;'
                      + 'background:' + bg + ';color:' + color + ';">' + lines.join('') + '</div>';
-                // 整段回包：源码泄漏类题目，只有读代码才知道下一步看哪个文件
+                // 整段回包：源码泄漏类题目，只有读代码才知道下一步看哪个文件。
+                // 优先给人去标签后的纯文本（靶点回包常是彩色高亮 HTML），
+                // 原文仍留一份在下面，谁要看原始字节就点开。
                 if (d.body_text) {
+                    const shown = d.body_plain || d.body_text;
+                    const stripped = shown !== d.body_text;
                     const head = '<summary style="cursor:pointer;font-size:0.74rem;color:#6a4c93;outline:none;">'
                                + '回包正文 ' + d.body_text.length + ' 字'
-                               + (d.body_truncated ? '（后面截掉了）' : '') + '　点开读</summary>';
+                               + (d.body_truncated ? '（后面截掉了）' : '')
+                               + (stripped ? '　已去掉页面的标签，按纯文本读' : '')
+                               + '　点开收'
+                               + '</summary>';
                     html += '<details open style="margin-top:4px;border:1px solid #f0f0f0;border-radius:6px;'
                           + 'background:#fff;padding:4px 6px;">' + head
                           + '<pre style="margin:4px 0 0;max-height:300px;overflow:auto;white-space:pre-wrap;'
-                          + 'word-break:break-all;font-size:0.72rem;line-height:1.45;color:#262626;">'
-                          + slashEscape(d.body_text) + '</pre></details>';
+                          + 'word-break:break-all;font-size:0.72rem;line-height:1.45;'
+                          // 主题里 pre 是深色代码块：这里必须自己写死浅底深字，
+                          // 否则黑字落在深底上＝整块看不见（源码题等于白读）
+                          + 'background:#fafafa;color:#262626;font-family:ui-monospace,Menlo,Consolas,monospace;">'
+                          + slashEscape(shown) + '</pre></details>';
                 }
                 return html;
             }

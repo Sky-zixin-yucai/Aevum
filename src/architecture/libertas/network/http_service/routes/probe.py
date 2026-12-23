@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import ipaddress
 import json
 import os
@@ -312,6 +313,21 @@ def _fetch(url: str, method: str = "GET", headers: Optional[Dict[str, str]] = No
             "elapsed_ms": int((time.time() - started) * 1000),
             "error": str(exc),
         }
+
+
+def _plain(body: str) -> str:
+    """把回包压成人能读的纯文本：换行标签保留为换行，其余标签去掉，实体还原。"""
+    text = body or ""
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(?:p|div|tr|li|h[1-6])>", "\n", text)
+    text = re.sub(r"<[^>]{0,400}>", "", text)
+    text = html.unescape(text)
+    # 靶点里常把空格写成 &amp;nbsp;（二次转义），还原一轮后还是字面量，再抹一遍
+    text = text.replace("&nbsp;", " ").replace("\xa0", " ")
+    text = html.unescape(text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
 
 
 def _find_flags(body: str) -> List[str]:
@@ -685,6 +701,9 @@ async def request_once(request: Request):
         # 整段回包（保留换行，源码泄漏题要能读代码）。只截不丢换行。
         "body_text": text[:_BODY_KEEP],
         "body_truncated": len(text) > _BODY_KEEP,
+        # 再给一份去掉标签的纯文本：靶点回包常是 highlight_file 的彩色 HTML，
+        # 直接铺进卡片看到的全是 <span style=...>，人得自己扒标签才读得到代码。
+        "body_plain": _plain(text)[:_BODY_KEEP],
         "error": probe.get("error") or "",
         "note": "判定条件由人给；工具只对比，不猜下一个 payload。200 不等于越权成功。",
     }
