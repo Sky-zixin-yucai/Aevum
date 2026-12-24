@@ -33,6 +33,8 @@ Aevum 是一个开源 3D 角色与世界运行时。仓库里有两条线，它�
 | RV32 机器 | `tools/machine/` | 自造的 RV32 机器，直接加载 Fortuna 的 ELF：Win32 窗口版、Linux 控制台版、Windows 批处理验证器 |
 | 串口桥 | `src/kernel/host/bridge/` | 把内核 COM1 差量帧转为 WebSocket，并下发 `B/J/R` 命令 |
 | 呈现层 | `interface/` | world、desktop、console；不属于引擎核心 |
+| 桌面网关 | `interface/web/mrhua/`、`src/architecture/libertas/` | MrHua 窗口壳与 FastAPI 本地网关：启动器、对话与净室对话、开发者工具（哈希还原、候选遍历、只读层与瞄准镜）；`python mrhua.py serve` 起在 `33652` |
+| Fortuna 板级 | `src/kernel/fortuna/arch/riscv/esp32s31/` | 同一份内核的板级启动路径：TIMG0 中断驱动的 100 Hz 周期、串口收外部意图、行为核上板 |
 | 控制平面 | `control/` | 运行时登记、进程启停、状态汇总、纯内存中继 |
 | 归档 | `scripts/attic/` | 不参与构建；保留 USB 设备排查脚本与玩具车纸板外壳草图 |
 
@@ -44,6 +46,8 @@ Aevum 是一个开源 3D 角色与世界运行时。仓库里有两条线，它�
 | x86 内核 | QEMU 启动、3R 机械臂控制、ring3 任务、COW fork、信号、管道、console fd、池压测 | 文件系统、ELF 加载、SMP；功能已冻结 |
 | Fortuna | QEMU RV32 `virt` 与 RV32 机器上都能启动，U-mode shell、fork/wait、信号、管道、FortunaFS、按需兑现的分片机、pid 2 的 memoria | swap、COW、`mmap`、嵌套目录、完整作业控制 |
 | RV32 机器 | 把 Fortuna 的 ELF 装进 Win32 窗口，每帧四万条指令；控制台版跑同一批镜像 | virtio-blk/net 设备、窗口缩放 |
+| 桌面网关 | 本地窗口壳可跑：对话、净室对话（整段上下文、不落盘）、哈希字典比对、候选遍历（单次 25 万条、并发到 256、请求头模板）、只读层与瞄准镜（白名单、路径普查、NVD 版本区间指纹、候选排序队列） | 遍历只有单机出口；协作与图谱类窗口仍多是空壳 |
+| Fortuna 板级 | ESP32-S31 开发板上 100 Hz 周期跑通（TIMG0 中断驱动，时基按实测 80 MHz 计）；行为核上板、控制环在中断里；串口收外部意图；车的形状与碰撞放在外部层，内核只收发关节目标 | 无线链路、传感器任务、板级 VFS |
 | 行为智能 | 词级 1200 万参数语言模型，50257 词表，59 片语料，留出 9.89 nat（最好 9.8927）；整步在卡上跑、与主机逐位一致 | 留出已不动；架构尚未调整 |
 
 ## 渲染引擎
@@ -360,6 +364,20 @@ Forge 的 `TOY OFFROAD` 是 3R 控制链上的车辆 avatar：车身、`FL/FR/RL
 
 车辆模型是 `toy_offroad.gltf`：36 个节点、8 个网格、792 个三角形、6 个车轮关节。
 
+## 桌面网关（MrHua）
+
+`mrhua.py serve` 起一个本地 FastAPI 网关（默认 `33652`），页面入口 `/interface/web/mrhua/`。壳是窗口式的：启动器铺功能、灵体停在一边、对话窗按需打开，窗口位置与尺寸记在本地。这一线不碰引擎核心，业务逻辑在 `src/architecture/libertas/`。
+
+| 窗口 | 现在能做什么 |
+| --- | --- |
+| 对话 | 一轮一问，回复走 `/api/chat/stream_token` 流式逐字；上下文靠记忆库检索拼，进出都写记忆 |
+| 净室对话 | 一次性、整段上下文、不落盘：人格先定，每轮把「人格 + 全部历史」原样发模型，不裁剪；关窗、点 🔥、刷新页面都让后端把会话从内存里删掉，同一个 id 不能复活 |
+| 开发者工具 · 哈希 | MD5/SHA1/SHA2 家族；「还原」只做字典比对——贴入、本机文件或运行时下载的公开常用表，命中给明文与条数，字典不入库 |
+| 开发者工具 · 候选遍历 | 数字范围、定长字符集、清单、常见路径四类规则；单次最多 25 万条、并发到 256；请求头支持 `{x}`（候选）与 `{ip}`（随机地址）模板；命中即停并回显原文 |
+| 只读层 / 瞄准镜 | 先加白名单再动手：按路径普查整站、单步带凭据请求、原始 HTML、HTTP/2、判定同时扫正文与响应头；指纹按 NVD 官方版本区间核对，候选排成队列交给排序层 |
+
+两条边界写清楚。第一，遍历再快也只有一条出口，靶点按真实 IP 限速时该慢还是慢——绕过要换出口，不是加并发。第二，这些能力只对白名单里的自有资产开放，白名单存在 `D:\LibertasData\ctf_allow.json`，口令与 flag 一律不进仓库。
+
 ## 快速验证
 
 渲染引擎：
@@ -394,6 +412,19 @@ make run-disk
 
 `make run-disk` 启动后应看到 `fortunafs: mounted /disk, files 4` 和 `fortuna>`；无盘路径用 `make run`。`make test` 三行 `OK` 都要在。
 
+桌面网关：
+
+```powershell
+cd D:\Aevum
+.\venv\Scripts\python.exe mrhua.py serve
+```
+
+```text
+http://127.0.0.1:33652/interface/web/mrhua/
+```
+
+改了 `app-shell.js` 或 `partials/` 之后要把 `interface/web/mrhua/js/scripts.json` 的版本号推一格，否则浏览器拿的是旧脚本。
+
 ## 测试记录
 
 每次内核或 Forge 测试都必须留下记录，统一写在 [`TESTING.md`](TESTING.md)：测试对象、QEMU 启动命令、串口/桥端口、操作步骤、QEMU VGA 与 Forge 两侧证据、结论和发现的问题。
@@ -414,4 +445,6 @@ make run-disk
 - Fortuna 使用与验收：`docs/fortuna/usage.md`
 - Fortuna 任务与空白清单：`docs/kernel/fortuna-tasks.md`
 - Aevum 硬件路线：`docs/kernel/fortuna-tiny.md`
+- 桌面网关（Libertas）目录说明：`docs/libertas/README.md`
+- 网关架构与 API：`docs/architecture/libertas.md`、`docs/api/libertas_api.md`
 - 目录边界：`STRUCTURE.md`

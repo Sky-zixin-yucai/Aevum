@@ -35,6 +35,7 @@ import ipaddress
 import itertools
 import json
 import os
+import random
 import re
 import socket
 import threading
@@ -220,7 +221,8 @@ PATH_GROUPS.append(("目录名 + 常见后缀", _suffix_group()))
 # 这里只有“结构规则”：范围、步长、长度、字符集、清单。模块内不含任何口令/账号词表，
 # 需要具体内容时由调用方把行贴进来（kind=list），或在 pre=/post= 里自己拼。
 _RULE_CAP_DEFAULT = 200
-_RULE_CAP_MAX = 10000
+_RULE_CAP_MAX = 250000
+_OPENER_LOCAL = threading.local()
 
 
 def _rule_charset(tokens: str, lo: int, hi: int, pad: int, step: int) -> List[str]:
@@ -759,7 +761,12 @@ def _fetch(url: str, method: str = "GET", headers: Optional[Dict[str, str]] = No
                 return None   # 不跟到别的站
             return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-    opener = urllib.request.build_opener(_NoCrossRedirect())
+    # 每个线程留一个 opener 复用：遍历时每包都 build 一次太贵，
+    # 并发一高就全卡在 GIL 上（实测 32 并发只有 60 包/秒）。
+    opener = getattr(_OPENER_LOCAL, "opener", None)
+    if opener is None:
+        opener = urllib.request.build_opener(_NoCrossRedirect())
+        _OPENER_LOCAL.opener = opener
     started = time.time()
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -1073,6 +1080,133 @@ async def ctf_allow_add(request: Request):
     return {"success": True, "hosts": rows, "added": entry}
 
 
+# ---------------------------------------------------------------- 哈希比对（还原）
+# 这里不做逆运算（哈希不可逆），只把外部给的候选逐条算一遍再比对：
+# 候选来自调用方贴入、本机文件，或运行时从公开地址拉取并缓存到本机数据目录。
+# 仓库里不存任何口令数据。
+_HASH_LIST_REL = "Passwords/Common-Credentials/10k-most-common.txt"
+# 同一份数据给几个入口，直连不通就换镜像（国内直连 raw.githubusercontent 常年超时）
+_HASH_PUBLIC_LISTS: Dict[str, Tuple[str, ...]] = {
+    "10k-most-common": (
+        "https://cdn.jsdelivr.net/gh/danielmiessler/SecLists@master/" + _HASH_LIST_REL,
+        "https://gh-proxy.com/https://raw.githubusercontent.com/danielmiessler/SecLists/"
+        "master/" + _HASH_LIST_REL,
+        "https://ghproxy.net/https://raw.githubusercontent.com/danielmiessler/SecLists/"
+        "master/" + _HASH_LIST_REL,
+        "https://raw.githubusercontent.com/danielmiessler/SecLists/master/" + _HASH_LIST_REL,
+    ),
+}
+_HASH_MAX_LINES = 2000000
+
+
+def _hash_algo_of(text: str) -> str:
+    n = len(text)
+    return {32: "md5", 40: "sha1", 64: "sha256", 56: "sha224", 96: "sha384", 128: "sha512"}.get(n, "")
+
+
+def _hash_list_dir() -> str:
+    base = os.path.dirname(_allow_file())
+    path = os.path.join(base, "wordlists")
+    try:
+        os.makedirs(path, exist_ok=True)
+    except Exception:
+        pass
+    return path
+
+
+def _hash_public_lines(name: str) -> Tuple[List[str], str]:
+    """取公开常用表：本地有缓存就直接读，没有才下载（多个入口依次试）。"""
+    urls = _HASH_PUBLIC_LISTS.get(name)
+    if not urls:
+        raise ValueError("不认识的公开表：%s" % name)
+    cache = os.path.join(_hash_list_dir(), name + ".txt")
+    if not (os.path.exists(cache) and os.path.getsize(cache) > 1024):
+        last = ""
+        for url in urls:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": _UA})
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    raw = resp.read(32 * 1024 * 1024)
+                if len(raw) > 1024:
+                    with open(cache, "wb") as fh:
+                        fh.write(raw)
+                    last = ""
+                    break
+                last = "内容过小"
+            except Exception as exc:
+                last = "%s: %s" % (url.split("/")[2], exc)
+        if last:
+            raise ValueError(last)
+    with open(cache, "r", encoding="utf-8", errors="ignore") as fh:
+        return [line.rstrip("\r\n") for line in fh][:_HASH_MAX_LINES], cache
+
+
+@router.post("/tools/hash_crack")
+async def hash_crack(request: Request):
+    """把候选逐条哈希后与目标比对。不做逆运算，候选全部来自外部输入。"""
+    if _current_user(request) is None:
+        return _unauthorized()
+    try:
+        payload: Dict[str, Any] = await request.json()
+    except Exception:
+        payload = {}
+    payload = payload or {}
+
+    target = str(payload.get("hash") or "").strip().lower()
+    if not target:
+        return JSONResponse({"success": False, "error": "缺少 hash"}, status_code=400)
+    algo = str(payload.get("algo") or "").strip().lower() or _hash_algo_of(target)
+    if algo not in ("md5", "sha1", "sha224", "sha256", "sha384", "sha512"):
+        return JSONResponse({"success": False, "error": "认不出算法，长度不像常见哈希"}, status_code=400)
+
+    source = str(payload.get("source") or "public").lower()
+    candidates: List[str] = []
+    origin = ""
+    if source == "text":
+        candidates = [str(x).rstrip("\r\n") for x in (payload.get("lines") or [])]
+        origin = "贴入"
+    elif source == "path":
+        path = str(payload.get("path") or "").strip()
+        if not path or not os.path.isfile(path):
+            return JSONResponse({"success": False, "error": "找不到这个文件：%s" % path}, status_code=400)
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            candidates = [line.rstrip("\r\n") for line in fh][:_HASH_MAX_LINES]
+        origin = os.path.basename(path)
+    else:
+        name = str(payload.get("list") or list(_HASH_PUBLIC_LISTS)[0])
+        try:
+            candidates, cache = _hash_public_lines(name)
+        except Exception as exc:
+            return JSONResponse({"success": False, "error": "取公开表失败：%s" % exc}, status_code=502)
+        origin = "公开表 %s（缓存 %s）" % (name, cache)
+
+    candidates = [c for c in candidates if c]
+    if not candidates:
+        return JSONResponse({"success": False, "error": "候选是空的"}, status_code=400)
+
+    fn = getattr(hashlib, algo)
+    started = time.time()
+    found = ""
+    index = 0
+    for i, word in enumerate(candidates):
+        if fn(word.encode("utf-8", "ignore")).hexdigest() == target:
+            found = word
+            index = i + 1
+            break
+    return {
+        "success": True,
+        "hash": target,
+        "algo": algo,
+        "source": origin,
+        "tried": len(candidates) if not found else index,
+        "total": len(candidates),
+        "found": bool(found),
+        "plaintext": found,
+        "index": index,
+        "took_ms": int((time.time() - started) * 1000),
+    }
+
+
 # ---------------------------------------------------------------- 1. 暴露面普查
 @router.get("/tools/path_groups")
 async def path_groups(request: Request):
@@ -1165,7 +1299,7 @@ async def rule_sweep(request: Request):
         workers = int(payload.get("concurrency") or 1)
     except (TypeError, ValueError):
         workers = 1
-    workers = max(1, min(workers, 8))
+    workers = max(1, min(workers, 256))
 
     started = time.time()
     rows: List[Dict[str, Any]] = []
@@ -1184,6 +1318,15 @@ async def rule_sweep(request: Request):
         if method != "GET":
             body = body_tpl.replace("{x}", str(token)).encode()
         use_headers = headers
+        if headers:
+            # 请求头也是模板：{x} 换成候选，{ip} 换成一个随机地址
+            # （限速按 IP 算的目标，靠这个换头绕过次数统计）
+            use_headers = {}
+            for hk, hv in headers.items():
+                val = str(hv).replace("{x}", str(token))
+                if "{ip}" in val:
+                    val = val.replace("{ip}", ".".join(str(random.randint(1, 254)) for _ in range(4)))
+                use_headers[str(hk)] = val
         if basic_user:
             secret = basic_pass.replace("{x}", str(token)) if basic_pass else str(token)
             raw_auth = ("%s:%s" % (basic_user, secret)).encode()

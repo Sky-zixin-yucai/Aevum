@@ -9277,6 +9277,73 @@ const entries = asArray(data.items || data.entries);
                     });
                 };
 
+                // 还原：把候选逐条算一遍再比对（工具内不含口令数据，候选来自贴入/本机文件/公开表）
+                const crackHash = document.getElementById('dt-crack-hash');
+                const crackOut = document.getElementById('dt-crack-out');
+                const crackDict = document.getElementById('dt-crack-dict');
+                const crackPath = document.getElementById('dt-crack-path');
+                const crackBtn = document.getElementById('dt-crack-public');
+                const crackFileBtn = document.getElementById('dt-crack-file');
+                const crackToggle = document.getElementById('dt-crack-toggle');
+                if (crackToggle) {
+                    crackToggle.addEventListener('click', function () {
+                        const on = crackDict.style.display === 'none';
+                        if (on) {
+                            crackDict.style.display = 'block';
+                            crackToggle.textContent = '比对贴入';
+                            crackDict.focus();
+                            return;
+                        }
+                        runCrack('text');
+                    });
+                }
+                async function runCrack(source) {
+                    const value = (crackHash.value || '').trim();
+                    if (!value) { crackOut.textContent = '先填要还原的哈希'; return; }
+                    crackOut.textContent = '⏳ 逐个比对…';
+                    const payload = {hash: value, source: source};
+                    if (source === 'text') {
+                        const rows = (crackDict.value || '').split(/\r?\n/).filter(function (x) { return x.trim(); });
+                        if (!rows.length) { crackOut.textContent = '字典是空的，先贴内容'; return; }
+                        payload.lines = rows;
+                    }
+                    if (source === 'path') {
+                        const p = (crackPath.value || '').trim();
+                        if (!p) { crackOut.textContent = '先填本机字典路径'; return; }
+                        payload.path = p;
+                    }
+                    try {
+                        const r = await fetch(API_BASE + '/api/tools/hash_crack', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify(payload),
+                            credentials: 'include'
+                        });
+                        const d = await r.json();
+                        if (!d || !d.success) {
+                            crackOut.innerHTML = '<span style="color:#c0392b;">❌ '
+                                + slashEscape((d && d.error) || ('HTTP ' + r.status)) + '</span>';
+                            return;
+                        }
+                        if (d.found) {
+                            crackOut.innerHTML = '<div>✅ 命中 <b style="font-family:monospace;">'
+                                + slashEscape(d.plaintext) + '</b></div>'
+                                + '<div style="color:#888;font-size:0.76rem;margin-top:2px;">'
+                                + d.algo.toUpperCase() + ' · 第 ' + d.index + ' 条 · 共 ' + d.total
+                                + ' 条 · ' + d.took_ms + ' ms · 来源：' + slashEscape(d.source) + '</div>';
+                        } else {
+                            crackOut.innerHTML = '<div>没命中：比对了 ' + d.total + ' 条（'
+                                + d.took_ms + ' ms，来源：' + slashEscape(d.source) + '）</div>'
+                                + '<div style="color:#888;font-size:0.76rem;margin-top:2px;">'
+                                + '换更大的字典，或交给外部工具（hashcat/john）</div>';
+                        }
+                    } catch (err) {
+                        crackOut.innerHTML = '<span style="color:#c0392b;">❌ ' + slashEscape(err.message) + '</span>';
+                    }
+                }
+                if (crackBtn) crackBtn.addEventListener('click', function () { runCrack('public'); });
+                if (crackFileBtn) crackFileBtn.addEventListener('click', function () { runCrack('path'); });
+
                 // JWT解码
                 const jwtInput = document.getElementById('dt-jwt-input');
                 const jwtOutput = document.getElementById('dt-jwt-output');
@@ -11152,6 +11219,10 @@ const results = asArray(data.results);
                 try {
                     if (id === 'chat') {
                         if (chatInput) chatInput.focus();
+                    } else if (id === 'quiet') {
+                        // 净室对话：窗口是静态 DOM，逻辑在 js/quiet-chat.js，
+                        // 每次打开重新绑一遍（关窗时那次会话已经被烧掉了）。
+                        if (window.MrQuiet && typeof window.MrQuiet.onOpen === 'function') window.MrQuiet.onOpen();
                     } else if (id === 'mirror') {
                         if (mirrorTopic) fetchMirror(mirrorTopic.value.trim() || 'general');
                         if (typeof startMirrorCollab === 'function') startMirrorCollab();
@@ -11221,7 +11292,7 @@ const results = asArray(data.results);
                 if (!orb || !orbStage) return;
 
                 const ORB_TOOLS_ALL = [
-                    {id:'terminal',name:'终端',icon:'⌨️',cat:'核心'},{id:'chat',name:'对话',icon:'💬',cat:'核心'},{id:'ai-center',name:'审议庭',icon:'⚖️',cat:'核心'},{id:'security-combat',name:'安全实战中心',icon:'⚔️',cat:'安全'},{id:'network-center',name:'统一网络中心',icon:'🌐',cat:'安全'},
+                    {id:'terminal',name:'终端',icon:'⌨️',cat:'核心'},{id:'chat',name:'对话',icon:'💬',cat:'核心'},{id:'quiet',name:'净室对话',icon:'🫧',cat:'核心'},{id:'ai-center',name:'审议庭',icon:'⚖️',cat:'核心'},{id:'security-combat',name:'安全实战中心',icon:'⚔️',cat:'安全'},{id:'network-center',name:'统一网络中心',icon:'🌐',cat:'安全'},
                     {id:'scan',name:'工具箱',icon:'🛠️',cat:'安全'},
                     {id:'quickscan',name:'快速扫描',icon:'⚡',cat:'安全'},{id:'browser',name:'内置浏览器',icon:'🧭',cat:'安全'},
                     {id:'httppro',name:'HTTP专业',icon:'🛰️',cat:'安全'},{id:'http',name:'HTTP请求',icon:'🌐',cat:'安全'},
@@ -11252,10 +11323,10 @@ const results = asArray(data.results);
                 // MrHua 内部不设订阅入口：订阅只保留 3D 桌面的原生窗口，避免入口重复。
                 // governance 的统计/角色接口本轮已接上；它不进 /api/capabilities 的
                 // 三项 READY_TOOLS（部署脚本仍检查 count:3），所以前端单独保留。
-                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'plugins', 'wanshare', 'settings', 'browser', 'auth', 'rulewriter'];
+                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'quiet', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'plugins', 'wanshare', 'settings', 'browser', 'auth', 'rulewriter'];
                 // auth（人格设置）后端是 /api/prompt/config，早就通了，只是清单漏登记，导致
                 // 快捷搜索里搜不到这扇窗；它不在 /api/capabilities 的 tools 里，所以两边都要写。
-                const LOCAL_READY_TOOLS = ['governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'auth'];
+                const LOCAL_READY_TOOLS = ['quiet', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'auth'];
                 const ORB_TOOLS = ORB_TOOLS_ALL.filter(t => BACKEND_READY_FALLBACK.includes(t.id));
                 // 工具窗口的唯一来源：任务栏 / Exposé / 启动器都从这里取，避免多处登记漂移
                 window.MR_ORB_TOOLS = ORB_TOOLS;
@@ -12400,6 +12471,9 @@ const results = asArray(data.results);
                     +   '<input data-f="body" placeholder="body 模板，{x} 代表候选" style="' + inpCss + 'flex:2;min-width:200px;">'
                     +   '<input data-f="expect" placeholder="判定条件（响应里应出现什么）" style="' + inpCss + 'flex:1;min-width:160px;">'
                     + '</div>'
+                    + '<div style="margin-top:6px;">'
+                    +   '<textarea data-f="hd" placeholder="请求头，一行一个，如 X-Forwarded-For: {ip}（{x} 候选、{ip} 随机地址）" style="' + inpCss
+                    +   'width:100%;height:34px;resize:vertical;"></textarea></div>'
                     + '<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px;">'
                     +   '<input data-f="bu" placeholder="Basic 用户名（留空则不发认证头）" style="' + inpCss + 'flex:1;min-width:200px;">'
                     +   '<input data-f="bp" placeholder="Basic 密码，{x} 代表候选" style="' + inpCss + 'flex:1;min-width:180px;"></div>'
@@ -12409,7 +12483,8 @@ const results = asArray(data.results);
                     +   '<span style="font-size:0.74rem;color:#434343;">最多试 <input data-f="cap" style="' + inpCss
                     +   'width:60px;" value="200"> 条 · 并发 <select data-f="conc" style="font-size:0.74rem;'
                     +   'padding:2px 4px;border:1px solid #ddd;border-radius:6px;"><option>1</option>'
-                    +   '<option>2</option><option>4</option><option>8</option></select></span>'
+                    +   '<option>2</option><option>4</option><option>8</option><option>16</option>'
+                    +   '<option>32</option><option>64</option><option>128</option><option>256</option></select></span>'
                     +   '<a data-copy style="font-size:0.74rem;color:#6a4c93;cursor:pointer;">复制规则</a>'
                     +   '<span data-note style="font-size:0.74rem;color:#8c8c8c;">串行，命中就停</span></div>'
                     + '<div data-out style="margin-top:8px;"></div>';
@@ -12587,6 +12662,18 @@ const results = asArray(data.results);
                     });
                 }
 
+                function headerMap(text) {
+                    const map = {};
+                    String(text || '').split(/\r?\n/).forEach(function (line) {
+                        const i = line.indexOf(':');
+                        if (i <= 0) return;
+                        const k = line.slice(0, i).trim();
+                        const v = line.slice(i + 1).trim();
+                        if (k) map[k] = v;
+                    });
+                    return Object.keys(map).length ? map : null;
+                }
+
                 const runBtn = body.querySelector('[data-run]');
                 if (runBtn) {
                     runBtn.addEventListener('click', async function () {
@@ -12617,6 +12704,7 @@ const results = asArray(data.results);
                                     method: method,
                                     body: bodyTpl || undefined,
                                     expect: expect || undefined,
+                                    headers: headerMap((el('hd') || {}).value || '') || undefined,
                                     basic_user: (el('bu').value || '').trim() || undefined,
                                     basic_pass: (el('bp').value || '').trim() || undefined,
                                     cap: parseInt((el('cap')||{}).value, 10) || RULE_CAP,

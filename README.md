@@ -33,6 +33,8 @@ Code is MPL-2.0. Models, motions and textures keep their own licenses; putting t
 | RV32 machine | `tools/machine/` | A hand-written RV32 machine that boots Fortuna ELFs: Win32 window build, Linux console build, Windows batch verifier |
 | Serial bridge | `src/kernel/host/bridge/` | Turns the kernel's COM1 delta frames into WebSocket messages and sends `B/J/R` back |
 | Web / desktop layer | `interface/` | world, desktop, console; not part of the engine core |
+| Desktop gateway | `interface/web/mrhua/`, `src/architecture/libertas/` | MrHua window shell and FastAPI local gateway: launcher, chat and quiet room, dev tools (hash lookup, candidate sweep, read-only layer and scope), listening on `33652` via `python mrhua.py serve` |
+| Fortuna board profile | `src/kernel/fortuna/arch/riscv/esp32s31/` | Same kernel, board bring-up path: TIMG0-driven 100 Hz tick, serial intent intake, behaviour core on the board |
 | Control plane | `control/` | Runtime registry, process start/stop, status roll-up, in-memory relay |
 | Archive | `scripts/attic/` | Not built. USB debugging scripts and a cardboard toy-car shell sketch, kept for reference |
 
@@ -44,6 +46,8 @@ Code is MPL-2.0. Models, motions and textures keep their own licenses; putting t
 | x86 kernel | Boots in QEMU, 3R arm control, ring3 tasks, COW fork, signals, pipes, console fds, pool stress | FS, ELF loader, SMP; features frozen |
 | Fortuna | Boots in QEMU RV32 `virt` and on the RV32 machine, U-mode shell, fork/wait, signals, pipes, FortunaFS, demand-paged shards, memoria as pid 2 | swap, COW, `mmap`, nested directories, full job control |
 | RV32 machine | Loads Fortuna ELFs into a Win32 window at ~62 fps instruction budget, console build runs the same images | virtio-blk/net devices, window resize |
+| Desktop gateway | The window shell runs locally: chat, quiet room (full context, nothing on disk), hash dictionary lookup, candidate sweep (250k per run, up to 256 in flight, header templates), read-only layer and scope (allowlist, path sweep, NVD version-range fingerprints, ranked candidate queue) | Sweeps still leave through one egress IP; collaboration and graph windows are mostly shells |
+| Fortuna board profile | 100 Hz tick on an ESP32-S31 dev board (TIMG0 interrupt, time base counted at the measured 80 MHz); behaviour core on the board with the control loop in the interrupt; serial intent intake; the car's shape and collision live outside, the kernel only exchanges joint targets | Wireless link, sensor tasks, board-level VFS |
 | Behaviour intelligence | 12M-parameter token-level language model on a 50,257 BPE table, 59 shards of corpus, holdout 9.89 nats (best 9.8927); one step on the card matches the host bit for bit | Holdout has stopped moving; architecture not yet changed |
 
 ## Render engine
@@ -360,6 +364,20 @@ Forge's `TOY OFFROAD` is a vehicle avatar on the same 3R control chain: body, `F
 
 The model is `toy_offroad.gltf`: 36 nodes, 8 meshes, 792 triangles, 6 wheel joints.
 
+## Desktop gateway (MrHua)
+
+`mrhua.py serve` starts a local FastAPI gateway (default `33652`); the page entry is `/interface/web/mrhua/`. The shell is windowed: a launcher lays out every tool, the orb parks at the side, the chat window opens on demand, and each window remembers its own size and position. This track does not touch the engine core; the logic lives in `src/architecture/libertas/`.
+
+| Window | What works today |
+| --- | --- |
+| Chat | One message per round, streamed from `/api/chat/stream_token`; context is rebuilt from the memory store, and both sides are written back into it |
+| Quiet room | Disposable, full context, nothing on disk: persona first, then every round sends persona plus the entire history unchanged, with no truncation; closing the window, hitting 🔥 or reloading drops the session from memory, and the same id cannot be revived |
+| Dev tools · hashes | MD5/SHA1/SHA2 family; "recover" is dictionary matching only — pasted, local file, or a public list fetched at runtime, returning plaintext plus index and total, and the dictionary is never stored |
+| Dev tools · candidate sweep | Four rule kinds: numeric range, fixed-length charset, list, common paths; up to 250k candidates per run, up to 256 in flight; headers accept `{x}` (candidate) and `{ip}` (random address) templates; stops on the first hit and shows the raw response |
+| Read-only layer / scope | Allowlist first: whole-site path sweep, single requests with credentials, raw HTML, HTTP/2, matching against both body and headers; fingerprints checked against official NVD version ranges, and candidates queued for the ranking pass |
+
+Two limits, stated plainly. First, no matter how fast the sweep is, it leaves through one egress IP — a target that rate-limits on the real address still slows you down, and getting around that takes another egress, not more concurrency. Second, these capabilities only act on allowlisted assets you own; the allowlist is `D:\LibertasData\ctf_allow.json`, and credentials and flags never enter the repository.
+
 ## Quick checks
 
 Engine:
@@ -394,6 +412,19 @@ make run-disk
 
 `make run-disk` should print `fortunafs: mounted /disk, files 4` and then `fortuna> `. Use `make run` for the no-disk path. `make test` must print all three `OK` lines.
 
+Desktop gateway:
+
+```powershell
+cd D:\Aevum
+.\venv\Scripts\python.exe mrhua.py serve
+```
+
+```text
+http://127.0.0.1:33652/interface/web/mrhua/
+```
+
+After editing `app-shell.js` or anything under `partials/`, bump the version in `interface/web/mrhua/js/scripts.json`, or the browser keeps running the old script.
+
 ## Testing records
 
 Every kernel or Forge test leaves a record in [`TESTING.md`](TESTING.md): object under test, QEMU invocation, serial/bridge ports, steps, evidence from both QEMU VGA and Forge, conclusion and issues found.
@@ -414,4 +445,6 @@ Character models, textures and motions keep their original licenses. The code li
 - Fortuna usage and acceptance: `docs/fortuna/usage.md`
 - Fortuna task log and gap list: `docs/kernel/fortuna-tasks.md`
 - RV32 machine hardware route: `docs/kernel/fortuna-tiny.md`
+- Desktop gateway (Libertas) directory notes: `docs/libertas/README.md`
+- Gateway architecture and API: `docs/architecture/libertas.md`, `docs/api/libertas_api.md`
 - Directory boundaries: `STRUCTURE.md`

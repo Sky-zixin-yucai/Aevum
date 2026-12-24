@@ -80,6 +80,18 @@
                 </div>
                 <div id="dt-hash-output" style="padding:10px;background:#1e1e2e;border-radius:8px;font-family:'SF Mono',Menlo,monospace;font-size:0.8rem;color:#cdd6f4;word-break:break-all;min-height:60px;max-height:120px;overflow:auto;"></div>
                 <button id="dt-hash-copy" style="padding:6px;border:none;border-radius:6px;background:#3498db;color:#fff;cursor:pointer;font-size:0.8rem;">复制结果</button>
+                <!-- 还原：哈希不可逆，这里只拿外部候选逐条算一遍再比对，工具内不含任何口令数据 -->
+                <div style="border-top:1px solid #eee;padding-top:8px;display:flex;flex-direction:column;gap:6px;">
+                    <input type="text" id="dt-crack-hash" placeholder="要还原的哈希（32/40/64 位十六进制）" style="padding:6px 10px;border:1px solid #ddd;border-radius:8px;font-family:'SF Mono',Menlo,monospace;font-size:0.8rem;" />
+                    <div style="display:flex;gap:6px;">
+                        <button id="dt-crack-public" style="flex:1;padding:6px;border:none;border-radius:8px;background:var(--theme-primary);color:#fff;cursor:pointer;font-size:0.78rem;">常用表比对</button>
+                        <button id="dt-crack-toggle" style="flex:1;padding:6px;border:1px solid #ddd;border-radius:8px;background:#fff;color:#555;cursor:pointer;font-size:0.78rem;">我贴字典</button>
+                        <button id="dt-crack-file" style="flex:1;padding:6px;border:none;border-radius:8px;background:#27ae60;color:#fff;cursor:pointer;font-size:0.78rem;">本机文件</button>
+                    </div>
+                    <input type="text" id="dt-crack-path" placeholder="本机字典路径，如 D:\dict\pass.txt" style="padding:6px 10px;border:1px solid #ddd;border-radius:8px;font-family:'SF Mono',Menlo,monospace;font-size:0.78rem;" />
+                    <textarea id="dt-crack-dict" placeholder="一行一条，贴完点上面的「我贴字典」" style="display:none;height:70px;padding:8px;border:1px solid #ddd;border-radius:8px;font-family:'SF Mono',Menlo,monospace;font-size:0.78rem;resize:vertical;"></textarea>
+                    <div id="dt-crack-out" style="padding:8px;background:#f5f0fa;border-radius:8px;font-size:0.8rem;color:#555;min-height:34px;"></div>
+                </div>
             </div>
             <!-- JWT -->
             <div class="dt-panel" data-panel="jwt" style="flex:1;display:none;flex-direction:column;padding:12px;gap:8px;overflow:hidden;">

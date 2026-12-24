@@ -5,6 +5,7 @@
   "shell/dock.html",
   "shell/launcher.html",
   "windows/dialogue/chat.html",
+  "windows/dialogue/quiet.html",
   "windows/network/network-center.html",
   "windows/security/security-combat.html",
   "windows/network/mirror.html",

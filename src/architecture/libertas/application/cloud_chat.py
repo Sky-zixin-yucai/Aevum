@@ -314,6 +314,111 @@ def _split_thinking(raw: str):
     return thinking, body
 
 
+def chat_history(messages: List[Dict[str, str]], timeout: int = 180,
+                 quiet: bool = False) -> Dict[str, Any]:
+    """把一整段 messages 原样发给云端（多轮、不裁剪）。
+
+    与 chat_once 的区别只有两点：历史由调用方给全（不做首轮重算、不截断），
+    以及 quiet=True 时不写调用日志——净室对话靠它做到「本地不留痕迹」。
+    返回结构与 chat_once 一致，永不抛异常。
+    """
+    provider = _providers()[0]
+    endpoint, model, key = provider["endpoint"], provider["model"], provider["key"]
+    if _is_placeholder(key):
+        return {
+            "ok": False,
+            "kind": "no_key",
+            "error": "还没有配置可用的云端 API 密钥（设置 → 云端 API 密钥）。",
+            "endpoint": endpoint,
+            "model": model,
+        }
+    if not messages:
+        return {"ok": False, "kind": "empty", "error": "没有内容可发"}
+
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.7,
+        "stream": False,
+    }
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + key}
+
+    started = time.time()
+    if not quiet:
+        _log("云端多轮 ——> %s model=%s 轮数=%d" % (endpoint, model, len(messages)))
+    try:
+        import requests
+
+        response = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+    except Exception as exc:
+        if not quiet:
+            _record(False, "network", endpoint, model, started, str(exc))
+            _log("云端多轮 <—— 网络错误 %s" % exc)
+        return {
+            "ok": False,
+            "kind": "network",
+            "error": "连不上云端接口（%s）：%s" % (endpoint, exc),
+            "endpoint": endpoint,
+            "model": model,
+        }
+
+    elapsed_ms = (time.time() - started) * 1000
+    if not quiet:
+        _record(response.status_code < 400, str(response.status_code), endpoint, model, started,
+                "" if response.status_code < 400 else (response.text or "")[:200])
+
+    if response.status_code in (401, 403):
+        return {
+            "ok": False,
+            "kind": "auth",
+            "error": "云端接口拒绝了这把密钥（HTTP %s）。" % response.status_code,
+            "endpoint": endpoint,
+            "model": model,
+        }
+    if response.status_code >= 400:
+        snippet = (response.text or "")[:300].replace("\n", " ")
+        return {
+            "ok": False,
+            "kind": "http",
+            "error": "云端返回 HTTP %s：%s" % (response.status_code, snippet),
+            "endpoint": endpoint,
+            "model": model,
+        }
+
+    try:
+        data = response.json()
+        message = data["choices"][0]["message"]
+        raw_text = message.get("content") or ""
+        reasoning = str(message.get("reasoning_content") or "").strip()
+    except Exception:
+        snippet = (response.text or "")[:300].replace("\n", " ")
+        return {
+            "ok": False,
+            "kind": "bad_response",
+            "error": "云端回了内容但不像 OpenAI 格式：%s" % snippet,
+            "endpoint": endpoint,
+            "model": model,
+        }
+
+    thinking, body = _split_thinking(raw_text)
+    if not thinking and reasoning:
+        thinking = reasoning
+    if not body:
+        body = str(raw_text or "").strip()
+
+    if not quiet:
+        _log("云端多轮 <—— HTTP %s %.0fms 正文%d字" % (response.status_code, elapsed_ms, len(body)))
+    return {
+        "ok": True,
+        "text": body,
+        "thinking": thinking,
+        "endpoint": endpoint,
+        "model": model,
+        "elapsed_ms": int(elapsed_ms),
+        "sources": [],
+    }
+
+
 def chat_once(user_text: str, system_prompt: str = "", timeout: int = 90,
               want_thinking: bool = True, allow_web: bool = True) -> Dict[str, Any]:
     """发一次云端对话。

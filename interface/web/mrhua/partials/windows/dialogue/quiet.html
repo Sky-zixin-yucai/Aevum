@@ -1,0 +1,66 @@
+    <!-- 净室对话：一次性、整段上下文、本地不留痕。人格先定，聊完即焚。 -->
+    <div class="window" id="win-quiet" data-window="quiet"
+         style="width:820px;height:640px;top:50%;left:50%;transform:translate(-50%,-50%);">
+        <div class="window-header">
+            <span class="title">🫧 净室对话 · 一次性</span>
+            <div class="window-controls">
+                <button class="btn-quiet-burn" title="烧掉这次对话（内存里也删掉）"
+                        style="border:none;background:none;cursor:pointer;font-size:0.85rem;padding:2px 8px;border-radius:6px;color:#c0392b;">🔥</button>
+                <button class="btn-minimize" title="最小化">─</button>
+                <button class="btn-maximize" title="最大化">☐</button>
+                <button class="btn-close" title="关闭">✕</button>
+            </div>
+        </div>
+        <div class="window-body" style="display:flex;flex-direction:column;flex:1;min-height:0;padding:0;">
+
+            <!-- 第一屏：定人格 -->
+            <div id="quiet-setup" style="flex:1;overflow-y:auto;padding:18px 20px;">
+                <div style="font-size:0.9rem;color:#555;line-height:1.7;margin-bottom:12px;">
+                    这间房间不留东西：<b>不写记忆、不写对话记录、不存本地</b>，
+                    关窗或点 🔥 就在后端内存里一起删掉。
+                    <br>上下文是整段发出去的——<b>不截断、不摘要</b>，所以轮数越多越慢。
+                </div>
+                <div style="font-size:0.82rem;color:#888;margin:4px 0 6px;">人格（给模型的第一句话，可以留空）</div>
+                <div id="quiet-presets" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+                    <button type="button" class="quiet-chip" data-persona="">留空</button>
+                    <button type="button" class="quiet-chip" data-persona="你说话温和、直接，先把话听完再答，不堆术语。">温和</button>
+                    <button type="button" class="quiet-chip" data-persona="你像个工程师：给方案、给步骤、少寒暄，能落地优先。">工程师</button>
+                    <button type="button" class="quiet-chip" data-persona="你像个审阅者：先找漏洞再给结论，指出风险时说明依据。">审阅者</button>
+                    <button type="button" class="quiet-chip" data-persona="你只答被问到的范围，不加解释，不主动扩展。">只答所问</button>
+                </div>
+                <textarea id="quiet-persona" rows="5"
+                          placeholder="例：你在扮演一位 1990 年代的硬件维修师，说话短，不用比喻。"
+                          style="width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #ddd;border-radius:12px;font-size:13px;line-height:1.6;font-family:inherit;resize:vertical;outline:none;"></textarea>
+                <div style="display:flex;align-items:center;gap:12px;margin-top:14px;">
+                    <button id="quiet-start" style="padding:10px 22px;border:none;border-radius:24px;background:var(--theme-primary);color:#fff;font-weight:600;cursor:pointer;">开一间</button>
+                    <span id="quiet-note" style="font-size:0.8rem;color:#999;"></span>
+                </div>
+            </div>
+
+            <!-- 第二屏：聊 -->
+            <div id="quiet-room" style="display:none;flex:1;min-height:0;flex-direction:column;">
+                <div id="quiet-meta" style="padding:6px 16px;font-size:0.76rem;color:#999;border-bottom:1px solid #eee;background:#fafafa;"></div>
+                <div id="quiet-messages" style="flex:1;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:10px;"></div>
+                <div style="padding:10px 14px 14px;border-top:1px solid #eee;display:flex;gap:8px;align-items:flex-end;">
+                    <textarea id="quiet-input" rows="1" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"
+                              style="flex:1;resize:none;max-height:120px;min-height:40px;line-height:20px;padding:10px 14px;border:1px solid #ddd;border-radius:22px;font-size:14px;font-family:inherit;outline:none;overflow-y:auto;"></textarea>
+                    <button id="quiet-send" style="padding:10px 18px;border:none;border-radius:30px;background:var(--theme-primary);color:#fff;cursor:pointer;font-weight:600;">发送</button>
+                    <button id="quiet-stop" style="display:none;padding:10px 18px;border:none;border-radius:30px;background:var(--theme-accent);color:#fff;cursor:pointer;font-weight:600;">⏹ 停止</button>
+                </div>
+            </div>
+        </div>
+        <div class="window-resize-handle"></div>
+    </div>
+    <style>
+        #quiet-presets .quiet-chip{border:1px solid #dfe3e8;background:#fff;color:#555;border-radius:16px;
+            padding:5px 12px;font-size:0.8rem;cursor:pointer;}
+        #quiet-presets .quiet-chip.on{background:var(--theme-primary);border-color:var(--theme-primary);color:#fff;}
+        #quiet-messages .q-msg{max-width:86%;padding:9px 13px;border-radius:12px;font-size:13.5px;
+            line-height:1.65;white-space:pre-wrap;word-break:break-word;}
+        #quiet-messages .q-me{align-self:flex-end;background:var(--theme-primary);color:#fff;}
+        #quiet-messages .q-ai{align-self:flex-start;background:#f2f4f7;color:#222;}
+        #quiet-messages .q-sys{align-self:center;font-size:0.78rem;color:#a00;background:#fff4f4;
+            border:1px solid #f3d5d5;border-radius:8px;padding:6px 10px;}
+        #quiet-messages .q-think{align-self:flex-start;font-size:0.76rem;color:#8e7cc3;background:#f7f4ff;
+            border-radius:8px;padding:5px 9px;max-width:80%;}
+    </style>
