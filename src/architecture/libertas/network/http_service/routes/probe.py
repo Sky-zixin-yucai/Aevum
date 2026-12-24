@@ -32,12 +32,14 @@ import base64
 import hashlib
 import html
 import ipaddress
+import itertools
 import json
 import os
 import re
 import socket
 import threading
 import time
+import zlib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -169,6 +171,196 @@ PATH_GROUPS: List[Tuple[str, List[Tuple[str, str, str]]]] = [
         ("/login", "info", "登录页存在：记录入口，不尝试口令"),
     ]),
 ]
+
+# ---------------------------------------------------------------- 目录名 × 常见后缀
+# 只列目录项（/admin/）会漏掉 admin.php 这种带扩展名的入口——实测过一道题，
+# 54 条全 404，真正的入口是 /admin.php。这里按「常见文件名前缀 × 常见后缀」补一层，
+# 数量必须收敛：不加词表、不做并发穷举，只把真实站点上高频出现的组合列出来。
+_SUFFIX_STEMS: List[Tuple[str, str]] = [
+    ("admin", "medium"), ("index", "low"), ("login", "info"), ("config", "high"),
+    ("flag", "high"), ("secret", "high"), ("backup", "high"), ("upload", "medium"),
+    ("api", "info"), ("info", "medium"), ("user", "low"), ("db", "high"),
+    ("download", "low"), ("test", "low"), ("data", "medium"), ("manage", "low"),
+]
+_SUFFIXES: List[Tuple[str, str]] = [
+    (".php", "带扩展名的入口可读：目录清单里通常没有这一条"),
+    ("/", "同名目录可列举或可访问"),
+]
+
+
+def _suffix_group() -> List[Tuple[str, str, str]]:
+    """把上面的前缀与后缀拼成路径条目；同一路径只留第一次出现。"""
+    rows: List[Tuple[str, str, str]] = []
+    seen = {p for _, items in PATH_GROUPS for p, _, _ in items}
+    for stem, level in _SUFFIX_STEMS:
+        for suffix, why in _SUFFIXES:
+            path = "/" + stem + suffix
+            if path in seen:
+                continue
+            seen.add(path)
+            rows.append((path, level, "%s 可访问：%s" % (path, why)))
+    # 只对入口文件补备份变体：目录的备份没有意义，穷举所有组合会变成暴力扫描
+    for stem in ("index", "admin", "config", "flag"):
+        for suffix, why in ((".php.bak", "源码备份可读：手工改文件留下的 .bak"),
+                            (".php~", "编辑器备份文件可读"),
+                            (".php.swp", "vim 交换文件可读：能还原编辑中的源码"),
+                            (".php.txt", "源码被当成文本保存，可直接读"),
+                            (".php.old", "旧版本源码可读")):
+            path = "/" + stem + suffix
+            if path in seen:
+                continue
+            seen.add(path)
+            rows.append((path, "high", "%s 可访问：%s" % (path, why)))
+    return rows
+
+
+PATH_GROUPS.append(("目录名 + 常见后缀", _suffix_group()))
+
+# ---------------------------------------------------------------- 遍历规则（只生成候选，不发请求）
+# 这里只有“结构规则”：范围、步长、长度、字符集、清单。模块内不含任何口令/账号词表，
+# 需要具体内容时由调用方把行贴进来（kind=list），或在 pre=/post= 里自己拼。
+_RULE_CAP_DEFAULT = 200
+_RULE_CAP_MAX = 10000
+
+
+def _rule_charset(tokens: str, lo: int, hi: int, pad: int, step: int) -> List[str]:
+    """字符集按长度展开：charset:0369 len=4 → 0000…9999。"""
+    out: List[str] = []
+    if lo < 1:
+        lo = 1
+    for ln in range(lo, hi + 1):
+        for combo in itertools.product(tokens, repeat=ln):
+            out.append("".join(combo))
+    return out
+
+
+def _rule_seq(spec: str) -> List[str]:
+    """seq:a-z / seq:0-9 / seq:A-Z。"""
+    if len(spec) != 3 or spec[1] != "-":
+        raise ValueError("seq 要写成 a-z")
+    a, b = ord(spec[0]), ord(spec[2])
+    if b < a:
+        raise ValueError("seq 范围反了")
+    if b - a > 200:
+        raise ValueError("seq 范围太宽")
+    return [chr(c) for c in range(a, b + 1)]
+
+
+def _parse_rule(spec: str, lines: Optional[List[str]] = None,
+                cap: int = _RULE_CAP_DEFAULT) -> Dict[str, Any]:
+    """一行规则 → 候选列表。语法：
+
+    num:1-100            数字范围
+    num:1-9999 step2     带步长
+    num:1-100 pad3       补零到 3 位
+    charset:0369 len=4   字符集按长度展开（len=1-3 表示 1 到 3 位）
+    seq:a-z              单字符序列
+    paths                内置常见路径清单
+    list                 用 lines（每行一条）
+    额外修饰：pre=<前缀> post=<后缀>（拼在每条候选前后）
+    """
+    spec = str(spec or "").strip()
+    if not spec:
+        raise ValueError("规则是空的，例如 num:1-100")
+    parts = spec.split()
+    head = parts[0]
+    kind, _, arg = head.partition(":")
+    kind = kind.lower()
+    mods: Dict[str, str] = {}
+    for token in parts[1:]:
+        k, eq, v = token.partition("=")
+        if not eq:
+            # 也接受 pad3 / step2 这种省等号的写法
+            m = re.fullmatch(r"(step|pad|len)(\d+)", token, re.IGNORECASE)
+            if m:
+                mods[m.group(1).lower()] = m.group(2)
+                continue
+            raise ValueError("修饰项要写成 k=v：%s" % token)
+        mods[k.lower()] = v
+
+    cap = max(1, min(int(cap or _RULE_CAP_DEFAULT), _RULE_CAP_MAX))
+    raw: List[str] = []
+
+    if kind == "num":
+        if "-" not in arg:
+            raise ValueError("num 要写成 1-100")
+        lo_s, _, hi_s = arg.partition("-")
+        lo, hi = int(lo_s), int(hi_s)
+        if hi < lo:
+            raise ValueError("num 范围反了")
+        step = int(mods.get("step") or 1)
+        if step < 1:
+            raise ValueError("step 至少 1")
+        pad = int(mods.get("pad") or 0)
+        total = (hi - lo) // step + 1
+        for i in range(lo, hi + 1, step):
+            if len(raw) >= cap:
+                break
+            raw.append(str(i).zfill(pad) if pad else str(i))
+        return _rule_result(spec, kind, {"from": lo, "to": hi, "step": step, "pad": pad},
+                            raw, total, cap, mods)
+    if kind == "charset":
+        chars = arg
+        if not chars:
+            raise ValueError("charset 后面要跟字符，例如 charset:0369")
+        if len(chars) > 40:
+            raise ValueError("字符集太长（上限 40 个字符）")
+        len_spec = mods.get("len") or "1"
+        if "-" in len_spec:
+            lo_s, _, hi_s = len_spec.partition("-")
+            lo, hi = int(lo_s), int(hi_s)
+        else:
+            lo = hi = int(len_spec)
+        if hi < lo:
+            raise ValueError("len 范围反了")
+        if hi > 6:
+            raise ValueError("len 上限 6 位")
+        total = sum(len(chars) ** n for n in range(max(lo, 1), hi + 1))
+        for ln in range(max(lo, 1), hi + 1):
+            if len(raw) >= cap:
+                break
+            for combo in itertools.product(chars, repeat=ln):
+                if len(raw) >= cap:
+                    break
+                raw.append("".join(combo))
+        return _rule_result(spec, kind, {"charset": chars, "len_from": lo, "len_to": hi},
+                            raw, total, cap, mods)
+    if kind == "seq":
+        seq = _rule_seq(arg)
+        return _rule_result(spec, kind, {"from": arg[:1], "to": arg[2:]}, seq, len(seq), cap, mods)
+    if kind == "paths":
+        items = ["".join((p,)) for _, group in PATH_GROUPS for p, _, _ in group]
+        return _rule_result(spec, kind, {"source": "内置常见路径"}, items, len(items), cap, mods)
+    if kind == "list":
+        items: List[str] = []
+        for row in ([str(x).strip() for x in (lines or [])] +
+                    ([x.strip() for x in re.split(r"[,，]", arg) if x.strip()] if arg else [])):
+            if row and row not in items:
+                items.append(row)
+        if not items:
+            raise ValueError("list 后面要跟内容：list:a,b,c 或 list + 贴入的行")
+        return _rule_result(spec, kind, {"source": "list，%d 条" % len(items)}, items, len(items), cap, mods)
+    raise ValueError("不认识的规则：%s" % kind)
+
+
+def _rule_result(spec: str, kind: str, params: Dict[str, Any], tokens: List[str],
+                 total: int, cap: int, mods: Dict[str, str]) -> Dict[str, Any]:
+    pre = mods.get("pre") or ""
+    post = mods.get("post") or ""
+    items = [pre + t + post for t in tokens]
+    return {
+        "rule": spec,
+        "kind": kind,
+        "params": params,
+        "total": total,
+        "cap": cap,
+        "truncated": total > cap or len(items) >= cap and total > len(items),
+        "count": len(items),
+        "shown": items[:20],
+        "tail": items[-3:] if len(items) > 3 else [],
+        "_all": items,
+    }
+
 
 # ---------------------------------------------------------------- 识别规则
 # 平台前缀不只有 flag/ctf：NSSCTF{}、DASCTF{}、hgame{} 都是真 flag。
@@ -615,6 +807,123 @@ def _fetch(url: str, method: str = "GET", headers: Optional[Dict[str, str]] = No
         }
 
 
+def _inflate_any(raw: bytes) -> bytes:
+    """按 zlib 与裸 deflate 各试一次，解不开就返回空。"""
+    for wbits in (15, -15):
+        try:
+            return zlib.decompress(raw, wbits)
+        except Exception:
+            continue
+    return b""
+
+
+def _obj_path(sha: str) -> str:
+    """四十位十六进制 → 对象在仓库里的相对地址（前两位做目录）。"""
+    return ".git/objects/%s/%s" % (sha[:2], sha[2:])
+
+
+def _git_obj_view(raw: bytes) -> str:
+    """二进制回包若是一个 git 对象（zlib 流），按字节展开成人能读的样子。
+
+    首行是对象头（``tree 37`` / ``commit 155`` / ``blob 195``），tree 的每个条目
+    给「模式 文件名 四十位十六进制」。其余二进制（图片、压缩包）不给文本，返回空。
+    这里不猜内容，只把字节按 git 的存储格式切开。
+    """
+    blob = _inflate_any(raw)
+    if not blob:
+        return ""
+    head, sep, body = blob.partition(b"\x00")
+    if not sep:
+        return ""
+    kind = head.split(b" ", 1)[0] if head else b""
+    if kind == b"tree":
+        out = [head.decode("latin-1")]
+        paths = []
+        i = 0
+        while i < len(body):
+            sp = body.find(b" ", i)
+            nul = body.find(b"\x00", sp + 1) if sp >= 0 else -1
+            if sp < 0 or nul < 0 or len(body) < nul + 21:
+                break
+            mode = body[i:sp].decode("latin-1")
+            name = body[sp + 1:nul].decode("latin-1")
+            sha = body[nul + 1:nul + 21].hex()
+            out.append("%s %s %s" % (mode, name, sha))
+            paths.append(_obj_path(sha))
+            i = nul + 21
+        return "\n".join(out + paths)
+    if kind in (b"commit", b"blob", b"tag"):
+        text = head.decode("latin-1") + "\n" + body.decode("utf-8", "replace")
+        if kind == b"commit":
+            m = re.search(rb"(?m)^tree ([0-9a-f]{40})$", body)
+            if m:
+                text += "\n" + _obj_path(m.group(1).decode())
+        return text
+    return ""
+
+
+def _hg_view(raw: bytes) -> str:
+    """二进制回包若是 Mercurial 的 revlog（``.hg/store/*.i``），取第一条索引项解出来。
+
+    格式：文件头 4 字节版本，随后每条索引项 64 字节（偏移 6 + 标志 2 + 压缩长 4 +
+    原始长 4 + base 4 + link 4 + 父1 20 + 父2 20），正文紧跟在所有索引项之后。
+    hg 压缩没省下空间时存的是 ``u`` + 原文（比原文多一字节），否则是 zlib 流。
+    """
+    if len(raw) < 68 or raw[:4] != b"\x00\x01\x00\x01":
+        return ""
+    clen = int.from_bytes(raw[8:12], "big")
+    ulen = int.from_bytes(raw[12:16], "big")
+    if clen <= 0 or 64 + clen > len(raw) or ulen > 64 * 1024 * 1024:
+        return ""
+    data = raw[64:64 + clen]
+    try:
+        if data[:1] == b"u":
+            text = data[1:]
+        else:
+            text = zlib.decompress(data)
+    except Exception:
+        return ""
+    return text.decode("utf-8", "replace")
+
+
+def _tar_view(raw: bytes) -> str:
+    """二进制回包若是 gzip 压缩的 tar（站点备份常见），逐成员列出名字与正文。
+
+    只做两件事：gunzip（zlib wbits=47 认 gzip 头）和按 512 字节块读 tar 头。
+    成员是文本就原样贴出来，是二进制只报名字与长度——不猜内容。
+    """
+    if raw[:2] != b"\x1f\x8b":
+        return ""
+    try:
+        blob = zlib.decompress(raw, 47)
+    except Exception:
+        return ""
+    out: List[str] = []
+    i = 0
+    while i + 512 <= len(blob):
+        head = blob[i:i + 512]
+        if not head.strip(b"\x00"):
+            break
+        name = head[0:100].split(b"\x00")[0].decode("utf-8", "replace")
+        try:
+            size = int((head[124:136].split(b"\x00")[0].strip() or b"0"), 8)
+        except ValueError:
+            break
+        typ = head[156:157]
+        data = blob[i + 512:i + 512 + size]
+        if typ in (b"0", b"\x00") and size:
+            try:
+                body = data.decode("utf-8")
+                textual = True
+            except UnicodeDecodeError:
+                body = data.decode("utf-8", "replace")
+                textual = all((31 < ord(ch) < 127) or ch in "\r\n\t" for ch in body)
+            out.append("== %s (%d 字节)" % (name, size))
+            out.append(body if textual else "（二进制，不给内容）")
+        i += 512 + ((size + 511) // 512) * 512
+    return "\n".join(out)
+
+
 def _plain(body: str) -> str:
     """把回包压成人能读的纯文本：换行标签保留为换行，其余标签去掉，实体还原。"""
     text = body or ""
@@ -775,6 +1084,172 @@ async def path_groups(request: Request):
             "count": sum(len(items) for _, items in PATH_GROUPS)}
 
 
+@router.post("/tools/gen_candidates")
+async def gen_candidates(request: Request):
+    """一行遍历规则 → 候选清单（只生成，不发请求）。"""
+    if _current_user(request) is None:
+        return _unauthorized()
+    try:
+        payload: Dict[str, Any] = await request.json()
+    except Exception:
+        payload = {}
+    payload = payload or {}
+    spec = str(payload.get("rule") or "").strip()
+    lines = payload.get("lines") if isinstance(payload.get("lines"), list) else None
+    try:
+        cap = int(payload.get("cap") or _RULE_CAP_DEFAULT)
+    except (TypeError, ValueError):
+        cap = _RULE_CAP_DEFAULT
+    started = time.time()
+    try:
+        result = _parse_rule(spec, lines, cap)
+    except ValueError as exc:
+        return JSONResponse({"success": False, "error": str(exc)}, status_code=400)
+    result["success"] = True
+    result["took_ms"] = int((time.time() - started) * 1000)
+    return result
+
+
+@router.post("/tools/rule_sweep")
+async def rule_sweep(request: Request):
+    """把一条遍历规则打到目标上：候选由规则生成，内容由调用方提供。
+
+    判定不靠状态码：先看有没有命中 expect，再看谁的响应跟"多数派"不一样。
+    """
+    if _current_user(request) is None:
+        return _unauthorized()
+    try:
+        payload: Dict[str, Any] = await request.json()
+    except Exception:
+        payload = {}
+    payload = payload or {}
+
+    target = str(payload.get("target") or "").strip()
+    if not target:
+        return JSONResponse({"success": False, "error": "缺少 target"}, status_code=400)
+    if "://" not in target:
+        target = "http://" + target
+    parts = urllib.parse.urlsplit(target)
+    base = "%s://%s" % (parts.scheme, parts.netloc)
+    path = parts.path or str(payload.get("path") or "")
+    query = ("?" + parts.query) if parts.query else ""
+    allowed, why = _url_allowed(base)
+    if not allowed:
+        return JSONResponse({"success": False, "error": why}, status_code=403)
+
+    rule = str(payload.get("rule") or "").strip()
+    lines = payload.get("lines") if isinstance(payload.get("lines"), list) else None
+    try:
+        cap = int(payload.get("cap") or _RULE_CAP_DEFAULT)
+    except (TypeError, ValueError):
+        cap = _RULE_CAP_DEFAULT
+    try:
+        parsed = _parse_rule(rule, lines, cap)
+    except ValueError as exc:
+        return JSONResponse({"success": False, "error": str(exc)}, status_code=400)
+
+    tokens = parsed.get("_all") or parsed["shown"]
+    if not tokens:
+        return JSONResponse({"success": False, "error": "没生成候选"}, status_code=400)
+
+    method = str(payload.get("method") or "GET").upper()
+    if method not in ("GET", "POST", "PUT", "DELETE"):
+        method = "GET"
+    body_tpl = str(payload.get("body") or "")
+    headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else None
+    expect = str(payload.get("expect") or "").strip()
+    basic_user = str(payload.get("basic_user") or "").strip()
+    basic_pass = str(payload.get("basic_pass") or "").strip()
+    stop_on_hit = bool(payload.get("stop_on_hit", True))
+    try:
+        workers = int(payload.get("concurrency") or 1)
+    except (TypeError, ValueError):
+        workers = 1
+    workers = max(1, min(workers, 8))
+
+    started = time.time()
+    rows: List[Dict[str, Any]] = []
+
+    def build_url(token: str) -> str:
+        # 目标里写了 {x} 就按模板替换；候选本身是路径（/xxx）就直接拼在站点根上
+        if "{x}" in target:
+            return target.replace("{x}", urllib.parse.quote(str(token), safe="/?&=.%:"))
+        if str(token).startswith("/"):
+            return base + str(token)
+        return base + path + query
+
+    def one(token: str) -> Dict[str, Any]:
+        url = build_url(token)
+        body = None
+        if method != "GET":
+            body = body_tpl.replace("{x}", str(token)).encode()
+        use_headers = headers
+        if basic_user:
+            secret = basic_pass.replace("{x}", str(token)) if basic_pass else str(token)
+            raw_auth = ("%s:%s" % (basic_user, secret)).encode()
+            use_headers = dict(headers or {})
+            use_headers["Authorization"] = "Basic " + base64.b64encode(raw_auth).decode()
+        probe = _fetch(url, method=method, headers=use_headers, body=body)
+        text = probe.get("text") or ""
+        flags = _find_flags(text) if expect else _find_flags(text)
+        hit = bool(expect) and expect in text
+        return {
+            "value": token,
+            "status": probe.get("status") or 0,
+            "len": probe.get("len") or 0,
+            "hash": probe.get("hash") or "",
+            "ms": probe.get("elapsed_ms") or 0,
+            "expect_hit": hit,
+            "flags": flags[:2],
+            "error": probe.get("error") or "",
+        }
+
+    stopped = False
+    if workers == 1:
+        for token in tokens:
+            row = one(token)
+            rows.append(row)
+            if stop_on_hit and (row["expect_hit"] or row["flags"]):
+                stopped = True
+                break
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for row in pool.map(one, tokens):
+                rows.append(row)
+                if stop_on_hit and (row["expect_hit"] or row["flags"]):
+                    stopped = True
+                    break
+
+    # 多数派 = 常态响应；跟它不一样的就是值得看的
+    buckets: Dict[str, int] = {}
+    for row in rows:
+        key = "%s|%s" % (row["status"], row["hash"] or row["len"])
+        buckets[key] = buckets.get(key, 0) + 1
+    common = max(buckets, key=buckets.get) if buckets else ""
+    hits: List[Dict[str, Any]] = []
+    for row in rows:
+        key = "%s|%s" % (row["status"], row["hash"] or row["len"])
+        if row["expect_hit"] or row["flags"] or key != common:
+            row["why"] = ("命中判定条件" if row["expect_hit"] else
+                          ("响应里读到 flag" if row["flags"] else "响应与常态不同"))
+            hits.append(row)
+    hits.sort(key=lambda r: (0 if r["expect_hit"] else (1 if r["flags"] else 2)))
+
+    return {
+        "success": True,
+        "rule": parsed["rule"],
+        "target": base + path,
+        "method": method,
+        "attempts": len(rows),
+        "total": parsed["total"],
+        "stopped": stopped,
+        "common": common,
+        "hits": hits[:20],
+        "hit_count": len(hits),
+        "took_ms": int((time.time() - started) * 1000),
+    }
+
+
 @router.post("/tools/exposure_sweep")
 async def exposure_sweep(request: Request):
     """只读一遍扩展路径清单，命中后限字读内容并识别。"""
@@ -799,10 +1274,10 @@ async def exposure_sweep(request: Request):
         return JSONResponse({"success": False, "error": why}, status_code=403)
 
     try:
-        max_paths = int(payload.get("max_paths") or 60)
+        max_paths = int(payload.get("max_paths") or 130)
     except (TypeError, ValueError):
-        max_paths = 60
-    max_paths = max(1, min(max_paths, 120))
+        max_paths = 130
+    max_paths = max(1, min(max_paths, 240))
     prefixes = payload.get("flag_prefixes") if isinstance(payload.get("flag_prefixes"), list) else None
 
     flat: List[Tuple[str, str, str, str]] = []
@@ -952,6 +1427,16 @@ async def request_once(request: Request):
                 _looks_binary = True
         if _looks_binary:
             body_b64 = base64.b64encode(_raw_bytes[:_BODY_CAP]).decode("ascii")
+    # 二进制回包按 UTF-8 解码只会剩乱码（非法字节被 ignore 掉，NUL 也没了）。
+    # 认得出是 git 对象（zlib 流）就按字节切开给一份可读的，前端优先显示它。
+    body_obj = ""
+    if body_b64:
+        try:
+            body_obj = (_git_obj_view(_raw_bytes[:_BODY_CAP])
+                        or _hg_view(_raw_bytes[:_BODY_CAP])
+                        or _tar_view(_raw_bytes[:_BODY_CAP]))
+        except Exception:
+            body_obj = ""
     # 响应头也是证据：有的题把答案写在 header（自定义头、Location），正文只有一句问话
     hdr_pairs = probe.get("headers") or []
     hdr_blob = "\n".join("%s: %s" % (k, v) for k, v in hdr_pairs)
@@ -1034,6 +1519,9 @@ async def request_once(request: Request):
         # 二进制回包（.git 对象、图片、压缩包）按 UTF-8 解码会丢字节，
         # 光靠转义文本没法还原。这里额外给一份 base64 原件，让「拿到字节」这件事成立。
         "body_b64": body_b64,
+        # git 对象按字节展开后的可读形态（tree 条目带四十位十六进制 SHA）；
+        # 不是 git 对象时为空串，前端仍按原来的正文块显示。
+        "body_obj": body_obj,
         # 实际用的是哪个协议：有的靶点只认 HTTP/2，1.1 只回一句话
         "proto": probe.get("proto") or ("h2" if payload.get("http2") else "h1.1"),
         "error": probe.get("error") or "",

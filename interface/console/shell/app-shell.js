@@ -8420,6 +8420,12 @@ const results = asArray(data.results || data.memories);
                             ).arrayBuffer();
                             let txt = new TextDecoder('utf-8').decode(new Uint8Array(buf));
                             show('🔓 解压成功（' + tries[i][1] + '，' + buf.byteLength + ' 字节）', txt.slice(0, 8000));
+                            const ob = new Uint8Array(buf);
+                            if (ob.length > 20 && (txt.indexOf('tree ') === 0 || txt.indexOf('commit ') === 0 || txt.indexOf('blob ') === 0)) {
+                                const hx = Array.prototype.map.call(ob.slice(-20), function(b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+                                const pre0 = box.querySelector('div:last-child');
+                                if (pre0) pre0.textContent += '\n' + hx;
+                            }
                             return;
                         } catch (e) { /* 换下一种 */ }
                     }
@@ -11888,7 +11894,7 @@ const results = asArray(data.results);
             //   有接口的 → 直接出卡（不经过模型，不花钱，也不给模型编的空间）；
             //   没接口的 → 不假装，从菜单撤下并在 /帮助 里写明为什么。
             const SLASH_HELP_ROWS = [
-                {cmd: '/读取 <目标>', desc: '只读读一遍 54 条路径，命中后读内容认 flag/凭据，卡里可发单步请求', on: true},
+                {cmd: '/读取 <目标>', desc: '只读读一遍常见路径（含目录名+后缀），命中后读内容认 flag/凭据，卡里可发单步请求', on: true},
                 {cmd: '/瞄准 <目标>', desc: '只读查一遍目标，出有依据的问题清单', on: true},
                 {cmd: '/网页 <网址>', desc: '内置浏览器打开', on: true},
                 {cmd: '/采集 <网址或关键词>', desc: '采到知识库', on: true},
@@ -12125,7 +12131,7 @@ const results = asArray(data.results);
             }
 
             // ---------------------------------------------------------------- 只读读取层
-            // /读取 目标：把 54 条路径的普查结果画成卡，命中项直接带内容片段；
+            // /读取 目标：把常见路径的普查结果画成卡，命中项直接带内容片段；
             // 卡里再嵌一个"单步请求"表单——改哪个字段、用谁的凭据、什么算命中，
             // 全由人填，工具只发一次、只对比。这是越权类题目的作业面。
             const PROBE_LEVEL_STYLE = {
@@ -12232,8 +12238,20 @@ const results = asArray(data.results);
                 if (d.leftover && d.leftover.length) lines.push('<div style="color:#d4380d;">不该出现却出现了：' + slashEscape(d.leftover.join('、')) + '</div>');
                 if (d.flags && d.flags.length) lines.push('<div style="color:#cf1322;">读到疑似 flag：<b>' + slashEscape(d.flags.join(' / ')) + '</b></div>');
                 if (d.creds && d.creds.length) lines.push('<div style="color:#d4380d;">疑似凭据：' + slashEscape(d.creds.join('　')) + '</div>');
-                if (d.snippet) lines.push('<div style="font-size:0.72rem;color:#8c8c8c;margin-top:2px;word-break:break-all;">'
+                if (d.snippet && !d.body_obj) lines.push('<div style="font-size:0.72rem;color:#8c8c8c;margin-top:2px;word-break:break-all;">'
                                           + slashEscape(d.snippet) + '</div>');
+                // 二进制回包（.git 对象）按 UTF-8 解码只剩乱码：有 body_obj 就显示
+                // 按字节切开的那份，乱码正文整块不出现。
+                if (d.body_obj) {
+                    lines.push('<details open style="margin-top:4px;border:1px solid #f0f0f0;border-radius:6px;'
+                               + 'background:#fff;padding:4px 6px;">'
+                               + '<summary style="cursor:pointer;font-size:0.74rem;color:#6a4c93;outline:none;">'
+                               + '解压后 ' + (d.bytes || 0) + ' 字节　点开收</summary>'
+                               + '<pre style="margin:4px 0 0;max-height:300px;overflow:auto;white-space:pre-wrap;'
+                               + 'word-break:break-all;font-size:0.72rem;line-height:1.45;'
+                               + 'background:#fafafa;color:#262626;font-family:ui-monospace,Menlo,Consolas,monospace;">'
+                               + slashEscape(d.body_obj) + '</pre></details>');
+                }
                 // 响应头往往才是答案所在（自定义头、Location）；默认展开，
                 // 省得人以为"正文只有一句话"就等于没有。
                 if (d.resp_headers && d.resp_headers.length) {
@@ -12251,7 +12269,7 @@ const results = asArray(data.results);
                 // 整段回包：源码泄漏类题目，只有读代码才知道下一步看哪个文件。
                 // 优先给人去标签后的纯文本（靶点回包常是彩色高亮 HTML），
                 // 原文仍留一份在下面，谁要看原始字节就点开。
-                if (d.body_text) {
+                if (d.body_text && !d.body_obj) {
                     const shown = d.body_plain || d.body_text;
                     const stripped = shown !== d.body_text;
                     const head = '<summary style="cursor:pointer;font-size:0.74rem;color:#6a4c93;outline:none;">'
@@ -12286,11 +12304,382 @@ const results = asArray(data.results);
                 return html;
             }
 
+            // 遍历卡片：预设点选 → 填目标 → 开始跑。规则串只在内部生成，不要求手打。
+            const RULE_PRESETS = [
+                {id: 'n100', label: '数字 1-100', kind: 'num', from: 1, to: 100, step: 1, pad: 0},
+                {id: 'n1000', label: '数字 1-1000', kind: 'num', from: 1, to: 1000, step: 1, pad: 0},
+                {id: 'n4', label: '4 位纯数字', kind: 'charset', charset: '0123456789', len: 4},
+                {id: 'n6', label: '6 位纯数字', kind: 'charset', charset: '0123456789', len: 6},
+                {id: 'lower', label: '小写字母', kind: 'seq', seq: 'a-z'},
+                {id: 'paths', label: '常见路径', kind: 'paths'},
+                {id: 'list', label: '我贴清单', kind: 'list'}
+            ];
+            const RULE_CAP = 200;
+            const RULE_RECENT_KEY = 'mrhua.ruleRecent';
+
+            function ruleStateFromPreset(p) {
+                return {
+                    kind: p.kind,
+                    from: p.from || 1, to: p.to || 100, step: p.step || 1, pad: p.pad || 0,
+                    charset: p.charset || '0123456789', len: p.len || 4,
+                    seq: p.seq || 'a-z', pre: '', post: '', lines: '', preset: p.id
+                };
+            }
+
+            function ruleSpecOf(st) {
+                const wrap = (st.pre ? ' pre=' + st.pre : '') + (st.post ? ' post=' + st.post : '');
+                if (st.kind === 'num') return 'num:' + st.from + '-' + st.to + ' step=' + st.step + ' pad=' + st.pad + wrap;
+                if (st.kind === 'charset') return 'charset:' + st.charset + ' len=' + st.len + wrap;
+                if (st.kind === 'seq') return 'seq:' + st.seq + wrap;
+                if (st.kind === 'paths') return 'paths' + wrap;
+                return 'list:' + ruleLinesOf(st).join(',') + wrap;
+            }
+
+            function ruleLinesOf(st) {
+                const arr = String(st.lines || '').split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
+                return arr;
+            }
+
+            function ruleRecentRead() {
+                try { return JSON.parse(localStorage.getItem(RULE_RECENT_KEY) || '[]') || []; } catch (e) { return []; }
+            }
+
+            function ruleRecentPush(item) {
+                let arr = ruleRecentRead().filter(function (x) {
+                    return !(x.target === item.target && x.rule === item.rule && x.body === item.body);
+                });
+                arr.unshift(item);
+                arr = arr.slice(0, 5);
+                try { localStorage.setItem(RULE_RECENT_KEY, JSON.stringify(arr)); } catch (e) {}
+            }
+
+            async function runCandidatesCard(spec) {
+                const body = toolCardShell('🎯 遍历候选');
+                const mono = 'font-family:ui-monospace,Menlo,Consolas,monospace;';
+                const btnCss = 'font-size:0.74rem;padding:3px 10px;border:1px solid #ddd;border-radius:14px;'
+                             + 'background:#fff;color:#434343;cursor:pointer;';
+                const inpCss = mono + 'font-size:0.76rem;padding:3px 7px;border:1px solid #ddd;border-radius:6px;';
+                let st = ruleStateFromPreset(RULE_PRESETS[0]);
+
+                const chipHtml = RULE_PRESETS.map(function (p) {
+                    return '<button data-chip="' + p.id + '" style="' + btnCss + '">' + p.label + '</button>';
+                }).join('');
+
+                body.innerHTML =
+                    '<div style="font-size:0.76rem;color:#8c8c8c;margin-bottom:6px;">点预设 → 填目标 → 开始跑</div>'
+                    + '<div data-chips style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px;">' + chipHtml + '</div>'
+                    + '<div style="font-size:0.76rem;color:#434343;margin-bottom:6px;">前缀 <input data-f="pre" placeholder="加在每条前面" style="' + inpCss + 'width:110px;"> 后缀 <input data-f="post" placeholder="加在每条后面" style="' + inpCss + 'width:110px;"></div>'
+                    + '<div data-box-num style="display:none;font-size:0.76rem;color:#434343;margin-bottom:6px;">'
+                    +   '从 <input data-f="from" style="' + inpCss + 'width:64px;" value="1">'
+                    +   ' 到 <input data-f="to" style="' + inpCss + 'width:80px;" value="100">'
+                    +   ' 步长 <input data-f="step" style="' + inpCss + 'width:52px;" value="1">'
+                    +   ' 补零 <input data-f="pad" style="' + inpCss + 'width:44px;" value="0">'
+                    + '</div>'
+                    + '<div data-box-list style="display:none;margin-bottom:6px;">'
+                    +   '<textarea data-f="lines" placeholder="一行一条，要试什么贴什么" style="' + inpCss
+                    +   'width:100%;height:64px;resize:vertical;"></textarea></div>'
+                    + '<div data-box-custom style="display:none;font-size:0.76rem;color:#434343;margin-bottom:6px;">'
+                    +   '类型 <select data-f="kind" style="' + inpCss + '">'
+                    +     '<option value="num">数字范围</option><option value="charset">字符组合</option>'
+                    +     '<option value="seq">字符序列</option></select>'
+                    +   ' 字符集 <input data-f="charset" style="' + inpCss + 'width:120px;" value="0123456789">'
+                    +   ' 长度 <input data-f="len" style="' + inpCss + 'width:44px;" value="4">'
+                    +   ' 序列 <input data-f="seq" style="' + inpCss + 'width:60px;" value="a-z">'
+                    + '</div>'
+                    + '<div style="display:flex;gap:10px;align-items:center;margin-bottom:8px;font-size:0.74rem;">'
+                    +   '<a data-more style="color:#6a4c93;cursor:pointer;">更多设置</a>'
+                    +   '<select data-f="recent" style="' + inpCss + 'max-width:220px;"><option value="">最近用过…</option></select>'
+                    + '</div>'
+                    + '<div data-preview style="font-size:0.78rem;color:#262626;margin-bottom:8px;"></div>'
+                    + '<div style="border-top:1px solid #f0f0f0;padding-top:8px;display:flex;flex-wrap:wrap;gap:6px;">'
+                    +   '<input data-f="target" placeholder="http://host:port/path" style="' + inpCss + 'flex:1;min-width:210px;">'
+                    +   '<select data-f="method" style="font-size:0.76rem;padding:3px 6px;border:1px solid #ddd;border-radius:6px;">'
+                    +     '<option>GET</option><option>POST</option></select>'
+                    + '</div>'
+                    + '<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px;">'
+                    +   '<input data-f="body" placeholder="body 模板，{x} 代表候选" style="' + inpCss + 'flex:2;min-width:200px;">'
+                    +   '<input data-f="expect" placeholder="判定条件（响应里应出现什么）" style="' + inpCss + 'flex:1;min-width:160px;">'
+                    + '</div>'
+                    + '<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px;">'
+                    +   '<input data-f="bu" placeholder="Basic 用户名（留空则不发认证头）" style="' + inpCss + 'flex:1;min-width:200px;">'
+                    +   '<input data-f="bp" placeholder="Basic 密码，{x} 代表候选" style="' + inpCss + 'flex:1;min-width:180px;"></div>'
+                    + '<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">'
+                    +   '<button data-run style="font-size:0.78rem;padding:4px 14px;border:1px solid #6a4c93;'
+                    +   'border-radius:6px;background:#6a4c93;color:#fff;cursor:pointer;">开始跑</button>'
+                    +   '<span style="font-size:0.74rem;color:#434343;">最多试 <input data-f="cap" style="' + inpCss
+                    +   'width:60px;" value="200"> 条 · 并发 <select data-f="conc" style="font-size:0.74rem;'
+                    +   'padding:2px 4px;border:1px solid #ddd;border-radius:6px;"><option>1</option>'
+                    +   '<option>2</option><option>4</option><option>8</option></select></span>'
+                    +   '<a data-copy style="font-size:0.74rem;color:#6a4c93;cursor:pointer;">复制规则</a>'
+                    +   '<span data-note style="font-size:0.74rem;color:#8c8c8c;">串行，命中就停</span></div>'
+                    + '<div data-out style="margin-top:8px;"></div>';
+
+                const el = function (k) { return body.querySelector('[data-f="' + k + '"]'); };
+                const previewEl = body.querySelector('[data-preview]');
+                const outEl = body.querySelector('[data-out]');
+                const noteEl = body.querySelector('[data-note]');
+
+                function syncBoxes() {
+                    body.querySelector('[data-box-num]').style.display = st.kind === 'num' ? 'block' : 'none';
+                    body.querySelector('[data-box-list]').style.display = st.kind === 'list' ? 'block' : 'none';
+                    body.querySelector('[data-box-custom]').style.display = (st.kind === 'charset' || st.kind === 'seq') ? 'block' : 'none';
+                    Array.from(body.querySelectorAll('[data-chip]')).forEach(function (c) {
+                        const on = c.getAttribute('data-chip') === st.preset;
+                        c.style.background = on ? '#6a4c93' : '#fff';
+                        c.style.color = on ? '#fff' : '#434343';
+                        c.style.borderColor = on ? '#6a4c93' : '#ddd';
+                    });
+                    const kk = el('kind'); if (kk) kk.value = (st.kind === 'num' || st.kind === 'list') ? 'num' : st.kind;
+                }
+
+                function readInputs() {
+                    if (el('pre')) st.pre = el('pre').value;
+                    if (el('post')) st.post = el('post').value;
+                    if (st.kind === 'num') {
+                        st.from = parseInt(el('from').value, 10) || 0;
+                        st.to = parseInt(el('to').value, 10) || 0;
+                        st.step = parseInt(el('step').value, 10) || 1;
+                        st.pad = parseInt(el('pad').value, 10) || 0;
+                    } else if (st.kind === 'list') {
+                        st.lines = el('lines').value;
+                    } else if (st.kind === 'charset') {
+                        st.charset = el('charset').value || '0123456789';
+                        st.len = parseInt(el('len').value, 10) || 1;
+                    } else if (st.kind === 'seq') {
+                        st.seq = el('seq').value || 'a-z';
+                    }
+                }
+
+                let seqNo = 0;
+                let timer = null;
+                async function refreshPreview() {
+                    const me = ++seqNo;
+                    if (st.kind === 'list') {
+                        const rows = ruleLinesOf(st);
+                        if (!rows.length) {
+                            previewEl.removeAttribute('data-count');
+                            previewEl.innerHTML = '<span style="color:#8c8c8c;">在上面贴内容，一行一条；贴了才算候选</span>';
+                            return;
+                        }
+                    }
+                    previewEl.innerHTML = '<span style="color:#8c8c8c;">⏳ 算候选…</span>';
+                    try {
+                        const r = await fetch(API_BASE + '/api/tools/gen_candidates', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({rule: ruleSpecOf(st), lines: ruleLinesOf(st), cap: parseInt((el('cap')||{}).value, 10) || RULE_CAP}),
+                            credentials: 'include'
+                        });
+                        const d = await r.json();
+                        if (me !== seqNo) return;
+                        if (!d || !d.success) {
+                            previewEl.innerHTML = '<span style="color:#c0392b;">❌ '
+                                                + slashEscape((d && d.error) || '算不出来') + '</span>';
+                            return;
+                        }
+                        previewEl.setAttribute('data-count', String(d.count));
+                        let h = '候选 <b>' + d.count + '</b> 条'
+                              + (d.truncated ? '（规则共 ' + d.total + ' 条，单次最多 ' + d.cap + '，已截断）' : '')
+                              + (d.took_ms > 60 ? ' · ' + d.took_ms + ' ms' : '');
+                        h += '<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;">';
+                        (d.shown || []).slice(0, 8).forEach(function (t) {
+                            h += '<span style="' + mono + 'font-size:0.72rem;background:#f5f5f5;border:1px solid #eee;'
+                               + 'border-radius:4px;padding:1px 5px;">' + slashEscape(t) + '</span>';
+                        });
+                        if (d.count > 8) h += '<span style="font-size:0.72rem;color:#8c8c8c;">…</span>';
+                        h += '</div>';
+                        previewEl.innerHTML = h;
+                    } catch (err) {
+                        if (me !== seqNo) return;
+                        previewEl.innerHTML = '<span style="color:#c0392b;">❌ ' + slashEscape(err.message) + '</span>';
+                    }
+                }
+
+                function schedule() {
+                    if (timer) clearTimeout(timer);
+                    timer = setTimeout(refreshPreview, 350);
+                }
+
+                Array.from(body.querySelectorAll('[data-chip]')).forEach(function (chip) {
+                    chip.addEventListener('click', function () {
+                        const p = RULE_PRESETS.filter(function (x) { return x.id === chip.getAttribute('data-chip'); })[0];
+                        if (!p) return;
+                        st = ruleStateFromPreset(p);
+                        const fm = el('from'); if (fm) fm.value = st.from;
+                        const to = el('to'); if (to) to.value = st.to;
+                        const sp = el('step'); if (sp) sp.value = st.step;
+                        const pd = el('pad'); if (pd) pd.value = st.pad;
+                        const cs = el('charset'); if (cs) cs.value = st.charset;
+                        const ln = el('len'); if (ln) ln.value = st.len;
+                        const sq = el('seq'); if (sq) sq.value = st.seq;
+                        syncBoxes();
+                        refreshPreview();
+                    });
+                });
+
+                body.querySelectorAll('[data-f="from"],[data-f="to"],[data-f="step"],[data-f="pad"],'
+                    + '[data-f="lines"],[data-f="charset"],[data-f="len"],[data-f="seq"],[data-f="pre"],[data-f="post"],[data-f="cap"],[data-f="bu"],[data-f="bp"]').forEach(function (input) {
+                    input.addEventListener('input', function () { readInputs(); schedule(); });
+                    input.addEventListener('change', function () { readInputs(); refreshPreview(); });
+                });
+
+                const kindSel = el('kind');
+                if (kindSel) {
+                    kindSel.addEventListener('change', function () {
+                        st.kind = kindSel.value;
+                        st.preset = '';
+                        syncBoxes();
+                        refreshPreview();
+                    });
+                }
+
+                const moreLink = body.querySelector('[data-more]');
+                if (moreLink) {
+                    moreLink.addEventListener('click', function () {
+                        const box = body.querySelector('[data-box-custom]');
+                        const on = box.style.display !== 'block';
+                        if (on) { st.kind = st.kind === 'num' || st.kind === 'paths' || st.kind === 'list' ? 'charset' : st.kind; }
+                        syncBoxes();
+                        box.style.display = on ? 'block' : 'none';
+                    });
+                }
+
+                const recentSel = el('recent');
+                function fillRecent() {
+                    if (!recentSel) return;
+                    const rows = ruleRecentRead();
+                    recentSel.innerHTML = '<option value="">最近用过…</option>' + rows.map(function (r, i) {
+                        const label = (r.target || '').replace(/^https?:\/\//, '').slice(0, 34) + ' · ' + (r.rule || '').slice(0, 22);
+                        return '<option value="' + i + '">' + slashEscape(label) + '</option>';
+                    }).join('');
+                }
+                fillRecent();
+                if (recentSel) {
+                    recentSel.addEventListener('change', function () {
+                        const rows = ruleRecentRead();
+                        const r = rows[parseInt(recentSel.value, 10)];
+                        if (!r) return;
+                        const t = el('target'); if (t) t.value = r.target || '';
+                        const m = el('method'); if (m) m.value = r.method || 'GET';
+                        const bd = el('body'); if (bd) bd.value = r.body || '';
+                        const ex = el('expect'); if (ex) ex.value = r.expect || '';
+                        if (r.lines && r.lines.length) {
+                            st = ruleStateFromPreset(RULE_PRESETS[6]);
+                            el('lines').value = r.lines.join('\n');
+                            syncBoxes();
+                        } else if (r.rule) {
+                            st.lines = '';
+                        }
+                        noteEl.textContent = '回填：' + (r.rule || '');
+                    });
+                }
+
+                const copyLink = body.querySelector('[data-copy]');
+                if (copyLink) {
+                    copyLink.addEventListener('click', function () {
+                        const text = ruleSpecOf(st);
+                        const done = function () { copyLink.textContent = '已复制：' + text.slice(0, 24); };
+                        if (navigator.clipboard && navigator.clipboard.writeText) {
+                            navigator.clipboard.writeText(text).then(done, function () { copyLink.textContent = text; });
+                        } else {
+                            copyLink.textContent = text;
+                        }
+                    });
+                }
+
+                const runBtn = body.querySelector('[data-run]');
+                if (runBtn) {
+                    runBtn.addEventListener('click', async function () {
+                        readInputs();
+                        const target = (el('target').value || '').trim();
+                        if (!target) { outEl.innerHTML = '<div style="color:#c0392b;font-size:0.78rem;">先填目标</div>'; return; }
+                        if (st.kind === 'list' && !ruleLinesOf(st).length) {
+                            outEl.innerHTML = '<div style="color:#c0392b;font-size:0.78rem;">先把要试的内容贴进文本框</div>';
+                            return;
+                        }
+                        const count = parseInt(previewEl.getAttribute('data-count') || '0', 10);
+                        const rule = ruleSpecOf(st);
+                        const lines = ruleLinesOf(st);
+                        const method = el('method').value || 'GET';
+                        const bodyTpl = (el('body').value || '').trim();
+                        const expect = (el('expect').value || '').trim();
+                        runBtn.disabled = true;
+                        runBtn.textContent = '跑着…';
+                        outEl.innerHTML = '<div style="font-size:0.76rem;color:#8c8c8c;">⏳ 打 '
+                                        + count + ' 条候选…</div>';
+                        try {
+                            const r = await fetch(API_BASE + '/api/tools/rule_sweep', {
+                                method: 'POST',
+                                headers: {'Content-Type': 'application/json'},
+                                body: JSON.stringify({
+                                    target: target, rule: rule,
+                                    lines: lines && lines.length ? lines : undefined,
+                                    method: method,
+                                    body: bodyTpl || undefined,
+                                    expect: expect || undefined,
+                                    basic_user: (el('bu').value || '').trim() || undefined,
+                                    basic_pass: (el('bp').value || '').trim() || undefined,
+                                    cap: parseInt((el('cap')||{}).value, 10) || RULE_CAP,
+                                    concurrency: parseInt((el('conc')||{}).value, 10) || 1,
+                                    stop_on_hit: true
+                                }),
+                                credentials: 'include'
+                            });
+                            const d = await r.json();
+                            if (!d || !d.success) {
+                                outEl.innerHTML = '<div style="color:#c0392b;font-size:0.78rem;">❌ '
+                                                + slashEscape((d && d.error) || ('HTTP ' + r.status)) + '</div>';
+                                return;
+                            }
+                            let h = '<div style="font-size:0.78rem;color:#262626;margin-bottom:6px;">发了 <b>'
+                                  + d.attempts + '</b> 条' + (d.stopped ? '（命中即停）' : '')
+                                  + ' · ' + d.took_ms + ' ms · 异常响应 <b>' + d.hit_count + '</b> 条</div>';
+                            if (!d.hit_count) {
+                                h += '<div style="font-size:0.76rem;color:#8c8c8c;">全都一个样，没有区别出来的。</div>';
+                            }
+                            (d.hits || []).forEach(function (it) {
+                                h += '<div style="border-top:1px solid #f0f0f0;padding:4px 0;font-size:0.76rem;">'
+                                   + '<span style="' + mono + 'background:#f5f5f5;border-radius:4px;padding:1px 5px;">'
+                                   + slashEscape(it.value) + '</span>'
+                                   + '<span style="color:#8c8c8c;"> ' + it.status + ' · ' + it.len + ' 字节 · '
+                                   + slashEscape(it.why) + '</span>'
+                                   + (it.flags && it.flags.length
+                                        ? '<div style="' + mono + 'color:#c0392b;margin-top:2px;">'
+                                          + slashEscape(it.flags[0]) + '</div>'
+                                        : '')
+                                   + '</div>';
+                            });
+                            outEl.innerHTML = h;
+                            ruleRecentPush({target: target, method: method, rule: rule,
+                                            body: bodyTpl, expect: expect,
+                                            lines: lines && lines.length ? lines : []});
+                            fillRecent();
+                        } catch (err) {
+                            outEl.innerHTML = '<div style="color:#c0392b;font-size:0.78rem;">❌ '
+                                            + slashEscape(err.message) + '</div>';
+                        } finally {
+                            runBtn.disabled = false;
+                            runBtn.textContent = '开始跑';
+                        }
+                    });
+                }
+
+                // 也接受直接给规则串（/候选 num:1-100）：只回填到输入框，不动预设选择
+                if (spec) {
+                    const q = el('target');
+                    if (q) q.placeholder = 'http://host:port/path';
+                    noteEl.textContent = '规则：' + spec;
+                }
+                syncBoxes();
+                refreshPreview();
+            }
+
+
             async function runReadonlyCard(target) {
                 const body = toolCardShell('📖 只读读取层');
                 const host = probeHostOf(target);
                 const base = /^https?:\/\//i.test(target) ? target.replace(/\/+$/, '') : ('http://' + target.replace(/\/+$/, ''));
-                body.innerHTML = '<div style="font-size:0.8rem;color:#8c8c8c;">⏳ 正在按 54 条路径只读 '
+                body.innerHTML = '<div style="font-size:0.8rem;color:#8c8c8c;">⏳ 正在按常见路径只读 '
                                  + slashEscape(base) + ' …（只读 GET）</div>';
                 let d = null;
                 try {
@@ -12405,13 +12794,19 @@ const results = asArray(data.results);
                 else if (name === '/读取') {
                     if (!arg) {
                         html = '<div style="font-size:0.8rem;color:#8c8c8c;">用法：/读取 目标（host:port 或网址）。'
-                             + '只读 GET，54 条路径，命中后读回内容认 flag 与凭据。</div>';
+                             + '只读 GET，常见路径清单，命中后读回内容认 flag 与凭据。</div>';
                     } else {
                         runReadonlyCard(arg);
                         if (chatMessages) appendChatMessage('user', line);
                         chatResetInput();
                         return true;
                     }
+                }
+                else if (name === '/候选') {
+                    runCandidatesCard(arg);
+                    if (chatMessages) appendChatMessage('user', line);
+                    chatResetInput();
+                    return true;
                 }
                 else if (name === '/状态') html = await slashStatus();
                 else if (name === '/联网') html = await slashOnline(arg);
@@ -12613,7 +13008,8 @@ const results = asArray(data.results);
             }
             const cmdSuggest = document.getElementById('cmd-suggest');
             const SLASH_COMMANDS = [
-                {cmd: '/读取', desc: '只读读 54 条路径，认 flag 与凭据（/读取 host:port）'},
+                {cmd: '/读取', desc: '只读读常见路径，认 flag 与凭据（/读取 host:port）'},
+                {cmd: '/候选', desc: '一行规则展开候选，不发请求（/候选 num:1-100）'},
                 {cmd: '/反馈', desc: '提交反馈帮助花先生改进'},
                 {cmd: '/笔记', desc: '存进笔记窗（本地便签）'},
                 {cmd: '/搜索', desc: '搜索历史记忆'},
