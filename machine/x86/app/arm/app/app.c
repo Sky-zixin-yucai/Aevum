@@ -12,6 +12,7 @@
 #include "app/user/render.h"
 #include "app/console/demo.h"
 #include "app/console/render.h"
+#include "app/panel/panel.h"
 #include "app/pool/demo.h"
 #include "app/pool/render.h"
 #include "kernel/mm/address_space.h"
@@ -51,6 +52,8 @@ static volatile int console_live;
 static volatile int console_exiting;
 static volatile int pool_live;
 static volatile int pool_exiting;
+/* D 页：内核级硬盘识别页；和 Q/S/Y 一样是独立全屏，进页时接管重绘。 */
+static volatile int panel_live;
 static volatile u8 duel_tape[DUEL_TAPE];
 static volatile u32 duel_tape_head;
 static u32 probe_runs;
@@ -362,6 +365,30 @@ static void proc_render(void)
             struct aevum_error e = app_state_template;
             e.field = "task_block(render idle probe)";
             aevum_fail(&e);
+        }
+
+        /* D 页：内核级硬盘识别。进页后接管屏幕与键盘，D 退出、R 重扫。 */
+        if (panel_live) {
+            if (key == 0x20) {
+                panel_live = 0;
+                continue;
+            }
+            (void)panel_key(key);
+            panel_frame();
+            vga_flush();
+            if (task_yield()) {
+                struct aevum_error e = app_state_template;
+                e.field = "task_yield(render/panel)";
+                aevum_fail(&e);
+            }
+            continue;
+        }
+        if (key == 0x20 && !console_live && !duel_live && !cpu_live &&
+            !probe_live && !fpu_demo_live() && !tree_live && !user_live &&
+            !rtq_live && !pool_live) {
+            panel_enter();
+            panel_live = 1;
+            continue;
         }
 
         /* P4.4 console 页是独立全屏模式；X 进入后所有非命令键进入 fd0 队列。 */

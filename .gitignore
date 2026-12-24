@@ -13,12 +13,14 @@ __pycache__/
 # Build outputs and local tooling
 build/
 var/
-src/kernel/host/console/robot/kernel.elf
-src/kernel/host/console/robot/kernel.bin
-src/kernel/host/console/robot/boot.bin
-src/kernel/host/console/robot/disk.img
-src/kernel/host/console/robot/os.img
-src/kernel/host/console/robot/build-baseline/
+machine/x86/kernel.elf
+machine/x86/kernel.bin
+machine/x86/boot.bin
+machine/x86/boot.map
+machine/x86/disk.img
+machine/x86/os.img
+machine/x86/build-*/
+machine/x86/build/
 interface/desktop/node_modules/
 interface/desktop/dist-app/
 interface/desktop/dist/

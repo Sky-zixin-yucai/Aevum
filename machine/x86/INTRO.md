@@ -10,6 +10,8 @@
 
 桌面端的「内核实况」窗口读取本目录的 `disk.img`，再由 `src/kernel/host/bridge/serial_bridge.py` 把串口帧转成 WebSocket 画面。没有这段串口旁路，内核只写 `0xB8000`，桌面收不到画面。
 
+同一个镜像还有第二种用法：**启动台**。按 `D` 打开 `AEVUM - STARTUP PANEL`，只读列出 IDE 与 virtio-blk 上的整盘、分区表和"能不能引导"的判定；`Enter` 把选中盘的引导扇区交还给 BIOS，盘上那个自己带引导程序的系统（例如整盘安装的 Kali）就在同一台 QEMU 里继续启动。这条路径下内核只做识别、一页显示和交棒，盘上的系统跑的是自己的内核。
+
 ## 能做什么
 
 - **引导**：`boot.asm` 用 LBA 扩展一次读 128 个扇区到 `0x80000`；读盘失败打印可见消息；调用 `boot_common.inc` 建立 GDT、0~4MB 恒等页表，跳到内核入口；`loader.asm` 加载内核自己的 6 项 GDT（ring0/ring3 代码、数据、TSS 槽），清 BSS，再 `ltr 0x28` 启用 TSS。内核完全避开 BIOS 低内存暂存区、`0x7C00` boot 代码与 `0xC0000..0xFFFFF` VGA BIOS 影子 ROM。
@@ -34,6 +36,8 @@
 - **串口**：COM1 差量帧 `A5 5A 01 COUNT [row col ch attr] CRC`，每 8 帧扫描一次，每 120 次扫描强制全帧。
 - **交互**：空格扫描码 `0x39` 切换零空间；每 420 帧自动切换一次；`P`（扫描码 `0x19`）创建一个全屏 `probe` 任务；`B`（扫描码 `0x30`）把 `idle` 任务阻塞成 `3id B`，再按一次 `B` 唤醒；`T`（扫描码 `0x14`）进入/退出全屏抢占决斗；`C`（扫描码 `0x2E`）进入/退出 CPU 统计页；`F`（扫描码 `0x21`）进入/退出 FPU 页；`G`（扫描码 `0x22`）进入/退出家族树页；`V`（扫描码 `0x2F`）进入/退出 `V PAGE OBSERVABILITY` 四页（槽/树/地址/fd）；`K`（扫描码 `0x25`）触发内核态 `#PF` 诊断页，`R` 恢复、`H` 停机；`userC` 写 `0xB8000`、`userF` 写 guard 都会触发 `#PF`，D 的第二轮子进程 `1/0` 触发 `#DE` 并由用户 handler 捕获；C/F 只终止当前用户进程，D 子进程在 `sigreturn` 后继续执行，写 `HAND` 后 `in al,0x60` 触发 `#GP -> SIGSEGV`，第三轮子进程 exec 后 `exit(10)`，第四轮 exec 子进程通过继承的 fd 3 写 `PIPE` 后 `exit(12)`。
 - **错误**：错误身份是 `(owner, field)` 字符串对；失败时由 `aevum_fail()` 打印 owner、field、type、detail、at，并停机。
+- **磁盘启动台（D 页）**：按 `D`（扫描码 `0x20`）从机械臂主画面进入 `AEVUM - STARTUP PANEL`，只读、不写盘。`kernel/disk/ata.c` 用 IDE PIO 读扇区，按 `0x40` 位走 LBA28/LBA48，读 0 扇区判 MBR/GPT，MBR 走 EBR 链（最多 8 个分区槽），GPT 读 LBA1 头再取分区项；`fs_of_part()` 按分区首扇区认出 ext4/ext2/FAT32/NTFS/swap/LVM/RAID/ESP/ISO9660。`kernel/disk/virtio_blk.c` 走 virtio-pci legacy（`1af4:1001`，subsystem `0x0002`，I/O BAR0 `0xC000`），队列在 `0x16000`、按设备给的 `QueueNum` 动态摆环——legacy 的 `QueueNum` 是只读寄存器，按自己的 8 摆环会永远等不到 `used`。页面显示盘列表、选中盘详情（sectors、`active`/`ESP`/`ISO9660` 标记、每个分区的大小/文件系统/类型/ACTIVE）和一行 verdict；`↑↓`/`←→` 换盘、`R` 重扫、`Enter` 交棒、`D` 返回。
+- **交棒（chainload）**：`Enter` 后 `disk_boot()` 把选中盘的 0 扇区读进 `0x6000` 当"身份证"，把 `chain16.asm` 跳板搬到 `0x0800`，从保护模式回实模式（恢复 IDTR/GDTR/PIC/PIT）。virtio 盘没有 `0x80 + channel*2 + slave` 这种固定盘号，跳板就按内容认：`0x80..0x8F` 逐个 `int13 AH=02` 读 0 扇区、与 `0x6000` 的 512 字节比对，命中即定号；认上以后 `int13` 读目标扇区并 `retf` 进 BIOS 引导链。交棒前必须先 `virtio_blk_handback()` 把 `queue_pfn` 还给 SeaBIOS——它在 POST 阶段给自己的 vring 设过页号，被我们换掉后会一直等自己的环、卡死在 BIOS ROM 里。实测链路：`GRUB loading.` → `Welcome to GRUB!` → Kali 图形 GRUB → `Booting Kali GNU/Linux` → `Loading initial ramdisk` → Kali Plymouth 动画 → LightDM 登录界面，全程同一个窗口。
 
 ## P5.3 100 轮 fork/wait 压测
 
@@ -58,6 +62,10 @@ include/arch/x86/exception.h     #DE/#BP/#UD/#GP 记录/信号名接口
 include/arch/x86/tss.h           TSS 接口
 include/arch/x86/syscall.h       int 0x80 接口
 include/arch/x86/frame.h         ring0/ring3 共用中断帧
+include/arch/x86/pci.h          PCI 配置空间与 I/O BAR 接口
+include/kernel/disk.h           disk_info、盘来源、分区表类型、blk_read 接口
+include/kernel/virtio_blk.h     virtio-blk 接口（init/read/write/capacity/handback）
+include/app/panel/panel.h       启动台进页/每帧/按键接口
 
 kernel/main/main.c              组合根
 kernel/error/error.c            唯一错误屏/停机入口
@@ -78,6 +86,12 @@ user/exec-pipe/exec_pipe.asm     P4.3 内嵌 pipe 写端镜像（FD=3）
 drivers/video/vga/text/vga.c    VGA 唯一写者
 drivers/serial/uart/uart.c      COM1 与帧快照唯一写者
 drivers/input/keyboard/keyboard.c 扫描码读取
+kernel/pci/pci.c                PCI 配置空间（0xCF8/0xCFC）、找 I/O BAR
+kernel/disk/ata.c               IDE 只读：PIO 读扇区、MBR/GPT/EBR 链、文件系统识别、blk_read 分派
+kernel/disk/virtio_blk.c        virtio-blk（virtio-pci legacy）：动态队列、单扇区读写、交棒前归还队列
+kernel/disk/boot.c              交棒：MBR 副本、探测标志、跳板搬运、virtqueue 归还
+arch/x86/cpu/boot/chain16.asm   16 位跳板：回实模式、按 MBR 内容认 BIOS 盘号、进 BIOS 引导
+app/panel/panel.c               AEVUM - STARTUP PANEL：盘列表、详情、verdict、键位
 drivers/console/console.c        console 字符设备：fd0 ASCII 队列、fd1 行缓存 + COM1 镜像
 app/console/demo/ app/console/render/  X 页 mode 4 父子共享 fd0/1 与 console 全屏页
 lib/fixed/ lib/math/ lib/format/  纯函数
@@ -99,7 +113,18 @@ make clean && make all
 make run
 ```
 
-`kernel.bin` 上限 65,536 字节（`boot.asm` 一次 LBA 读 128 个扇区到 `0x80000`）；当前 P6.0 clean 构建 64,488 字节，BSS 结束于 `0x9387C`，镜像余量 1,048 字节；BSS 尾部 `0x90000..0x9387C` 由 loader 清零。桌面固定读取 `disk.img`，`make all` 会同时生成 `os.img` 和 `disk.img`。
+`kernel.bin` 上限 122,880 字节（`boot.asm` 分两段 LBA 读 240 个扇区到 `0x80000`/`0x90000`）；当前 clean 构建 108,776 字节，镜像到 `0x9A8E8`，BSS `0x9A900..0x9FDE8` 由 loader 按 `__bss_start/__bss_end` 清零，镜像余量 14,104 字节。BSS 尾部已越过 240 扇区读窗口、压进 SeaBIOS 的 EBDA 起点 `0x9FC00`，加全局对象前要先看这一段（见 `README.md` 注意事项 17）。桌面固定读取 `disk.img`，`make all` 会同时生成 `os.img` 和 `disk.img`。
+
+启动台要真盘时，`os.img` 走 IDE，整盘走 virtio：
+
+```sh
+qemu-system-x86_64 -accel tcg -m 2G \
+  -drive format=raw,file=os.img,if=ide,index=0 \
+  -drive if=none,id=vdisk,file=/dev/sdX,format=raw,snapshot=on \
+  -device virtio-blk-pci,drive=vdisk -vga std
+```
+
+Windows 下把 `/dev/sdX` 换成 `\\.\PhysicalDriveN`（`snapshot=on` 保证只读回写）。
 
 无界面验收：
 
@@ -137,5 +162,7 @@ xxd -l 4 /tmp/robot-serial.bin   # 期望 a5 5a 01
 按 `X` 进入 `AEVUM / CONSOLE FD 0/1`：顶部显示 `scan/push/frames`、`P4.4 pid/child/out/child`、`CLOSE OK`、`close0/close1`、父进程 `r0/w1`、console `in/last/q/drop/out/uart`。父进程 fork 后关闭自身 fd 0/1，两个调用都返回 `-1`；子进程继续使用继承端点，按键后写 `CON:a` 与 `FD01 OK`，`out 14`、`uart 14`，页面显示 `child EXIT 14`。再按 `X` 停止并清场，回到机械臂。
 
 按 `K` 后，画面变成 `AEVUM / KERNEL PAGE FAULT`：`task 2 render` 写 `0x00400000`，`CS=0x0008`、`CPL 0`，`CR2=0x00400000`、`ERR=0x00000002`、`CR3=0x00010000`，`P=0 W/R=1 U/S=0`。页面标题是 `RING0 FAULT - CONTROLLED PROBE`，并提供 `R = recover + re-arm` / `H = halt`；按 `R` 后回到机械臂。独立启动后直接按 `K` 是 `fault count 1`；先跑完整 V 再按 `K` 是累计 `fault count 6`（V 页 3 次、V 停止路径额外 2 次、K 探针 1 次），这个 count 不是单次 probe 次数。
+
+按 `D` 进入 `AEVUM - STARTUP PANEL`：上半是盘列表，`disk / model / size / table / parts` 五列，选中行整行反白；中间是选中盘详情，`sectors` 是真实容量（Kali 盘实测 `1953459617`），带 `active`/`ESP`/`ISO9660` 标记，下面列每个分区的 size、filesystem、type、`*ACTIVE`；底部一行 verdict 直接给结论，例如 `active flag -> boot via Legacy BIOS`。实测两行：`0 QEMU HARDDISK 1.4 MB MBR 0 part`、`1 VIRTIO BLK 931.4 GB MBR 2 part`；选中 1 号时详情为 `ext4 923.4 GB *ACTIVE` + `swap 7.9 GB`，通道显示 `virtio-blk`。按 `Enter` 交棒后画面交给 SeaBIOS：`GRUB loading.` → Kali 图形 GRUB → `Booting Kali GNU/Linux` → Plymouth 动画 → LightDM 登录界面（用户 `kali`）。
 
 更细的字段归属、结构化错误表和验收口径见 `CONSTRUCTION.md`；机器人学下一目标见 `ROBOTICS.md`。

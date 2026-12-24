@@ -21,18 +21,20 @@
 > ```
 >
 > `interface/desktop/main.js` 优先启动本目录的 `disk.img`；`kernel.bin` 上限
-> 118,784 字节（232 个扇区；`boot.asm` 分两段 LBA 读：128 扇区到 `0x80000`，104 扇区到 `0x90000`）。
-> 当前构建 98,952 字节，距离 118,784 字节窗口余 19,832 字节。串口快照放在 `0x30000`，
-> 不占内核镜像窗口。模块归属、结构化错误和验收流程见 `CONSTRUCTION.md`，进程上下文完整化路线见 `PROCESS.md`。
+> 122,880 字节（240 个扇区；`boot.asm` 分两段 LBA 读：128 扇区到 `0x80000`，112 扇区到 `0x90000`）。
+> 当前构建 108,776 字节，距离 122,880 字节窗口余 14,104 字节。串口快照放在 `0x30000`，
+> virtio-blk 队列放在 `0x16000`，都不占内核镜像窗口。模块归属、结构化错误和验收流程见 `CONSTRUCTION.md`，进程上下文完整化路线见 `PROCESS.md`。
 
 一个用 NASM + C 写的 32 位裸机内核：从软盘镜像启动，进入保护模式、建立自己的 GDT 和分页，
 然后运行 `control` / `render` / `idle` 三个常驻任务；按 `P` 可生成一个 `probe` 任务，按 `T` 可启动两个 CPU 密集型任务的抢占决斗，按 `F` 可打开 FPU/SSE 上下文实验，按 `C` 可切到全屏 CPU 时间统计。PIT 100Hz 时间片抢占、按优先级加权的 `vruntime` 选择和任务主动让出共同驱动轮转；按 `V` 可切到 COW fork/brk/guard/物理页池/同步信号与用户 handler 演示，按 `X` 可切到 console fd 0/1 页，按 `K` 触发内核态 `#PF` 受控探针，页内 `R` 恢复、`H` 停机；整个过程都在 VGA 文本模式下绘制可由宿主描述驱动的平面串联链（默认 3R）和运行信息。
+
+同一个镜像还有第二种用法：按 `D` 打开 `AEVUM - STARTUP PANEL`，只读列出 IDE 与 virtio-blk 上的整盘、分区表和可引导判定，`Enter` 把选中盘的引导扇区交还给 BIOS——盘上那个自己带引导程序的系统（例如整盘安装的 Kali）就在同一个 QEMU 窗口里继续启动。这条路径下我们的内核只做"识别 + 一页显示 + 交棒"，不参与盘上系统的运行。
 
 ---
 
 ## 一、功能简介
 
-- **启动流程**：BIOS 把引导扇区加载到 `0x7C00` → `boot.asm` 用 `INT 13h` 的 LBA 扩展分两段读盘（128 扇区到 `0x80000`，104 扇区到 `0x90000`）
+- **启动流程**：BIOS 把引导扇区加载到 `0x7C00` → `boot.asm` 用 `INT 13h` 的 LBA 扩展分两段读盘（128 扇区到 `0x80000`，112 扇区到 `0x90000`）
   → 装载 GDT 进入保护模式 → 建立 0~4MB 恒等分页 → 跳到 `0x80000`。
 - **内核入口**：`loader.asm` 加载内核自己的 6 项 GDT、清 BSS、把主栈设为 `0xC000`（启动镜像里不再需要尾部搬运），再调用 C 的 `kernel_main`；`tss_init()` 写 TSS 描述符并 `ltr 0x28`。
 - **多进程**：`kernel_main` 通过 `task_create` 为 `control` / `render` / `idle` 构造独立内核栈；PID 由 `task.c` 的位图自动分配，应用不再硬编码，再用 `task_start` 切入第一个任务。
@@ -77,6 +79,8 @@
 - **P13.6 RT 互斥锁的立即优先级天花板**：`struct rt_mutex` 增加 `ceiling`，`rt_mutex_init(m, pi, ceiling)` 支持无继承、等待者 PI、立即天花板三种模式。天花板模式下 owner 拿锁当下就提升到静态 ceiling，不等高优先级任务来等锁；解锁先恢复 `base_priority` 再唤醒，修掉 P13.5 的 wake/restore 窗口。`RT_PI_MODE=0/1/2` 夹具 3 次：无继承 `wait_us=39,061/33,239/40,162`、`lock_p=3 med_ticks=3`；等待者 PI `7,661/9,856/11,519`、`lock_p=3 med_ticks=0`；立即天花板 `7,078/9,083/8,374`、`lock_p=0 med_ticks=0`。普通构建体积与 P13.5 相同：`kernel.bin=99,048B`、`bss=18,044`、BSS 余 1,668B；三种主循环均 `miss=0 qerr=0`。
 - **P13.7 RT 互斥锁的多锁嵌套 PI 链**：`task_struct` 增加固定 2 层 `held_mutex[]`、`held_mutex_depth` 和 `pi_blocked_on`；`task_rt_mutex_boost_chain()` 先提升 owner，再沿 `owner->pi_blocked_on` 提升内层 owner。`rt_mutex_lock()` 无 owner 时检查深度 `<2` 并压栈，有 owner 时写 `blocked_on` 后链式提升；`rt_mutex_unlock()` 按 LIFO 出栈，只有最外层解锁才 restore。`RT_PI_CHAIN` 夹具：`pimed`(RT2) 拿 B 后阻塞，`pilow`(RT3) 拿 A 后阻塞 B，`pburn`(RT1) 干扰，`pchainhi`(RT0) 等 A。各 3 次：chain=0 `wait_us=23,656/24,259/24,099`、`burn_ticks=3 med_p=2`；chain=1 `3,606/3,402/3,444`、`burn_ticks=0 med_p=0`。普通构建 `kernel.bin=99,208B`、`bss=18,300`、BSS 余 1,252B；6 次主循环均 `miss=0 qerr=0`。
 - **P13.8 全量回归与两层锁压力**：普通镜像重跑 P5.3、P11.x、P12.1 与 P13.3/P13.4/P13.6；`RT_LOCK_STRESS` 做 1000 轮 `A -> B` / `B -> A`，3 次均 `err=0 third=-1 lifo=-1 depth=0`。P5.3 两轮 `100/100 STRESS OK`；P13.3 `cut_n=1000 cut_us=2000 after_avg=999`；P13.4 1.5ms 零截断、2.1ms `hard=1000 after_avg=99`；P13.6 三模式均 `rc=0`。**P11.7 失败：image3 连续 6 次 exit 25，`thread_join` 期望 -3 实得 0；P11.8/P12.1 未执行。** 普通构建体积与 P13.7 相同 `kernel.bin=99,208B`、BSS 余 1,252B。
+- **磁盘启动台（D 页）**：按 `D`（扫描码 `0x20`）从机械臂主画面进入 `AEVUM - STARTUP PANEL`，只读探测、不写盘。`kernel/disk/ata.c` 是 IDE 只读 owner：`0x1F0/0x170` PIO `READ SECTORS`，`0x40` 位决定 LBA28/LBA48，读 0 扇区判 MBR/GPT，MBR 走 EBR 链（最多 8 个分区槽），GPT 读 LBA1 头再取分区项，`fs_of_part()` 按分区首扇区识别 ext4/ext2/FAT32/NTFS/swap/LVM/RAID/ESP/ISO9660。`kernel/disk/virtio_blk.c` 是 virtio-blk 的唯一 owner（virtio-pci legacy，`1af4:1001` 且 subsystem `0x0002`，BAR0 I/O `0xC000`；队列在 `AEVUM_VIRTIO_VQ=0x16000`，按设备给的 `QueueNum` 动态摆环，见下一条）。页面分三段：盘列表（`disk / model / size / table / parts`）、选中盘详情（sectors、`active`/`ESP`/`ISO9660` 标记、每个分区的 size-filesystem-type-ACTIVE）、一行 verdict：`active flag -> boot via Legacy BIOS`、`ESP found -> boot via UEFI`、`ISO payload -> carries own loader`、`no boot flag -> probably not bootable`。键位：`↑↓`/`←→` 换盘、`R` 重扫、`Enter` 交棒、`D` 返回。实测：0 号盘 `QEMU HARDDISK 1.4 MB MBR 0 part`（`os.img`），1 号盘 `VIRTIO BLK 931.4 GB MBR 2 part`（SanDisk 整盘 Kali：ext4 923.4 GB active + swap 7.9 GB，verdict `active flag -> boot via Legacy BIOS`）。
+- **交棒（chainload）**：`Enter` 调 `disk_boot()`，把选中盘的 0 扇区读进 `0x6000` 当"身份证"，再把 `arch/x86/cpu/boot/chain16.asm` 的 16 位跳板搬到 `0x0800` 并从保护模式回到实模式（`lidt`/`lgdt` 降回实模式默认值、恢复 PIC 与 PIT、`cld`）。跳板不知道 virtio 盘的 BIOS 盘号（它没有 `0x80 + channel*2 + slave` 的规律），所以按内容认盘：`0x80..0x8F` 逐个 `int13 AH=00` 复位 + `AH=02` 读 0 扇区到 `0x6200`，与 `0x6000` 的 512 字节 `repe cmpsb`，命中就把 `dl` 定为该号；全不命中打印 `AEVUM chainload: no BIOS drive matches the selected disk`。认盘后 `int13 AH=02` 读目标扇区并 `retf` 进 BIOS 引导链，SeaBIOS 接手读盘上的 GRUB。没用 `AH=48` 查盘参数：各家 BIOS 支持不一致，而 `AH=02` 在各处都能用。交棒前必须先 `virtio_blk_handback()`：SeaBIOS 在 POST 阶段就给这块盘设过自己的 vring 页号，我们初始化时把 `queue_pfn` 换成了自己的队列，若原样交棒，它按自己的环等结果会一直卡在 BIOS ROM 里（实测 `EIP=0xec506`）。`virtio_blk_init()` 在 reset 之前先记下它的页号（`sea_pfn`），读完 MBR 立刻写回并置 `DRIVER_OK`，它的 vring 我们一个字节都没碰过。错误码：`-1` 该槽无盘、`-2` GPT 盘需要 UEFI、`-3` 跳板镜像损坏、`-5` 读 MBR 失败，都在面板 row22 显示。实测：`Enter` 后依次出现 `GRUB loading.` → `Welcome to GRUB!` → Kali 图形 GRUB → `Booting Kali GNU/Linux` → `Loading initial ramdisk` → Kali Plymouth 开机动画 → LightDM 登录界面（用户 `kali`），全程同一个 QEMU 窗口。
 - **无 libc**：完全 freestanding，字符串输出、整数转十进制和 Q16.16 定点运算都由内核自己实现。
 
 ### 操作按键总表
@@ -102,6 +106,10 @@
 | `V` 页 | `Up` / `Down` | `0x48` / `0x50` | 选中槽减/加 1，选中槽超出 10 行窗口时窗口跟随 | 方向键的 `0xE0` 前缀由 page 模块吞掉，下一帧实际码才生效 |
 | `V` 页 | `PgUp` / `PgDn` | `0x49` / `0x51` | 整窗上/下滚 10 槽，选中槽同步移动 | 12 槽只有 `1-10/12` 与 `3-12/12` 两个窗口 |
 | `V` 页 | `Home` / `End` | `0x47` / `0x4F` | 跳到槽 0 / 槽 11 | 空槽仍显示池统计与 `EMPTY` 提示 |
+| 机械臂主画面 | `D` | `0x20` | 进入 `AEVUM - STARTUP PANEL`，只读列出 IDE / virtio 盘与分区表 | 只在主画面、且没有其它演示/控制台页时进入；页内再按 `D` 返回机械臂 |
+| `STARTUP PANEL` | `Up` / `Down` / `Left` / `Right` | `0x48` / `0x50` / `0x4B` / `0x4D` | 切换选中盘，详情区跟随 | `os.img` 是 0 号；virtio 盘一般不固定序号，看 `model` 列 |
+| `STARTUP PANEL` | `R` | `0x13` | 重新探测所有盘 | 重扫后选中索引越界时回到 0 号 |
+| `STARTUP PANEL` | `Enter` | `0x1C` | 把选中盘交给 BIOS 引导（交棒） | **成功不返回**，控制权交给盘上的引导程序；失败在 row22 显示原因 |
 | 机械臂主画面 | `K` | `0x25` | 触发内核态 `#PF`，进入全屏 `AEVUM / KERNEL PAGE FAULT` | 受控探针；页内按 `R` 恢复并重新武装，按 `H` 停机；不参与其他演示 |
 | `KERNEL PAGE FAULT` | `R` | `0x13` | 临时映射 4 MB 诊断页，执行完出错写指令并 `iret` 返回主画面 | 只对 `K` 探针可用；返回后撤销 PDE 1，下一次 `K` 会重新触发 |
 | `KERNEL PAGE FAULT` | `H` | `0x23` | 立即停机 | 保留现场，不返回；非探针内核 fault 没有这个选择 |
@@ -115,7 +123,8 @@
 
 补充：
 
-- 这些全屏演示互斥：`T` / `C` / `Q` / `F` / `G` / `V` 只能从机械臂主画面进入，进入后其他演示键不响应。`K` 是受控故障注入入口，不参与互斥；页内 `R` 恢复，`H` 停机。
+- 这些全屏演示互斥：`T` / `C` / `Q` / `F` / `G` / `V` 只能从机械臂主画面进入，进入后其他演示键不响应。`D` 面板同样只能从主画面进，且与 `X` 控制台页互斥。`K` 是受控故障注入入口，不参与互斥；页内 `R` 恢复，`H` 停机。
+- **`D` 面板是单向门**：`Enter` 之后控制权已经交给盘上的引导程序，我们的内核不会再拿回来。想回面板只能重启 QEMU（带 `-no-reboot` 时 QEMU 直接退出）。
 - 机械臂主画面没有方向键、目标点手动输入、`ESC` 退出或 `R` 复位；目标点沿预设轨迹自动移动，`make run` 的退出由 QEMU 窗口或宿主终端负责。
 - `P` / `B` / 空格只在机械臂主画面生效；任何全屏演示期间按它们都不会改变后台任务。
 - **`B` 不是一页**，它只是 idle 任务的 `BLOCKED ↔ READY` 演示键：按一次让 idle 主动 `task_block()`，再按一次 `task_wake()`。P11.4 之后 idle 平时不会被调度，所以 B 键会让调度器强制选中 idle 一次，确保 `task_block()` 真的执行；阻塞后画面出现 `BLOCKED: idle waiting task_wake()`，调度行显示 `3id B 0%`。
@@ -226,6 +235,12 @@ qemu-system-i386 -drive format=raw,file=os.img -display none
 | `drivers/video/vga/text/vga.c` | VGA 影子显存与文本绘制。 |
 | `drivers/serial/uart/uart.c` | COM1 初始化、VGA 差量帧、动态 `0x03` 状态帧、`J` / `B` / `R` / `F` 命令状态机；命令字节只在空闲时识别，变长载荷里的命令字母不会被误判。 |
 | `drivers/input/keyboard/keyboard.c` | PS/2 扫描码读取。 |
+| `kernel/pci/pci.c`、`include/arch/x86/pci.h` | PCI 配置空间机制 #1（`0xCF8`/`0xCFC`）、`pci_find`、`pci_io_bar`；只为了让 virtio-blk 找到自己的 I/O BAR。 |
+| `kernel/disk/ata.c`、`include/kernel/disk.h` | IDE 只读 owner：PIO 读扇区、LBA28/LBA48、MBR/GPT/EBR 链、`fs_of_part()`；`disk.h` 定义 `disk_info`、`DISK_SRC_ATA/VIRTIO` 与统一入口 `blk_read(lba)`，按 `src` 分派 ATA/virtio。 |
+| `kernel/disk/virtio_blk.c`、`include/kernel/virtio_blk.h` | virtio-blk（virtio-pci legacy）owner：设备发现、动态队列布局、单扇区读写、`sea_pfn` 记录与 `virtio_blk_handback()`。 |
+| `kernel/disk/boot.c` | 交棒 owner：鉴权盘号、读 MBR 副本到 `0x6000`、置探测标志、搬运跳板、交棒前把 virtqueue 还给 SeaBIOS。 |
+| `arch/x86/cpu/boot/chain16.asm` | 16 位交棒跳板（`org 0x0800`，GDT 固定落在 `0x0A00`）：回实模式、按 MBR 内容认 BIOS 盘号、`int13` 读目标扇区后 `retf` 进 BIOS。 |
+| `app/panel/panel.c`、`include/app/panel/panel.h` | `AEVUM - STARTUP PANEL`：盘列表、选中盘详情、verdict、键位；扫描码解释只在这里。 |
 | `lib/fixed/`、`lib/math/`、`lib/format/` | 定点、三角、格式化。 |
 | `app/arm/kinematics/`、`control/`、`render/`、`app/` | 机械臂纯运动学、控制状态、渲染、任务装配。 |
 | `app/fpu/demo/`、`app/fpu/render/` | FPU/SSE 实验的任务状态与全屏页面。 |
@@ -234,7 +249,7 @@ qemu-system-i386 -drive format=raw,file=os.img -display none
 | `app/user/page/` | P5.2 V 页导航唯一 owner：`page_mode`、选中 PCB 槽、10 行窗口；`Tab`/数字/方向键/`PgUp/PgDn`/`Home/End` 的解释只在这里。 |
 | `app/user/render/` | P5.2 页面渲染拆分：`render.c` 公共标题/页签/状态/分派，`draw.c` 统一格式化与状态色，`slots.c`/`tree.c`/`address.c`/`fd.c` 各自只画本页；不再有单体 402 行 V 页。 |
 | `drivers/console/`、`app/console/demo/`、`app/console/render/` | console 字符设备（16 字节输入队列、8×64 输出行缓存、COM1 镜像）与 X 控制台页；fork 父进程关闭自身 0/1，子进程继续读 fd0/写 fd1。 |
-| `kernel.ld` | 链接脚本。加载基址 `0x80000`；BSS 当前到 `0x974BC`，由 loader 清零；`render` 栈从 `0x9000` 起，远低于内核段。 |
+| `kernel.ld` | 链接脚本。加载基址 `0x80000`；BSS 当前到 `0x9FDE8`，由 loader 按 `__bss_start/__bss_end` 清零；`render` 栈从 `0x9000` 起，远低于内核段。 |
 | `Makefile` | 构建脚本：汇编、编译、链接、打包镜像，以及运行 / 调试 / 清理。 |
 
 ### 生成的文件（`make clean` 会全部删除）
@@ -245,6 +260,7 @@ qemu-system-i386 -drive format=raw,file=os.img -display none
 | `build/` | 各模块的 `.o` 与 `loader.o` 中间产物。 |
 | `kernel.elf` | 带符号信息的 ELF，用于 `objdump` / `gdb` 调试。 |
 | `kernel.bin` | 纯二进制内核镜像，被写入磁盘。 |
+| `chain16.bin` | 16 位交棒跳板（648 字节）：代码区必须小于 `0x200`，GDT 落在偏移 `0x200`（物理 `0x0A00`）。 |
 | `os.img` | 1.44MB 软盘镜像：第 0 扇区是 `boot.bin`，第 1 扇区起是 `kernel.bin`。 |
 
 ---
@@ -253,8 +269,8 @@ qemu-system-i386 -drive format=raw,file=os.img -display none
 
 | 物理地址 | 用途 |
 | --- | --- |
-| `0x00080000` – `0x00090000` | boot 第一段 LBA 读取的 128 扇区（64KB）窗口；第二段 64 扇区（32KB）读入 `0x90000`；当前 `kernel.bin` 79,016 字节，结束于 `0x934A8` |
-| `0x000934C0` – `0x000974BC` | `.bss`：loader 载入后由 `rep stosb` 清零；尾部 `0x934C0..0x974BC` 低于 `AEVUM_KERNEL_END=0x98000` |
+| `0x00080000` – `0x00090000` | boot 第一段 LBA 读取的 128 扇区（64KB）窗口；第二段 112 扇区（56KB）读入 `0x90000`，总读窗口到 `0x9E000`；当前 `kernel.bin` 108,776 字节，结束于 `0x9A8E8` |
+| `0x0009A900` – `0x0009FDE8` | `.bss`：loader 按 `__bss_start/__bss_end` 清零；尾部已越过 240 扇区读窗口（`0x9E000`），见注意事项 17 |
 | `0x00009000` – `0x00009FFF` | `render` 任务栈（栈顶 `0xA000`，向下增长） |
 | `0x0000A000` – `0x0000AFFF` | `idle` 任务栈（栈顶 `0xB000`，向下增长） |
 | `0x0000B000` – `0x0000BFFF` | 内核主线程栈（栈顶 `0xC000`） |
@@ -269,6 +285,11 @@ qemu-system-i386 -drive format=raw,file=os.img -display none
 | `0x00013000` – `0x00013FFF` | `K` 探针恢复用的 PDE 1 页表；默认 PDE 1=0，按 `R` 时临时挂上 |
 | `0x00014000` – `0x00014FFF` | `K` 探针恢复用的诊断页；只承接 `0x00400000` 的写操作 |
 | `0x00012000` – `0x000127FF` | 256 项 IDT（`0x20` IRQ0、`0x40` 软件调度门、`0x80` ring3 系统调用门） |
+| `0x00016000` – `0x00019FFF` | virtio-blk 队列区（`AEVUM_VIRTIO_VQ`）：desc 4KB + avail 1KB + used；`QueueNum=256` 时 used 尾到 `0x18804` |
+| `0x00000800` – `0x000009FF` | 交棒跳板 `chain16.bin`（按 `org 0x800` 载入，代码区必须小于 `0x200`） |
+| `0x00000A00` – `0x00000A87` | 跳板自己的 17 项 GDT（`bin` 偏移 `0x200`，第 17 项是 `base 0x800 / limit 0xFFFF` 的 16 位代码段） |
+| `0x00006000` – `0x000061FF` | 交棒用 MBR 副本：选中盘 0 扇区的 512 字节，跳板按它认 BIOS 盘号 |
+| `0x00006100` / `0x00006200` | `PROBE_FLAG`（`0x610`，1=按内容认盘）与 `MBR_READ_BUF`（`0x6200`，跳板逐号试读的缓冲） |
 | `0x0008FC80` – `0x0008FCBF` | 内核 GDT（6 项：ring0 代码/数据、ring3 代码/数据、TSS） |
 | `0x00093020` – `0x00093088` | TSS（ring3 进内核时提供 `esp0/ss0`） |
 | `0x00100000` – `0x001FEFFF` | 用户物理页池，255 页位图分配；PD/PT/code/data/stack/control 与已 `brk` 的 heap 页都从这里出 |
@@ -290,8 +311,8 @@ qemu-system-i386 -drive format=raw,file=os.img -display none
 
 ## 六、注意事项
 
-1. **内核镜像上限 96KB 级**：`boot.asm` 分两段 LBA 读（128 + 64 扇区，共 98,304 字节）。
-   当前 clean `kernel.bin` 为 79,016 字节，BSS 结束于 `0x974BC`；BSS 尾部 `0x934C0..0x974BC` 低于 `0x98000`，由 loader 按链接符号清零。新增页面文案或全局对象前必须先看 `make` 输出的字节数。
+1. **内核镜像上限 120KB 级**：`boot.asm` 分两段 LBA 读（128 + 112 扇区，共 122,880 字节）。
+   当前 clean `kernel.bin` 为 108,776 字节，镜像到 `0x9A8E8`；BSS `0x9A900..0x9FDE8` 全部由 loader 按链接符号清零，**不受**读窗口约束，但也因此要自己盯住它在常规内存里的落点（见第 17 条）。新增页面文案或全局对象前必须先看 `make` 输出的字节数。
    内核已完全避开 BIOS 低内存暂存区、VGA BIOS 影子 ROM 与 `0x7C00` boot 代码；若继续增长，必须同时增加扇区数并同步 `kernel.ld`/`config/memory.h`。
 2. 内核页目录 / 页表固定在 `0x10000` / `0x11000`，IDT 固定在 `0x12000..0x127FF`；内核 GDT 在 `.data` 的 `0x8FC80..0x8FCBF`，TSS 在 BSS 的 `0x93020..0x93088`；不要和内核段或任务栈重叠。
 3. 按 `B`（扫描码 `0x30`）可把 `idle` 任务阻塞成 `3id B`，再按一次唤醒；这是 `BLOCKED` 状态的可控演示。
@@ -302,7 +323,11 @@ qemu-system-i386 -drive format=raw,file=os.img -display none
 8. 按 `V`（扫描码 `0x2F`）进入/退出全屏 `AEVUM / V PAGE OBSERVABILITY / P5.2`；A/B/C/D/F 都从 CPL3 的 `0x400000` 执行，但 PD/PT 和用户页都来自 `0x100000..0x1FEFFF` 的 255 页池。D 四轮 fork 都返回 8；第一轮子进程写 `CHLD` 后 `exit(7)`，父读回 `PAPA` 并显示 `WAIT OK 7 / COW OK`；第二轮子进程安装 `SIGFPE` handler 后 `1/0` 触发 `#DE`，signal frame 进入 handler、`sigreturn` 返回 `0x4002A8`，写 `HAND` 后 `in al,0x60` 触发 `#GP -> SIGSEGV(11)`，父 wait 得到 `8000000B` 并显示 `HAND OK`；第三轮子进程 `exec(1, argv, envp)`，参数为 `alpha/beta/NULL` 与 `MODE=p42/LEVEL=2/NULL`；新镜像从新栈校验四串后写 `ARGV/ENVP` 并 `exit(10)`，父 wait 得到 10 并显示 `P4 exec 8 wait 8 st 0000000A img 1 EXEC OK arg 2 env 2`；第四轮父 `pipe()` 得到 fd 2/3，fork 后父关写端、子关读端并 `exec(2, argv)`，新镜像仍持有 fd 3，写 `PIPE` 后 `exit(12)`，父 wait 得到 12 并从 fd 2 读回 4 字节，显示 `P4.3 pipe 8 wait 8 st 0000000C fd 2>3 r4 PIPE OK`。C 写 `0xB8000` 触发 `#PF`、F 写 guard `0x402000`，两者都显示 `SIG11`；A/B 继续运行。按 `V` 停止后所有用户进程被回收，没有 ZOMBIE/PID/页/fd/pipe 泄漏；`pipe obj 0`，`PHYS PAGES 20/255`。P5.2 把这一页拆成 `SLOTS / TREE / ADDRESS / FD+SIG` 四页：SLOTS 是 10 行窗口覆盖 12 个 PCB 槽，选中槽显示 KSTACK/CR3/BRK/VMA、image/argv/envc/switches/ticks、信号、children 与池统计；TREE 按 PPID 递归，根 `R0`、子节点 `+depth`，`CH` 是子进程数、`W` 是 ZOMBIE 子进程数；ADDRESS 列 6 条 VMA 与真实 PTE R/W 探针；FD/SIG 列 8 个 fd 槽的 kind/open、pipe 端点数、最近 `#DE` 与 `#PF`。为让 ZOMBIE 稳定可观察，D lane 在父 wait 前先执行 262144 次 `yield`，子进程退出后保持 ZOMBIE 数秒；实测 `SLOT 4 PID 8 PP 7 ST ZOMB EX 7`、`PID 7 CH 1 W 1`、滚动窗 `3-12/12`，wait 完成后该项仍回到 `WAIT OK`。
 9. 常驻任务栈顶由 `config/memory.h` 的 `AEVUM_STACK_P1=0x200000` / `AEVUM_STACK_P2=0xA000` / `AEVUM_STACK_IDLE=0xB000` / `AEVUM_STACK_MAIN=0xC000` / `AEVUM_STACK_PROBE=0xD000` / `AEVUM_STACK_DUEL_A=0xE000` / `AEVUM_STACK_DUEL_B=0xF000` 决定；用户进程内核栈来自 `AEVUM_KSTACK_BASE=0x200000`、`AEVUM_KSTACK_COUNT=12`、`AEVUM_TASK_STACK_SIZE=0x1000` 的位图池，槽 0 栈顶 `0x201000`，槽 11 栈顶 `0x20C000`。每个槽底部 512 字节是 FXSAVE 区，实际可用栈 3.5KB。
 10. 中断帧布局必须与 `loader.asm` 的 `SAVE_CTX/RESTORE_CTX` 逐槽一致；新增字段时先改汇编压栈顺序，再改 `struct irq_frame`，否则 `iret` 会恢复到错误地址。
-11. `control` 栈在 `0x1FF000..0x1FFFFF`；内核镜像文件在 `0x80000..0x90AA8`，BSS 到 `0x9493C`，与 `render` 栈 `0x9000`、用户物理页池 `0x100000..0x1FEFFF` 不重叠；第一段加载窗口 128 扇区到 `0x90000`，第二段 64 扇区从 `0x90000` 起，BSS 尾部由 loader 清零。
+11. `control` 栈在 `0x1FF000..0x1FFFFF`；内核镜像文件在 `0x80000..0x9A8E8`，BSS 到 `0x9FDE8`，与 `render` 栈 `0x9000`、用户物理页池 `0x220000..0x32EFFF` 不重叠；第一段加载窗口 128 扇区到 `0x90000`，第二段 112 扇区从 `0x90000` 起，BSS 尾部由 loader 按符号清零。
 12. 全局 `CFLAGS` 用 `-Os -mno-sse`；只有 `app/fpu/demo` 追加 `-msse2`。非 FPU 模块若让编译器生成 SSE 暂存，会和 `fxsave` 捕获任务 `XMM` 状态的时序打架，表现为 `TAG 0 / CTX LOST`。
 13. `K` 的恢复只修共享内核 PD 的 PDE 1，不碰用户地址空间；恢复后 `page_fault_probe()` 撤销 PTE/PDE 并 `invlpg`。非探针内核 fault 没有 fixup，仍走 panic 停机。
 14. 按 `X`（扫描码 `0x2D`）进入/退出全屏 `AEVUM / CONSOLE FD 0/1`。进入后 render 仍是唯一键盘轮询者，非 `X` 扫描码翻成 US ASCII 后进入 fd0 队列；`read(0)` 非阻塞，空队列返回 `-1`。fd1 写入 8×64 行缓存并镜像 COM1。父进程 fork 后关闭自身 0/1，子进程继续用继承端点；按 `X` 停止时父/子都以 `exit(16)` 退出，再按 `X` 清场回机械臂。
+15. `D` 面板活跃时机械臂渲染不跑（`app.c` 的 `panel_live` 分支直接 `continue`），所以 COM1 差量帧也不上报；`0x30000` 的串口帧快照只属于机械臂画面。virtio 队列原先借这个地址，现已单独划到 `0x16000`（`AEVUM_VIRTIO_VQ`），两处不再共用起点。
+16. 交棒是单向的：`disk_boot()` 成功就再也没有返回路径，CPU 已经交给盘上的引导程序。QEMU 里想回到面板只能重启虚拟机；带 `-no-reboot` 时 QEMU 直接退出。这也是为什么 `disk_boot()` 只在失败时才有返回值。
+17. **BSS 尾部已经越过 240 扇区读窗口，并压进 EBDA 起点**：`__bss_end=0x9FDE8`，读窗口只到 `0x9E000`，SeaBIOS 的 EBDA 从 `0x9FC00` 起，重叠 `0x1E8`（488）字节。loader 按链接符号清零，所以 BSS 本身是对的；实测 SeaBIOS 的 `int13` 与交棒不受影响。再加全局对象前先给 BSS 腾位置（缩结构、挪池，或把第二段再往上抬并且同步 `AEVUM_KERNEL_END`），不要把"240 扇区"当成全部可用空间。
+18. 型号名来自 QEMU 和 BIOS，不是真机型号：IDE 盘显示 `QEMU HARDDISK`，virtio 盘显示 `VIRTIO BLK`。页面上的 `virtio-blk` / `ATA master|slave` 是通道来源，不是物理接口。真机盘要直通进来，得先有 AHCI 或 xHCI 存储支持，当前内核只有 IDE PIO 和 virtio-blk。

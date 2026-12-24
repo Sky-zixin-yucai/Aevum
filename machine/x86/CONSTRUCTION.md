@@ -1,7 +1,8 @@
 # 内核施工说明（归属唯一 / 失败可见）
 
 本目录是 32 位裸机多进程教学内核。`kernel.c` 已拆成模块目录，构建入口仍是
-`make clean && make all`，产物仍是 `disk.img` 给桌面「内核实况」读取。
+`make clean && make all`，产物仍是 `disk.img` 给桌面「内核实况」读取；同一个
+`kernel.bin` 也用作启动台（`D` 页磁盘识别 + `Enter` 交棒），两套用途共用一次构建。
 
 ## 一、模块与归属
 
@@ -39,6 +40,12 @@
 | VGA | `drivers/video/vga/text/vga.c` | 影子显存 `0x20000`、`0xB8000` 刷新 | `vga_*` |
 | 串口 | `drivers/serial/uart/uart.c` | COM1、`0x30000` 快照、差量帧缓冲 | `uart_*` |
 | 键盘 | `drivers/input/keyboard/keyboard.c` | 无状态；只读扫描码 | `keyboard_poll()` |
+| PCI 配置空间 | `kernel/pci/pci.c` + `include/arch/x86/pci.h` | 机制 #1 的 `0xCF8/0xCFC` 访问、`pci_find(vendor,device,subsys)`、`pci_io_bar(slot)`；不缓存设备表，每次现查 | `pci_find/pci_io_bar` |
+| IDE 只读盘 | `kernel/disk/ata.c` | `struct disk_info disks[DISK_MAX]`、`ndisk`、`cur_src`；PIO 读扇区、LBA28/LBA48、MBR/GPT/EBR 链、`fs_of_part()`；`blk_read()` 按 `src` 分派 ATA/virtio，是"读哪个盘"的唯一入口 | `disk_probe_all/disk_get/disk_count/blk_read/fs_of_part` |
+| virtio-blk | `kernel/disk/virtio_blk.c` + `include/kernel/virtio_blk.h` | 设备发现、`queue_pfn`、动态队列（legacy 的 `QueueNum` 只读）、`sea_pfn`；交棒前 `virtio_blk_handback()` 把队列还给 SeaBIOS，之后 `ready=0` 拒绝再读 | `virtio_blk_init/read/write/capacity/ready/io/handback` |
+| 交棒 | `kernel/disk/boot.c` | 盘号鉴权、MBR 副本（`0x6000`）、`PROBE_FLAG(0x610)`、跳板搬运、`virtio_blk_handback()` 调用点；成功不返回 | `disk_boot` |
+| 交棒跳板 | `arch/x86/cpu/boot/chain16.asm` | 16 位实模式：IDTR/GDTR/PIC/PIT 恢复、按 MBR 内容认 BIOS 盘号、`int13` 读扇区、`retf` 进 BIOS；代码区必须 < `0x200`，GDT 固定落 `0x0A00` | `chain16_bin`（嵌入内核） |
+| 启动台页面 | `app/panel/panel.c` + `include/app/panel/panel.h` | `sel`、`boot_msg`、页面行号与键位解释；只读 `disk_info` 快照；`Enter` 调 `disk_boot()` 并把失败码翻成英文行 | `panel_enter/panel_frame/panel_key` |
 | 定点 | `lib/fixed/fixed.c` + `include/lib/fixed.h` | Q16.16 运算 | `fx_mul/fx_div/isqrt64/fx_sqrt` |
 | 三角 | `lib/math/trig.c` | `sin_tab`、`fx_sin_deg` | `fx_sin/fx_cos/fx_deg/fx_rad` |
 | 格式化 | `lib/format/format.c` | 十进制/十六进制/定点转字符串 | `fmt_dec/fmt_hex/fmt_hex_width/fmt_fx` |
@@ -316,8 +323,8 @@ P9 的内核自测仍由 control 启动时执行一次：
 | --- | --- |
 | `0x80000` | 内核镜像起点 |
 | `0x80000..0x90000` | boot 第一段 LBA 读取：128 扇区（64KB）窗口 |
-| `0x90000..0x9D000` | boot 第二段 LBA 读取：104 扇区（52KB）窗口；P13.1 当前 `kernel.bin` 97,448 字节，结束于 `0x97CA8` |
-| `0x97CC0..0x9C1BC` | 当前构建的 BSS；`__bss_start=0x97CC0`、`__bss_end=0x9C1BC`，低于 `AEVUM_KERNEL_END=0x9D000` |
+| `0x90000..0x9E000` | boot 第二段 LBA 读取：112 扇区（56KB）窗口；当前 `kernel.bin` 108,776 字节，结束于 `0x9A8E8` |
+| `0x9A900..0x9FDE8` | 当前构建的 BSS；`__bss_start=0x9A900`、`__bss_end=0x9FDE8`。尾部越过 240 扇区读窗口并压进 SeaBIOS 的 EBDA 起点 `0x9FC00`（重叠 488 字节），靠 loader 按符号清零；再加全局对象前必须先腾位置 |
 | `0x9000..0x9FFF` | `render` 任务栈（栈顶 `0xA000`） |
 | `0xA000..0xAFFF` | `idle` 任务栈（栈顶 `0xB000`） |
 | `0xB000..0xBFFF` | 内核主线程栈（栈顶 `0xC000`） |
@@ -339,11 +346,17 @@ P9 的内核自测仍由 control 启动时执行一次：
 | `0x403000` / `0x404000` | 用户 stack RW（栈顶 `0x404000`）/ control R |
 | `0x405000..0x410000` | 用户 heap，`brk` 从这里增长 |
 | `0x20000` | VGA 影子显存 |
-| `0x30000` | 串口帧快照 |
+| `0x30000` | 串口帧快照（只在机械臂画面被写；`D` 面板活跃时渲染不跑，也不上报） |
+| `0x16000..0x19FFF` | virtio-blk 队列区 `AEVUM_VIRTIO_VQ`：desc 4KB + avail 1KB + used，`QueueNum=256` 时 used 尾到 `0x18804` |
+| `0x800..0x9FF` | 交棒跳板 `chain16.bin`（`org 0x800`，代码区 < `0x200`） |
+| `0xA00..0xA87` | 跳板自己的 17 项 GDT（`bin` 偏移 `0x200`） |
+| `0x6000..0x61FF` | 交棒用 MBR 副本（选中盘 0 扇区，跳板按它认 BIOS 盘号） |
+| `0x610` / `0x6200` | `PROBE_FLAG`（1=按内容认盘）/ `MBR_READ_BUF`（跳板逐号试读缓冲） |
 | `0xB8000` | VGA 文本显存 |
 
-`boot.asm` 先读 128 个扇区，再读 104 个扇区到 `0x80000`，合计 232 个扇区，因此 `kernel.bin` 上限为 118,784 字节。
-当前 P13.2 clean 构建 98,760 字节，BSS 从 `0x981E0` 到 `0x9C71C`；镜像余量 20,024 字节，BSS 距 `AEVUM_KERNEL_END=0x9D000` 余 `0x8E4`（2,276B）。`kernel.bin` 结束于 `0x981C8`，BSS 起点按 16B 对齐到 `0x981E0`，BSS 尾部仍在第二段读取窗口 `0x90000..0x9D000` 内，loader 按 `__bss_end` 清零。BSS 与 `render` 栈 `0x9000`、VGA `0xB8000`、VGA BIOS 影子 ROM `0xC0000` 均不重叠。P13.1 的 `rt_prev/rt_next/rt_prio/rt_queued` 把 `sizeof(struct task_struct)` 从 144B 增至 148B，`tasks[]` 为 16×148B（`0x940`）；另加 `rt_head[4]`/`rt_tail[4]`/`rt_mask` 约 10B。上一版 Q 页把 BSS 推到 `0x9C1DC`，越过 `0x9C000` 476B；因此本轮把第二段 96→104 扇区、总扇区 224→232，`AEVUM_KERNEL_END=0x9D000`。
+`boot.asm` 先读 128 个扇区到 `0x80000`，再读 112 个扇区到 `0x90000`，合计 240 个扇区，因此 `kernel.bin` 上限为 122,880 字节。
+当前 clean 构建 108,776 字节，镜像结束于 `0x9A8E8`，BSS 从 `0x9A900` 到 `0x9FDE8`，镜像余量 14,104 字节。
+BSS 尾部已越过 240 扇区读窗口（`0x9E000`）并压进 SeaBIOS 的 EBDA 起点 `0x9FC00`，重叠 488 字节；loader 按 `__bss_end` 清零，所以清零本身正确，但这一段不再是"安全空白"。再加全局对象前必须先腾位置（缩结构/挪池/抬第二段并同步 `AEVUM_KERNEL_END`），不能把 240 扇区当成全部可用空间。BSS 与 `render` 栈 `0x9000`、VGA `0xB8000`、VGA BIOS 影子 ROM `0xC0000` 仍不重叠。
 `kernel.bin` 由 `kernel.elf` 经 `objcopy -O binary` 生成，保证 loader 与 C 看到的 `__bss_start`/`__bss_end` 一致。
 若继续增长，先加 `boot.asm` 扇区数，同时同步 `kernel.ld` 与 `config/memory.h` 的 `AEVUM_KERNEL_END`，并确认 BSS 不越过内核主线程栈底 `0xC000`。`AEVUM_TASK_STACK_MIN=0x8000`，
 `AEVUM_TASK_STACK_MAX=0x20C000`，`AEVUM_KSTACK_COUNT=12`，`AEVUM_TASK_STACK_SIZE=0x1000`，`AEVUM_AS_MAX=12`，`PROC_MAX=12`，`TASK_MAX=16`，`AEVUM_PHYS_POOL_BASE=0x100000`，`AEVUM_PHYS_POOL_END=0x1FF000`。
@@ -352,7 +365,7 @@ P9 的内核自测仍由 control 启动时执行一次：
 
 ```sh
 make clean && make all
-wc -c kernel.bin          # 必须 <= 118784
+wc -c kernel.bin          # 必须 <= 122880
 timeout 10 qemu-system-i386 -accel tcg -drive format=raw,file=disk.img \
   -display none -serial file:/tmp/robot-serial.bin -no-reboot
 xxd -l 4 /tmp/robot-serial.bin   # 期望 a5 5a 01
@@ -360,7 +373,7 @@ xxd -l 4 /tmp/robot-serial.bin   # 期望 a5 5a 01
 
 通过标准：
 
-- `kernel.bin` 不超过 118,784 字节，链接无 undefined symbol；P13.1 clean 构建 97,448 字节。
+- `kernel.bin` 不超过 122,880 字节，链接无 undefined symbol；当前 clean 构建 108,776 字节。
 - QEMU 不 triple fault，串口首帧为 `a5 5a 01 ...`。
 - 屏幕出现机械臂、目标点、轨迹和右侧 `ARM STATUS` 面板；标题显示 `PIT 100Hz | P/B/T/C/F/G/V/K`，面板出现 `px` 抢占计数和每任务 CPU 百分比。
 - 空格扫描码 `0x39` 可切换零空间；每 420 帧自动切换。

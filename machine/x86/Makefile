@@ -33,6 +33,10 @@ SRCS = \
 	kernel/fs/ramfs/ramfs.c \
 	kernel/ipc/pipe/pipe.c \
 	kernel/mm/address_space/address_space.c \
+	kernel/pci/pci.c \
+	kernel/disk/ata.c \
+	kernel/disk/virtio_blk.c \
+	kernel/disk/boot.c \
 	arch/x86/cpu/interrupt/interrupt.c \
 	arch/x86/cpu/lapic/lapic.c \
 	arch/x86/cpu/tss/tss.c \
@@ -67,12 +71,13 @@ SRCS = \
 	app/user/render/fd.c \
 	app/console/demo/demo.c \
 	app/console/render/render.c \
+	app/panel/panel.c \
 	app/pool/demo/demo.c \
 	app/pool/render/render.c \
 	app/bench/bench.c \
 	app/rtbench/rtbench.c
 
-OBJS    = $(addprefix $(BUILD)/,$(SRCS:.c=.o)) $(BUILD)/user/ring3.o $(BUILD)/user/exec.o $(BUILD)/user/exec_pipe.o $(BUILD)/user/exec_io.o $(BUILD)/user/exec_ramfs.o $(BUILD)/kernel/fs/ramfs/ramdisk.o
+OBJS    = $(addprefix $(BUILD)/,$(SRCS:.c=.o)) $(BUILD)/user/ring3.o $(BUILD)/user/exec.o $(BUILD)/user/exec_pipe.o $(BUILD)/user/exec_io.o $(BUILD)/user/exec_ramfs.o $(BUILD)/kernel/fs/ramfs/ramdisk.o $(BUILD)/chain16.o
 IMG     = os.img
 
 GENERATED = boot.bin $(IMG) disk.img kernel.bin kernel.elf $(BUILD)
@@ -115,6 +120,15 @@ $(BUILD)/user/exec_ramfs.o: user/exec-ramfs/exec_ramfs.asm
 $(BUILD)/kernel/fs/ramfs/ramdisk.o: kernel/fs/ramfs/ramdisk.asm
 	@mkdir -p $(BUILD)/kernel/fs/ramfs
 	$(AS) $(ASFLAGS_ELF32) kernel/fs/ramfs/ramdisk.asm -o $@
+
+# 交棒跳板：先汇编成 0x8000 处的 bin，再包成 ELF 目标。
+# 在 build/ 里执行 objcopy，让符号名固定为 _binary_chain16_bin_*。
+$(BUILD)/chain16.bin: arch/x86/cpu/boot/chain16.asm
+	@mkdir -p $(BUILD)
+	$(AS) $(ASFLAGS_BIN) $< -o $@
+
+$(BUILD)/chain16.o: $(BUILD)/chain16.bin
+	cd $(BUILD) && objcopy -I binary -O elf32-i386 -B i386 chain16.bin chain16.o
 
 kernel.elf: $(OBJS) $(BUILD)/loader.o $(LDSCRIPT)
 	$(LD) -m elf_i386 --gc-sections -T $(LDSCRIPT) $(BUILD)/loader.o $(OBJS) -o kernel.elf

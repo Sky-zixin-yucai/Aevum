@@ -42,6 +42,13 @@
 #define AEVUM_PF_PROBE_VA        0x00400000u
 #define AEVUM_SHADOW            0x00020000u
 #define AEVUM_FRAME_SNAP        0x00030000u
+/*
+ * virtio-blk 队列区：紧接 MMIO 页表页之后，0x16000..0x19FFF 共 40KB。
+ * 原先借用 0x30000（串口帧快照的起点）：面板页和机械臂渲染互斥，实际没写坏过，
+ * 但两个结构共用一个起点等于谁都不是 owner。单独划出来后队列跨度
+ * （desc 4KB + avail 1KB + used 到 0x18804）仍落在 0x16000..0x19FFF 内。
+ */
+#define AEVUM_VIRTIO_VQ         0x00016000u
 
 /* 用户地址空间：每进程一套 PD/PT 和 VMA 映射，物理页从全局页池分配。 */
 #define AEVUM_AS_BASE           0x00040000u
@@ -60,10 +67,13 @@
 
 /*
  * 用户页物理池：内核镜像、VGA/BIOS ROM 影子、任务栈之外的空闲区。
- * 0x100000..0x1FEFFF 共 255 页，位于 0..4MB 恒等映射内；避开 0xC0000
- * 起的 VGA BIOS 影子 ROM 和 0x200000..0x20C000 的内核栈池。
+ * 0x220000..0x32EFFF 共 255 页，位于 0..4MB 恒等映射内。
+ * 原来是 0x100000..0x1FF000，正好压在 SeaBIOS 的 high zone 上：内核把这些页
+ * 清零后，BIOS 自己的运行时数据被擦掉，交棒回 int13/int10/int12 全部失效
+ * （实模式中断通道还在，只是 handler 拿不到自己的数据）。往高挪 1.2MB 避开。
+ * 另外避开 0xC0000 起的 VGA BIOS 影子 ROM 和 0x200000..0x20C000 的内核栈池。
  */
-#define AEVUM_PHYS_POOL_BASE    0x00100000u
-#define AEVUM_PHYS_POOL_END     0x001FF000u
+#define AEVUM_PHYS_POOL_BASE    0x00220000u
+#define AEVUM_PHYS_POOL_END     0x0032F000u
 
 #endif
