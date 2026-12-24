@@ -2,12 +2,13 @@
 #define AEVUM_CONFIG_MEMORY_H
 
 /*
- * 物理内存布局。boot.asm 建立 0~4MB 恒等映射；boot 一次读 240 个扇区，
- * 内核静态区实际可到 0x80000..0x9E000。页表、任务栈和用户页都在 4MB 以内。
+ * 物理内存布局。boot.asm 建立 0~4MB 恒等映射；240 个扇区先读到 0x80000，
+ * 开分页后在 32 位下搬到 0x100000。内核因此住在 1 MiB 起，BSS 一直长到
+ * 0x200000（内核栈池）之前都有空间，不再压 EBDA（0x9FC00）和 VGA（0xA0000）。
  * 地址是跨模块共享常量，只允许本文件定义。
  */
-#define AEVUM_KERNEL_BASE       0x00080000u
-#define AEVUM_KERNEL_END        0x0009E000u
+#define AEVUM_KERNEL_BASE       0x00100000u
+#define AEVUM_KERNEL_END        0x001FF000u
 #define AEVUM_STACK_P1          0x00200000u
 #define AEVUM_STACK_P2          0x0000A000u
 #define AEVUM_STACK_IDLE        0x0000B000u
@@ -30,6 +31,16 @@
 #define AEVUM_FPU_STATE_SIZE    0x00000200u
 #define AEVUM_TASK_STACK_USABLE (AEVUM_TASK_STACK_SIZE - AEVUM_FPU_STATE_SIZE)
 #define AEVUM_VGA_PHYS          0x000B8000u
+/*
+ * P15：VBE 1280x800x32 文本栅格。
+ * 字模：boot 在实模式下用 int10/AX=1130 取 8x16 ROM 字模，落到 0x1000..0x1FFF；
+ * 内核 vbe_init() 立刻拷进 BSS，随后 0x1000 交还 BIOS，不再引用。
+ * 帧缓冲：QEMU stdvga 的 BAR0，1280x800x32 = 4,096,000 B，刚好铺满一个 4MB 窗口
+ * （1000 个 4KB 页），页表页放在 0x1B000。
+ */
+#define AEVUM_VBE_FONT_BUF      0x00001000u
+#define AEVUM_VBE_FONT_BYTES    4096u
+#define AEVUM_VBE_PT            0x0001B000u
 #define AEVUM_KERNEL_PD          0x00010000u
 #define AEVUM_KERNEL_PT          0x00011000u
 /* 内核态 #PF 恢复专用：PDE 1 的页表与一张诊断页，位于 IDT 与影子显存之间。 */
@@ -49,6 +60,17 @@
  * （desc 4KB + avail 1KB + used 到 0x18804）仍落在 0x16000..0x19FFF 内。
  */
 #define AEVUM_VIRTIO_VQ         0x00016000u
+
+/*
+ * 分片机片池：PDE 2（8..12 MiB），页表页 0x1A000，片 64 KiB，共 64 片。
+ * 64 × 64 KiB = 4 MiB，正好铺满一个 PDE 的窗口；不属于用户页池、内核栈池和
+ * #PF 诊断页，零 BSS 开销。0..4 MiB 恒等映射之外只加这一条 PDE。
+ */
+#define AEVUM_FLOW_PT           0x0001A000u
+#define AEVUM_FLOW_PDE          2u
+#define AEVUM_FLOW_POOL         0x00800000u
+#define AEVUM_FLOW_SHARD_BYTES  0x00010000u
+#define AEVUM_FLOW_SHARDS       64
 
 /* 用户地址空间：每进程一套 PD/PT 和 VMA 映射，物理页从全局页池分配。 */
 #define AEVUM_AS_BASE           0x00040000u

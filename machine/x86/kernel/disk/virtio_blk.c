@@ -67,9 +67,17 @@ struct blk_req_hdr {
     u64 sector;
 };
 
-static struct blk_req_hdr req_hdr __attribute__((aligned(16)));
+/*
+ * 每槽一套请求头与状态字节，数据指针由调用方给——读进来的字节直接落在目标内存，
+ * 不经内核中转。八槽 = 环深 8，八条链同时在飞。
+ * 描述符按槽分段：槽 s 用 desc[3s]、desc[3s+1]、desc[3s+2]。
+ */
+static struct blk_req_hdr req_hdr[VIRTIO_BLK_DEPTH] __attribute__((aligned(16)));
+static volatile u8 req_status[VIRTIO_BLK_DEPTH] __attribute__((aligned(16)));
 static u8 req_data[512] __attribute__((aligned(16)));
-static volatile u8 req_status __attribute__((aligned(16)));
+static u8 slot_busy[VIRTIO_BLK_DEPTH];
+static u8 slot_done[VIRTIO_BLK_DEPTH];
+static int slot_err[VIRTIO_BLK_DEPTH];
 
 static u16 io_base;
 static u16 vq_num;          /* 设备给的队列长度 */
@@ -179,86 +187,141 @@ fail:
     return -1;
 }
 
-/* 一个请求：头 16B（只读）→ 数据 512B（读时设备写，写时设备读）→ 状态 1B（设备写）。 */
-static int blk_request(u32 sector, int write)
-{
-    u32 spins;
-    u16 slot;
+/* used 环条目：{u32 id; u32 len}，id 是链头描述符下标，也就是 3 * 槽位。 */
+#define USED_AT(i) ((volatile u32 *)(vq + vq_used_off + 4u + (u32)(i) * 8u))
 
-    if (!ready)
+/*
+ * 一个请求：头 16B（只读）→ 数据 bytes（读时设备写，写时设备读）→ 状态 1B（设备写）。
+ * 只写环、敲铃，不等待；完成由 virtio_blk_reap 收。
+ */
+static int submit_raw(int slot, u32 sector, void *buf, u32 bytes, int write)
+{
+    u32 d0;
+
+    if (!ready || slot < 0 || slot >= VIRTIO_BLK_DEPTH || !buf || bytes == 0u)
+        return -1;
+    if (slot_busy[slot])
         return -1;
 
-    req_hdr.type = write ? 1u : 0u;
-    req_hdr.reserved = 0;
-    req_hdr.sector = (u64)sector;
-    req_status = 0xFF;
+    req_hdr[slot].type = write ? 1u : 0u;
+    req_hdr[slot].reserved = 0;
+    req_hdr[slot].sector = (u64)sector;
+    req_status[slot] = 0xFF;
+    slot_busy[slot] = 1;
+    slot_done[slot] = 0;
+    slot_err[slot] = 0;
 
-    DESC_AT(0)->addr = (u64)(u32)&req_hdr;
-    DESC_AT(0)->len = 16u;
-    DESC_AT(0)->flags = DESC_F_NEXT;
-    DESC_AT(0)->next = 1u;
+    d0 = (u32)slot * 3u;
+    DESC_AT(d0)->addr = (u64)(u32)&req_hdr[slot];
+    DESC_AT(d0)->len = 16u;
+    DESC_AT(d0)->flags = DESC_F_NEXT;
+    DESC_AT(d0)->next = (u16)(d0 + 1u);
 
-    DESC_AT(1)->addr = (u64)(u32)req_data;
-    DESC_AT(1)->len = 512u;
-    DESC_AT(1)->flags = (u16)(DESC_F_NEXT | (write ? 0u : DESC_F_WRITE));
-    DESC_AT(1)->next = 2u;
+    DESC_AT(d0 + 1u)->addr = (u64)(u32)buf;
+    DESC_AT(d0 + 1u)->len = bytes;
+    DESC_AT(d0 + 1u)->flags = (u16)(DESC_F_NEXT | (write ? 0u : DESC_F_WRITE));
+    DESC_AT(d0 + 1u)->next = (u16)(d0 + 2u);
 
-    DESC_AT(2)->addr = (u64)(u32)&req_status;
-    DESC_AT(2)->len = 1u;
-    DESC_AT(2)->flags = DESC_F_WRITE;
-    DESC_AT(2)->next = 0u;
+    DESC_AT(d0 + 2u)->addr = (u64)(u32)&req_status[slot];
+    DESC_AT(d0 + 2u)->len = 1u;
+    DESC_AT(d0 + 2u)->flags = DESC_F_WRITE;
+    DESC_AT(d0 + 2u)->next = 0u;
 
-    slot = (u16)(avail_idx % vq_num);
-    AVAIL_RING(slot) = 0;      /* 头永远是 desc[0] */
+    AVAIL_RING(avail_idx % vq_num) = (u16)d0;
     __sync_synchronize();
     avail_idx++;
     AVAIL_IDX = avail_idx;
     __sync_synchronize();
 
     port_outw((u16)(io_base + R_QUEUE_NOTIFY), 0u);
+    return slot;
+}
 
-    for (spins = 0; spins < SPIN_LIMIT; spins++) {
-        if (USED_IDX != used_seen)
-            break;
-    }
-    if (USED_IDX == used_seen) {
-        return -2;
-    }
+int virtio_blk_submit_read(u32 sector, void *buf, u32 sectors)
+{
+    int i;
+
+    if (sectors == 0u || buf == 0)
+        return -1;
+    for (i = 0; i < VIRTIO_BLK_DEPTH; i++)
+        if (!slot_busy[i])
+            return submit_raw(i, sector, buf, sectors * 512u, 0);
+    return -4;      /* 环满：调用方先 reap 再发 */
+}
+
+int virtio_blk_reap(int *slot)
+{
+    u16 idx;
+    u32 id;
+    int s;
+
+    if (!ready)
+        return -1;
+    idx = USED_IDX;
+    if (idx == used_seen)
+        return 0;
+
+    id = USED_AT(used_seen % vq_num)[0];
     used_seen++;
+    s = (int)(id / 3u);
+    if (s < 0 || s >= VIRTIO_BLK_DEPTH)
+        return 0;
+
+    slot_busy[s] = 0;
+    slot_done[s] = 1;
+    slot_err[s] = (req_status[s] != 0) ? -3 : 0;
 
     /* legacy 用 ISR 读清中断；不读的话中断线会一直挂着。 */
     port_outb((u16)(io_base + R_ISR), port_inb((u16)(io_base + R_ISR)));
 
-    if (req_status != 0)
-        return -3;
-    return 0;
+    if (slot)
+        *slot = s;
+    return 1;
+}
+
+int virtio_blk_wait(int slot)
+{
+    u32 spins;
+
+    if (!ready || slot < 0 || slot >= VIRTIO_BLK_DEPTH)
+        return -1;
+    for (spins = 0; spins < SPIN_LIMIT; spins++) {
+        if (slot_done[slot])
+            return slot_err[slot];
+        (void)virtio_blk_reap(0);
+    }
+    return -2;
+}
+
+int virtio_blk_read_multi(u32 sector, void *buf, u32 sectors)
+{
+    int slot = virtio_blk_submit_read(sector, buf, sectors);
+
+    if (slot < 0)
+        return slot;
+    return virtio_blk_wait(slot);
 }
 
 int virtio_blk_read(u32 sector, void *buf)
 {
-    u32 i;
-    int result;
-
     if (buf == 0)
         return -1;
-    result = blk_request(sector, 0);
-    if (result != 0)
-        return result;
-
-    for (i = 0; i < 512u; i++)
-        ((u8 *)buf)[i] = req_data[i];
-    return 0;
+    return virtio_blk_read_multi(sector, buf, 1u);
 }
 
 int virtio_blk_write(u32 sector, const void *buf)
 {
     u32 i;
+    int slot;
 
     if (buf == 0)
         return -1;
     for (i = 0; i < 512u; i++)
         req_data[i] = ((const u8 *)buf)[i];
-    return blk_request(sector, 1);
+    slot = submit_raw(0, sector, req_data, 512u, 1);
+    if (slot < 0)
+        return slot;
+    return virtio_blk_wait(slot);
 }
 
 u64 virtio_blk_capacity(void)

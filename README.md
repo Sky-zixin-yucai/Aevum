@@ -27,7 +27,7 @@ Code is MPL-2.0. Models, motions and textures keep their own licenses; putting t
 | Part | Path | State |
 | --- | --- | --- |
 | Render engine | `engine/` | Runs. `validate.html` is the main verification entry. |
-| x86 bare-metal kernel | `machine/x86/` | Behaviour and test reference for Fortuna, and the AEVUM startup panel: disk list, partition tables, `Enter` hands the selected disk back to the BIOS. Process/scheduling features stay frozen. |
+| x86 bare-metal kernel | `machine/x86/` | Behaviour and test reference for Fortuna, and the AEVUM startup panel: disk list, partition tables, `Enter` hands the selected disk back to the BIOS. Renders 1280×800 through the QEMU stdvga registers, reads disks through an 8-deep virtio-blk ring in front of a shard pool. Process/scheduling features stay frozen. |
 | Forge workbench | `interface/web/forge/` | 3R manipulator tree, viewport, inspector, body description, manual targets, GRAB/SWEEP demos; a vehicle avatar with four wheel joints and four camera modes |
 | Fortuna kernel | `src/kernel/fortuna/` | Written from scratch, targets RISC-V. S-mode kernel, U-mode shell, per-process Sv32 spaces, signals, pipes, FortunaFS on virtio-blk, virtual memory with shards, and a resident fixed-point network. |
 | RV32 machine | `tools/machine/` | A hand-written RV32 machine that boots Fortuna ELFs: Win32 window build, Linux console build, Windows batch verifier |
@@ -43,7 +43,7 @@ Code is MPL-2.0. Models, motions and textures keep their own licenses; putting t
 | Track | Runs today | Not yet |
 | --- | --- | --- |
 | Engine | WebGL2 world with terrain, weather, water, vegetation, LOD; PMX, VRM, Live2D characters | PBR/MToon, SpringBone, VRM expression morphs, Live2D physics3 |
-| x86 kernel | Boots in QEMU, 3R arm control, ring3 tasks, COW fork, signals, pipes, console fds, pool stress; startup panel reads ATA + virtio-blk disks, and `Enter` chainloads a whole disk into its own bootloader (verified: Kali boots to its login screen) | FS (other than the read-only ramdisk), ELF loader, SMP; process/scheduling features frozen |
+| x86 kernel | Boots in QEMU at 1280×800, 3R arm control, ring3 tasks, COW fork, signals, pipes, console fds, pool stress; reads disks through an 8-deep virtio-blk ring with a 64-shard prefetch pool (~35 MB/s on a USB SSD), and the startup panel `Enter` chainloads a whole disk into its own bootloader (verified: Kali boots to its login screen) | FS (other than the read-only ramdisk), ELF loader, SMP; process/scheduling features frozen |
 | Fortuna | Boots in QEMU RV32 `virt` and on the RV32 machine, U-mode shell, fork/wait, signals, pipes, FortunaFS, demand-paged shards, memoria as pid 2 | swap, COW, `mmap`, nested directories, full job control |
 | RV32 machine | Loads Fortuna ELFs into a Win32 window at ~62 fps instruction budget, console build runs the same images | virtio-blk/net devices, window resize |
 | Desktop gateway | The window shell runs locally: chat, quiet room (full context, nothing on disk), hash dictionary lookup, candidate sweep (250k per run, up to 256 in flight, header templates), read-only layer and scope (allowlist, path sweep, NVD version-range fingerprints, ranked candidate queue) | Sweeps still leave through one egress IP; collaboration and graph windows are mostly shells |
@@ -110,7 +110,9 @@ Fortuna is the active track. The x86 kernel is kept as the behaviour and test re
 
 ### x86 bare-metal kernel (reference implementation + startup panel)
 
-No libc, no desktop OS underneath. The BIOS boot sector loads 128 sectors to `0x80000` and 112 more to `0x90000`, enters protected mode, builds GDT/IDT/TSS, identity-maps 0–4 MB and starts kernel tasks. Current build is `kernel.bin = 108,776 B` (240 sectors, 14,104 B spare), `chain16.bin = 648 B`, `disk.img = 1,474,560 B`.
+No libc, no desktop OS underneath. The BIOS boot sector loads 128 sectors to `0x80000` and 112 more to `0x90000`, enters protected mode, builds GDT/IDT/TSS, identity-maps 0–4 MB, copies those 240 sectors up to `0x100000` and starts kernel tasks from there. Current build is `kernel.bin = 112,456 B` (240 sectors, 10,424 B spare), `chain16.bin = 648 B`, `disk.img = 1,474,560 B`. The kernel lives at 1 MiB because its BSS had grown past the EBDA at `0x9FC00` and into VGA memory at `0xA0000`, where the loader's BSS clear wiped both.
+
+Two additions sit on top of the frozen feature set: disk reads go through an 8-slot virtio-blk request ring (`VIRTIO_BLK_DEPTH=8`) with a 64 × 64 KiB shard pool mapped at `0x800000`, so a window is taken from a shard that is already in flight instead of waiting per sector; and the 80×25 cell grid is rasterised to 1280×800 by programming QEMU stdvga's Bochs DISPI registers (`xres/yres/bpp`) and mapping BAR0 write-combining, while `0xB8000` is still updated as the text copy that feeds the serial frame bridge.
 
 It drives one 3R planar arm in QEMU. Forge sends link lengths `0.62 / 0.52 / 0.24 m`, a `0.20 m` tool and a `0.24 m` base height over `B`. Manual mode accepts `J` joint targets; the `0x03` status frame returns `q/dq/q_target`, end-effector error, `sigma`, manipulability and limit margins. GRAB is performed by Forge doing local 3R IK and marking the block held after joints converge — the kernel receives joint targets only and has no gripper command or task-level GRAB semantics.
 
@@ -132,8 +134,10 @@ It drives one 3R planar arm in QEMU. Forge sends link lengths `0.62 / 0.52 / 0.2
 | Kernel faults | `K` writes `0x00400000` from a kernel task; the panic page prints frame and flags; `R` installs a temporary PDE 1, completes the store and returns via `iret` |
 | PCI | `0xCF8/0xCFC` mechanism #1, `pci_find`, `pci_io_bar`; exists so virtio-blk can locate its I/O BAR |
 | Disk probe | `kernel/disk/ata.c` reads IDE sectors by PIO (LBA28/LBA48), walks MBR/EBR chains and GPT entries, and guesses the filesystem from each partition's first sector; `disk.h` routes `blk_read()` by `disk_info.src` |
-| virtio-blk | virtio-pci legacy (`1af4:1001`, subsystem `0x0002`, I/O BAR0 `0xC000`); queue at `0x16000` laid out by the device's own `QueueNum`, which is read-only in the legacy spec |
-| Startup panel | `D` opens `AEVUM - STARTUP PANEL`: disk list, per-disk detail (sectors, active/ESP/ISO flags, partition size/filesystem/type) and a verdict line; keys are arrows, `R` rescan, `D` back |
+| Shard reads | `kernel/disk/flow.c` keeps 64 shards of 64 KiB at `0x800000` (PDE 2, PT at `0x1A000`), takes a 128-byte window (64 words) per call and only blocks when that shard has not landed yet; at most 8 requests are in flight, matching the virtio ring |
+| virtio-blk | virtio-pci legacy (`1af4:1001`, subsystem `0x0002`, I/O BAR0 `0xC000`); 8 request slots × 3 descriptors, queue at `0x16000` laid out by the device's own `QueueNum`, which is read-only in the legacy spec |
+| Display | 1280×800×32 through QEMU stdvga DISPI ports `0x1CE/0x1CF` and BAR0 mapped write-combining (`IA32_PAT` entry 4 + PTE bit 7); each of the 2000 cells is 16×32 (8×16 ROM font doubled), redrawn only when dirty; falls back to VGA text mode if the mode is refused |
+| Startup panel | `D` opens `AEVUM - STARTUP PANEL` at 1280×800: disk list, per-disk detail (sectors, active/ESP/ISO flags, partition size/filesystem/type) and a verdict line; keys are arrows, `R` rescan, `B` run the shard bench, `V` measure the framebuffer path, `D` back |
 | Chainload | `Enter` copies the selected MBR to `0x6000`, runs a 16-bit trampoline that returns to real mode, identifies the BIOS drive by comparing 512 bytes across `0x80..0x8F`, then `int13`-reads and `retf`s into the BIOS boot chain; the virtqueue is handed back to SeaBIOS first (`sea_pfn`), or its `int13` waits forever on a ring we replaced |
 
 **P8 acceptance data (historical).**
@@ -160,7 +164,9 @@ It drives one 3R planar arm in QEMU. Forge sends link lengths `0.62 / 0.52 / 0.2
 
 The full P2–P8 construction log lives in [`machine/x86/README.md`](machine/x86/README.md), with module ownership in `machine/x86/CONSTRUCTION.md`.
 
-**Startup panel and chainload (verified 2026-12-25).** `D` opens the panel; the list shows `0 QEMU HARDDISK 1.4 MB MBR 0 part` (`os.img`) and `1 VIRTIO BLK 931.4 GB MBR 2 part` — a whole Kali install on a USB SSD passed through with `\\.\PhysicalDriveN`. Selecting it gives `ext4 923.4 GB *ACTIVE` + `swap 7.9 GB`, channel `virtio-blk`, and the verdict `active flag -> boot via Legacy BIOS`. `Enter` copies that MBR to `0x6000`, the 16-bit trampoline probes `0x80..0x8F` until 512 bytes match, hands the virtqueue back to SeaBIOS, and jumps: `GRUB loading.` → `Welcome to GRUB!` → Kali boot menu → `Booting Kali GNU/Linux` → `Loading initial ramdisk` → Plymouth → the LightDM login screen, all in the same window.
+**Startup panel and chainload (verified 2026-12-25).** `D` opens the panel; the list shows `0 QEMU HARDDISK 1.4 MB MBR 0 part` (`os.img`) and `1 VIRTIO BLK 931.4 GB MBR 2 part` — a whole Kali install on a USB SSD passed through with `\\.\PhysicalDriveN`. Selecting it gives `ext4 923.4 GB *ACTIVE` + `swap 7.9 GB`, channel `virtio-blk`, and the verdict `active flag -> boot via Legacy BIOS`. `Enter` copies that MBR to `0x6000`, the 16-bit trampoline probes `0x80..0x8F` until 512 bytes match, hands the virtqueue back to SeaBIOS, and jumps: `GRUB loading.` → `Welcome to GRUB!` → Kali boot menu → `Booting Kali GNU/Linux` → `Loading initial ramdisk` → Plymouth → the LightDM login screen, all in the same window, at 1280×800.
+
+On the panel, `B` runs a 64 MiB shard bench — `1820ms 35MB/s 288070win/s`, `1930ms 33MB/s 271651win/s`, `1580ms 40MB/s 331827win/s` (`shard1024 miss1011 hit523277 d8`) — and `V` measures the framebuffer path: `vbe fill 12603MB/s full 8000000cells/s`, i.e. a full 2000-cell / 4 MB redraw in about 0.25 ms. Both numbers are read off the panel, not estimated.
 
 | Panel, virtio disk selected (923.4 GB ext4 + 7.9 GB swap) | After Enter: Kali's own loader running in the same window |
 | --- | --- |

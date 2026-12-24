@@ -36,6 +36,7 @@ SRCS = \
 	kernel/pci/pci.c \
 	kernel/disk/ata.c \
 	kernel/disk/virtio_blk.c \
+	kernel/disk/flow.c \
 	kernel/disk/boot.c \
 	arch/x86/cpu/interrupt/interrupt.c \
 	arch/x86/cpu/lapic/lapic.c \
@@ -44,6 +45,7 @@ SRCS = \
 	arch/x86/cpu/fault/page_fault.c \
 	arch/x86/cpu/exception/exception.c \
 	drivers/video/vga/text/vga.c \
+	drivers/video/vbe/vbe.c \
 	drivers/serial/uart/uart.c \
 	drivers/input/keyboard/keyboard.c \
 	drivers/console/console.c \

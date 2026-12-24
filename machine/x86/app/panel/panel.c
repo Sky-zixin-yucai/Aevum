@@ -1,6 +1,8 @@
 #include "app/panel/panel.h"
 #include "kernel/disk.h"
+#include "kernel/flow.h"
 #include "drivers/video/vga.h"
+#include "drivers/video/vbe.h"
 #include "lib/format.h"
 
 /*
@@ -24,6 +26,43 @@
 static int ndisk;
 static int sel;
 static const char *boot_msg;
+static char bench_a[72];
+
+static char *putd(char *p, u32 v)
+{
+    int n = fmt_dec(p, v);
+    return p + n;
+}
+
+static char *puts_(char *p, const char *s)
+{
+    while (*s) *p++ = *s++;
+    return p;
+}
+
+/* 一行读数：bench 64MiB 120ms 546MB/s 4370000win/s shard1024 miss1024 hit0 d8 */
+static void bench_line(char *out, u32 mb, const struct flow_stat *f)
+{
+    char *p = out;
+
+    p = puts_(p, "bench ");
+    p = putd(p, mb);
+    p = puts_(p, "MiB ");
+    p = putd(p, f->ms);
+    p = puts_(p, "ms ");
+    p = putd(p, f->mb_s);
+    p = puts_(p, "MB/s ");
+    p = putd(p, f->win_s);
+    p = puts_(p, "win/s shard");
+    p = putd(p, f->shards);
+    p = puts_(p, " miss");
+    p = putd(p, f->misses);
+    p = puts_(p, " hit");
+    p = putd(p, f->hits);
+    p = puts_(p, " d");
+    p = putd(p, f->depth);
+    *p = 0;
+}
 
 static int put_u32(char *b, u32 v)
 {
@@ -124,6 +163,7 @@ void panel_enter(void)
     if (sel >= ndisk) sel = 0;
     if (sel < 0) sel = 0;
     boot_msg = 0;
+    bench_a[0] = 0;
 }
 
 /* 一行：> 0  QEMU HARDDISK            1.4 MB  MBR  1part */
@@ -236,8 +276,9 @@ void panel_frame(void)
     else                     { verdict = "no boot flag -> probably not bootable"; vattr = ATTR_WARN; }
     field(20, "verdict", verdict, vattr);
 
+    if (bench_a[0]) vga_text(2, 22, bench_a, ATTR_VALUE);
     if (boot_msg) vga_text(2, 22, boot_msg, ATTR_WARN);
-    vga_text(2, 23, " ENTER boot   UP/DN select   R rescan   D back ", ATTR_FRAME);}
+    vga_text(2, 23, " ENTER boot  B bench  V vbe  UP/DN select  R rescan  D back ", ATTR_FRAME);}
 
 int panel_key(unsigned char k)
 {
@@ -255,6 +296,31 @@ int panel_key(unsigned char k)
     }
     if (k == 0x13) {          /* R */
         panel_enter();
+        return 1;
+    }
+    if (k == 0x30) {          /* B：分片机顺序读 64 MiB，给出 MB/s 与窗/秒 */
+        int rc = flow_bench(64u);
+
+        if (rc == 0) {
+            bench_line(bench_a, 64u, flow_stats());
+            boot_msg = 0;
+        } else if (rc == -2) {
+            boot_msg = "bench: virtio disk not ready";
+        } else {
+            boot_msg = "bench: read failed";
+        }
+        return 1;
+    }
+    if (k == 0x2F) {          /* V：显存通路自证，整屏填充 MB/s + 整屏重画格/秒 */
+        char *p = bench_a;
+
+        vbe_bench();
+        p = puts_(p, "vbe fill ");   p = putd(p, vbe_fill_mb_s());
+        p = puts_(p, "MB/s  full "); p = putd(p, vbe_full_cells_s());
+        p = puts_(p, "cells/s  ");   p = putd(p, vbe_last_drawn());
+        p = puts_(p, "drawn");
+        *p = 0;
+        boot_msg = 0;
         return 1;
     }
     if (k == 0x48 || k == 0x4B) {   /* Up / Left */

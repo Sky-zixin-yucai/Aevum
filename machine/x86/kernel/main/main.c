@@ -11,6 +11,7 @@
 #include "arch/x86/exception.h"
 #include "arch/x86/interrupt.h"
 #include "drivers/video/vga.h"
+#include "drivers/video/vbe.h"
 #include "drivers/serial/uart.h"
 #include "app/arm/app.h"
 #include "app/bench/bench.h"
@@ -25,6 +26,8 @@ void kernel_main(void)
     vga_init();
     uart_init();
     address_space_boot();
+    /* 切 1280x800x32：失败就继续用 VGA 文本模式，面板与机械臂页无需感知。 */
+    vbe_init();
     task_boot();
     kthread_boot();
     process_boot();

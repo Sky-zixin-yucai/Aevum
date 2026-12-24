@@ -15,9 +15,22 @@
  * 边界也一致：单请求单扇区 512B，不排队、不做多段 I/O、不处理中断驱动完成。
  */
 
+#define VIRTIO_BLK_DEPTH 8
+
 int  virtio_blk_init(void);
 int  virtio_blk_read(u32 sector, void *buf);
 int  virtio_blk_write(u32 sector, const void *buf);
+
+/*
+ * 多扇区 + 排队。一次请求可以带 sectors 个连续扇区（设备按 desc len 搬），
+ * 最多 VIRTIO_BLK_DEPTH 个请求同时在飞：submit 只写环和门铃，不等待；
+ * reap 收一个完成（不保证顺序）；wait 等指定槽位。
+ * 这是分片机要的接口：八条链同时在飞，内核不在数据通路上。
+ */
+int  virtio_blk_submit_read(u32 sector, void *buf, u32 sectors);
+int  virtio_blk_reap(int *slot);
+int  virtio_blk_wait(int slot);
+int  virtio_blk_read_multi(u32 sector, void *buf, u32 sectors);
 u64  virtio_blk_capacity(void);
 int  virtio_blk_ready(void);
 u16  virtio_blk_io(void);

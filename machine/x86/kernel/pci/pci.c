@@ -43,6 +43,17 @@ u8 pci_read8(unsigned bus, unsigned slot, unsigned func, unsigned off)
     return (u8)((v >> (((u32)off & 3u) * 8u)) & 0xFFu);
 }
 
+/* 只写 16 位：0x04 是 command，紧邻的 0x06 status 多位是写 1 清零，
+ * 用 32 位写会把 status 一起冲掉，所以按字写。 */
+void pci_write16(unsigned bus, unsigned slot, unsigned func, unsigned off, u16 value)
+{
+    u32 v = pci_read32(bus, slot, func, off & 0xFCu);
+    u32 shift = ((u32)off & 2u) * 8u;
+    v &= ~(0xFFFFu << shift);
+    v |= (u32)value << shift;
+    pci_write32(bus, slot, func, off & 0xFCu, v);
+}
+
 int pci_find(u16 vendor, u16 device, struct pci_addr *out)
 {
     unsigned bus, slot, func;
@@ -79,4 +90,18 @@ u16 pci_io_bar(struct pci_addr a, unsigned bar_index)
     if (bar == 0 || (bar & 1u) == 0)   /* 0 或不是 I/O 空间 */
         return 0;
     return (u16)(bar & 0xFFFCu);
+}
+
+/* 内存 BAR：bit0 = 0。QEMU stdvga 的 BAR0 是 16MB 显存，64 位 BAR（bit2=1）
+ * 只取低 32 位——本机缓冲都在 4GB 以下，够用。 */
+u32 pci_mem_bar(struct pci_addr a, unsigned bar_index)
+{
+    u32 bar;
+
+    if (bar_index > 5u)
+        return 0;
+    bar = pci_read32(a.bus, a.slot, a.func, 0x10u + bar_index * 4u);
+    if (bar == 0 || (bar & 1u) != 0)
+        return 0;
+    return bar & 0xFFFFFFF0u;
 }

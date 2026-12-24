@@ -31,10 +31,35 @@ disk_error:
     hlt
 
 boot_load_ok:
+    ; 抓 8x16 ROM 字模到 0x1000..0x1FFF：1280x800 图形模式下没有 VGA 文本硬件，
+    ; 内核要自己按 16x32 字格栅格化。实模式只有这一次机会拿到字模。
+    mov ax, 0x1130
+    mov bh, 0x06
+    int 0x10
+    push es
+    pop ds
+    mov si, bp
+    xor ax, ax
+    mov es, ax
+    mov di, 0x1000
+    mov cx, 2048
+    cld
+    rep movsw
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+
     BOOT_ENTER_PM
     BOOT_BUILD_PAGETABLE
     BOOT_ENABLE_PAGING
-    jmp BOOT_GDT_CODE_SEL:0x80000
+    ; 内核跑在 1 MiB 起：240 扇区先照旧读到 0x80000，这里已经开了分页、在 32 位下，
+    ; 按双字搬到 0x100000 再跳。低端 0x80000 因此空出来，BSS 不再压 EBDA。
+    cld
+    mov esi, 0x80000
+    mov edi, 0x100000
+    mov ecx, 122880 / 4
+    rep movsd
+    jmp BOOT_GDT_CODE_SEL:0x100000
 
 align 4
 dap:

@@ -682,3 +682,30 @@ P14.2 只补外部调用回执，不改变 `0x05` 路径帧、`0x06` CAPS 字段
 - 构建：`kernel.bin=100,488B`、`text=100,249`、`data=232`、`bss=18,460`、`__bss_end=0x9D0BC`；BSS 余 3,908B，镜像上限 122,880B。
 - 验收：`?` flags=15；退化 P `[5,1,3,1]`；合法 P `[5,0,1,0]`；坏 B `[2,1,0,0]`；`F` `[4,0,0,0]`；全部 XOR 正确。
 - 边界：`channels=0`，没有 heartbeat/急停/channel_set；UART 层长度越界帧不回 ACK。协议表见 `docs/kernel/capability-interface.md`。
+
+## P15.1 分片读盘与内核搬到 1 MiB
+
+P15.1 只向内核补两件事：把 virtio-blk 读盘改成多请求并发 + 片池预取，并把内核链接基址从 `0x80000` 抬到 `0x100000` 让 BSS 离开 EBDA/VGA。不改 guest 语义，不改交棒路径。
+
+- `include/kernel/virtio_blk.h` / `kernel/disk/virtio_blk.c`：请求深度 `VIRTIO_BLK_DEPTH=8`，每槽 3 个描述符（头 + 数据 + 状态），`used.id` 按 `3*slot` 反查；新增 `virtio_blk_submit_read/reap/wait/read_multi`，单扇区 `virtio_blk_read` 变成 `read_multi(lba,sectors==1)` 的薄封装；`virtio_blk_handback()` 仍要在 `disk_boot()` 前写回 `sea_pfn`。
+- `include/kernel/flow.h` / `kernel/disk/flow.c`：片池 64 片 × 64 KiB = 4 MiB，落在 `0x800000`（PDE 2，页表 `0x1A000`）；`flow_open(lba,sectors)` 预先登记请求，`flow_take(&win)` 取一窗 128 B（64 个 32 位字），栈上现读现取，只有该片未就绪才阻塞；同时最多 8 条在飞，对应 virtio 8 槽；`flow_stats()` 出 `miss/hit/depth`，`flow_bench(mb)` 用 PIT tick 计时跑固定体积。
+- `boot.asm`：仍先把 240 扇区读到 `0x80000`，开分页后在 32 位下 `rep movsd` 搬 122,880 B 到 `0x100000` 再 `jmp`；`kernel.ld` 基址改 `0x100000`；`config/memory.h` 的 `AEVUM_KERNEL_BASE/END` 改 `0x00100000/0x001FF000` 并新增 `FLOW_PT`。
+- **踩坑**：第一次冒烟面板空白，返回后机械臂页数值被写成 `4294967295`，干净重启直接黑屏。QEMU monitor 抓 `EIP=0x847d2` → `addr2line` 落在 `kernel/task/task.c:1704` 的 `sched_failed` 死循环；`nm` 显示 `__bss_end=0xA072C`，已越过 EBDA（`0x9FC00`）并压进 VGA（`0xA0000`），loader 的 `rep stosb` 把 BIOS 数据与图形区一起擦掉。抬基址后 `__bss_end=0x122CEC`，到内核栈池 `0x200000` 余约 900 KB。
+- 构建：`kernel.bin=112,456B`（上限 122,880B，余 10,424B）；只剩 `ld` 的 RWX LOAD segment 警告。
+- 验收：面板 B 键三次 bench `bench 64MiB 1820ms 35MB/s 288070win/s shard1024 miss1011 hit523277 d8`、`1930ms 33MB/s 271651win/s`、`1580ms 40MB/s 331827win/s`；Kali 盘详情正常（931.4 GB / 1953459617 sectors / MBR active / ext4 923.4 GB ACTIVE + swap 7.9 GB）；`ENTER` 交棒后 Kali 自己的 GRUB 与 LightDM 正常起来。
+- 边界：`flow_*` 只能在核上下跑——用户地址空间 `address_space_create_user/clone` 只复制 `pd[0]/pd[1]/pd[3FB]`，没有 PDE 2；片池是固定 64 片、单盘单流，没有多盘并行、写路径、电梯排序或 DMA 聚合；`miss` 计数是按 1 MiB/1024 片口径统计的固定值，不是逐片缺失。
+
+## P15.2 VBE 1280×800 字符栅格
+
+P15.2 只换显示后端：上层还是 80×25 个单元格、还是 `vga_cell/vga_flush` 那套接口，后端可以从 `0xB8000` 文本模式换成 1280×800 图形栅格。
+
+- `boot.asm`：实模式 `int 10h AX=1130h BH=06h` 取 8×16 ROM 字模，`rep movsw` 拷到 `0x1000..0x1FFF`；内核 `vbe_init()` 立刻拷进 BSS 的 `font[4096]`，随后把 `0x1000` 归还 BIOS。
+- `include/drivers/video/vbe.h` / `drivers/video/vbe/vbe.c`：不走 VBE BIOS 调用（要回实模式，且 1280×800 不是标准模式），直接用 QEMU stdvga（PCI `1234:1111`）的 Bochs DISPI 端口 `0x1CE/0x1CF` 写 `xres=1280 yres=800 bpp=32 virt=1280x800` 再 `ENABLE=0x41`；读回校验后用 `pci_mem_bar()` 取 BAR0，写 command bit1 打开内存译码，建 1000 条 PTE 直映射 4 MB 窗口（`AEVUM_VBE_PT=0x1B000`）。
+- 写显存用 PAT/WC：`IA32_PAT`(0x277) 的 entry4 设 WC，PTE 置 bit7；`draw_cell()` 按 u64 写，一次落两个像素。80×25 个 16×32 格，8×16 字模 2×2 放大，CGA 16 色。
+- `drivers/video/vga/text/vga.c`：`vga_flush()` 仍先把 4 KB 拷到 `0xB8000`（串口帧旁路和面板快照都读这块物理显存），再 `if (vbe_active()) vbe_present(shadow)` 逐格脏检测重画；`vga_vsync()` 在图形模式下直接返回，不再空等 100 Hz 环。上游 `vga_text/vga_cell` 一行未改。
+- `kernel/main/main.c`：`address_space_boot()` 之后调 `vbe_init()`（必须在 PD 建好之后，否则 PDE 被覆盖）；失败就继续用文本模式。`kernel/pci/pci.c` 新增 `pci_mem_bar()`、`pci_write16()`（command 在 `0x04`，紧邻 status 有写 1 清零位，不能用 32 位写）。
+- 面板新增 V 键（`0x2F`）做通路自证，提示行 `ENTER boot  B bench  V vbe  UP/DN select  R rescan  D back`。
+- 构建：`kernel.bin=112,456B`、`__bss_end=0x122CEC`；新增 `AEVUM_VBE_FONT_BUF=0x1000`、`AEVUM_VBE_FONT_BYTES=4096`、`AEVUM_VBE_PT=0x1B000`。
+- 验收：面板与机械臂页在 1280×800 下排版不变；V 键读数 `vbe fill 12603MB/s full 8000000cells/s`（整屏 2000 格 / 4 MB 重画约 0.25 ms）；交棒后 Kali LightDM 在 1280×800 正常显示。
+- 一次误判：中途把画面掉帧归给 VBE，实际是 app 自身节奏，V 键实测整屏重画 0.25 ms 就否掉了这个猜测。
+- 边界：只认 QEMU stdvga 的 DISPI 接口，真机需要另走 VBE BIOS 或 GPU 原生路径；字模是 8×16 双倍放大，不是原生 16×32 字形；没有画光标、没有滚动优化；分辨率固定 1280×800，没有运行时切换。
