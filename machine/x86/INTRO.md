@@ -113,18 +113,18 @@ make clean && make all
 make run
 ```
 
-`kernel.bin` 上限 122,880 字节（`boot.asm` 分两段 LBA 读 240 个扇区到 `0x80000`/`0x90000`）；当前 clean 构建 108,776 字节，镜像到 `0x9A8E8`，BSS `0x9A900..0x9FDE8` 由 loader 按 `__bss_start/__bss_end` 清零，镜像余量 14,104 字节。BSS 尾部已越过 240 扇区读窗口、压进 SeaBIOS 的 EBDA 起点 `0x9FC00`，加全局对象前要先看这一段（见 `README.md` 注意事项 17）。桌面固定读取 `disk.img`，`make all` 会同时生成 `os.img` 和 `disk.img`。
+`kernel.bin` 上限 122,880 字节（`boot.asm` 分两段 LBA 读 240 个扇区到 `0x80000`/`0x90000`，再整块搬到 `0x100000`）；当前 clean 构建 110,760 字节，镜像余量 12,120 字节，BSS `0x11B0C0..0x12068C` 由 loader 按 `__bss_start/__bss_end` 清零。内核住在 1 MiB 是为了躲开 EBDA/VGA（见 `README.md` 注意事项 17）。显示只有 80×25 VGA 文本模式一条路。桌面固定读取 `disk.img`，`make all` 会同时生成 `os.img` 和 `disk.img`。
 
 启动台要真盘时，`os.img` 走 IDE，整盘走 virtio：
 
 ```sh
 qemu-system-x86_64 -accel tcg -m 2G \
   -drive format=raw,file=os.img,if=ide,index=0 \
-  -drive if=none,id=vdisk,file=/dev/sdX,format=raw,snapshot=on \
+  -drive if=none,id=vdisk,file=/dev/sdX,format=raw \
   -device virtio-blk-pci,drive=vdisk -vga std
 ```
 
-Windows 下把 `/dev/sdX` 换成 `\\.\PhysicalDriveN`（`snapshot=on` 保证只读回写）。
+Windows 下把 `/dev/sdX` 换成 `\\.\PhysicalDriveN`。整盘默认以可写方式打开——在 Kali 里做的改动会真实落盘；只想试读就在 `-drive` 上加 `snapshot=on`，写操作进临时覆盖层、关窗即弃。交棒后显示模式归 guest 自己设，内核那层 80×25 文本栅格不会继承过去。
 
 无界面验收：
 

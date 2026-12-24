@@ -2,7 +2,6 @@
 #include "kernel/disk.h"
 #include "kernel/flow.h"
 #include "drivers/video/vga.h"
-#include "drivers/video/vbe.h"
 #include "lib/format.h"
 
 /*
@@ -278,7 +277,7 @@ void panel_frame(void)
 
     if (bench_a[0]) vga_text(2, 22, bench_a, ATTR_VALUE);
     if (boot_msg) vga_text(2, 22, boot_msg, ATTR_WARN);
-    vga_text(2, 23, " ENTER boot  B bench  V vbe  UP/DN select  R rescan  D back ", ATTR_FRAME);}
+    vga_text(2, 23, " ENTER boot  B bench  UP/DN select  R rescan  D back ", ATTR_FRAME);}
 
 int panel_key(unsigned char k)
 {
@@ -309,18 +308,6 @@ int panel_key(unsigned char k)
         } else {
             boot_msg = "bench: read failed";
         }
-        return 1;
-    }
-    if (k == 0x2F) {          /* V：显存通路自证，整屏填充 MB/s + 整屏重画格/秒 */
-        char *p = bench_a;
-
-        vbe_bench();
-        p = puts_(p, "vbe fill ");   p = putd(p, vbe_fill_mb_s());
-        p = puts_(p, "MB/s  full "); p = putd(p, vbe_full_cells_s());
-        p = puts_(p, "cells/s  ");   p = putd(p, vbe_last_drawn());
-        p = puts_(p, "drawn");
-        *p = 0;
-        boot_msg = 0;
         return 1;
     }
     if (k == 0x48 || k == 0x4B) {   /* Up / Left */

@@ -1,5 +1,4 @@
 #include "drivers/video/vga.h"
-#include "drivers/video/vbe.h"
 #include "arch/x86/io.h"
 #include "config/memory.h"
 
@@ -61,15 +60,11 @@ void vga_flush(void)
     int i;
     /* 文本副本照旧留在 0xB8000：串口帧旁路、面板快照都按这块物理显存读。 */
     for (i = 0; i < VGA_CELLS / 2; i++) dst[i] = src[i];
-    /* 图形模式下同一份单元格再栅格化到 1280x800 帧缓冲（按格脏检测）。 */
-    if (vbe_active()) vbe_present(shadow);
 }
 
 void vga_vsync(void)
 {
     int guard;
-    /* 图形模式下 retrace 位不可信，等它等于让 100Hz 环白等。 */
-    if (vbe_active()) return;
     for (guard = 0; guard < 400000 && (port_inb(0x3DA) & 0x08); guard++) { }
     for (guard = 0; guard < 400000 && !(port_inb(0x3DA) & 0x08); guard++) { }
 }

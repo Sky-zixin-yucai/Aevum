@@ -45,7 +45,6 @@ SRCS = \
 	arch/x86/cpu/fault/page_fault.c \
 	arch/x86/cpu/exception/exception.c \
 	drivers/video/vga/text/vga.c \
-	drivers/video/vbe/vbe.c \
 	drivers/serial/uart/uart.c \
 	drivers/input/keyboard/keyboard.c \
 	drivers/console/console.c \

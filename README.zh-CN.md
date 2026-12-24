@@ -27,7 +27,7 @@ Aevum 是一个开源 3D 角色与世界运行时。仓库里有两条线，它�
 | 部分 | 路径 | 当前状态 |
 | --- | --- | --- |
 | 渲染引擎 | `engine/` | 可运行；`validate.html` 是主要验证入口 |
-| 裸机内核 x86 | `machine/x86/` | Fortuna 的行为和测试对照，同时是 AEVUM 启动台：列出整盘与分区表，`Enter` 把选中盘交还给 BIOS 引导；1280×800 显示走 QEMU stdvga 寄存器，读盘走 8 槽 virtio-blk 环加片池。进程/调度部分仍然冻结 |
+| 裸机内核 x86 | `machine/x86/` | Fortuna 的行为和测试对照，同时是 AEVUM 启动台：列出整盘与分区表，`Enter` 把选中盘交还给 BIOS 引导；显示是 80×25 字符栅格（VGA 文本模式，720×400），读盘走 8 槽 virtio-blk 环加片池。进程/调度部分仍然冻结 |
 | Forge | `interface/web/forge/` | 3R 机械臂结构树、视口、Inspector、身体描述下发、手动目标、GRAB/SWEEP 演示；车辆作为 3R avatar，带四轮关节反馈和四态车相机 |
 | Fortuna | `src/kernel/fortuna/` | 从零实现，目标 RISC-V。S-mode 内核、U-mode shell、每进程 Sv32 地址空间、信号、管道、virtio-blk 上的 FortunaFS、虚拟内存与分片机，以及常驻的定点网络 |
 | RV32 机器 | `tools/machine/` | 自造的 RV32 机器，直接加载 Fortuna 的 ELF：Win32 窗口版、Linux 控制台版、Windows 批处理验证器 |
@@ -43,7 +43,7 @@ Aevum 是一个开源 3D 角色与世界运行时。仓库里有两条线，它�
 | 线 | 现在能跑 | 还没有 |
 | --- | --- | --- |
 | 引擎 | WebGL2 世界：地形、天气、水体、植被、LOD；PMX、VRM、Live2D 角色 | PBR/MToon、SpringBone、VRM 表情 Morph、Live2D physics3 |
-| x86 内核 | QEMU 里 1280×800 启动、3R 机械臂控制、ring3 任务、COW fork、信号、管道、console fd、池压测；读盘走 8 槽 virtio-blk 环加 64 片预取池（USB SSD 上约 35 MB/s），启动台 `Enter` 把整盘交回它自己的引导程序（Kali 实测进到图形登录界面） | 文件系统（只读 ramdisk 之外）、ELF 加载、SMP；进程/调度功能已冻结 |
+| x86 内核 | QEMU 里 720×400 文本模式启动、3R 机械臂控制、ring3 任务、COW fork、信号、管道、console fd、池压测；读盘走 8 槽 virtio-blk 环加 64 片预取池（USB SSD 上约 35 MB/s），启动台 `Enter` 把整盘交回它自己的引导程序（Kali 实测进到图形登录界面） | 文件系统（只读 ramdisk 之外）、ELF 加载、SMP；进程/调度功能已冻结 |
 | Fortuna | QEMU RV32 `virt` 与 RV32 机器上都能启动，U-mode shell、fork/wait、信号、管道、FortunaFS、按需兑现的分片机、pid 2 的 memoria | swap、COW、`mmap`、嵌套目录、完整作业控制 |
 | RV32 机器 | 把 Fortuna 的 ELF 装进 Win32 窗口，每帧四万条指令；控制台版跑同一批镜像 | virtio-blk/net 设备、窗口缩放 |
 | 桌面网关 | 本地窗口壳可跑：对话、净室对话（整段上下文、不落盘）、哈希字典比对、候选遍历（单次 25 万条、并发到 256、请求头模板）、只读层与瞄准镜（白名单、路径普查、NVD 版本区间指纹、候选排序队列） | 遍历只有单机出口；协作与图谱类窗口仍多是空壳 |
@@ -110,9 +110,9 @@ Fortuna 是主力线。x86 内核作为行为和测试对照保留，不再增�
 
 ### x86 裸机内核（参考实现 + 启动台）
 
-这个内核不依赖 libc，也不跑在桌面操作系统里。BIOS 引导扇区把 128 个扇区读到 `0x80000`、再 112 个读到 `0x90000`，进入保护模式、建立 GDT、IDT、TSS 和 0–4 MB 恒等分页，再把这 240 个扇区整块搬到 `0x100000`，从那里开始运行内核任务。当前 `kernel.bin = 112,456 B`（240 扇区，余量 10,424 B），`chain16.bin = 648 B`，`disk.img = 1,474,560 B`。抬到 1 MiB 是因为 BSS 已经长过 EBDA（`0x9FC00`）并压进 VGA（`0xA0000`），loader 清零 BSS 时会把两边一起擦掉。
+这个内核不依赖 libc，也不跑在桌面操作系统里。BIOS 引导扇区把 128 个扇区读到 `0x80000`、再 112 个读到 `0x90000`，进入保护模式、建立 GDT、IDT、TSS 和 0–4 MB 恒等分页，再把这 240 个扇区整块搬到 `0x100000`，从那里开始运行内核任务。当前 `kernel.bin = 110,760 B`（240 扇区，余量 12,120 B），`chain16.bin = 648 B`，`disk.img = 1,474,560 B`。抬到 1 MiB 是因为 BSS 已经长过 EBDA（`0x9FC00`）并压进 VGA（`0xA0000`），loader 清零 BSS 时会把两边一起擦掉。
 
-冻结的功能集之上只加了两件事：读盘走 8 槽 virtio-blk 请求环（`VIRTIO_BLK_DEPTH=8`），前面挂 64 片 × 64 KiB、映射在 `0x800000` 的片池，取一窗时直接从已经在飞的片里拿，不再按扇区死等；80×25 的字符格由 QEMU stdvga 的 Bochs DISPI 寄存器（`xres/yres/bpp`）设成 1280×800×32，BAR0 按写合并映射后逐格栅格化，`0xB8000` 仍同步写一份文本副本给串口帧桥。
+冻结的功能集之上只加了一件事：读盘走 8 槽 virtio-blk 请求环（`VIRTIO_BLK_DEPTH=8`），前面挂 64 片 × 64 KiB、映射在 `0x800000` 的片池，取一窗时直接从已经在飞的片里拿，不再按扇区死等。显示仍是 BIOS 留下的 80×25 VGA 文本栅格（720×400），`0xB8000` 就是唯一的显示通路，串口帧桥也读这块物理显存；曾经加过一层 VBE 1280×800 图形栅格，实测交棒后 guest 不继承这个模式、对 Kali 的窗口尺寸也没有影响，已整体撤掉。
 
 内核在 QEMU 中最多驱动一台 3R 平面臂。Forge 通过 `B` 下发杆长 `0.62 / 0.52 / 0.24 m`、工具 `0.20 m`、基座高 `0.24 m`。手动模式接收 `J` 关节目标；`0x03` 状态帧回传 `q/dq/q_target`、末端误差、`sigma`、可操作度和限幅余量。GRAB 由 Forge 做本地 3R IK、等关节误差收敛后把方块标记为 `held`——内核只收关节目标，没有夹爪命令，也没有任务级 GRAB 语义。
 
@@ -136,8 +136,8 @@ Fortuna 是主力线。x86 内核作为行为和测试对照保留，不再增�
 | 磁盘探测 | `kernel/disk/ata.c` 用 IDE PIO（LBA28/LBA48）读扇区，走 MBR/EBR 链和 GPT 分区项，再按分区首扇区猜文件系统；`disk.h` 的 `blk_read()` 按 `disk_info.src` 分派 ATA/virtio |
 | virtio-blk | virtio-pci legacy（`1af4:1001`、subsystem `0x0002`、I/O BAR0 `0xC000`）；8 个请求槽 × 3 个描述符，队列在 `0x16000`，按设备自己的 `QueueNum` 摆环——legacy 规范里这个寄存器只读 |
 | 片池读盘 | `kernel/disk/flow.c`：64 片 × 64 KiB 在 `0x800000`（PDE 2，页表 `0x1A000`），每次取 128 B 一窗（64 个字），只有该片还没落地才阻塞；同时在飞最多 8 条，与 virtio 环对齐 |
-| 显示 | 经 QEMU stdvga 的 DISPI 端口 `0x1CE/0x1CF` 设 1280×800×32，BAR0 按写合并映射（`IA32_PAT` entry 4 + PTE bit 7）；2000 个 16×32 格（8×16 字模双倍放大）只在脏时重画；设不上就退回 VGA 文本模式 |
-| 启动台 | `D` 在 1280×800 下打开 `AEVUM - STARTUP PANEL`：盘列表、选中盘详情（sectors、active/ESP/ISO 标记、每个分区的大小/文件系统/类型）和一行 verdict；键位是方向键、`R` 重扫、`B` 跑片池 bench、`V` 量显存通路、`D` 返回 |
+| 显示 | 80×25 VGA 文本模式（720×400），`0xB8000` 唯一通路，CP437 字模由 BIOS 提供；面板与机械臂页都是字符画，`vga_flush()` 只把影子显存整块刷到物理显存 |
+| 启动台 | `D` 打开 `AEVUM - STARTUP PANEL`：盘列表、选中盘详情（sectors、active/ESP/ISO 标记、每个分区的大小/文件系统/类型）和一行 verdict；键位是方向键、`R` 重扫、`B` 跑片池 bench、`D` 返回 |
 | 交棒 | `Enter` 把选中盘 MBR 拷到 `0x6000`，16 位跳板回实模式，在 `0x80..0x8F` 里按 512 字节内容认出 BIOS 盘号，`int13` 读扇区后 `retf` 进 BIOS 引导链；交棒前先 `virtio_blk_handback()` 把 virtqueue 还给 SeaBIOS，否则它的 `int13` 会一直等我们换掉的环 |
 
 **P8 验收数据（历史）。**
@@ -164,9 +164,9 @@ Fortuna 是主力线。x86 内核作为行为和测试对照保留，不再增�
 
 P2–P8 的完整施工记录在 [`machine/x86/README.md`](machine/x86/README.md)，模块归属在 `machine/x86/CONSTRUCTION.md`。
 
-**启动台与交棒（2026-12-25 实测）。** 按 `D` 打开面板，列表两行：`0 QEMU HARDDISK 1.4 MB MBR 0 part`（`os.img`）和 `1 VIRTIO BLK 931.4 GB MBR 2 part`——后者是用 `\\.\PhysicalDriveN` 直通的整盘 Kali USB SSD。选中它，详情是 `ext4 923.4 GB *ACTIVE` + `swap 7.9 GB`，通道 `virtio-blk`，verdict `active flag -> boot via Legacy BIOS`。按 `Enter`，MBR 拷到 `0x6000`，16 位跳板在 `0x80..0x8F` 里试读到 512 字节对上为止，再把 virtqueue 还给 SeaBIOS 并跳转：`GRUB loading.` → `Welcome to GRUB!` → Kali 引导菜单 → `Booting Kali GNU/Linux` → `Loading initial ramdisk` → Plymouth → LightDM 登录界面，全程同一个窗口，分辨率 1280×800。
+**启动台与交棒（2026-12-25 实测）。** 按 `D` 打开面板，列表两行：`0 QEMU HARDDISK 1.4 MB MBR 0 part`（`os.img`）和 `1 VIRTIO BLK 931.4 GB MBR 2 part`——后者是用 `\\.\PhysicalDriveN` 直通的整盘 Kali USB SSD。选中它，详情是 `ext4 923.4 GB *ACTIVE` + `swap 7.9 GB`，通道 `virtio-blk`，verdict `active flag -> boot via Legacy BIOS`。按 `Enter`，MBR 拷到 `0x6000`，16 位跳板在 `0x80..0x8F` 里试读到 512 字节对上为止，再把 virtqueue 还给 SeaBIOS 并跳转：`GRUB loading.` → `Welcome to GRUB!` → Kali 引导菜单 → `Booting Kali GNU/Linux` → `Loading initial ramdisk` → Plymouth → LightDM 登录界面，全程同一个窗口。
 
-面板上的 `B` 跑一次 64 MiB 片池 bench，三次是 `1820ms 35MB/s 288070win/s`、`1930ms 33MB/s 271651win/s`、`1580ms 40MB/s 331827win/s`（`shard1024 miss1011 hit523277 d8`）；`V` 量显存通路，读数 `vbe fill 12603MB/s full 8000000cells/s`，即整屏 2000 格 / 4 MB 重画约 0.25 ms。两处都是面板现场读数，不是估算。
+面板上的 `B` 跑一次 64 MiB 片池 bench，三次是 `1820ms 35MB/s 288070win/s`、`1930ms 33MB/s 271651win/s`、`1580ms 40MB/s 331827win/s`（`shard1024 miss1011 hit523277 d8`）。数字是面板现场读数，不是估算。
 
 | 面板选中 virtio 盘（ext4 923.4 GB + swap 7.9 GB） | `Enter` 之后同窗口里 Kali 自己的引导程序在跑 |
 | --- | --- |
@@ -419,16 +419,16 @@ make clean && make all
 make run
 ```
 
-想看启动台读真盘，把整盘作为第二块盘挂进来（`snapshot=on` 保证只读回写）：
+想看启动台读真盘，把整盘作为第二块盘挂进来。默认直接以可写方式打开（Kali 里的改动会真实落盘）；只想试读、不想动盘，就在 `-drive` 上加 `snapshot=on`，写操作会被丢进临时覆盖层、关窗即弃：
 
 ```bash
 qemu-system-x86_64 -accel tcg -m 2G \
   -drive format=raw,file=os.img,if=ide,index=0 \
-  -drive if=none,id=vdisk,file=/dev/sdX,format=raw,snapshot=on \
+  -drive if=none,id=vdisk,file=/dev/sdX,format=raw \
   -device virtio-blk-pci,drive=vdisk -vga std
 ```
 
-Windows 下 `/dev/sdX` 换成 `\\.\PhysicalDriveN`。启动后按 `D`，选盘，按 `Enter`。
+Windows 下 `/dev/sdX` 换成 `\\.\PhysicalDriveN`。启动后按 `D`，选盘，按 `Enter`。交棒后 guest 自己设显示模式：内核那层 80×25 文本栅格不会继承过去，`-vga std` 下 Kali 一般落在 1280×800；要别的分辨率在 Kali 里用 `xrandr`，或给 QEMU 加 `-device VGA,edid=on,xres=…,yres=…` 从外面限一个上限。
 
 Fortuna（RISC-V，QEMU `virt`）：
 

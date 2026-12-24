@@ -321,10 +321,10 @@ P9 的内核自测仍由 control 启动时执行一次：
 
 | 地址 | 用途 |
 | --- | --- |
-| `0x80000` | 内核镜像起点 |
+| `0x80000` | 内核镜像的临时落点：两段 LBA 读先进这里，开分页后由 `boot.asm` 整块搬到 `0x100000`，随即归还 BIOS |
 | `0x80000..0x90000` | boot 第一段 LBA 读取：128 扇区（64KB）窗口 |
-| `0x90000..0x9E000` | boot 第二段 LBA 读取：112 扇区（56KB）窗口；当前 `kernel.bin` 108,776 字节，结束于 `0x9A8E8` |
-| `0x9A900..0x9FDE8` | 当前构建的 BSS；`__bss_start=0x9A900`、`__bss_end=0x9FDE8`。尾部越过 240 扇区读窗口并压进 SeaBIOS 的 EBDA 起点 `0x9FC00`（重叠 488 字节），靠 loader 按符号清零；再加全局对象前必须先腾位置 |
+| `0x90000..0x9E000` | boot 第二段 LBA 读取：112 扇区（56KB）窗口 |
+| `0x100000..0x12068C` | 内核镜像与 BSS（当前 `kernel.bin` 110,760 字节，`__bss_start=0x11B0C0`、`__bss_end=0x12068C`）；到内核栈池 `0x200000` 都是余量 |
 | `0x9000..0x9FFF` | `render` 任务栈（栈顶 `0xA000`） |
 | `0xA000..0xAFFF` | `idle` 任务栈（栈顶 `0xB000`） |
 | `0xB000..0xBFFF` | 内核主线程栈（栈顶 `0xC000`） |
@@ -355,8 +355,8 @@ P9 的内核自测仍由 control 启动时执行一次：
 | `0xB8000` | VGA 文本显存 |
 
 `boot.asm` 先读 128 个扇区到 `0x80000`，再读 112 个扇区到 `0x90000`，合计 240 个扇区，因此 `kernel.bin` 上限为 122,880 字节。
-当前 clean 构建 108,776 字节，镜像结束于 `0x9A8E8`，BSS 从 `0x9A900` 到 `0x9FDE8`，镜像余量 14,104 字节。
-BSS 尾部已越过 240 扇区读窗口（`0x9E000`）并压进 SeaBIOS 的 EBDA 起点 `0x9FC00`，重叠 488 字节；loader 按 `__bss_end` 清零，所以清零本身正确，但这一段不再是"安全空白"。再加全局对象前必须先腾位置（缩结构/挪池/抬第二段并同步 `AEVUM_KERNEL_END`），不能把 240 扇区当成全部可用空间。BSS 与 `render` 栈 `0x9000`、VGA `0xB8000`、VGA BIOS 影子 ROM `0xC0000` 仍不重叠。
+当前 clean 构建 110,760 字节，镜像余量 12,120 字节；开分页后这 240 扇区整块搬到 `0x100000`，BSS 从 `0x11B0C0` 到 `0x12068C`，由 loader 按 `__bss_end` 清零。
+基址抬到 1 MiB 之后，BSS 不再碰 240 扇区读窗口（`0x9E000`）也不碰 SeaBIOS 的 EBDA（`0x9FC00`），到内核栈池 `0x200000` 还有约 992KB 余量；再加全局对象前先看 `make` 的输出和 `nm kernel.elf | grep __bss`，超过上限时扇区数、`kernel.ld`、`config/memory.h`、`boot.asm` 的搬运长度要一起改。BSS 与 `render` 栈 `0x9000`、VGA `0xB8000`、VGA BIOS 影子 ROM `0xC0000` 仍不重叠。
 `kernel.bin` 由 `kernel.elf` 经 `objcopy -O binary` 生成，保证 loader 与 C 看到的 `__bss_start`/`__bss_end` 一致。
 若继续增长，先加 `boot.asm` 扇区数，同时同步 `kernel.ld` 与 `config/memory.h` 的 `AEVUM_KERNEL_END`，并确认 BSS 不越过内核主线程栈底 `0xC000`。`AEVUM_TASK_STACK_MIN=0x8000`，
 `AEVUM_TASK_STACK_MAX=0x20C000`，`AEVUM_KSTACK_COUNT=12`，`AEVUM_TASK_STACK_SIZE=0x1000`，`AEVUM_AS_MAX=12`，`PROC_MAX=12`，`TASK_MAX=16`，`AEVUM_PHYS_POOL_BASE=0x100000`，`AEVUM_PHYS_POOL_END=0x1FF000`。
@@ -373,7 +373,7 @@ xxd -l 4 /tmp/robot-serial.bin   # 期望 a5 5a 01
 
 通过标准：
 
-- `kernel.bin` 不超过 122,880 字节，链接无 undefined symbol；当前 clean 构建 108,776 字节。
+- `kernel.bin` 不超过 122,880 字节，链接无 undefined symbol；当前 clean 构建 110,760 字节。
 - QEMU 不 triple fault，串口首帧为 `a5 5a 01 ...`。
 - 屏幕出现机械臂、目标点、轨迹和右侧 `ARM STATUS` 面板；标题显示 `PIT 100Hz | P/B/T/C/F/G/V/K`，面板出现 `px` 抢占计数和每任务 CPU 百分比。
 - 空格扫描码 `0x39` 可切换零空间；每 420 帧自动切换。
@@ -695,7 +695,9 @@ P15.1 只向内核补两件事：把 virtio-blk 读盘改成多请求并发 + �
 - 验收：面板 B 键三次 bench `bench 64MiB 1820ms 35MB/s 288070win/s shard1024 miss1011 hit523277 d8`、`1930ms 33MB/s 271651win/s`、`1580ms 40MB/s 331827win/s`；Kali 盘详情正常（931.4 GB / 1953459617 sectors / MBR active / ext4 923.4 GB ACTIVE + swap 7.9 GB）；`ENTER` 交棒后 Kali 自己的 GRUB 与 LightDM 正常起来。
 - 边界：`flow_*` 只能在核上下跑——用户地址空间 `address_space_create_user/clone` 只复制 `pd[0]/pd[1]/pd[3FB]`，没有 PDE 2；片池是固定 64 片、单盘单流，没有多盘并行、写路径、电梯排序或 DMA 聚合；`miss` 计数是按 1 MiB/1024 片口径统计的固定值，不是逐片缺失。
 
-## P15.2 VBE 1280×800 字符栅格
+## P15.2 VBE 1280×800 字符栅格（已撤销，见 P15.3）
+
+> 本节的代码在 P15.3 里整体撤掉了，保留原文只作为施工记录。结论提前写在这里：guest 不继承内核设的显示模式，这一层对交棒后的 Kali 窗口没有任何作用。
 
 P15.2 只换显示后端：上层还是 80×25 个单元格、还是 `vga_cell/vga_flush` 那套接口，后端可以从 `0xB8000` 文本模式换成 1280×800 图形栅格。
 
@@ -709,3 +711,15 @@ P15.2 只换显示后端：上层还是 80×25 个单元格、还是 `vga_cell/v
 - 验收：面板与机械臂页在 1280×800 下排版不变；V 键读数 `vbe fill 12603MB/s full 8000000cells/s`（整屏 2000 格 / 4 MB 重画约 0.25 ms）；交棒后 Kali LightDM 在 1280×800 正常显示。
 - 一次误判：中途把画面掉帧归给 VBE，实际是 app 自身节奏，V 键实测整屏重画 0.25 ms 就否掉了这个猜测。
 - 边界：只认 QEMU stdvga 的 DISPI 接口，真机需要另走 VBE BIOS 或 GPU 原生路径；字模是 8×16 双倍放大，不是原生 16×32 字形；没有画光标、没有滚动优化；分辨率固定 1280×800，没有运行时切换。
+
+## P15.3 撤掉 VBE，显示回到 80×25 文本
+
+P15.3 是一次减法：VBE 这套从 `8c6f4dd` 进来（P15.2），实测证明它既没解决目标问题、又让镜像变大，于是整体移除，显示回到 BIOS 留下的 80×25 VGA 文本模式。
+
+- 起因：想提高**交棒后 Kali 桌面**的分辨率，先在内核侧把字符栅格从 80×25 提到 1280×800（P15.2），再提到 1920×1200（字格 3×3、2250 个 4KB 页跨 3 个 PDE）。两次都实测到 Kali 的 LightDM 能到对应分辨率，但那是 QEMU 的 `-device VGA,edid=on,xres=…,yres=…` 给的，不是内核给的。
+- 关键事实：交棒后 guest 自己设显示模式。链式加载后 SeaBIOS/GRUB 先把 VGA 切回 720×400 文本，GRUB 再上 1280×720，X 起来才到 EDID 允许的模式；内核写过的 DISPI 寄存器在这条链里被完全覆盖。同一套内核、不带 EDID 时抓到过 1280×720 的 Plymouth 帧，就是反例。
+- 交棒瞬间的"蓝屏"花纹也由此解释：文本模式下 QEMU 把显存前 32KB 当字符画，而那块显存里还是我们面板的像素，于是显示成蓝底加一排排灰白条纹，窗口同时缩成 720×400。属显示切换的中间态，不是崩溃；要消掉它，得在 `chain16` 跳转前自己设一次文本模式并清 `0xB8000`（未做）。
+- 改动：删 `drivers/video/vbe/vbe.c` 与 `include/drivers/video/vbe.h`；`Makefile` 去掉该编译单元；`vga.c` 删掉 `vbe.h` 引用与 `vga_flush`/`vga_vsync` 里的 `vbe_active()` 分支；`main.c` 不再调 `vbe_init()`；`boot.asm` 删掉 `int 10h AX=1130h` 取 ROM 字模那段（没有消费者了）；`memory.h` 删掉 `AEVUM_VBE_FONT_BUF/FONT_BYTES/PT`；面板去掉 `V` 键与提示行里的 `V vbe`。
+- 构建：`make clean && make` 通过，`kernel.bin=110,760B`（撤之前 112,456B，少 1,696B），`__bss_start=0x11B0C0`、`__bss_end=0x12068C`，到内核栈池 `0x200000` 余约 992KB。
+- 验收：`-vga std` 启动，机械臂页与启动台面板都在 720×400 文本模式正常排版；按 `D` → `DN` → `ENTER` 交棒，Kali 正常起（进到它自己的引导画面）。显示相关的旧证据图（1280×800 内核页）只作为历史。
+- 边界：文本模式是 80×25、CP437 字模，没有像素级排版；窗口尺寸从内核页到 guest 桌面会变（720×400 → guest 自己的模式），这是 guest 设模式的结果，内核侧不再参与。真要控 Kali 的分辨率只有两条路：QEMU 的 EDID 启动参数（外面上限），或 guest 里的 `xrandr`。

@@ -31,16 +31,6 @@
 #define AEVUM_FPU_STATE_SIZE    0x00000200u
 #define AEVUM_TASK_STACK_USABLE (AEVUM_TASK_STACK_SIZE - AEVUM_FPU_STATE_SIZE)
 #define AEVUM_VGA_PHYS          0x000B8000u
-/*
- * P15：VBE 1280x800x32 文本栅格。
- * 字模：boot 在实模式下用 int10/AX=1130 取 8x16 ROM 字模，落到 0x1000..0x1FFF；
- * 内核 vbe_init() 立刻拷进 BSS，随后 0x1000 交还 BIOS，不再引用。
- * 帧缓冲：QEMU stdvga 的 BAR0，1280x800x32 = 4,096,000 B，刚好铺满一个 4MB 窗口
- * （1000 个 4KB 页），页表页放在 0x1B000。
- */
-#define AEVUM_VBE_FONT_BUF      0x00001000u
-#define AEVUM_VBE_FONT_BYTES    4096u
-#define AEVUM_VBE_PT            0x0001B000u
 #define AEVUM_KERNEL_PD          0x00010000u
 #define AEVUM_KERNEL_PT          0x00011000u
 /* 内核态 #PF 恢复专用：PDE 1 的页表与一张诊断页，位于 IDT 与影子显存之间。 */
