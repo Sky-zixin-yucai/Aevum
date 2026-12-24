@@ -27,7 +27,7 @@ Aevum 是一个开源 3D 角色与世界运行时。仓库里有两条线，它�
 | 部分 | 路径 | 当前状态 |
 | --- | --- | --- |
 | 渲染引擎 | `engine/` | 可运行；`validate.html` 是主要验证入口 |
-| 裸机内核 x86 | `src/kernel/host/console/robot/` | 原位保留，作为 Fortuna 的行为和测试对照，不再扩展功能 |
+| 裸机内核 x86 | `machine/x86/` | Fortuna 的行为和测试对照，同时是 AEVUM 启动台：列出整盘与分区表，`Enter` 把选中盘交还给 BIOS 引导。进程/调度部分仍然冻结 |
 | Forge | `interface/web/forge/` | 3R 机械臂结构树、视口、Inspector、身体描述下发、手动目标、GRAB/SWEEP 演示；车辆作为 3R avatar，带四轮关节反馈和四态车相机 |
 | Fortuna | `src/kernel/fortuna/` | 从零实现，目标 RISC-V。S-mode 内核、U-mode shell、每进程 Sv32 地址空间、信号、管道、virtio-blk 上的 FortunaFS、虚拟内存与分片机，以及常驻的定点网络 |
 | RV32 机器 | `tools/machine/` | 自造的 RV32 机器，直接加载 Fortuna 的 ELF：Win32 窗口版、Linux 控制台版、Windows 批处理验证器 |
@@ -43,7 +43,7 @@ Aevum 是一个开源 3D 角色与世界运行时。仓库里有两条线，它�
 | 线 | 现在能跑 | 还没有 |
 | --- | --- | --- |
 | 引擎 | WebGL2 世界：地形、天气、水体、植被、LOD；PMX、VRM、Live2D 角色 | PBR/MToon、SpringBone、VRM 表情 Morph、Live2D physics3 |
-| x86 内核 | QEMU 启动、3R 机械臂控制、ring3 任务、COW fork、信号、管道、console fd、池压测 | 文件系统、ELF 加载、SMP；功能已冻结 |
+| x86 内核 | QEMU 启动、3R 机械臂控制、ring3 任务、COW fork、信号、管道、console fd、池压测；启动台能读 ATA 与 virtio-blk 整盘，`Enter` 把整盘交回它自己的引导程序（Kali 实测进到图形登录界面） | 文件系统（只读 ramdisk 之外）、ELF 加载、SMP；进程/调度功能已冻结 |
 | Fortuna | QEMU RV32 `virt` 与 RV32 机器上都能启动，U-mode shell、fork/wait、信号、管道、FortunaFS、按需兑现的分片机、pid 2 的 memoria | swap、COW、`mmap`、嵌套目录、完整作业控制 |
 | RV32 机器 | 把 Fortuna 的 ELF 装进 Win32 窗口，每帧四万条指令；控制台版跑同一批镜像 | virtio-blk/net 设备、窗口缩放 |
 | 桌面网关 | 本地窗口壳可跑：对话、净室对话（整段上下文、不落盘）、哈希字典比对、候选遍历（单次 25 万条、并发到 256、请求头模板）、只读层与瞄准镜（白名单、路径普查、NVD 版本区间指纹、候选排序队列） | 遍历只有单机出口；协作与图谱类窗口仍多是空壳 |
@@ -103,14 +103,14 @@ python -m http.server 8766 --directory D:\Aevum
 
 仓库里的“内核”分两条线，不能混为一谈：
 
-1. **x86 裸机内核**：`src/kernel/host/console/robot/`，NASM + C，32 位，当前在 QEMU 中启动。
+1. **x86 裸机内核**：`machine/x86/`，NASM + C，32 位，当前在 QEMU 中启动。
 2. **Fortuna 新内核**：`src/kernel/fortuna/`，从零实现，目标 RISC-V。
 
-Fortuna 是主力线。x86 内核作为行为和测试对照保留，不再增加功能。
+Fortuna 是主力线。x86 内核作为行为和测试对照保留，不再增加进程/调度功能；解冻的只有启动台这一条窄路径——读整盘、把其中一块交还给 BIOS，让盘上已经装好的系统在同一个 QEMU 窗口里启动。
 
-### x86 裸机内核（冻结的对照）
+### x86 裸机内核（参考实现 + 启动台）
 
-这个内核不依赖 libc，也不跑在桌面操作系统里。BIOS 引导扇区把 128 个扇区读到 `0x80000`，进入保护模式、建立 GDT、IDT、TSS 和 0–4 MB 恒等分页，然后运行内核任务。当前 `kernel.bin = 99,496 B`（195/232 扇区，余量 19,288 B），`disk.img = 1,474,560 B`。
+这个内核不依赖 libc，也不跑在桌面操作系统里。BIOS 引导扇区把 128 个扇区读到 `0x80000`、再 112 个读到 `0x90000`，进入保护模式、建立 GDT、IDT、TSS 和 0–4 MB 恒等分页，然后运行内核任务。当前 `kernel.bin = 108,776 B`（240 扇区，余量 14,104 B），`chain16.bin = 648 B`，`disk.img = 1,474,560 B`。
 
 内核在 QEMU 中最多驱动一台 3R 平面臂。Forge 通过 `B` 下发杆长 `0.62 / 0.52 / 0.24 m`、工具 `0.20 m`、基座高 `0.24 m`。手动模式接收 `J` 关节目标；`0x03` 状态帧回传 `q/dq/q_target`、末端误差、`sigma`、可操作度和限幅余量。GRAB 由 Forge 做本地 3R IK、等关节误差收敛后把方块标记为 `held`——内核只收关节目标，没有夹爪命令，也没有任务级 GRAB 语义。
 
@@ -130,6 +130,11 @@ Fortuna 是主力线。x86 内核作为行为和测试对照保留，不再增�
 | 信号 | pending 位图 + `sigactions[32]`；`kill(pid,sig)` 只允许自己或直接子进程；SIGSTOP 冻结、SIGCONT 恢复、SIGKILL 先解冻；返回用户态前投递；用户栈 64 B signal frame 与 `sigreturn` |
 | 故障隔离 | `#PF` 记录 `CR2/ERR/EIP/CS/PID`；heap 零填重试、COW 复制重试、guard/RO/非法地址以 `SIGSEGV` 终止当前进程 |
 | 内核态故障页 | `K` 让 kernel task 写 `0x00400000`；panic 页打印现场；`R` 临时建立 PDE 1，执行完出错指令后 `iret` 返回 |
+| PCI | 配置空间机制 #1（`0xCF8/0xCFC`）、`pci_find`、`pci_io_bar`；只为了让 virtio-blk 找到自己的 I/O BAR |
+| 磁盘探测 | `kernel/disk/ata.c` 用 IDE PIO（LBA28/LBA48）读扇区，走 MBR/EBR 链和 GPT 分区项，再按分区首扇区猜文件系统；`disk.h` 的 `blk_read()` 按 `disk_info.src` 分派 ATA/virtio |
+| virtio-blk | virtio-pci legacy（`1af4:1001`、subsystem `0x0002`、I/O BAR0 `0xC000`）；队列在 `0x16000`，按设备自己的 `QueueNum` 摆环——legacy 规范里这个寄存器只读 |
+| 启动台 | `D` 打开 `AEVUM - STARTUP PANEL`：盘列表、选中盘详情（sectors、active/ESP/ISO 标记、每个分区的大小/文件系统/类型）和一行 verdict；键位是方向键、`R` 重扫、`D` 返回 |
+| 交棒 | `Enter` 把选中盘 MBR 拷到 `0x6000`，16 位跳板回实模式，在 `0x80..0x8F` 里按 512 字节内容认出 BIOS 盘号，`int13` 读扇区后 `retf` 进 BIOS 引导链；交棒前先 `virtio_blk_handback()` 把 virtqueue 还给 SeaBIOS，否则它的 `int13` 会一直等我们换掉的环 |
 
 **P8 验收数据（历史）。**
 
@@ -153,7 +158,15 @@ Fortuna 是主力线。x86 内核作为行为和测试对照保留，不再增�
 | 物理池 | `PHYS PAGES 20/255`；停止后无 ZOMBIE/PID/页/fd/pipe 泄漏 |
 | 内核态故障 | `#PF task 2 render cs 00000008 cpl 0 eip 000B4BB1 cr2 00400000 err 00000002 cr3 00010000`；`P=0 W/R=1 U/S=0`；按 `R` 恢复，image 范围 `0x80000..0x97000`，多轮 V/Y/X 后 `fault count 8` |
 
-P2–P8 的完整施工记录在 [`src/kernel/host/console/robot/README.md`](src/kernel/host/console/robot/README.md)。
+P2–P8 的完整施工记录在 [`machine/x86/README.md`](machine/x86/README.md)，模块归属在 `machine/x86/CONSTRUCTION.md`。
+
+**启动台与交棒（2026-12-25 实测）。** 按 `D` 打开面板，列表两行：`0 QEMU HARDDISK 1.4 MB MBR 0 part`（`os.img`）和 `1 VIRTIO BLK 931.4 GB MBR 2 part`——后者是用 `\\.\PhysicalDriveN` 直通的整盘 Kali USB SSD。选中它，详情是 `ext4 923.4 GB *ACTIVE` + `swap 7.9 GB`，通道 `virtio-blk`，verdict `active flag -> boot via Legacy BIOS`。按 `Enter`，MBR 拷到 `0x6000`，16 位跳板在 `0x80..0x8F` 里试读到 512 字节对上为止，再把 virtqueue 还给 SeaBIOS 并跳转：`GRUB loading.` → `Welcome to GRUB!` → Kali 引导菜单 → `Booting Kali GNU/Linux` → `Loading initial ramdisk` → Plymouth → LightDM 登录界面，全程同一个窗口。
+
+| 面板选中 virtio 盘（ext4 923.4 GB + swap 7.9 GB） | `Enter` 之后同窗口里 Kali 自己的引导程序在跑 |
+| --- | --- |
+| ![x86 启动台](docs/assets/readme/kernel/x86-panel-virtio.png) | ![交棒进 Kali 引导](docs/assets/readme/kernel/x86-handoff-kali-boot.png) |
+
+![交棒后到达的 Kali 登录界面](docs/assets/readme/kernel/x86-handoff-kali-login.png)
 
 **边界**：单核、平坦段、固定 255 页物理池。没有文件系统、ELF 加载、排队/实时信号、per-thread pending、进程组与会话、用户 `sigprocmask`，也没有 FS/GS/TLS 与 AVX/XSAVE。`SA_RESTART` 只覆盖用户 handler 经 `int 0x80` 返回的最小场景。12 个 4 KB 内核栈是固定池，没有 guard 页。这是教学与验证内核，不是生产内核。
 
@@ -395,10 +408,21 @@ http://127.0.0.1:8766/interface/web/world.html
 x86 内核：
 
 ```bash
-cd src/kernel/host/console/robot
+cd machine/x86
 make clean && make all
 make run
 ```
+
+想看启动台读真盘，把整盘作为第二块盘挂进来（`snapshot=on` 保证只读回写）：
+
+```bash
+qemu-system-x86_64 -accel tcg -m 2G \
+  -drive format=raw,file=os.img,if=ide,index=0 \
+  -drive if=none,id=vdisk,file=/dev/sdX,format=raw,snapshot=on \
+  -device virtio-blk-pci,drive=vdisk -vga std
+```
+
+Windows 下 `/dev/sdX` 换成 `\\.\PhysicalDriveN`。启动后按 `D`，选盘，按 `Enter`。
 
 Fortuna（RISC-V，QEMU `virt`）：
 
@@ -439,7 +463,7 @@ http://127.0.0.1:33652/interface/web/mrhua/
 
 - 引擎架构：`engine/ARCHITECTURE.md`
 - 引擎逐文件清单：`engine/JS-MODULES.md`
-- x86 内核说明：`src/kernel/host/console/robot/README.md`、`CONSTRUCTION.md`、`INTRO.md`
+- x86 内核说明：`machine/x86/README.md`、`machine/x86/CONSTRUCTION.md`、`machine/x86/INTRO.md`
 - Fortuna 目录说明：`src/kernel/fortuna/README.md`
 - Fortuna 设计：`docs/fortuna/design.md`
 - Fortuna 使用与验收：`docs/fortuna/usage.md`
