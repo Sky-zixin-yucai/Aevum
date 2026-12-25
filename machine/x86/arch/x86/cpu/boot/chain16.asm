@@ -77,6 +77,17 @@ real16:
     jne .probe
     jmp .have_dl
 .probe:
+    ; 设备刚被内核 reset + 还队列，先给它一点时间再敲 int13。
+    ; 下面这段是纯 I/O 端口读延时（0x80 是惯例的空端口），不依赖 BIOS 定时器。
+    mov cx, 0xFFFF
+.delay1:
+    in al, 0x80
+    loop .delay1
+    mov cx, 0xFFFF
+.delay2:
+    in al, 0x80
+    loop .delay2
+
     mov al, 0x80
     mov [0x0620], al
 .try:
@@ -135,6 +146,7 @@ real16:
     cli
     hlt
     jmp .hang
+
 
 align 4
 dap:

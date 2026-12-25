@@ -351,11 +351,42 @@ u16 virtio_blk_io(void)
  */
 void virtio_blk_handback(void)
 {
+    u32 i;
+    u8 st;
+
     if (io_base == 0 || sea_pfn == 0u)
         return;
-    (void)set_status(0);
+
+    /*
+     * 1) 先 reset，而且要等设备真的复位完再动配置空间。
+     *    之前是写完 status=0 立刻写 QUEUE_PFN：设备复位期间那次写会被丢掉，
+     *    SeaBIOS 回来后对着一个没接上的队列原地等（BSP 空转 100%）。
+     *    4 核时侥幸撞不进这个窗口，8 核、4G 内存时必现。
+     */
+    port_outb((u16)(io_base + R_STATUS), 0u);
+    for (i = 0; i < 1000000u; i++) {
+        st = port_inb((u16)(io_base + R_STATUS));
+        if (st == 0u)
+            break;
+    }
+
+    /* 复位读数到 0 之后，设备内部还要几十微秒才肯吃新的 QUEUE_PFN；
+     * 用读 I/O 端口做一段固定延时，不依赖定时器（交棒前中断已经不可靠）。 */
+    for (i = 0; i < 20000u; i++)
+        (void)port_inb((u16)(io_base + R_QUEUE_SEL));
+
+    /* 2) 把 SeaBIOS 自己的队列页号还回去 */
     port_outw((u16)(io_base + R_QUEUE_SEL), 0u);
     port_outl((u16)(io_base + R_QUEUE_PFN), sea_pfn);
-    (void)set_status(ST_ACK | ST_DRIVER | ST_DRIVER_OK);
+
+    /* 3) 重新握手到 DRIVER_OK；PNF 写没写进去，靠状态位读回来判断 */
+    (void)set_status(ST_ACK);
+    (void)set_status(ST_ACK | ST_DRIVER);
+    if (set_status(ST_ACK | ST_DRIVER | ST_DRIVER_OK) != 0) {
+        /* 没握上就别装作交棒成功，留给上层看见 */
+        io_base = 0;
+        return;
+    }
+
     ready = 0;      /* 之后内核不再用这块盘，交出去就不再收回 */
 }

@@ -723,3 +723,20 @@ P15.3 是一次减法：VBE 这套从 `8c6f4dd` 进来（P15.2），实测证明
 - 构建：`make clean && make` 通过，`kernel.bin=110,760B`（撤之前 112,456B，少 1,696B），`__bss_start=0x11B0C0`、`__bss_end=0x12068C`，到内核栈池 `0x200000` 余约 992KB。
 - 验收：`-vga std` 启动，机械臂页与启动台面板都在 720×400 文本模式正常排版；按 `D` → `DN` → `ENTER` 交棒，Kali 正常起（进到它自己的引导画面）。显示相关的旧证据图（1280×800 内核页）只作为历史。
 - 边界：文本模式是 80×25、CP437 字模，没有像素级排版；窗口尺寸从内核页到 guest 桌面会变（720×400 → guest 自己的模式），这是 guest 设模式的结果，内核侧不再参与。真要控 Kali 的分辨率只有两条路：QEMU 的 EDID 启动参数（外面上限），或 guest 里的 `xrandr`。
+
+
+## P16 交棒竞态：复位没等完就还队列
+
+P16 只改交棒可靠性：把 virtqueue 还给 SeaBIOS 时，先等设备真的复位完再写 `queue_pfn`。交棒语义、盘号识别规则、失败码都没动。
+
+- 现象：`-smp 4 -m 2G` 交棒一路正常；换 `-smp 8` 或 `-m 4G`/`-m 6G` 后，按 `ENTER` 面板底部停在 `handoff: probing BIOS drive for virtio disk`，BSP 100% 空转 30 秒以上不前进，Kali 完全起不来。`-cpu host`/`-cpu max` 是另一回事：QEMU 直接报 `WHPX: Unexpected VP exit code 4`，guest 一条指令都没执行，与本条无关。
+- 定位：给 `chain16.asm` 临时加逐盘诊断输出（试盘号、复位返回、读成功 y / 失败 x / 不匹配 n、`AH=42` 前后），8 核 2G 下居然打出 `..80:0yn81:0y81BkGRUB loading.` 并进 GRUB——同一份内核，加了几个 `int10` 就通了。说明不是"核数不支持"，而是**时序**：多出来的那点延时把竞态窗口错开了。
+- 根因：`virtio_blk_handback()` 原来是 `status=0` 紧接着写 `QUEUE_SEL/QUEUE_PFN`。设备复位没走完时这次写会被丢掉，SeaBIOS 回来用的还是我们内核的队列页号（或干脆没接上），它的 `int13` 就对着自己的环死等。核数/内存变大后 WHPX 的调度节奏变了，这个窗口才稳定踩中。
+- 修法：`kernel/disk/virtio_blk.c` 的 `virtio_blk_handback()` 改成三步——① 写 `status=0` 后轮询 `status` 直到读回 0（上限 1,000,000 次），再读 `QUEUE_SEL` 端口做 20,000 次固定延时（交棒前中断已不可靠，不用定时器）；② 写 `QUEUE_SEL=0` + `QUEUE_PFN=sea_pfn`；③ `ACK → DRIVER → DRIVER_OK` 逐级握手，`DRIVER_OK` 读不回来就置 `io_base=0` 让上层看见，不装作交棒成功。`chain16.asm` 在第一次 `int13` 前也补两轮 `in al,0x80; loop` 端口读延时，并撤掉了临时诊断输出（`.putc`/`.puthex`/`.nib` 一并删除）。
+- 构建：`make -j6` 通过，`kernel.bin=110,824B`（比 P15.3 的 110,760B 多 64B，全是新加的等待与校验），距上限 122,880B 余 12,056B。
+- 验收矩阵（同一台宿主、同一块 SanDisk Kali 整盘，全部按 `D` → `DN` → `ENTER`，都进到 Kali LightDM）：
+  - `-smp 8 -m 2G`：GRUB → Kali 登录界面正常（修之前卡 probing）。
+  - `-smp 8 -m 4G`：正常。
+  - `-smp 8 -m 8G`：正常，作为默认配置。
+  - 干净版（无诊断输出）在 `-smp 8 -m 8G` 下重测一遍同样正常，面板不再有多余字符。
+- 边界与遗留：`-cpu host` / `-cpu max` 在 WHPX 下仍然一启动就挂，CPU 型号这条路走不通，guest 拿不到 AVX2；`handback` 的等待是阻塞式轮询，`status` 万一永不归零会耗掉那 1,000,000 次读（毫秒级）然后继续往下走，不会死锁；多盘同时交棒没有实现，`sea_pfn` 只记最后初始化过的那块盘。
