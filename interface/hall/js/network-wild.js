@@ -1,0 +1,416 @@
+/* 网络荒野 NetworkWild —— 浏览器里的方块世界
+   ------------------------------------------------------------------
+   这个文件只干四件事，一件 WebGL 的事都不干：
+
+     1. 存方块          一格 0.5 米，按 16×16 的区块分堆
+     2. 吐三角形        每块一个 mesh，改一格只重建那一块（dirty 标记）
+     3. 回答站立问题    这里能站多高、这里挡不挡人、这一列有没有东西
+     4. 射线拾取        从眼睛沿视线走格子，告诉你指着哪一格、从哪一面进入
+
+   引擎拿到 allChunks() / takeDirty() 的数组自己上传显存，自己画。
+   它不知道什么是房子、什么是砖，只知道“一堆三角形”。
+
+   加东西就三句话：
+     world.fill(x0, y0, z0, x1, y1, z1, 'clay')
+     world.set(x, y, z, 'beam')
+     world.build()   // 引擎自己会调用
+*/
+(function (global) {
+  'use strict';
+
+  /* 一格 0.5 米：细到能砌出台阶，粗到一栋房子不会碎成十万个面。 */
+  var UNIT = 0.5;
+  /* 迈得上去的高度，比一格略高，楼梯才连得起来。 */
+  var STEP = 0.62;
+  /* 身体高度，判断墙面挡不挡人用。 */
+  var BODY = 1.7;
+  /* 一个区块 16×16 格（8 米见方）。改一格只重建这一块。 */
+  var CHUNK = 16;
+
+  /* 方块种类。每个面再乘一点朝向明暗，省得整面墙一个亮度。 */
+  var TYPES = {
+    base: { color: [0.50, 0.49, 0.47] },
+    clay: { color: [0.87, 0.84, 0.76] },
+    beam: { color: [0.39, 0.27, 0.18] },
+    plank: { color: [0.55, 0.40, 0.26] },
+    tile: { color: [0.25, 0.24, 0.23] },
+    glass: { color: [0.56, 0.67, 0.74] },
+    stair: { color: [0.47, 0.34, 0.22] },
+    earth: { color: [0.38, 0.29, 0.19] }
+  };
+
+  /* 六个面：法线 + 四个角（格内 0..1 的局部坐标）+ 明暗系数。
+     引擎关了背面剔除，绕序不用管，法线对了就行。 */
+  var FACES = [
+    { n: [1, 0, 0], v: [[1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 0, 1]], s: 0.94 },
+    { n: [-1, 0, 0], v: [[0, 0, 1], [0, 1, 1], [0, 1, 0], [0, 0, 0]], s: 0.86 },
+    { n: [0, 1, 0], v: [[0, 1, 1], [1, 1, 1], [1, 1, 0], [0, 1, 0]], s: 1.04 },
+    { n: [0, -1, 0], v: [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]], s: 0.68 },
+    { n: [0, 0, 1], v: [[1, 0, 1], [1, 1, 1], [0, 1, 1], [0, 0, 1]], s: 0.97 },
+    { n: [0, 0, -1], v: [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]], s: 0.82 }
+  ];
+
+  function key(x, y, z) {
+    return x + ',' + y + ',' + z;
+  }
+  function chunkOf(v) {
+    return Math.floor(v / CHUNK);
+  }
+  function chunkKey(cx, cz) {
+    return cx + ',' + cz;
+  }
+
+  function World() {
+    this.cells = new Map();
+    this.columns = new Set();
+    this.dirty = new Set();
+    this.blockCount = 0;
+    /* 每一列有几块。挖掉最后一块时要把这一列从 columns 里撤掉，
+       不然那块地明明空了，人还站在空气上。 */
+    this.colCount = new Map();
+  }
+
+  /* 标脏：一格动了，本块要重建；贴在块边上还要带上旁边那块，
+     因为邻居的面剔除结果变了（不然交界处会留一条缝或重一面）。 */
+  World.prototype._touch = function (x, z) {
+    var cx = chunkOf(x), cz = chunkOf(z);
+    this.dirty.add(chunkKey(cx, cz));
+    var lx = x - cx * CHUNK, lz = z - cz * CHUNK;
+    if (lx === 0) this.dirty.add(chunkKey(cx - 1, cz));
+    if (lx === CHUNK - 1) this.dirty.add(chunkKey(cx + 1, cz));
+    if (lz === 0) this.dirty.add(chunkKey(cx, cz - 1));
+    if (lz === CHUNK - 1) this.dirty.add(chunkKey(cx, cz + 1));
+  };
+
+  /* ---- 存方块 ---------------------------------------------------------- */
+
+  World.prototype.set = function (x, y, z, type) {
+    if (!type) return this;
+    x = Math.round(x); y = Math.round(y); z = Math.round(z);
+    var k = key(x, y, z);
+    if (this.cells.get(k) === type) return this;
+    if (!this.cells.has(k)) {
+      this.blockCount += 1;
+      var ck = x + ',' + z;
+      this.colCount.set(ck, (this.colCount.get(ck) || 0) + 1);
+      this.columns.add(ck);
+    }
+    this.cells.set(k, type);
+    this._touch(x, z);
+    return this;
+  };
+
+  World.prototype.unset = function (x, y, z) {
+    x = Math.round(x); y = Math.round(y); z = Math.round(z);
+    var k = key(x, y, z);
+    if (!this.cells.delete(k)) return this;
+    this.blockCount -= 1;
+    var ck = x + ',' + z;
+    var n = (this.colCount.get(ck) || 1) - 1;
+    if (n <= 0) { this.colCount.delete(ck); this.columns.delete(ck); }
+    else { this.colCount.set(ck, n); }
+    this._touch(x, z);
+    return this;
+  };
+
+  World.prototype.get = function (x, y, z) {
+    return this.cells.get(key(Math.round(x), Math.round(y), Math.round(z))) || null;
+  };
+
+  World.prototype.solid = function (x, y, z) {
+    return this.cells.has(key(x, y, z));
+  };
+
+  /* 填一个实心长方体，含两个端点。 */
+  World.prototype.fill = function (x0, y0, z0, x1, y1, z1, type) {
+    var xa = Math.min(x0, x1), xb = Math.max(x0, x1);
+    var ya = Math.min(y0, y1), yb = Math.max(y0, y1);
+    var za = Math.min(z0, z1), zb = Math.max(z0, z1);
+    for (var x = xa; x <= xb; x += 1) {
+      for (var z = za; z <= zb; z += 1) {
+        for (var y = ya; y <= yb; y += 1) this.set(x, y, z, type);
+      }
+    }
+    return this;
+  };
+
+  /* 只铺一层顶面，用来做地板、楼板、屋顶（省掉内部方块）。 */
+  World.prototype.plate = function (x0, z0, x1, z1, y, type) {
+    for (var x = Math.min(x0, x1); x <= Math.max(x0, x1); x += 1) {
+      for (var z = Math.min(z0, z1); z <= Math.max(z0, z1); z += 1) this.set(x, y, z, type);
+    }
+    return this;
+  };
+
+  /* 挖掉一块（开窗、开门洞、留楼梯洞）。 */
+  World.prototype.hole = function (x0, y0, z0, x1, y1, z1) {
+    for (var x = Math.min(x0, x1); x <= Math.max(x0, x1); x += 1) {
+      for (var z = Math.min(z0, z1); z <= Math.max(z0, z1); z += 1) {
+        for (var y = Math.min(y0, y1); y <= Math.max(y0, y1); y += 1) this.unset(x, y, z);
+      }
+    }
+    return this;
+  };
+
+
+  /* ---- 吐三角形（按区块） ---------------------------------------------- */
+
+  /* 只做这一块里的方块；邻格查全局表，所以跨块的面不会重画。 */
+  World.prototype.buildChunk = function (cx, cz) {
+    var x0 = cx * CHUNK, x1 = x0 + CHUNK - 1;
+    var z0 = cz * CHUNK, z1 = z0 + CHUNK - 1;
+    var positions = [];
+    var normals = [];
+    var colors = [];
+    var indices = [];
+    var base = 0;
+    var cells = this.cells;
+
+    cells.forEach(function (type, k) {
+      var p = k.split(',');
+      var x = +p[0], z = +p[2];
+      if (x < x0 || x > x1 || z < z0 || z > z1) return;
+      var y = +p[1];
+      var def = TYPES[type] || TYPES.clay;
+      var c = def.color;
+      var wx = x * UNIT, wy = y * UNIT, wz = z * UNIT;
+
+      for (var f = 0; f < 6; f += 1) {
+        var face = FACES[f];
+        if (cells.has(key(x + face.n[0], y + face.n[1], z + face.n[2]))) continue;
+        var s = face.s;
+        var r = Math.min(1, c[0] * s);
+        var g = Math.min(1, c[1] * s);
+        var b = Math.min(1, c[2] * s);
+        for (var i = 0; i < 4; i += 1) {
+          var v = face.v[i];
+          positions.push(wx + v[0] * UNIT, wy + v[1] * UNIT, wz + v[2] * UNIT);
+          normals.push(face.n[0], face.n[1], face.n[2]);
+          colors.push(r, g, b);
+        }
+        indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+        base += 4;
+      }
+    });
+
+    return {
+      positions: positions,
+      normals: normals,
+      colors: colors,
+      indices: indices,
+      quads: base / 4
+    };
+  };
+
+  /* 启动时全建：返回所有非空区块。 */
+  World.prototype.allChunks = function () {
+    var seen = new Set();
+    var cells = this.cells;
+    cells.forEach(function (type, k) {
+      var p = k.split(',');
+      seen.add(chunkKey(chunkOf(+p[0]), chunkOf(+p[2])));
+    });
+    var out = [];
+    seen.forEach(function (ck) {
+      var parts = ck.split(',');
+      var data = this.buildChunk(+parts[0], +parts[1]);
+      if (data.quads) out.push({ key: ck, cx: +parts[0], cz: +parts[1], data: data });
+    }, this);
+    this.dirty.clear();
+    return out;
+  };
+
+  /* 每帧问一次：哪些块脏了。返回 [{key,cx,cz,data}]，空数组表示没变。 */
+  World.prototype.takeDirty = function () {
+    if (!this.dirty.size) return null;
+    var keys = [];
+    this.dirty.forEach(function (ck) { keys.push(ck); });
+    this.dirty.clear();
+    var out = [];
+    for (var i = 0; i < keys.length; i += 1) {
+      var parts = keys[i].split(',');
+      var cx = +parts[0], cz = +parts[1];
+      out.push({ key: keys[i], cx: cx, cz: cz, data: this.buildChunk(cx, cz) });
+    }
+    return out;
+  };
+
+  /* ---- 回答站立问题 ---------------------------------------------------- */
+
+  World.prototype.occupied = function (wx, wz) {
+    return this.columns.has(Math.floor(wx / UNIT) + ',' + Math.floor(wz / UNIT));
+  };
+
+  World.prototype.floorAt = function (wx, wz, currentY) {
+    var ix = Math.floor(wx / UNIT);
+    var iz = Math.floor(wz / UNIT);
+    if (!this.columns.has(ix + ',' + iz)) return null;
+    var top = Math.floor((currentY + STEP) / UNIT);
+    for (var y = top; y >= top - 24; y -= 1) {
+      if (this.cells.has(key(ix, y, iz))) return (y + 1) * UNIT;
+    }
+    return null;
+  };
+
+  World.prototype.blocked = function (wx, wz, currentY) {
+    var ix = Math.floor(wx / UNIT);
+    var iz = Math.floor(wz / UNIT);
+    if (!this.columns.has(ix + ',' + iz)) return false;
+    var feet = currentY + STEP;
+    var head = currentY + BODY;
+    var from = Math.floor(feet / UNIT);
+    var to = Math.floor(head / UNIT);
+    for (var y = from; y <= to; y += 1) {
+      if (this.cells.has(key(ix, y, iz))) return true;
+    }
+    return false;
+  };
+
+  /* ---- 射线拾取（DDA 走格子） ------------------------------------------ */
+
+  /* 从 (ox,oy,oz) 沿单位方向 (dx,dy,dz) 走，返回第一个实心格：
+       { x, y, z, nx, ny, nz, dist }
+     nx/ny/nz 是进入该格时穿过的那个面的法线（放置方块就用它）。
+     maxDist 单位是米。 */
+  World.prototype.pick = function (ox, oy, oz, dx, dy, dz, maxDist) {
+    var len = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
+    dx /= len; dy /= len; dz /= len;
+
+    var px = ox / UNIT, py = oy / UNIT, pz = oz / UNIT;
+    var ix = Math.floor(px), iy = Math.floor(py), iz = Math.floor(pz);
+
+    var stepX = dx > 0 ? 1 : -1;
+    var stepY = dy > 0 ? 1 : -1;
+    var stepZ = dz > 0 ? 1 : -1;
+
+    var tdx = dx !== 0 ? Math.abs(1 / dx) : Infinity;
+    var tdy = dy !== 0 ? Math.abs(1 / dy) : Infinity;
+    var tdz = dz !== 0 ? Math.abs(1 / dz) : Infinity;
+
+    var tmx = dx !== 0 ? (dx > 0 ? (ix + 1 - px) : (px - ix)) * tdx : Infinity;
+    var tmy = dy !== 0 ? (dy > 0 ? (iy + 1 - py) : (py - iy)) * tdy : Infinity;
+    var tmz = dz !== 0 ? (dz > 0 ? (iz + 1 - pz) : (pz - iz)) * tdz : Infinity;
+
+    var maxT = maxDist / UNIT;
+    var nx = 0, ny = 0, nz = 0;
+    var t = 0;
+
+    /* 起点已经在方块里（眼睛贴墙），直接算命中。 */
+    if (this.cells.has(key(ix, iy, iz))) {
+      return { x: ix, y: iy, z: iz, nx: 0, ny: 1, nz: 0, dist: 0 };
+    }
+
+    while (t <= maxT) {
+      if (tmx < tmy && tmx < tmz) {
+        ix += stepX; t = tmx; tmx += tdx;
+        nx = -stepX; ny = 0; nz = 0;
+      } else if (tmy < tmz) {
+        iy += stepY; t = tmy; tmy += tdy;
+        nx = 0; ny = -stepY; nz = 0;
+      } else {
+        iz += stepZ; t = tmz; tmz += tdz;
+        nx = 0; ny = 0; nz = -stepZ;
+      }
+      if (t > maxT) break;
+      if (this.cells.has(key(ix, iy, iz))) {
+        return { x: ix, y: iy, z: iz, nx: nx, ny: ny, nz: nz, dist: t * UNIT };
+      }
+    }
+    return null;
+  };
+
+  /* 世界坐标 → 格坐标，外面摆选中框用。 */
+  World.prototype.centerOf = function (x, y, z) {
+    return [
+      (x + 0.5) * UNIT,
+      (y + 0.5) * UNIT,
+      (z + 0.5) * UNIT
+    ];
+  };
+
+  /* ---- 第一个场景：一栋两层楼 ------------------------------------------ */
+
+  /* 全部单位是“格”，乘 0.5 才是米。
+     x ∈ [-20, 20]   20 米宽
+     z ∈ [-48, -20]  14 米深，门朝 +z，人在 z=0 出生，走 10 米到门前
+     地面 y=0，地板压在 y=0 那一层，站面 0.5
+     一楼 y=1..5，二楼楼板 y=6，二楼 y=7..11，屋顶 y=12 起 */
+  function buildHouse(w) {
+    var W = 20;            // 半宽（格）
+    var F = -20;           // 前墙 z
+    var B = -48;           // 后墙 z
+    var EAVE = 12;         // 屋顶起始层
+
+    w.fill(-W - 2, -1, B - 2, W + 2, -1, F + 2, 'base');
+    w.plate(-W, B, W, F, 0, 'plank');
+
+    w.fill(-W, 1, B, -W, 11, F, 'clay');
+    w.fill(W, 1, B, W, 11, F, 'clay');
+    w.fill(-W, 1, B, W, 11, B, 'clay');
+    w.fill(-W, 1, F, W, 11, F, 'clay');
+    w.fill(-W, 1, B, -W, 11, B, 'beam');
+    w.fill(W, 1, B, W, 11, B, 'beam');
+    w.fill(-W, 1, F, -W, 11, F, 'beam');
+    w.fill(W, 1, F, W, 11, F, 'beam');
+
+    w.hole(-4, 1, F, 4, 5, F);
+    w.fill(-5, 1, F, -5, 6, F, 'beam');
+    w.fill(5, 1, F, 5, 6, F, 'beam');
+    w.fill(-5, 6, F, 5, 6, F, 'beam');
+
+    var sx0 = -18, sx1 = -13, sz0 = -44, sz1 = -30;
+    w.plate(-W + 1, B + 1, W - 1, F - 1, 6, 'plank');
+    w.hole(sx0, 6, sz0, sx1, 6, sz1);
+
+    for (var k = 0; k <= 6; k += 1) {
+      var zA = sz1 - (k + 1) * 2;
+      var zB = sz1 - k * 2;
+      w.fill(sx0, 0, zA, sx1, k, zB, 'stair');
+    }
+
+    function windowHole(cx, y0, cz) {
+      w.fill(cx - 2, y0, cz, cx + 2, y0 + 2, cz, 'glass');
+    }
+    windowHole(-12, 2, F);
+    windowHole(12, 2, F);
+    windowHole(-12, 8, F);
+    windowHole(12, 8, F);
+    w.fill(-W, 2, -32, -W, 4, -26, 'glass');
+    w.fill(-W, 8, -32, -W, 10, -26, 'glass');
+    w.fill(W, 2, -32, W, 4, -26, 'glass');
+    w.fill(W, 8, -32, W, 10, -26, 'glass');
+
+    for (var t = 0; t <= 4; t += 1) {
+      w.plate(-W - 1, B - 1 + t * 3, W + 1, F + 1 - t * 3, EAVE + t, 'tile');
+    }
+    w.fill(-W - 1, EAVE + 4, -35, W + 1, EAVE + 4, -33, 'beam');
+
+    for (var s = 0; s < 3; s += 1) {
+      w.fill(-5, 0, F + 1 + s * 2, 5, 0, F + 2 + s * 2, 'stair');
+    }
+
+    return w;
+  }
+
+  /* ---- 出厂 ------------------------------------------------------------ */
+
+  var world = buildHouse(new World());
+
+  global.NetworkWild = {
+    unit: UNIT,
+    step: STEP,
+    body: BODY,
+    chunk: CHUNK,
+    types: TYPES,
+    /* 手持栏的顺序。数字键 1..8 就按这个排，颜色也从 types 里取。 */
+    order: ['clay', 'plank', 'beam', 'stair', 'base', 'tile', 'glass', 'earth'],
+    World: World,
+    create: function () { return new World(); },
+    house: buildHouse,
+    world: world
+  };
+
+  /* 引擎只要看到这个东西就接上：它给顶点，也给“能不能站”“指着哪”的答案。 */
+  global.AEVUM_WORLD_SOLID = world;
+
+})(window);

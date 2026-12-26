@@ -1,0 +1,171 @@
+/* 这一层只做皮：把 engine 画好的世界铺满视口，给状态字一个安静的位置。
+   渲染、相机、地形、天空、角色全部来自 /engine/。 */
+
+:root {
+  --paper:      #fbfaf7;
+  --ink:        #16181a;
+  --ink-soft:   #6b7076;
+  --rule:       rgba(22, 24, 26, .14);
+  --mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--mono);
+  -webkit-font-smoothing: antialiased;
+}
+
+[hidden] { display: none !important; }
+
+.world { position: fixed; inset: 0; }
+
+#worldCanvas,
+#model {
+  position: fixed;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+#model { pointer-events: none; }
+
+.hud {
+  position: fixed;
+  left: 24px;
+  top: 20px;
+  font-size: 11px;
+  line-height: 1.9;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--ink-soft);
+  pointer-events: none;
+  user-select: none;
+}
+
+.hud > * { display: block; white-space: nowrap; }
+.hud > :empty { display: none; }
+.hud b { color: var(--ink); font-weight: 600; }
+
+.roam-hint {
+  position: fixed;
+  left: 24px;
+  bottom: 20px;
+  font-size: 11px;
+  letter-spacing: .08em;
+  color: var(--ink-soft);
+  pointer-events: none;
+  user-select: none;
+}
+
+.player-tags { position: fixed; inset: 0; pointer-events: none; }
+
+/* 选中框：指到哪一格，就在准星处套一个 1 格的方框。
+   3D 那边新建 mesh 在运行期不上屏，索性用 CSS 画，位置永远在屏幕正中。 */
+.target-box {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  width: 0;
+  height: 0;
+  transform: translate(-50%, -50%);
+  border: 2px solid rgba(255, 232, 138, .92);
+  border-radius: 1px;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, .22), inset 0 0 0 1px rgba(0, 0, 0, .18);
+  pointer-events: none;
+  display: none;
+}
+
+.crosshair {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  width: 3px;
+  height: 3px;
+  margin: -1.5px 0 0 -1.5px;
+  background: rgba(255, 255, 255, .78);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, .25);
+  border-radius: 50%;
+  pointer-events: none;
+  display: none;
+}
+
+/* 手持栏：8 格色块，数字键 1..8 切，第一人称才露出来。 */
+.block-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  display: none;
+  gap: 5px;
+  padding: 5px;
+  border-radius: 7px;
+  background: rgba(18, 20, 22, .40);
+  box-shadow: 0 2px 16px rgba(0, 0, 0, .20);
+  pointer-events: none;
+}
+
+.block-bar.is-on { display: flex; }
+
+.block-slot {
+  width: 32px;
+  height: 32px;
+  border-radius: 3px;
+  border: 2px solid rgba(255, 255, 255, .16);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .16);
+  transition: border-color .12s, transform .12s;
+}
+
+.block-slot.is-active {
+  border-color: rgba(255, 232, 138, .95);
+  transform: translateY(-3px);
+}
+
+.loading {
+  position: fixed;
+  inset: 0;
+  background: var(--paper);
+  font-size: 11px;
+  letter-spacing: .18em;
+  color: var(--ink-soft);
+  text-transform: uppercase;
+}
+
+.loading > div:first-child {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  text-align: center;
+}
+
+.loading .bar {
+  position: absolute;
+  left: 50%;
+  top: calc(50% + 22px);
+  transform: translateX(-50%);
+  width: 180px;
+  height: 1px;
+  background: var(--rule);
+  overflow: hidden;
+}
+
+.loading .bar::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 42%;
+  background: var(--ink);
+  animation: loading-run 1.1s ease-in-out infinite;
+}
+
+@keyframes loading-run {
+  0%   { transform: translateX(-100%); }
+  100% { transform: translateX(340%); }
+}

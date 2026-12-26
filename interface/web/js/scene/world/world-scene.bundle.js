@@ -43,6 +43,9 @@
   var FOV = 56 * Math.PI / 180;
   var TERRAIN_SIZE = 200;
   var WATER_LEVEL = -3.2;
+  /* 平原模式：不要山、不要湖、不要树、不要草，只留一块长得没有边的地。
+     由页面在加载本脚本之前声明 window.AEVUM_WORLD_PLAIN = true。 */
+  var PLAIN = !!window.AEVUM_WORLD_PLAIN;
   var params = new URLSearchParams((window.location && window.location.search) || '');
   var WEATHER_MODE = params.get('weather') || (((window.location && window.location.search) || '').indexOf('rain') >= 0 ? 'rain' : 'clear');
   var TIME_OF_DAY = parseFloat(params.get('time'));
@@ -153,9 +156,9 @@
   var terrainProgram = program(
     '#version 300 es\n' +
     'in vec3 aPos; in vec3 aNormal; in vec3 aColor;\n' +
-    'uniform mat4 uViewProj;\n' +
+    'uniform mat4 uViewProj; uniform mat4 uModel;\n' +
     'out vec3 vNormal; out vec3 vColor; out vec3 vWorld;\n' +
-    'void main(){ vNormal=aNormal; vColor=aColor; vWorld=aPos; gl_Position=uViewProj*vec4(aPos,1.0); }',
+    'void main(){ vec4 wp=uModel*vec4(aPos,1.0); vNormal=aNormal; vColor=aColor; vWorld=wp.xyz; gl_Position=uViewProj*wp; }',
     '#version 300 es\n' +
     'precision highp float;\n' +
     'float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }\n' +
@@ -699,6 +702,7 @@
     gl.useProgram(depthProgram);
     var depthLoc = attrib(depthProgram, 'aPos');
     var meshes = [terrainMesh];
+    solidChunks.forEach(function (mesh) { if (mesh) meshes.push(mesh); });
     for (var tg = 0; tg < treeGroups.length; tg++) meshes.push(treeGroups[tg].mesh);
     for (var gg = 0; gg < grassGroups.length; gg++) meshes.push(grassGroups[gg].mesh);
     for (var i = 0; i < meshes.length; i++) {
@@ -996,6 +1000,143 @@
     var ov = new window.OrbMath.Vec3(v[0], v[1], v[2]).normalize();
     if (window.AEVUM_GRAPHICS_USAGE) window.AEVUM_GRAPHICS_USAGE.OrbMath = (window.AEVUM_GRAPHICS_USAGE.OrbMath || 0) + 1;
     return [ov.x, ov.y, ov.z];
+  }
+
+  /* ---- 方块世界的接口 ------------------------------------------------
+     引擎这里不认识“房子”“楼梯”“砖”，只认识六件事：
+       一块块的三角形（按区块传上显存，脏了就换那一块）
+       这里能站多高、这里挡不挡人、这一列有没有东西
+       一条射线打到哪一格
+       一个“贴着某一格”的模型矩阵
+     建模全在 interface/hall/js/network-wild.js，那边一行 WebGL 都没有。 */
+  var solidChunks = new Map();
+  var solidSource = null;
+  var solidPick = null;
+  var identityModel = M4.identity(M4.create());
+
+  /* 手持栏：数字键 1..8 选方块。手感优先，先按顺序用列表里第几个。 */
+  var solidTypes = null;
+  var solidOrder = ['clay', 'plank', 'beam', 'stair', 'base', 'tile', 'glass', 'earth'];
+  var selectedBlock = 'clay';
+
+  /* 把方块表交给页面画手持栏：页面不认识这些名字，只认颜色。 */
+  function publishBlocks() {
+    var list = [];
+    for (var i = 0; i < solidOrder.length; i += 1) {
+      var id = solidOrder[i];
+      var t = solidTypes ? solidTypes[id] : null;
+      list.push({ id: id, color: (t && t.color) ? t.color : [0.8, 0.8, 0.8] });
+    }
+    window.AEVUM_WORLD_BLOCKS = list;
+    window.AEVUM_WORLD_BLOCK = selectedBlock;
+    window.AEVUM_WORLD_BLOCK_INDEX = Math.max(0, solidOrder.indexOf(selectedBlock));
+  }
+
+  function selectBlock(index) {
+    if (!solidOrder.length) return;
+    var i = Math.max(0, Math.min(solidOrder.length - 1, index | 0));
+    selectedBlock = solidOrder[i];
+    publishBlocks();
+    addSystemLine('手持 ' + selectedBlock);
+  }
+
+  /* 左键：挖掉准星指着的那一格。 */
+  function digBlock() {
+    if (!solidSource || typeof solidSource.unset !== 'function') return;
+    var hit = pickSolid();
+    if (!hit) { addSystemLine('准星没指到方块'); return; }
+    var before = solidSource.get ? solidSource.get(hit.x, hit.y, hit.z) : null;
+    if (!before) return;
+    solidSource.unset(hit.x, hit.y, hit.z);
+    addSystemLine('挖掉 ' + before + ' @' + hit.x + ',' + hit.y + ',' + hit.z);
+  }
+
+  /* 右键：贴着被打中的那一面，往外放一格。 */
+  function placeBlock() {
+    if (!solidSource || typeof solidSource.set !== 'function') return;
+    var hit = pickSolid();
+    if (!hit) { addSystemLine('准星没指到方块'); return; }
+    var x = hit.x + hit.nx, y = hit.y + hit.ny, z = hit.z + hit.nz;
+    if (solidSource.solid && solidSource.solid(x, y, z)) return;
+    /* 别把方块塞进自己身上：新格中心离眼睛太近就拒绝。 */
+    var c = solidSource.centerOf(x, y, z);
+    var dx = c[0] - eye[0], dy = c[1] - eye[1], dz = c[2] - eye[2];
+    if (Math.sqrt(dx * dx + dy * dy + dz * dz) < 0.75) {
+      addSystemLine('离自己太近，放不下');
+      return;
+    }
+    solidSource.set(x, y, z, selectedBlock);
+    addSystemLine('放上 ' + selectedBlock + ' @' + x + ',' + y + ',' + z);
+  }
+
+  function uploadSolidChunk(ck, cx, cz, data) {
+    var old = solidChunks.get(ck);
+    if (!data || !data.positions || !data.positions.length) {
+      if (old) { disposeMesh(old); solidChunks.delete(ck); }
+      return null;
+    }
+    /* 诊断：暂时不 dispose 旧 mesh，直接换引用。
+       旧 mesh 会漏显存，只为确认“重建上不了屏”到底是不是 dispose 引起的。 */
+    if (old) { disposeMesh(old); solidChunks.delete(ck); }
+    programRef = terrainProgram;
+    var mesh = createMesh(
+      new Float32Array(data.positions),
+      new Float32Array(data.normals),
+      new Float32Array(data.colors),
+      new Uint32Array(data.indices)
+    );
+    mesh.cx = cx;
+    mesh.cz = cz;
+    solidChunks.set(ck, mesh);
+    return mesh;
+  }
+
+  function attachSolid(source) {
+    solidChunks.forEach(function (mesh) { disposeMesh(mesh); });
+    solidChunks.clear();
+    solidSource = source || null;
+    solidPick = null;
+    if (!solidSource || typeof solidSource.allChunks !== 'function') return null;
+    if (solidSource.types) solidTypes = solidSource.types;
+    if (solidSource.order && solidSource.order.length) solidOrder = solidSource.order;
+    publishBlocks();
+    var list = solidSource.allChunks();
+    for (var i = 0; i < list.length; i += 1) {
+      uploadSolidChunk(list[i].key, list[i].cx, list[i].cz, list[i].data);
+    }
+    return list.length;
+  }
+  window.AEVUM_WORLD_ATTACH_SOLID = attachSolid;
+
+  /* 每帧问一次方块世界：哪些区块脏了。一次改一格，重建的就是一两块。 */
+  function syncSolidChunks() {
+    if (!solidSource || typeof solidSource.takeDirty !== 'function') return;
+    var list = solidSource.takeDirty();
+    if (!list) return;
+    for (var i = 0; i < list.length; i += 1) {
+      uploadSolidChunk(list[i].key, list[i].cx, list[i].cz, list[i].data);
+    }
+    /* 探针：重建之后一共多少块、多少索引，写进 DOM 方便核对。 */
+    var total = 0;
+    solidChunks.forEach(function (m) { total += m.count; });
+    document.documentElement.setAttribute('data-solid-probe',
+      'chunks=' + solidChunks.size + ' idx=' + total + ' rebuilt=' + list.length);
+  }
+
+  /* 视线打到哪一格（格坐标 + 进入面的法线）。给选中框和挖放用。 */
+  function pickSolid() {
+    solidPick = null;
+    if (!fpMode) return null;
+    if (!solidSource || typeof solidSource.pick !== 'function') return null;
+    var cp = Math.cos(fpPitch);
+    var dir = [Math.sin(camYaw) * cp, Math.sin(fpPitch), Math.cos(camYaw) * cp];
+    solidPick = solidSource.pick(eye[0], eye[1], eye[2], dir[0], dir[1], dir[2], 5);
+    /* 选中框交给页面用 DOM 画：只把“打中多远”报出去，屏幕正中那块由 CSS 负责。
+       引擎里新建 mesh 在运行期画不出来（共享 buffer 管理器的问题），不值得为一条框去趟这坑。 */
+    window.AEVUM_WORLD_TARGET = solidPick
+      ? { x: solidPick.x, y: solidPick.y, z: solidPick.z, dist: solidPick.dist, fov: FOV }
+      : null;
+    return solidPick;
   }
   function makeTreeMesh(trees) {
     var out = { pos: [], nor: [], col: [], idx: [] };
@@ -1302,6 +1443,7 @@
     var grass = [];
     var treeMesh = null;
     var grassMesh = null;
+    if (PLAIN) return { trees: trees, grass: grass, treeMesh: null, grassMesh: null };
     if (Math.sqrt(centerX * centerX + centerZ * centerZ) > 105) {
       for (var ti = 0; ti < 20; ti++) {
         var tx = cx * STREAM_CHUNK_SIZE + 5 + streamHash(cx, cz, ti * 3 + 1) * (STREAM_CHUNK_SIZE - 10);
@@ -1420,6 +1562,8 @@
           var gz = cz * STREAM_CHUNK_SIZE + 2 + streamHash(cx, cz, 5001 + gi * 3) * (STREAM_CHUNK_SIZE - 4);
           var gy = streamHeightAt(terrain, gx, gz);
           if (gy < WATER_LEVEL + 0.4) continue;
+          if (PLAIN && solidSource && typeof solidSource.occupied === 'function' &&
+              solidSource.occupied(gx, gz)) continue;
           locations.push({
             x: gx, y: gy, z: gz,
             height: 0.12 + streamHash(cx, cz, 5002 + gi * 3) * 0.20,
@@ -1652,20 +1796,93 @@
   function initCameraInput() {
     if (!canvasWorld) return;
     canvasWorld.style.cursor = 'grab';
+    /* 左键：锁指针进第一人称（建造视角）；右键拖动：第三人称绕人转。
+       Esc 或再次点锁图标退出，回到原来的第三人称。 */
+    canvasWorld.addEventListener('contextmenu', function (e) { e.preventDefault(); });
     canvasWorld.addEventListener('pointerdown', function (e) {
+      /* 第一人称下：左键挖、右键放。指针锁开着的时候照旧管用。 */
+      if (fpMode) {
+        if (e.button === 0) { digBlock(); e.preventDefault(); return; }
+        if (e.button === 2) { placeBlock(); e.preventDefault(); return; }
+        return;
+      }
+      if (document.pointerLockElement === canvasWorld) return;
+      if (e.button === 2) {
+        camDragging = true;
+        camLastX = e.clientX;
+        camLastY = e.clientY;
+        canvasWorld.style.cursor = 'grabbing';
+        e.preventDefault();
+        return;
+      }
       if (e.button !== 0) return;
-      camDragging = true;
-      camLastX = e.clientX;
-      camLastY = e.clientY;
-      canvasWorld.style.cursor = 'grabbing';
-      e.preventDefault();
+      /* 拿不到指针锁（内嵌页、自动化环境）就安静退回按键模式，不能把页面弄崩。 */
+      if (canvasWorld.requestPointerLock) {
+        var req = canvasWorld.requestPointerLock();
+        if (req && typeof req.catch === 'function') req.catch(function () {});
+      }
     });
+    document.addEventListener('pointerlockchange', function () {
+      fpMode = document.pointerLockElement === canvasWorld;
+      window.AEVUM_WORLD_FP = fpMode;
+      /* 第一人称看不到自己：把角色那层画布收起来，退出再放出来。 */
+      if (canvasModel) canvasModel.style.opacity = fpMode ? '0' : '1';
+      if (fpMode) {
+        fpPitch = 0;
+        canvasWorld.style.cursor = 'none';
+      } else {
+        canvasWorld.style.cursor = 'grab';
+      }
+    });
+    window.addEventListener('keydown', function (e) {
+      /* F 切第一人称：不依赖指针锁定，内嵌页/自动化环境也能建造。
+         指针锁拿到的时候也走这套，两边状态一致。 */
+      if (e.code === 'KeyF' && !e.repeat) {
+        fpMode = !fpMode;
+        window.AEVUM_WORLD_FP = fpMode;
+        fpPitch = fpMode ? 0 : fpPitch;
+        fpLastX = null;
+        fpLastY = null;
+        if (canvasModel) canvasModel.style.opacity = fpMode ? '0' : '1';
+        addSystemLine(fpMode ? '第一人称 · 左键挖 右键放' : '第三人称');
+        return;
+      }
+      /* 1..8 选方块 */
+      if (e.code.indexOf('Digit') === 0 && !e.repeat) {
+        var n = parseInt(e.code.slice(5), 10);
+        if (n >= 1 && n <= solidOrder.length) {
+          selectBlock(n - 1);
+          return;
+        }
+      }
+    }, false);
     window.addEventListener('pointermove', function (e) {
+      if (document.pointerLockElement === canvasWorld) {
+        camYaw -= e.movementX * 0.0022;
+        fpPitch = Math.max(-1.30, Math.min(1.30, fpPitch - e.movementY * 0.0022));
+        return;
+      }
+      if (fpMode) {
+        /* 拿不到指针锁时（内嵌页、自动化）也让鼠标直接转视角，
+           不然进了第一人称只能走不能看，挖放等于瞎挖。 */
+        if (fpLastX === null) { fpLastX = e.clientX; fpLastY = e.clientY; return; }
+        var fdx = e.clientX - fpLastX, fdy = e.clientY - fpLastY;
+        fpLastX = e.clientX;
+        fpLastY = e.clientY;
+        if (fdx) camYaw -= fdx * 0.0032;
+        if (fdy) fpPitch = Math.max(-1.30, Math.min(1.30, fpPitch - fdy * 0.0032));
+        return;
+      }
       if (!camDragging) return;
       var dx = e.clientX - camLastX;
       var dy = e.clientY - camLastY;
       camLastX = e.clientX;
       camLastY = e.clientY;
+      if (fpMode) {
+        camYaw -= dx * 0.0040;
+        fpPitch = Math.max(-1.30, Math.min(1.30, fpPitch - dy * 0.0040));
+        return;
+      }
       camYaw -= dx * 0.0042;
       camPitch = Math.max(0.04, Math.min(1.05, camPitch + dy * 0.0032));
     });
@@ -1709,6 +1926,8 @@
 
   function canWalkAt(x, z, fromX, fromZ) {
     if (streamHeightAt(world.terrain, x, z) < WATER_LEVEL + 0.35) return false;
+    if (solidSource && typeof solidSource.blocked === 'function' &&
+        solidSource.blocked(x, z, charPos[1])) return false;
     if (!treeBlocks(x, z)) return true;
     return typeof fromX === 'number' && treeBlocks(fromX, fromZ);
   }
@@ -1748,6 +1967,12 @@
   var camPitch = 0.24;
   var camBroadcast = 0;
   var camDistance = 7.2;
+  /* 第一人称：指针锁定后进这个模式，鼠标直接转视线，视线就是捡方块的射线。 */
+  var fpMode = false;
+  /* 没锁指针时的鼠标位置基准，用来算一帧转了多少度。 */
+  var fpLastX = null;
+  var fpLastY = null;
+  var fpPitch = 0;
   var camDragging = false;
   var camLastX = 0;
   var camLastY = 0;
@@ -2041,7 +2266,8 @@
     gl.uniform3fv(uniformLocation(objectProgram, 'uAmbient'), new Float32Array(world.lights.ambientLight.color));
     // 本地没有 VRM 时也画占位小人，避免“能走但屏幕里没人”。
     // 嵌入式渲染不画：那里没有角色，也不该凭空多出一个人。
-    if (!renderOnly) drawProxyAvatar(charPos[0], charPos[1], charPos[2], charYawCurrent, [0.22, 0.40, 0.62], 0.8);
+    // 第一人称也不画：相机就在这颗脑袋里，画出来只是自己身体的内壁贴在镜头上。
+    if (!renderOnly && !fpMode) drawProxyAvatar(charPos[0], charPos[1], charPos[2], charYawCurrent, [0.22, 0.40, 0.62], 0.8);
     var ids = Object.keys(remotePlayers);
     for (var i = 0; i < ids.length; i++) {
       var r = remotePlayers[ids[i]];
@@ -2610,7 +2836,9 @@
       }
       if (!moved) moving = false;
     }
-    charPos[1] = streamHeightAt(world.terrain, charPos[0], charPos[2]);
+    var solidY = solidSource && typeof solidSource.floorAt === 'function'
+      ? solidSource.floorAt(charPos[0], charPos[2], charPos[1]) : null;
+    charPos[1] = solidY === null ? streamHeightAt(world.terrain, charPos[0], charPos[2]) : solidY;
     updateTerrainStream(world.terrain, charPos[0], charPos[2]);
     var diff = ((charYaw - charYawCurrent + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
     charYawCurrent += diff * Math.min(1, dt * 10);
@@ -2694,6 +2922,16 @@
         W = Math.max(1, external.width || canvasWorld.width || W);
         H = Math.max(1, external.height || canvasWorld.height || H);
       }
+    } else if (fpMode) {
+      /* 第一人称：眼睛在头顶，视线方向就是捡方块的射线方向。 */
+      var cfp = Math.cos(fpPitch);
+      var sfp = Math.sin(fpPitch);
+      eye = [charPos[0], charPos[1] + 1.62, charPos[2]];
+      target = [
+        eye[0] + Math.sin(camYaw) * cfp,
+        eye[1] + sfp,
+        eye[2] + Math.cos(camYaw) * cfp
+      ];
     } else {
       var fx = Math.sin(camYaw);
       var fz = Math.cos(camYaw);
@@ -2785,11 +3023,14 @@
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, shadowTex);
     gl.uniform1i(uniformLocation(prog, 'uShadowMap'), 1);
-    gl.uniform1f(uniformLocation(prog, 'uShadowBias'), 0.0022);
+    /* 平原地形几乎没有起伏，2048 的阴影图放进很远的级联里，深度误差比 0.0022 大得多，
+       整片地会被判成"在自己影子里"，出现一块块发暗的斑。平原把 bias 放宽到基本不投影。 */
+    gl.uniform1f(uniformLocation(prog, 'uShadowBias'), PLAIN ? 0.06 : 0.0022);
   }
 
   function drawTerrain() {
     gl.useProgram(terrainProgram);
+    gl.uniformMatrix4fv(uniformLocation(terrainProgram, 'uModel'), false, identityModel);
     var light = world.lights.directionalLight;
     var ambient = world.lights.ambientLight;
     gl.uniformMatrix4fv(uniformLocation(terrainProgram, 'uViewProj'), false, viewProj);
@@ -2827,8 +3068,9 @@
   }
 
   function drawTrees() {
-    if (!treeGroups.length && !terrainChunks.length) return;
+    if (!treeGroups.length && !terrainChunks.length && !solidChunks.size) return;
     gl.useProgram(terrainProgram);
+    gl.uniformMatrix4fv(uniformLocation(terrainProgram, 'uModel'), false, identityModel);
     var light = world.lights.directionalLight;
     var ambient = world.lights.ambientLight;
     gl.uniformMatrix4fv(uniformLocation(terrainProgram, 'uViewProj'), false, viewProj);
@@ -2849,6 +3091,13 @@
       if (!chunk.treeMesh) continue;
       gl.bindVertexArray(chunk.treeMesh.vao);
       gl.drawElements(gl.TRIANGLES, chunk.treeMesh.count, gl.UNSIGNED_INT, 0);
+    }
+    if (solidChunks.size) {
+      gl.uniformMatrix4fv(uniformLocation(terrainProgram, 'uModel'), false, identityModel);
+      solidChunks.forEach(function (mesh) {
+        gl.bindVertexArray(mesh.vao);
+        gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_INT, 0);
+      });
     }
     gl.bindVertexArray(null);
   }
@@ -3428,6 +3677,8 @@
 
   function renderWorld(now) {
     updateCamera();
+    pickSolid();
+    syncSolidChunks();
     updatePlayerTags();
     if (world.frustumCulling) world.frustumCulling.update(viewProj);
     makeLightVP(world.lights.directionalLight);
@@ -3463,13 +3714,13 @@
         segments: 240,
         octaves: 5,
         scale: 0.018,
-        amplitude: 26,
+        amplitude: PLAIN ? 0.35 : 26,
         seed: 20261118
       }
     });
-    shapeTerrain(world.terrain);
+    if (!PLAIN) shapeTerrain(world.terrain);
     world.vegetation = new window.World3DEngine.VegetationSystem(world.terrain);
-    world.vegetation.generate({ treeCount: 560, grassCount: 24000 });
+    world.vegetation.generate(PLAIN ? { treeCount: 0, grassCount: 0 } : { treeCount: 560, grassCount: 24000 });
     trees = world.vegetation.trees.filter(function (t) {
       var ds = Math.sqrt(t.x * t.x + t.z * t.z);
       var dl = Math.sqrt(t.x * t.x + (t.z - LAKE[1]) * (t.z - LAKE[1]));
@@ -3546,6 +3797,14 @@
       });
     }
 
+    /* 平原模式：上面那些近景树、环带树、近景草、远景草一律不进场景。 */
+    if (PLAIN) {
+      trees = [];
+      grass = [];
+      /* 页面里先加载的方块世界已经挂在 window 上，接过来变成一堆三角形。 */
+      if (window.AEVUM_WORLD_SOLID) attachSolid(window.AEVUM_WORLD_SOLID);
+    }
+
     world.water.setWaterLevel(WATER_LEVEL);
     world.water.setWaveHeight(0.16);
     world.weather.setWeather(WEATHER_MODE, false);
@@ -3561,7 +3820,8 @@
     world.postProcessing.colorGrading.temperature = 0.12;
     world.postProcessing.bloom.intensity = 0.16;
     world.postProcessing.vignette.intensity = 0.24;
-    world.postProcessing.ssao.enabled = true;
+    /* 平地上没有需要遮蔽的墙角，SSAO 只剩深度误差换来的大块暗斑，平原关掉。 */
+    world.postProcessing.ssao.enabled = !PLAIN;
     world.postProcessing.ssao.radius = 0.28;
     world.postProcessing.ssao.bias = 0.08;
     world.postProcessing.ssao.intensity = 0.55;
@@ -3569,7 +3829,8 @@
     world.postProcessing.ssao.samples = 10;
     /* 景深、颗粒、色散是捕获页的成像质感。嵌入式渲染的机位和焦距都由外面给，
        18 米的焦平面落在车外面，画面会整体发虚，所以这三项在 render-only 关掉。 */
-    world.postProcessing.dof.enabled = !renderOnly;
+    /* 景深不用：18 米焦平面之外一律糊，画面像隔了一层。这里硬关，参数留作记录。 */
+    world.postProcessing.dof.enabled = false;
     world.postProcessing.dof.focusDistance = 18;
     world.postProcessing.dof.focusRange = 12;
     world.postProcessing.dof.blurAmount = 3;
@@ -3867,8 +4128,10 @@
     var frameCount = 0;
 
     function resizeWorldCanvas() {
-      var cw = Math.max(1, Math.round(canvasWorld.clientWidth || window.innerWidth || W));
-      var ch = Math.max(1, Math.round(canvasWorld.clientHeight || window.innerHeight || H));
+      /* 按设备像素比出图。只画 CSS 像素数，浏览器会把整幅画放大到物理像素，画面一直是虚的。 */
+      var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      var cw = Math.max(1, Math.round((canvasWorld.clientWidth || window.innerWidth || W) * dpr));
+      var ch = Math.max(1, Math.round((canvasWorld.clientHeight || window.innerHeight || H) * dpr));
       var same = W === cw && H === ch && canvasWorld.width === cw && canvasWorld.height === ch;
       if (same && sceneFBO) return;
       W = cw;
