@@ -207,6 +207,59 @@
     '  outColor=vec4(lit,1.0);\n' +
     '}'
   );
+  /* 方块专用：跟地形同一个顶点着色器、同一套光照和雾，只是不去做“岩壁”处理。
+     地形那套会把竖直面混一层灰（smoothstep(0.55,0.92,1-n.y)*0.58），
+     那是给山坡和石壁的；方块全是竖直面，套上去二十种颜色全洗成一片米白。 */
+  var solidProgram = program(
+    '#version 300 es\n' +
+    'in vec3 aPos; in vec3 aNormal; in vec3 aColor;\n' +
+    'uniform mat4 uViewProj; uniform mat4 uModel;\n' +
+    'out vec3 vNormal; out vec3 vColor; out vec3 vWorld;\n' +
+    'void main(){ vec4 wp=uModel*vec4(aPos,1.0); vNormal=aNormal; vColor=aColor; vWorld=wp.xyz; gl_Position=uViewProj*wp; }',
+    '#version 300 es\n' +
+    'precision highp float;\n' +
+    'float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }\n' +
+    'float noise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);\n' +
+    '  float a=hash(i), b=hash(i+vec2(1,0)), c=hash(i+vec2(0,1)), d=hash(i+vec2(1,1));\n' +
+    '  return mix(mix(a,b,f.x),mix(c,d,f.x),f.y); }\n' +
+    'in vec3 vNormal; in vec3 vColor; in vec3 vWorld;\n' +
+    'uniform vec3 uSunDir; uniform vec3 uSunColor; uniform vec3 uAmbient;\n' +
+    'uniform vec3 uFogColor; uniform float uFogDensity; uniform vec3 uCameraPos;\n' +
+    'uniform mat4 uLightVPs[4]; uniform vec4 uShadowDistances; uniform sampler2D uShadowMap; uniform float uShadowBias;\n' +
+    'out vec4 outColor;\n' +
+    'void main(){\n' +
+    '  vec3 n=normalize(vNormal);\n' +
+    '  float ndl=max(dot(n,normalize(uSunDir)),0.0);\n' +
+    '  vec3 base=vColor;\n' +
+    '  float grain=noise(floor(vWorld.xz*2.0)*0.9+vec2(vWorld.y*2.7));\n' +
+    '  base*=0.94+0.12*grain;\n' +
+    '  float viewDist=length(vWorld-uCameraPos);\n' +
+    '  float cascade=0.0;\n' +
+    '  if(viewDist>uShadowDistances.x) cascade=1.0;\n' +
+    '  if(viewDist>uShadowDistances.y) cascade=2.0;\n' +
+    '  if(viewDist>uShadowDistances.z) cascade=3.0;\n' +
+    '  vec4 sc;\n' +
+    '  if(cascade<0.5) sc=uLightVPs[0]*vec4(vWorld,1.0);\n' +
+    '  else if(cascade<1.5) sc=uLightVPs[1]*vec4(vWorld,1.0);\n' +
+    '  else if(cascade<2.5) sc=uLightVPs[2]*vec4(vWorld,1.0);\n' +
+    '  else sc=uLightVPs[3]*vec4(vWorld,1.0);\n' +
+    '  sc.xyz/=sc.w; vec2 suv=sc.xy*0.5+0.5;\n' +
+    '  float shadow=1.0;\n' +
+    '  if(suv.x>0.001 && suv.x<0.999 && suv.y>0.001 && suv.y<0.999 && sc.z<1.0){\n' +
+    '    vec2 off=vec2((cascade>0.5 && cascade<1.5) || cascade>2.5 ? 0.5 : 0.0,\n' +
+    '                  cascade>1.5 ? 0.5 : 0.0);\n' +
+    '    vec2 atlas=off+suv*0.5;\n' +
+    '    float d=texture(uShadowMap,atlas).r;\n' +
+    '    shadow=(d < sc.z-uShadowBias) ? 0.38 : 1.0;\n' +
+    '  }\n' +
+    '  vec3 lit=base*(uAmbient + uSunColor*(0.25+0.85*ndl)*shadow);\n' +
+    '  float dist=length(vWorld-uCameraPos);\n' +
+    '  float fog=1.0-exp(-pow(dist*uFogDensity,2.0));\n' +
+    '  lit=mix(lit,uFogColor,clamp(fog,0.0,0.82));\n' +
+    '  lit=lit/(lit+vec3(1.0));\n' +
+    '  outColor=vec4(lit,1.0);\n' +
+    '}'
+  );
   var skyProgram = program(
     '#version 300 es\n' +
     'in vec3 aPos;\n' +
@@ -1014,22 +1067,34 @@
   var solidPick = null;
   var identityModel = M4.identity(M4.create());
 
-  /* 手持栏：数字键 1..8 选方块。手感优先，先按顺序用列表里第几个。 */
+  /* 手持栏：数字键 1..9 选前九个，[ ] 前后翻。手感优先，先按列表里的次序来。 */
   var solidTypes = null;
-  var solidOrder = ['clay', 'plank', 'beam', 'stair', 'base', 'tile', 'glass', 'earth'];
-  var selectedBlock = 'clay';
+  var solidOrder = ['grass', 'dirt', 'stone', 'cobble', 'stonebrick', 'sand', 'sandstone', 'gravel', 'log',
+    'plank', 'leaf', 'brick', 'glass', 'water', 'coal_ore', 'iron_ore', 'gold_ore',
+    'diamond_ore', 'snow', 'obsidian'];
+  var selectedBlock = 'grass';
 
-  /* 把方块表交给页面画手持栏：页面不认识这些名字，只认颜色。 */
+  /* 把方块表交给页面画手持栏：页面不认识这些名字，只认颜色。
+     色块取顶面色——草方块看着是绿的、原木看着是断面，跟游戏里一样。 */
   function publishBlocks() {
     var list = [];
     for (var i = 0; i < solidOrder.length; i += 1) {
       var id = solidOrder[i];
       var t = solidTypes ? solidTypes[id] : null;
-      list.push({ id: id, color: (t && t.color) ? t.color : [0.8, 0.8, 0.8] });
+      list.push({
+        id: id,
+        label: (t && t.label) || id,
+        color: (t && (t.top || t.color || t.side)) || [0.8, 0.8, 0.8]
+      });
     }
     window.AEVUM_WORLD_BLOCKS = list;
     window.AEVUM_WORLD_BLOCK = selectedBlock;
     window.AEVUM_WORLD_BLOCK_INDEX = Math.max(0, solidOrder.indexOf(selectedBlock));
+  }
+
+  function blockLabel(id) {
+    var t = solidTypes ? solidTypes[id] : null;
+    return (t && t.label) || id;
   }
 
   function selectBlock(index) {
@@ -1037,7 +1102,15 @@
     var i = Math.max(0, Math.min(solidOrder.length - 1, index | 0));
     selectedBlock = solidOrder[i];
     publishBlocks();
-    addSystemLine('手持 ' + selectedBlock);
+    addSystemLine('手持 ' + blockLabel(selectedBlock));
+  }
+
+  /* [ ] 前后翻一整圈：数字键只够九个，剩下的靠这个。 */
+  function cycleBlock(delta) {
+    if (!solidOrder.length) return;
+    var i = solidOrder.indexOf(selectedBlock);
+    if (i < 0) i = 0;
+    selectBlock((i + delta + solidOrder.length) % solidOrder.length);
   }
 
   /* 左键：挖掉准星指着的那一格。 */
@@ -1049,7 +1122,7 @@
     var before = solidSource.get ? solidSource.get(hit.x, hit.y, hit.z) : null;
     if (!before) return;
     solidSource.unset(hit.x, hit.y, hit.z);
-    addSystemLine('挖掉 ' + before + ' @' + hit.x + ',' + hit.y + ',' + hit.z);
+    addSystemLine('挖掉 ' + blockLabel(before) + ' @' + hit.x + ',' + hit.y + ',' + hit.z);
   }
 
   /* 右键：贴着被打中的那一面，往外放一格。
@@ -1070,7 +1143,7 @@
       return;
     }
     solidSource.set(x, y, z, selectedBlock);
-    addSystemLine('放上 ' + selectedBlock + ' @' + x + ',' + y + ',' + z);
+    addSystemLine('放上 ' + blockLabel(selectedBlock) + ' @' + x + ',' + y + ',' + z);
   }
 
   function uploadSolidChunk(ck, cx, cz, data) {
@@ -1082,7 +1155,8 @@
     /* 诊断：暂时不 dispose 旧 mesh，直接换引用。
        旧 mesh 会漏显存，只为确认“重建上不了屏”到底是不是 dispose 引起的。 */
     if (old) { disposeMesh(old); solidChunks.delete(ck); }
-    programRef = terrainProgram;
+    /* 方块走自己的 program：地形那套会把竖直面混灰，方块等于全被洗白。 */
+    programRef = solidProgram;
     var mesh = createMesh(
       new Float32Array(data.positions),
       new Float32Array(data.normals),
@@ -2205,13 +2279,17 @@
         addSystemLine(fpMode ? '第一人称 · 拖动转视角 · 单击左键挖 右键放' : '第三人称 · 拖动环视');
         return;
       }
-      /* 1..8 选方块 */
+      /* 1..9 选方块，[ ] 前后翻 */
       if (e.code.indexOf('Digit') === 0 && !e.repeat) {
         var n = parseInt(e.code.slice(5), 10);
-        if (n >= 1 && n <= solidOrder.length) {
+        if (n >= 1 && n <= 9 && n <= solidOrder.length) {
           selectBlock(n - 1);
           return;
         }
+      }
+      if ((e.code === 'BracketLeft' || e.code === 'BracketRight') && !e.repeat) {
+        cycleBlock(e.code === 'BracketRight' ? 1 : -1);
+        return;
       }
     }, false);
     window.addEventListener('pointermove', function (e) {
@@ -3547,7 +3625,17 @@
       gl.drawElements(gl.TRIANGLES, chunk.treeMesh.count, gl.UNSIGNED_INT, 0);
     }
     if (solidChunks.size) {
-      gl.uniformMatrix4fv(uniformLocation(terrainProgram, 'uModel'), false, identityModel);
+      /* 方块切自己的 program：地形规则会把竖直面混灰，方块几乎全是竖直面。 */
+      gl.useProgram(solidProgram);
+      gl.uniformMatrix4fv(uniformLocation(solidProgram, 'uModel'), false, identityModel);
+      gl.uniformMatrix4fv(uniformLocation(solidProgram, 'uViewProj'), false, viewProj);
+      gl.uniform3fv(uniformLocation(solidProgram, 'uSunDir'), new Float32Array(normalize3(light.direction)));
+      gl.uniform3fv(uniformLocation(solidProgram, 'uSunColor'), new Float32Array([light.color[0] * light.intensity, light.color[1] * light.intensity, light.color[2] * light.intensity]));
+      gl.uniform3fv(uniformLocation(solidProgram, 'uAmbient'), new Float32Array([ambient.color[0] * ambient.intensity, ambient.color[1] * ambient.intensity, ambient.color[2] * ambient.intensity]));
+      gl.uniform3fv(uniformLocation(solidProgram, 'uFogColor'), new Float32Array(world.sky.fogColor));
+      gl.uniform1f(uniformLocation(solidProgram, 'uFogDensity'), 0.0015);
+      gl.uniform3fv(uniformLocation(solidProgram, 'uCameraPos'), new Float32Array(cameraPos));
+      bindShadow(solidProgram);
       solidChunks.forEach(function (mesh) {
         gl.bindVertexArray(mesh.vao);
         gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_INT, 0);

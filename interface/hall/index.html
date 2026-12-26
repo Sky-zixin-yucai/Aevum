@@ -68,7 +68,7 @@
     </div>
   </div>
 
-  <div class="roam-hint" id="roamHint">WASD 走 · Shift 跑 · 空格 跳 · 拖动转视角 · 单击挖/放 按住连挖 · F 切第一人称 · Q/E 也能转</div>
+  <div class="roam-hint" id="roamHint">WASD 走 · Shift 跑 · 空格 跳 · 拖动转视角 · 单击挖/放 按住连挖 · F 切第一人称 · Q/E 也能转 · 1-9 选方块 [ ] 翻</div>
   <div class="player-tags" id="playerTags" aria-hidden="true"></div>
 
   <!-- 准星与选中框：引擎只报“打中多远”，这里用 CSS 贴在屏幕正中 -->
@@ -82,7 +82,7 @@
   <script>window.AEVUM_WORLD_PLAIN = true;</script>
 
   <!-- 网络荒野：方块世界本体，只出顶点和碰撞答案，不碰 WebGL -->
-  <script src="js/network-wild.js?v=10"></script>
+  <script src="js/network-wild.js?v=12"></script>
 
   <!-- engine 世界管线（原样引用） -->
   <script src="/engine/math/math.js"></script>
@@ -110,7 +110,7 @@
   <script src="/engine/render/retarget/animation-retarget.js"></script>
   <script src="/engine/world/pipeline/world-pipeline.js"></script>
 
-  <script src="/interface/web/js/scene/world/world-scene.bundle.js?v=66"></script>
+  <script src="/interface/web/js/scene/world/world-scene.bundle.js?v=68"></script>
 
   <!-- 选中框 / 准星 / 手持栏：引擎报坐标和方块表，页面负责画成 DOM -->
   <script>
@@ -122,6 +122,7 @@
     var slots = [];
     var barCount = -1;
     var activeIndex = -1;
+    var barSig = '';
 
     /* 方块表是引擎 attach 完才有的，第一帧可能还没有，所以每帧看一眼。 */
     function syncBar() {
@@ -131,19 +132,29 @@
         bar.innerHTML = '';
         slots = [];
         for (var i = 0; i < blocks.length; i += 1) {
-          var c = blocks[i].color || [0.8, 0.8, 0.8];
           var el = document.createElement('div');
           el.className = 'block-slot';
-          el.style.backgroundColor = 'rgb(' +
-            Math.round(Math.min(1, c[0]) * 255) + ',' +
-            Math.round(Math.min(1, c[1]) * 255) + ',' +
-            Math.round(Math.min(1, c[2]) * 255) + ')';
-          el.title = blocks[i].id;
+          el.title = blocks[i].label || blocks[i].id;
           bar.appendChild(el);
           slots.push(el);
         }
         barCount = blocks.length;
         activeIndex = -1;
+        barSig = '';
+      }
+      /* 方块表是引擎接上世界之后才带着颜色过来的：
+         只按格子数重建，早先那批默认白块就再也不会被涂上色。 */
+      var sig = '';
+      for (var s = 0; s < blocks.length; s += 1) sig += (blocks[s].color || []).join(',') + ';';
+      if (sig !== barSig) {
+        for (var j = 0; j < slots.length; j += 1) {
+          var cc = blocks[j].color || [0.8, 0.8, 0.8];
+          slots[j].style.backgroundColor = 'rgb(' +
+            Math.round(Math.min(1, cc[0]) * 255) + ',' +
+            Math.round(Math.min(1, cc[1]) * 255) + ',' +
+            Math.round(Math.min(1, cc[2]) * 255) + ')';
+        }
+        barSig = sig;
       }
       var idx = typeof window.AEVUM_WORLD_BLOCK_INDEX === 'number' ? window.AEVUM_WORLD_BLOCK_INDEX : 0;
       if (idx !== activeIndex) {

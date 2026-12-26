@@ -28,18 +28,50 @@
   var CHUNK = 16;
 
   /* 方块种类。每个面再乘一点朝向明暗，省得整面墙一个亮度。 */
+  /* 方块表。只给顶点色，没有贴图：一种方块一个色，
+     顶/侧/底不一样的分开给（草方块、原木、沙岩）。
+     名字对齐 Minecraft，方便和原版对照；label 只给界面看。
+     一条经验：片元会把竖直面当岩壁混一层灰，所以以竖面示人的颜色
+     （泥土、树干、树叶）红通道要压低，不然整片发白。 */
   var TYPES = {
-    base: { color: [0.50, 0.49, 0.47] },
-    clay: { color: [0.87, 0.84, 0.76] },
-    beam: { color: [0.39, 0.27, 0.18] },
-    plank: { color: [0.55, 0.40, 0.26] },
-    tile: { color: [0.25, 0.24, 0.23] },
-    glass: { color: [0.56, 0.67, 0.74] },
-    stair: { color: [0.47, 0.34, 0.22] },
-    earth: { color: [0.38, 0.29, 0.19] },
-    /* 树叶。红通道压得很低：片元会把竖面当岩壁混一层灰，
-       红一高就整片发白，压住红，混完还是深绿。 */
-    leaf: { color: [0.10, 0.30, 0.06] }
+    /* 老房子那几种，名字不能改：服务器里那份世界按这些名字存着 */
+    base: { color: [0.50, 0.49, 0.47], label: '地基' },
+    clay: { color: [0.87, 0.84, 0.76], label: '陶土' },
+    beam: { color: [0.39, 0.27, 0.18], label: '木梁' },
+    plank: { color: [0.55, 0.40, 0.26], label: '木板' },
+    tile: { color: [0.25, 0.24, 0.23], label: '瓦' },
+    glass: { color: [0.56, 0.67, 0.74], label: '玻璃' },
+    stair: { color: [0.47, 0.34, 0.22], label: '台阶' },
+    earth: { color: [0.38, 0.29, 0.19], label: '夯土' },
+
+    /* 石类 */
+    stone: { color: [0.50, 0.50, 0.51], label: '石头' },
+    cobble: { color: [0.42, 0.42, 0.43], label: '圆石' },
+    stonebrick: { color: [0.46, 0.46, 0.47], label: '石砖' },
+    gravel: { color: [0.50, 0.48, 0.47], label: '砂砾' },
+    obsidian: { color: [0.10, 0.08, 0.14], label: '黑曜石' },
+
+    /* 土类：竖面为主，红压住 */
+    dirt: { color: [0.43, 0.31, 0.21], label: '泥土' },
+    grass: { top: [0.30, 0.55, 0.20], side: [0.45, 0.34, 0.23], bottom: [0.43, 0.31, 0.21], label: '草方块' },
+    sand: { color: [0.85, 0.80, 0.57], label: '沙' },
+    sandstone: { top: [0.88, 0.83, 0.62], side: [0.79, 0.74, 0.54], label: '沙岩' },
+    snow: { color: [0.88, 0.91, 0.95], label: '雪' },
+    ice: { color: [0.58, 0.76, 0.88], label: '冰' },
+
+    /* 木类 */
+    log: { top: [0.62, 0.52, 0.32], side: [0.40, 0.29, 0.17], label: '原木' },
+    leaf: { color: [0.10, 0.30, 0.06], label: '树叶' },
+
+    /* 砖石与其它 */
+    brick: { color: [0.58, 0.34, 0.29], label: '砖块' },
+    water: { color: [0.22, 0.42, 0.66], label: '水' },
+
+    /* 矿石：还没有分层世界，先只做颜色，等挖到深处再谈生成 */
+    coal_ore: { color: [0.24, 0.24, 0.25], label: '煤矿石' },
+    iron_ore: { color: [0.62, 0.55, 0.47], label: '铁矿石' },
+    gold_ore: { color: [0.80, 0.68, 0.28], label: '金矿石' },
+    diamond_ore: { color: [0.38, 0.80, 0.78], label: '钻石矿石' }
   };
 
   /* 六个面：法线 + 四个角（格内 0..1 的局部坐标）+ 明暗系数。
@@ -55,6 +87,14 @@
 
   function key(x, y, z) {
     return x + ',' + y + ',' + z;
+  }
+
+  /* 一格一个稳定的伪随机数：同一格每次重建都得到同一个值，
+     不跟着页面刷新变，不然整个世界会一闪一闪。 */
+  function hash3(x, y, z) {
+    var h = Math.imul(x | 0, 73856093) ^ Math.imul(y | 0, 19349663) ^ Math.imul(z | 0, 83492791);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return (h ^ (h >>> 16)) >>> 0;
   }
   function chunkOf(v) {
     return Math.floor(v / CHUNK);
@@ -75,6 +115,9 @@
     this.unit = UNIT;
     this.step = STEP;
     this.body = BODY;
+    /* 方块表也挂实例上：引擎只拿到 world，手持栏要拿颜色和中文名，
+       以前靠 world.types 取不到，整条手持栏一直是默认的白块。 */
+    this.types = TYPES;
     /* 还没上报的改动。玩家没有存档这回事，但服务器要留着这份记录，
        所以每一格改动都记一笔，页面定时取走发给服务器。 */
     this.ops = [];
@@ -243,13 +286,22 @@
       if (x < x0 || x > x1 || z < z0 || z > z1) return;
       var y = +p[1];
       var def = TYPES[type] || TYPES.clay;
-      var c = def.color;
       var wx = x * UNIT, wy = y * UNIT, wz = z * UNIT;
+      /* 逐格 3% 的明暗差：纯顶点色没有贴图，整片一个色看着像塑料。
+         按格取而不是按面取，一格的六个面还得是同一种材料。 */
+      var grain = 1 + ((hash3(x, y, z) % 1000) / 1000 - 0.5) * 0.06;
 
       for (var f = 0; f < 6; f += 1) {
         var face = FACES[f];
         if (cells.has(key(x + face.n[0], y + face.n[1], z + face.n[2]))) continue;
-        var s = face.s;
+        /* 顶/侧/底分开给色的方块（草、原木、沙岩）按法线挑一组。 */
+        var c = def.color;
+        if (def.top || def.side || def.bottom) {
+          if (face.n[1] > 0) c = def.top || def.side || def.color;
+          else if (face.n[1] < 0) c = def.bottom || def.side || def.color;
+          else c = def.side || def.color;
+        }
+        var s = face.s * grain;
         var r = Math.min(1, c[0] * s);
         var g = Math.min(1, c[1] * s);
         var b = Math.min(1, c[2] * s);
@@ -570,8 +622,11 @@
     body: BODY,
     chunk: CHUNK,
     types: TYPES,
-    /* 手持栏的顺序。数字键 1..8 就按这个排，颜色也从 types 里取。 */
-    order: ['clay', 'plank', 'beam', 'stair', 'base', 'tile', 'glass', 'earth'],
+    /* 手持栏顺序。数字键 1..9 选前九个，[ ] 往前/往后翻一整圈。
+       前九个按“搭房子最顺手”排：草、土、石头、圆石、石砖、沙、沙岩、砂砾、原木。 */
+    order: ['grass', 'dirt', 'stone', 'cobble', 'stonebrick', 'sand', 'sandstone', 'gravel', 'log',
+            'plank', 'leaf', 'brick', 'glass', 'water', 'coal_ore', 'iron_ore', 'gold_ore',
+            'diamond_ore', 'snow', 'obsidian'],
     World: World,
     create: function () { return new World(); },
     house: buildHouse,
