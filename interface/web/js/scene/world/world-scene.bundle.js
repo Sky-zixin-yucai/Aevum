@@ -1697,6 +1697,18 @@
   var grassWindBlock = -1;
   var skinMaterial = null;
   var charPos = [0, 0, 0];
+  /* 人的盒子：0.6 米宽、1.7 米高。比一格 0.5 宽，所以站格边不会掉下去；
+     也正好卡不进一格宽的缝——想穿窄缝得挖两格。 */
+  var PLAYER_HALF = 0.3;
+  var PLAYER_HEIGHT = 1.7;
+  /* 重力 32 m/s²、起跳 8.9 m/s：跳起约 1.24 米，刚好过两格半。 */
+  var GRAVITY = 32;
+  var JUMP_SPEED = 8.9;
+  var charVelY = 0;
+  var grounded = true;
+  /* ?probe=1 时每帧把人物状态写进 DOM 属性。引擎在隔离世界里读不到 window，
+     自动化验证只能走 DOM，所以留这个开关；不带参数时完全不执行。 */
+  var CHAR_PROBE = /[?&]probe=1/.test(window.location.search);
   var charScale = 1;
   var charYaw = Math.PI;
   var charYawCurrent = Math.PI;
@@ -1779,6 +1791,7 @@
   function initRoamInput() {
     function capture(code) {
       return code === 'KeyW' || code === 'KeyA' || code === 'KeyS' || code === 'KeyD' ||
+        code === 'Space' ||
         code === 'ShiftLeft' || code === 'ShiftRight' ||
         code === 'ArrowUp' || code === 'ArrowDown' || code === 'ArrowLeft' || code === 'ArrowRight';
     }
@@ -1786,7 +1799,8 @@
       if (!capture(e.code)) return;
       if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName || '')) return;
       keys[e.code] = true;
-      if (e.code.indexOf('Arrow') === 0) e.preventDefault();
+      /* 空格会滚页面，方向键也会，一起拦掉。 */
+      if (e.code.indexOf('Arrow') === 0 || e.code === 'Space') e.preventDefault();
     }, { passive: false });
     window.addEventListener('keyup', function (e) {
       if (capture(e.code)) keys[e.code] = false;
@@ -1926,8 +1940,14 @@
 
   function canWalkAt(x, z, fromX, fromZ) {
     if (streamHeightAt(world.terrain, x, z) < WATER_LEVEL + 0.35) return false;
-    if (solidSource && typeof solidSource.blocked === 'function' &&
-        solidSource.blocked(x, z, charPos[1])) return false;
+    /* 方块挡不挡：用整个盒子算，不用一个点。抬一个 STEP 还能过就当台阶，放行。 */
+    if (solidSource && typeof solidSource.boxHits === 'function') {
+      var stepUp = (solidSource.step || 0.62);
+      if (solidSource.boxHits(x, charPos[1], z, PLAYER_HALF, PLAYER_HEIGHT) &&
+          solidSource.boxHits(x, charPos[1] + stepUp, z, PLAYER_HALF, PLAYER_HEIGHT)) {
+        return false;
+      }
+    }
     if (!treeBlocks(x, z)) return true;
     return typeof fromX === 'number' && treeBlocks(fromX, fromZ);
   }
@@ -2836,9 +2856,40 @@
       }
       if (!moved) moving = false;
     }
-    var solidY = solidSource && typeof solidSource.floorAt === 'function'
-      ? solidSource.floorAt(charPos[0], charPos[2], charPos[1]) : null;
-    charPos[1] = solidY === null ? streamHeightAt(world.terrain, charPos[0], charPos[2]) : solidY;
+    /* 支撑面：脚下最高的实心顶面（盒子压到的每一列都查）。挖穿了就退回地形高度，
+       所以挖掉自己脚下那格会真的掉下去，不是浮着。 */
+    var supportY = null;
+    if (solidSource && typeof solidSource.supportAt === 'function') {
+      supportY = solidSource.supportAt(charPos[0], charPos[2], charPos[1], PLAYER_HALF);
+    }
+    if (supportY === null) supportY = streamHeightAt(world.terrain, charPos[0], charPos[2]);
+
+    /* 起跳：只有踩着地才行，空中不给第二次。 */
+    if (keys.Space && grounded) {
+      charVelY = JUMP_SPEED;
+      grounded = false;
+    }
+
+    /* 重力积分。先把上一帧的 y 记下来，撞头时退回去。 */
+    var prevY = charPos[1];
+    charVelY -= GRAVITY * dt;
+    charPos[1] += charVelY * dt;
+
+    /* 落地：脚到支撑面以下就贴住，速度清零。 */
+    if (charPos[1] <= supportY) {
+      charPos[1] = supportY;
+      charVelY = 0;
+      grounded = true;
+    } else {
+      grounded = false;
+    }
+
+    /* 撞头：往上顶到方块就停住，别穿进楼板。 */
+    if (charVelY > 0 && solidSource && typeof solidSource.boxHits === 'function' &&
+        solidSource.boxHits(charPos[0], charPos[1], charPos[2], PLAYER_HALF, PLAYER_HEIGHT)) {
+      charPos[1] = prevY;
+      charVelY = 0;
+    }
     updateTerrainStream(world.terrain, charPos[0], charPos[2]);
     var diff = ((charYaw - charYawCurrent + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
     charYawCurrent += diff * Math.min(1, dt * 10);
@@ -2860,6 +2911,11 @@
         x: charPos[0], y: charPos[1], z: charPos[2], yaw: charYawCurrent,
         cam: camYaw, chunks: terrainChunks.length, clip: clip
       });
+    }
+    if (CHAR_PROBE) {
+      document.documentElement.setAttribute('data-char',
+        charPos[0].toFixed(2) + ',' + charPos[1].toFixed(2) + ',' + charPos[2].toFixed(2) +
+        ',' + (grounded ? '1' : '0') + ',' + charVelY.toFixed(2) + ',' + (supportY === null ? 'sky' : supportY.toFixed(2)));
     }
     if (window.AevumMarkGraphics) window.AevumMarkGraphics('RoamController');
   }

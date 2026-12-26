@@ -68,7 +68,7 @@
     </div>
   </div>
 
-  <div class="roam-hint" id="roamHint">WASD 走 · Shift 跑 · F 切第一人称 · 右键拖动转视角</div>
+  <div class="roam-hint" id="roamHint">WASD 走 · Shift 跑 · 空格 跳 · F 切第一人称 · 右键拖动转视角</div>
   <div class="player-tags" id="playerTags" aria-hidden="true"></div>
 
   <!-- 准星与选中框：引擎只报“打中多远”，这里用 CSS 贴在屏幕正中 -->
@@ -82,7 +82,7 @@
   <script>window.AEVUM_WORLD_PLAIN = true;</script>
 
   <!-- 网络荒野：方块世界本体，只出顶点和碰撞答案，不碰 WebGL -->
-  <script src="js/network-wild.js?v=5"></script>
+  <script src="js/network-wild.js?v=7"></script>
 
   <!-- engine 世界管线（原样引用） -->
   <script src="/engine/math/math.js"></script>
@@ -110,7 +110,7 @@
   <script src="/engine/render/retarget/animation-retarget.js"></script>
   <script src="/engine/world/pipeline/world-pipeline.js"></script>
 
-  <script src="/interface/web/js/scene/world/world-scene.bundle.js?v=39"></script>
+  <script src="/interface/web/js/scene/world/world-scene.bundle.js?v=41"></script>
 
   <!-- 选中框 / 准星 / 手持栏：引擎报坐标和方块表，页面负责画成 DOM -->
   <script>
@@ -152,6 +152,48 @@
         }
         activeIndex = idx;
       }
+    }
+
+    /* ?diag=1 时挂一个调试入口：自动化验证拿不到指针锁、也读不到页面全局，
+       所以用 DOM 事件驱动（事件跨隔离世界共享）。不带参数时完全不注册。 */
+    if (/[?&]diag=1/.test(location.search)) {
+      window.addEventListener('aevum:diag', function (e) {
+        var w = window.AEVUM_WORLD_SOLID;
+        var d = e.detail || {};
+        var n = 0;
+        if (w && d.digFloor) {
+          var f = d.digFloor;
+          for (var x = f.x0; x <= f.x1; x += 1) {
+            for (var z = f.z0; z <= f.z1; z += 1) {
+              if (w.solid(x, f.y, z)) { w.unset(x, f.y, z); n += 1; }
+            }
+          }
+        }
+        if (w && d.put) {
+          var p = d.put;
+          for (var px = p.x0; px <= p.x1; px += 1) {
+            for (var pz = p.z0; pz <= p.z1; pz += 1) {
+              for (var py = p.y0; py <= p.y1; py += 1) { w.set(px, py, pz, p.type); n += 1; }
+            }
+          }
+        }
+        if (w && d.dump) {
+          var u = d.dump;
+          var lines = [];
+          for (var dz2 = u.z0; dz2 <= u.z1; dz2 += 1) {
+            var row = [];
+            for (var dx2 = u.x0; dx2 <= u.x1; dx2 += 1) {
+              var h = -9;
+              for (var dy2 = u.lo; dy2 <= u.hi; dy2 += 1) if (w.solid(dx2, dy2, dz2)) h = dy2;
+              row.push(h === -9 ? '..' : (h < 0 ? '-' + Math.abs(h) : '+' + h));
+            }
+            lines.push(dz2 + '=' + row.join(''));
+          }
+          document.documentElement.setAttribute('data-diag', lines.join(' '));
+          return;
+        }
+        document.documentElement.setAttribute('data-diag', 'n=' + n);
+      });
     }
 
     function frame() {

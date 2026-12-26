@@ -68,6 +68,10 @@
     /* 每一列有几块。挖掉最后一块时要把这一列从 columns 里撤掉，
        不然那块地明明空了，人还站在空气上。 */
     this.colCount = new Map();
+    /* 尺寸常量挂实例上，引擎那边只拿到 world，不用再去猜 0.5 和 0.62。 */
+    this.unit = UNIT;
+    this.step = STEP;
+    this.body = BODY;
   }
 
   /* 标脏：一格动了，本块要重建；贴在块边上还要带上旁边那块，
@@ -264,6 +268,55 @@
       if (this.cells.has(key(ix, y, iz))) return true;
     }
     return false;
+  };
+
+  /* ---- 盒子物理（人不是一个点，是一个盒子） ----------------------------- */
+
+  /* 盒子：脚底中心 (x, y, z)，半宽 hw，身高 h，单位米。
+     和任何实心格重叠就算撞上。e 让“正好贴着面”不算撞，
+     不然站在格边会一直判定为卡住。 */
+  World.prototype.boxHits = function (x, y, z, hw, h) {
+    if (!this.blockCount) return false;
+    var e = 1e-4;
+    var ix0 = Math.floor((x - hw) / UNIT), ix1 = Math.floor((x + hw - e) / UNIT);
+    var iz0 = Math.floor((z - hw) / UNIT), iz1 = Math.floor((z + hw - e) / UNIT);
+    var iy0 = Math.floor(y / UNIT), iy1 = Math.floor((y + h - e) / UNIT);
+    for (var ix = ix0; ix <= ix1; ix += 1) {
+      for (var iz = iz0; iz <= iz1; iz += 1) {
+        if (!this.columns.has(ix + ',' + iz)) continue;
+        for (var iy = iy0; iy <= iy1; iy += 1) {
+          if (this.cells.has(key(ix, iy, iz))) return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  /* 脚能踩到的最高面（米）。盒子压到的每一列都查，取最高那块，
+     所以站在台阶边缘不会掉，也不会半只脚陷进去。
+     抬高不超过 STEP 的才算能踩：一格 0.5 能上，两层 1.0 就得跳了。
+     没东西返回 null，让引擎退回地形高度。 */
+  World.prototype.supportAt = function (x, z, y, hw) {
+    var e = 1e-4;
+    var ix0 = Math.floor((x - hw) / UNIT), ix1 = Math.floor((x + hw - e) / UNIT);
+    var iz0 = Math.floor((z - hw) / UNIT), iz1 = Math.floor((z + hw - e) / UNIT);
+    var top = Math.floor((y + STEP) / UNIT);
+    var reach = y + STEP + e;
+    var best = null;
+    for (var ix = ix0; ix <= ix1; ix += 1) {
+      for (var iz = iz0; iz <= iz1; iz += 1) {
+        if (!this.columns.has(ix + ',' + iz)) continue;
+        for (var iy = top; iy >= top - 24; iy -= 1) {
+          if (this.cells.has(key(ix, iy, iz))) {
+            var surf = (iy + 1) * UNIT;
+            /* 高过抬脚的够不着——这一列当没踩到，别把人硬顶上去。 */
+            if (surf <= reach && (best === null || surf > best)) best = surf;
+            break;
+          }
+        }
+      }
+    }
+    return best;
   };
 
   /* ---- 射线拾取（DDA 走格子） ------------------------------------------ */
