@@ -36,7 +36,10 @@
     tile: { color: [0.25, 0.24, 0.23] },
     glass: { color: [0.56, 0.67, 0.74] },
     stair: { color: [0.47, 0.34, 0.22] },
-    earth: { color: [0.38, 0.29, 0.19] }
+    earth: { color: [0.38, 0.29, 0.19] },
+    /* 树叶。红通道压得很低：片元会把竖面当岩壁混一层灰，
+       红一高就整片发白，压住红，混完还是深绿。 */
+    leaf: { color: [0.10, 0.30, 0.06] }
   };
 
   /* 六个面：法线 + 四个角（格内 0..1 的局部坐标）+ 明暗系数。
@@ -72,6 +75,9 @@
     this.unit = UNIT;
     this.step = STEP;
     this.body = BODY;
+    /* 还没上报的改动。玩家没有存档这回事，但服务器要留着这份记录，
+       所以每一格改动都记一笔，页面定时取走发给服务器。 */
+    this.ops = [];
   }
 
   /* 标脏：一格动了，本块要重建；贴在块边上还要带上旁边那块，
@@ -101,6 +107,7 @@
     }
     this.cells.set(k, type);
     this._touch(x, z);
+    this.ops.push([x, y, z, type]);
     return this;
   };
 
@@ -114,6 +121,7 @@
     if (n <= 0) { this.colCount.delete(ck); this.columns.delete(ck); }
     else { this.colCount.set(ck, n); }
     this._touch(x, z);
+    this.ops.push([x, y, z, null]);
     return this;
   };
 
@@ -123,6 +131,65 @@
 
   World.prototype.solid = function (x, y, z) {
     return this.cells.has(key(x, y, z));
+  };
+
+  /* ---- 世界记录（服务器的，不是玩家的存档） -----------------------------
+     玩家没有存/读档这回事：页面打开就是当前世界，关掉也不问要不要保存。
+     这一套只解决一件事——服务器进程重启以后，世界别退回出厂那栋房子。 */
+
+  /* 把攒下的改动取走。没有改动就返回 null，页面据此决定要不要发请求。 */
+  World.prototype.takeOps = function () {
+    if (!this.ops.length) return null;
+    var out = this.ops;
+    this.ops = [];
+    return out;
+  };
+
+  /* 服务器那份世界换上来之后，本地攒的旧改动一律作废：
+     那些记的是“出厂世界长什么样”，回写会把玩家挖掉的方块又长回去。 */
+  World.prototype.clearOps = function () {
+    this.ops = [];
+    return this;
+  };
+
+  /* 整份导出：键就是 "x,y,z"，值是方块名。世界不大，不做压缩。 */
+  World.prototype.serialize = function () {
+    var cells = {};
+    this.cells.forEach(function (type, k) { cells[k] = type; });
+    return { unit: UNIT, count: this.blockCount, cells: cells };
+  };
+
+  /* 整份恢复：清空后按记录重建，列索引和区块脏标记一起补回来。
+     返回铺了多少格；调用方拿到之后要让引擎整份重建一次。 */
+  World.prototype.restore = function (data) {
+    if (!data || !data.cells) return 0;
+    var self = this;
+    this.cells.clear();
+    this.colCount.clear();
+    this.columns.clear();
+    this.dirty.clear();
+    this.blockCount = 0;
+    var n = 0;
+    Object.keys(data.cells).forEach(function (k) {
+      var t = data.cells[k];
+      if (!t || !TYPES[t]) return;
+      var p = String(k).split(',');
+      if (p.length !== 3) return;
+      var x = parseInt(p[0], 10), y = parseInt(p[1], 10), z = parseInt(p[2], 10);
+      if (!isFinite(x) || !isFinite(y) || !isFinite(z)) return;
+      self.cells.set(key(x, y, z), t);
+      self.blockCount += 1;
+      var ck = x + ',' + z;
+      self.colCount.set(ck, (self.colCount.get(ck) || 0) + 1);
+      self.columns.add(ck);
+      n += 1;
+    });
+    /* 所有区块都标脏，引擎重建时不会有漏掉的块。 */
+    this.columns.forEach(function (ck) {
+      var p = ck.split(',');
+      self.dirty.add(chunkKey(parseInt(p[0], 10), parseInt(p[1], 10)));
+    });
+    return n;
   };
 
   /* 填一个实心长方体，含两个端点。 */
@@ -445,6 +512,54 @@
     return w;
   }
 
+  /* ---- 树：方块长出来的 ------------------------------------------------
+     没有写实树那套几何，就只有格子。那就把格子长好：
+     干会歪、冠是不规则球壳、同 seed 同形状。
+     为什么强行要求「同 seed 同形状」：树每局都由页面重种一遍，
+     形状必须一模一样，set() 才会发现值没变、不产生 ops；
+     一旦每次随机，服务器上的世界就会被自己反复改写。
+
+     gy 是树根所在的那一格（不是米），树往 +y 长。 */
+  function seedRandom(seed) {
+    var h = (seed | 0) ^ 0x9e3779b9;
+    return function () {
+      h = (h * 1664525 + 1013904223) >>> 0;
+      return h / 4294967296;
+    };
+  }
+
+  function plantTree(w, gx, gy, gz, seed) {
+    var rnd = seedRandom(seed);
+    var h = 10 + Math.floor(rnd() * 5);          // 干 10~14 格 = 5~7 米
+    var lean = (rnd() - 0.5) * 2.2;              // 整棵的歪斜
+    var bend = (rnd() - 0.5) * 1.6;              // 中段再拐一下
+    var tx = gx, tz = gz;
+    for (var i = 0; i < h; i++) {
+      var k = i / h;
+      /* k*k 让根部笔直、梢头才偏出去，不是一根斜棍 */
+      tx = gx + Math.round(lean * k * k * 1.6 + bend * k * k * k * 1.2);
+      w.set(tx, gy + i, tz, 'beam');
+    }
+
+    var r = 3 + Math.round(rnd() * 2);           // 冠半径 3~5 格 = 1.5~2.5 米
+    var cy = gy + h - 1;                          // 冠心：梢头往下压一点
+    var inner = (r - 1.9) * (r - 1.9);           // 内部掏空，只留一层壳
+    for (var dy = -r; dy <= r; dy++) {
+      for (var dx = -r - 1; dx <= r + 1; dx++) {
+        for (var dz = -r - 1; dz <= r + 1; dz++) {
+          var dyw = dy * 1.35;                    // 竖向压扁，树冠不是正球
+          var d2 = dx * dx + dz * dz + dyw * dyw;
+          if (d2 > r * r + 0.7) continue;
+          if (d2 < inner) continue;
+          /* 冠缘随机缺口：不然一眼就是个标准球 */
+          if (d2 > r * r - 2.0 && rnd() < 0.24) continue;
+          w.set(tx + dx, cy + dy, tz + dz, 'leaf');
+        }
+      }
+    }
+    return w;
+  }
+
   /* ---- 出厂 ------------------------------------------------------------ */
 
   var world = buildHouse(new World());
@@ -460,6 +575,7 @@
     World: World,
     create: function () { return new World(); },
     house: buildHouse,
+    plantTree: plantTree,
     world: world
   };
 

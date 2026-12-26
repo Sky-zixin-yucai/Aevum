@@ -1045,18 +1045,22 @@
     if (!solidSource || typeof solidSource.unset !== 'function') return;
     var hit = pickSolid();
     if (!hit) { addSystemLine('准星没指到方块'); return; }
+    if (hit.ground) { addSystemLine('草地还不是方块，挖不了；先往上放一块'); return; }
     var before = solidSource.get ? solidSource.get(hit.x, hit.y, hit.z) : null;
     if (!before) return;
     solidSource.unset(hit.x, hit.y, hit.z);
     addSystemLine('挖掉 ' + before + ' @' + hit.x + ',' + hit.y + ',' + hit.z);
   }
 
-  /* 右键：贴着被打中的那一面，往外放一格。 */
+  /* 右键：贴着被打中的那一面，往外放一格。
+     打在草地上时那一格本身就是落点——方块直接坐在草皮上，往上一层层叠。 */
   function placeBlock() {
     if (!solidSource || typeof solidSource.set !== 'function') return;
     var hit = pickSolid();
     if (!hit) { addSystemLine('准星没指到方块'); return; }
-    var x = hit.x + hit.nx, y = hit.y + hit.ny, z = hit.z + hit.nz;
+    var x = hit.ground ? hit.x : hit.x + hit.nx;
+    var y = hit.ground ? hit.y : hit.y + hit.ny;
+    var z = hit.ground ? hit.z : hit.z + hit.nz;
     if (solidSource.solid && solidSource.solid(x, y, z)) return;
     /* 别把方块塞进自己身上：新格中心离眼睛太近就拒绝。 */
     var c = solidSource.centerOf(x, y, z);
@@ -1091,6 +1095,39 @@
     return mesh;
   }
 
+  /* 出生点周围种一片方块树。
+     位置是写死的米坐标，形状由每棵的 seed 决定 —— 每次加载种出来一模一样，
+     所以除了第一次，set() 会发现格值没变、不产生 ops，
+     服务器上那份世界不会被页面自己反复改写。 */
+  function plantGrove(solid, terrain) {
+    if (!window.NetworkWild || typeof window.NetworkWild.plantTree !== 'function') return 0;
+    var unit = solid.unit || 0.5;
+    var spots = [
+      [8.5, 6.0, 3301],
+      [-9.0, 5.0, 5527],
+      [14.0, -2.5, 7717],
+      [-14.5, -4.5, 991],
+      [4.0, 16.0, 4409],
+      [-7.0, 18.0, 6163],
+      [19.0, 11.0, 2207],
+      [-20.0, 12.0, 8123]
+    ];
+    var planted = 0;
+    var before = solid.blockCount || 0;
+    for (var i = 0; i < spots.length; i++) {
+      var s = spots[i];
+      var h = terrain.getHeight(s[0], s[1]);
+      /* 水里的不种，树站不住 */
+      if (h < WATER_LEVEL + 0.8) continue;
+      var gy = Math.round(h / unit) - 1;
+      window.NetworkWild.plantTree(solid, Math.round(s[0] / unit), gy, Math.round(s[1] / unit), s[2]);
+      planted += 1;
+    }
+    var added = (solid.blockCount || 0) - before;
+    document.documentElement.setAttribute('data-grove', planted + '/' + added);
+    return planted;
+  }
+
   function attachSolid(source) {
     solidChunks.forEach(function (mesh) { disposeMesh(mesh); });
     solidChunks.clear();
@@ -1107,6 +1144,13 @@
     return list.length;
   }
   window.AEVUM_WORLD_ATTACH_SOLID = attachSolid;
+  /* 服务器那份世界装回来之后，页面要喊这一声把树种回去：
+     树也是格子，restore 会把整张 cells 换掉，先种的树会被抹平。 */
+  window.AEVUM_PLANT_GROVE = function () {
+    if (!solidSource || !world || !world.terrain) return 0;
+    plantGrove(solidSource, world.terrain);
+    return attachSolid(solidSource) || 0;
+  };
 
   /* 每帧问一次方块世界：哪些区块脏了。一次改一格，重建的就是一两块。 */
   function syncSolidChunks() {
@@ -1123,21 +1167,317 @@
       'chunks=' + solidChunks.size + ' idx=' + total + ' rebuilt=' + list.length);
   }
 
-  /* 视线打到哪一格（格坐标 + 进入面的法线）。给选中框和挖放用。 */
+  /* 视线打在地形高度图上：草地本身不是方块，但要能在上面摆东西。
+     粗步进找穿过地面的那一段，再二分收细到厘米级，够放方块用了。 */
+  function groundHeightAt(x, z) {
+    if (!world || !world.terrain || typeof world.terrain.getHeight !== 'function') return null;
+    var h = streamHeightAt(world.terrain, x, z);
+    return (typeof h === 'number' && isFinite(h)) ? h : null;
+  }
+
+  function pickGround(origin, dir, maxDist) {
+    var unit = solidSource && solidSource.unit ? solidSource.unit : 0.5;
+    var h0 = groundHeightAt(origin[0], origin[2]);
+    if (h0 === null) return null;
+    /* 眼睛已经在人脚下高度，射线必须朝下走才可能碰到地面。 */
+    if (dir[1] >= 0) return null;
+    var step = 0.25;
+    var prevT = 0;
+    for (var t = step; t <= maxDist; t += step) {
+      var gx = origin[0] + dir[0] * t;
+      var gz = origin[2] + dir[2] * t;
+      var h = groundHeightAt(gx, gz);
+      if (h === null) return null;
+      if (origin[1] + dir[1] * t - h <= 0) {
+        var a = prevT, b = t;
+        for (var i = 0; i < 12; i += 1) {
+          var m = (a + b) * 0.5;
+          var mh = groundHeightAt(origin[0] + dir[0] * m, origin[2] + dir[2] * m);
+          if (mh === null) return null;
+          if (origin[1] + dir[1] * m - mh > 0) a = m; else b = m;
+        }
+        var px = origin[0] + dir[0] * b;
+        var pz = origin[2] + dir[2] * b;
+        var ph = groundHeightAt(px, pz);
+        if (ph === null) return null;
+        return {
+          x: Math.floor(px / unit),
+          /* 取离地表最近的那一格，方块底面贴着草皮，不会半截埋进去。 */
+          y: Math.floor(ph / unit + 0.5),
+          z: Math.floor(pz / unit),
+          nx: 0, ny: 1, nz: 0,
+          dist: b,
+          ground: true
+        };
+      }
+      prevT = t;
+    }
+    return null;
+  }
+
+  /* 视线打到哪一格（格坐标 + 进入面的法线）。给选中框和挖放用。
+     方块世界的命中和地形命中的取近的那个：站在草地上时准星指着草，
+     这时不该报“没指到方块”，而是告诉你这一格能往上放。 */
   function pickSolid() {
     solidPick = null;
     if (!fpMode) return null;
-    if (!solidSource || typeof solidSource.pick !== 'function') return null;
     var cp = Math.cos(fpPitch);
     var dir = [Math.sin(camYaw) * cp, Math.sin(fpPitch), Math.cos(camYaw) * cp];
-    solidPick = solidSource.pick(eye[0], eye[1], eye[2], dir[0], dir[1], dir[2], 5);
+    var cellHit = null;
+    if (solidSource && typeof solidSource.pick === 'function') {
+      cellHit = solidSource.pick(eye[0], eye[1], eye[2], dir[0], dir[1], dir[2], 5);
+    }
+    var groundHit = pickGround(eye, dir, 5);
+    solidPick = (groundHit && (!cellHit || groundHit.dist < cellHit.dist)) ? groundHit : cellHit;
     /* 选中框交给页面用 DOM 画：只把“打中多远”报出去，屏幕正中那块由 CSS 负责。
        引擎里新建 mesh 在运行期画不出来（共享 buffer 管理器的问题），不值得为一条框去趟这坑。 */
     window.AEVUM_WORLD_TARGET = solidPick
-      ? { x: solidPick.x, y: solidPick.y, z: solidPick.z, dist: solidPick.dist, fov: FOV }
+      ? { x: solidPick.x, y: solidPick.y, z: solidPick.z, dist: solidPick.dist, fov: FOV, ground: !!solidPick.ground }
       : null;
     return solidPick;
   }
+  /* ---- 真树：不用方块，也不用「柱子+疙瘩」-------------------------------
+     方块体系里的树只能是一根方柱顶几个方块球，剪影一眼就假。
+     这里换一套连续几何：树干沿脊线收分的圆管，可以歪、可以分叉；
+     树冠是一簇簇朝四面甩开的叶片，靠法线扰动和深浅色差堆出体积。
+     顶点仍然只有 aPos/aNormal/aColor —— 不改着色器、不改管线、不进 cells，
+     所以它只是景，不是可挖的砖。 */
+  function lcg(seed) {
+    var s = (seed || 1) >>> 0;
+    return function () {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+  }
+
+  /* 沿脊线堆一圈圈收分的圆环，然后连成管。树干、枝条都用它。 */
+  function pushTube(out, pts, radii, sides, colLow, colHigh) {
+    var n = pts.length, rings = [], i, s;
+    for (i = 0; i < n; i++) {
+      var p = pts[i];
+      var a = pts[Math.max(0, i - 1)];
+      var b = pts[Math.min(n - 1, i + 1)];
+      var dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+      var dl = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
+      dx /= dl; dy /= dl; dz /= dl;
+      /* 取一个和脊线不平行的参考向量，叉出环平面上的两个正交基 */
+      var ux = 0, uy = 1, uz = 0;
+      if (Math.abs(dy) > 0.94) { ux = 1; uy = 0; uz = 0; }
+      var tx = dy * uz - dz * uy, ty = dz * ux - dx * uz, tz = dx * uy - dy * ux;
+      var tl = Math.sqrt(tx * tx + ty * ty + tz * tz) || 1;
+      tx /= tl; ty /= tl; tz /= tl;
+      var bx = ty * dz - tz * dy, by = tz * dx - tx * dz, bz = tx * dy - ty * dx;
+      var r = radii[i];
+      var t = n > 1 ? i / (n - 1) : 0;
+      var cr = colLow[0] + (colHigh[0] - colLow[0]) * t;
+      var cg = colLow[1] + (colHigh[1] - colLow[1]) * t;
+      var cb = colLow[2] + (colHigh[2] - colLow[2]) * t;
+      var ring = [];
+      for (s = 0; s < sides; s++) {
+        var ang = s / sides * Math.PI * 2;
+        var ca = Math.cos(ang), sa = Math.sin(ang);
+        var nx = tx * ca + bx * sa, ny = ty * ca + by * sa, nz = tz * ca + bz * sa;
+        /* 树皮：沿高度打横纹、绕一圈打纵纹，靠顶点色深浅凑出粗糙感 ——
+           没有贴图管线，只能这样让柱子不像水泥。 */
+        var barkShade = 0.70 + 0.30 * (0.5 + 0.5 * Math.sin(p[1] * 11.0 + Math.sin(ang * 5.0) * 1.9));
+        /* 法线往上掰：片元里 slope=1-n.y 会把所有水平面当岩壁混成灰白，
+           而管状树的法线天生就是水平的 —— 不掰，整根干就是一根水泥柱。 */
+        var nyFlow = ny * 0.42 + 0.66;
+        var nl2 = Math.sqrt(nx * nx + nyFlow * nyFlow + nz * nz) || 1;
+        ring.push(out.pos.length / 3);
+        out.pos.push(p[0] + nx * r, p[1] + ny * r, p[2] + nz * r);
+        out.nor.push(nx / nl2, nyFlow / nl2, nz / nl2);
+        out.col.push(cr * barkShade, cg * barkShade, cb * barkShade);
+      }
+      rings.push(ring);
+    }
+    for (i = 0; i < n - 1; i++) {
+      for (s = 0; s < sides; s++) {
+        var a0 = rings[i][s], a1 = rings[i][(s + 1) % sides];
+        var b0 = rings[i + 1][s], b1 = rings[i + 1][(s + 1) % sides];
+        out.idx.push(a0, b0, a1, a1, b0, b1);
+      }
+    }
+  }
+
+  /* 一簇叶：球内偏壳撒 count 片尖头窄叶，外层密、内层暗，靠这个堆出蓬松感。
+     叶形用一整片尖三角而不是四边形 —— 三角自带尖端，远看是茸的而不是一块块纸片。
+     法线取「球心朝外」和「叶面」的混合 —— 纯球形法线会像塑料球，
+     纯叶面法线又会闪，混一半最像树叶被光打穿的样子。 */
+  function pushLeafCrown(out, cx, cy, cz, radius, count, colOut, colIn, rnd) {
+    for (var i = 0; i < count; i++) {
+      var rad = radius * Math.pow(rnd(), 0.52);
+      var theta = rnd() * Math.PI * 2;
+      var cosPhi = rnd() * 2 - 1;
+      var sinPhi = Math.sqrt(Math.max(0, 1 - cosPhi * cosPhi));
+      var nx = sinPhi * Math.cos(theta);
+      var ny = cosPhi;
+      var nz = sinPhi * Math.sin(theta);
+      var lx = cx + nx * rad, ly = cy + ny * rad * 0.80, lz = cz + nz * rad;
+      /* 叶尖朝向：往外翻 + 往上挑 + 随机扰动，靠这个把整簇炸开 */
+      var tipx = nx * 0.62 + (rnd() - 0.5) * 0.52;
+      var tipy = ny * 0.35 + 0.34 + (rnd() - 0.5) * 0.44;
+      var tipz = nz * 0.62 + (rnd() - 0.5) * 0.52;
+      var tl = Math.sqrt(tipx * tipx + tipy * tipy + tipz * tipz) || 1;
+      tipx /= tl; tipy /= tl; tipz /= tl;
+      /* 叶片的横向：随便取一个参考向量，正交掉叶尖方向 */
+      var rx = Math.cos(rnd() * Math.PI * 2), ry = 0, rz = Math.sin(rnd() * Math.PI * 2);
+      var dot = rx * tipx + ry * tipy + rz * tipz;
+      var ux = rx - tipx * dot, uy = ry - tipy * dot, uz = rz - tipz * dot;
+      var ul = Math.sqrt(ux * ux + uy * uy + uz * uz) || 1;
+      ux /= ul; uy /= ul; uz /= ul;
+      var len = radius * (0.075 + rnd() * 0.05);
+      var halfW = radius * (0.024 + rnd() * 0.018);
+      var t = Math.min(1, rad / (radius || 1));
+      var cr = colIn[0] + (colOut[0] - colIn[0]) * t;
+      var cg = colIn[1] + (colOut[1] - colIn[1]) * t;
+      var cb = colIn[2] + (colOut[2] - colIn[2]) * t;
+      var jitter = 0.84 + rnd() * 0.32;
+      /* 叶面法线 = 叶尖 × 横向；和球外法线混一半 */
+      var fx = tipy * uz - tipz * uy, fy = tipz * ux - tipx * uz, fz = tipx * uy - tipy * ux;
+      var fl = Math.sqrt(fx * fx + fy * fy + fz * fz) || 1;
+      fx = (fx / fl + nx * 0.85), fy = (fy / fl + ny * 0.85), fz = (fz / fl + nz * 0.85);
+      /* 和树干一样把法线往上掰一点，躲开 slope 那条岩壁混灰规则 */
+      fy = fy * 0.8 + 0.42;
+      fl = Math.sqrt(fx * fx + fy * fy + fz * fz) || 1;
+      fx /= fl; fy /= fl; fz /= fl;
+      var base = out.pos.length / 3;
+      var bx = lx - tipx * len * 0.32, by = ly - tipy * len * 0.32, bz = lz - tipz * len * 0.32;
+      var qx = lx + tipx * len * 0.68, qy = ly + tipy * len * 0.68, qz = lz + tipz * len * 0.68;
+      out.pos.push(
+        bx, by, bz,
+        qx + ux * halfW, qy + uy * halfW, qz + uz * halfW,
+        qx - ux * halfW, qy - uy * halfW, qz - uz * halfW
+      );
+      for (var k = 0; k < 3; k++) {
+        out.nor.push(fx, fy, fz);
+        out.col.push(cr * jitter, cg * jitter, cb * jitter);
+      }
+      out.idx.push(base, base + 1, base + 2);
+    }
+  }
+
+  /* 递归长枝：depth 0 主枝、1 次枝、2 末梢（挂叶簇）。 */
+  function growWildBranch(out, rnd, x, y, z, dir, length, r0, r1, depth, pal) {
+    var segs = depth === 0 ? 7 : 4;
+    var sides = depth === 0 ? 10 : 6;
+    var pts = [], radii = [];
+    var px = x, py = y, pz = z;
+    var dx = dir[0], dy = dir[1], dz = dir[2];
+    var step = length / segs;
+    for (var i = 0; i <= segs; i++) {
+      var k = i / segs;
+      pts.push([px, py, pz]);
+      radii.push(r0 + (r1 - r0) * Math.pow(k, 0.8));
+      px += dx * step; py += dy * step; pz += dz * step;
+      /* 往上长的同时带随机弯，树干才不僵 */
+      dx += (rnd() - 0.5) * 0.22;
+      dy += (rnd() - 0.5) * 0.10 + (depth === 0 ? 0.02 : 0.06);
+      dz += (rnd() - 0.5) * 0.22;
+      var dl = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
+      dx /= dl; dy /= dl; dz /= dl;
+    }
+    pushTube(out, pts, radii, sides, pal.barkLow, pal.barkHigh);
+    if (depth >= 2) {
+      var crownR = pal.crown * (0.72 + rnd() * 0.55);
+      pushLeafCrown(out, px, py, pz, crownR, pal.leafCount, pal.leafOut, pal.leafIn, rnd);
+      return;
+    }
+    var branches = depth === 0 ? 3 : 2;
+    for (var j = 0; j < branches; j++) {
+      var ang = rnd() * Math.PI * 2;
+      var spread = 0.5 + rnd() * 0.55;
+      var ndx = dx * 0.55 + Math.cos(ang) * spread + (rnd() - 0.5) * 0.25;
+      var ndy = dy * 0.5 + 0.42 + rnd() * 0.35;
+      var ndz = dz * 0.55 + Math.sin(ang) * spread + (rnd() - 0.5) * 0.25;
+      var nl = Math.sqrt(ndx * ndx + ndy * ndy + ndz * ndz) || 1;
+      growWildBranch(out, rnd, px, py, pz, [ndx / nl, ndy / nl, ndz / nl],
+        length * (0.58 + rnd() * 0.22), r1 * 0.66, r1 * 0.26, depth + 1, pal);
+    }
+    /* 分叉口也补一小簇，免得树冠中间空 */
+    if (depth === 0) {
+      pushLeafCrown(out, px, py + pal.crown * 0.2, pz, pal.crown * 0.8, Math.round(pal.leafCount * 0.5), pal.leafOut, pal.leafIn, rnd);
+    }
+  }
+
+  function buildWildTree(out, t) {
+    var s = t.scale || 1;
+    var rnd = lcg(t.seed || Math.round((t.x * 73.1 + t.z * 131.7) * 1000) || 7);
+    var pal = {
+      barkLow: t.barkLow || [0.075, 0.056, 0.040],
+      barkHigh: t.barkHigh || [0.175, 0.132, 0.092],
+      /* 叶色故意让红通道很低：光照是乘法，红高了乘上太阳就窜到 1，
+         色相被截断压平，整片树冠会糊成灰白。压住红，亮部才是绿的。 */
+      leafOut: t.leafOut || [0.072, 0.30, 0.055],
+      leafIn: t.leafIn || [0.020, 0.075, 0.018],
+      crown: 1.72 * s,
+      leafCount: 900
+    };
+    if (t.type === 'baobab') {
+      /* 面包树：桶状巨干，顶部几根横着甩出去的短枝，枝头一撮叶。
+         干上不做方块拼，直接一根收得很慢的圆管。 */
+      var h = 4.6 * s;
+      var pts = [], radii = [];
+      var segs = 8;
+      for (var i = 0; i <= segs; i++) {
+        var k = i / segs;
+        pts.push([
+          t.x + Math.sin(k * 1.9) * 0.26 * s + (rnd() - 0.5) * 0.05,
+          t.y + h * k,
+          t.z + Math.cos(k * 2.3) * 0.20 * s + (rnd() - 0.5) * 0.05
+        ]);
+        radii.push((1.05 - 0.56 * Math.pow(k, 0.55)) * s);
+      }
+      pushTube(out, pts, radii, 12, [0.062, 0.048, 0.034], [0.118, 0.092, 0.064]);
+      var topY = t.y + h;
+      var limbs = 6;
+      for (var l = 0; l < limbs; l++) {
+        var ang2 = l / limbs * Math.PI * 2 + rnd() * 0.5;
+        var spread2 = 0.72 + rnd() * 0.35;
+        var tipX = t.x + Math.cos(ang2) * 1.9 * s * spread2;
+        var tipZ = t.z + Math.sin(ang2) * 1.9 * s * spread2;
+        var tipY = topY + 0.55 * s + rnd() * 0.5 * s;
+        var lp = [], lr = [];
+        for (var q = 0; q <= 3; q++) {
+          var kq = q / 3;
+          lp.push([
+            t.x + (tipX - t.x) * kq + Math.sin(kq * 3.1 + l) * 0.12 * s,
+            topY + (tipY - topY) * kq + Math.sin(kq * 2.4) * 0.18 * s,
+            t.z + (tipZ - t.z) * kq + Math.cos(kq * 2.9 + l) * 0.12 * s
+          ]);
+          lr.push((0.30 - 0.20 * kq) * s);
+        }
+        pushTube(out, lp, lr, 7, [0.065, 0.050, 0.036], [0.112, 0.088, 0.062]);
+        pushLeafCrown(out, tipX, tipY, tipZ, (0.95 + rnd() * 0.4) * s, 700, [0.065, 0.27, 0.05], [0.018, 0.068, 0.016], rnd);
+      }
+      /* 顶心再补一簇，把六根枝之间的空当填住 */
+      pushLeafCrown(out, t.x, topY + 0.5 * s, t.z, 1.15 * s, 760, [0.060, 0.26, 0.048], [0.017, 0.065, 0.015], rnd);
+      return;
+    }
+    /* 阔叶树：主枝往上分叉两层，末梢挂叶簇。 */
+    var lean = (rnd() - 0.5) * 0.42;
+    var trunkLen = 3.4 * s;
+    growWildBranch(out, rnd,
+      t.x, t.y, t.z,
+      [lean, 1, (rnd() - 0.5) * 0.42],
+      trunkLen, 0.30 * s, 0.15 * s, 0, pal);
+    /* 冠心再补三团：分枝之间容易漏天，补上才是一整片树冠而不是几把伞 */
+    for (var ci = 0; ci < 3; ci++) {
+      pushLeafCrown(out,
+        t.x + (rnd() - 0.5) * 1.6 * s,
+        t.y + trunkLen * (1.02 + rnd() * 0.42),
+        t.z + (rnd() - 0.5) * 1.6 * s,
+        pal.crown * (0.85 + rnd() * 0.45), 720, pal.leafOut, pal.leafIn, rnd);
+    }
+  }
+
+  function makeWildTreeMesh(list) {
+    var out = { pos: [], nor: [], col: [], idx: [] };
+    for (var i = 0; i < list.length; i++) buildWildTree(out, list[i]);
+    programRef = terrainProgram;
+    return createMesh(out.pos, out.nor, out.col, out.idx);
+  }
+
   function makeTreeMesh(trees) {
     var out = { pos: [], nor: [], col: [], idx: [] };
     for (var i = 0; i < trees.length; i++) {
@@ -1792,6 +2132,7 @@
     function capture(code) {
       return code === 'KeyW' || code === 'KeyA' || code === 'KeyS' || code === 'KeyD' ||
         code === 'Space' ||
+        code === 'KeyQ' || code === 'KeyE' ||
         code === 'ShiftLeft' || code === 'ShiftRight' ||
         code === 'ArrowUp' || code === 'ArrowDown' || code === 'ArrowLeft' || code === 'ArrowRight';
     }
@@ -1824,18 +2165,15 @@
        Esc 或再次点锁图标退出，回到原来的第三人称。 */
     canvasWorld.addEventListener('contextmenu', function (e) { e.preventDefault(); });
     canvasWorld.addEventListener('pointerdown', function (e) {
-      /* 第一人称下：左键挖、右键放。指针锁开着的时候照旧管用。 */
-      if (fpMode) {
-        if (e.button === 0) { digBlock(); e.preventDefault(); return; }
-        if (e.button === 2) { placeBlock(); e.preventDefault(); return; }
-        return;
-      }
-      if (document.pointerLockElement === canvasWorld) return;
-      /* 左键和右键都用来拖视角：按下先记起点，拖动就转，没拖才算单击进第一人称。
-         以前只有右键能转，很多人以为相机是钉死的。 */
+      /* 左键右键统一成"按住拖 = 转视角，没拖 = 单击"。第一人称也一样：
+         单击左键挖、单击右键放。这样不用去点键盘也能转整圈。 */
       if (e.button !== 0 && e.button !== 2) return;
       camDragging = true;
       camMoved = 0;
+      camButton = e.button;
+      camHoldAt = performance.now();
+      camHoldLast = 0;
+      camRepeated = false;
       camLastX = e.clientX;
       camLastY = e.clientY;
       canvasWorld.style.cursor = 'grabbing';
@@ -1848,14 +2186,14 @@
       if (canvasModel) canvasModel.style.opacity = fpMode ? '0' : '1';
       if (fpMode) {
         fpPitch = 0;
-        canvasWorld.style.cursor = 'none';
-      } else {
-        canvasWorld.style.cursor = 'grab';
       }
+      /* 光标一直显示：第一人称也留着，不然一进第一人称就看不见鼠标，
+         下次想点东西会忘了鼠标还在。 */
+      canvasWorld.style.cursor = 'grab';
     });
     window.addEventListener('keydown', function (e) {
-      /* F 切第一人称：不依赖指针锁定，内嵌页/自动化环境也能建造。
-         指针锁拿到的时候也走这套，两边状态一致。 */
+      /* F 切第一人称。不抢指针锁：锁住以后鼠标就点不到东西了，
+         而鼠标以后是用来点物品、临时调视角的，得一直自由。 */
       if (e.code === 'KeyF' && !e.repeat) {
         fpMode = !fpMode;
         window.AEVUM_WORLD_FP = fpMode;
@@ -1863,7 +2201,8 @@
         fpLastX = null;
         fpLastY = null;
         if (canvasModel) canvasModel.style.opacity = fpMode ? '0' : '1';
-        addSystemLine(fpMode ? '第一人称 · 左键挖 右键放' : '第三人称');
+        canvasWorld.style.cursor = 'grab';
+        addSystemLine(fpMode ? '第一人称 · 拖动转视角 · 单击左键挖 右键放' : '第三人称 · 拖动环视');
         return;
       }
       /* 1..8 选方块 */
@@ -1878,18 +2217,7 @@
     window.addEventListener('pointermove', function (e) {
       if (document.pointerLockElement === canvasWorld) {
         camYaw -= e.movementX * 0.0022;
-        fpPitch = Math.max(-1.30, Math.min(1.30, fpPitch - e.movementY * 0.0022));
-        return;
-      }
-      if (fpMode) {
-        /* 拿不到指针锁时（内嵌页、自动化）也让鼠标直接转视角，
-           不然进了第一人称只能走不能看，挖放等于瞎挖。 */
-        if (fpLastX === null) { fpLastX = e.clientX; fpLastY = e.clientY; return; }
-        var fdx = e.clientX - fpLastX, fdy = e.clientY - fpLastY;
-        fpLastX = e.clientX;
-        fpLastY = e.clientY;
-        if (fdx) camYaw -= fdx * 0.0032;
-        if (fdy) fpPitch = Math.max(-1.30, Math.min(1.30, fpPitch - fdy * 0.0032));
+        fpPitch = Math.max(-FP_PITCH_MAX, Math.min(FP_PITCH_MAX, fpPitch - e.movementY * 0.0022));
         return;
       }
       if (!camDragging) return;
@@ -1898,32 +2226,44 @@
       camLastX = e.clientX;
       camLastY = e.clientY;
       camMoved += Math.abs(dx) + Math.abs(dy);
-      if (fpMode) {
-        camYaw -= dx * 0.0040;
-        fpPitch = Math.max(-1.30, Math.min(1.30, fpPitch - dy * 0.0040));
-        return;
-      }
+      /* 单帧位移限死：触控板一滑滑过头，也不至于把画面甩飞。 */
+      var maxStep = 90;
+      if (dx > maxStep) dx = maxStep;
+      else if (dx < -maxStep) dx = -maxStep;
+      if (dy > maxStep) dy = maxStep;
+      else if (dy < -maxStep) dy = -maxStep;
+      /* 第一人称和第三人称走同一条路、同一个横向灵敏度：
+         横着一律 camYaw，竖着第一人称改俯仰、第三人称改轨道角。 */
       camYaw -= dx * 0.0042;
-      camPitch = Math.max(0.04, Math.min(1.05, camPitch + dy * 0.0032));
+      if (fpMode) {
+        fpPitch = Math.max(-FP_PITCH_MAX, Math.min(FP_PITCH_MAX, fpPitch - dy * 0.0032));
+      } else {
+        camPitch = Math.max(0.04, Math.min(1.05, camPitch + dy * 0.0032));
+      }
     });
     window.addEventListener('pointerup', function (e) {
       if (!camDragging) return;
       camDragging = false;
+      camHoldAt = 0;
       canvasWorld.style.cursor = 'grab';
-      /* 按下去几乎没动 = 单击，左键才进第一人称。拿不到指针锁就安静退回按键模式。 */
-      if (camMoved < 6 && e.button === 0 && !fpMode && canvasWorld.requestPointerLock) {
-        var req = canvasWorld.requestPointerLock();
-        if (req && typeof req.catch === 'function') req.catch(function () {});
+      /* 按下基本没动 = 单击。第一人称下左键挖、右键放；
+         拖过一点就不算点击，免得转视角顺手刨掉方块。
+         已经连挖过的这一轮，松手不再补一下，不然会多挖一格。 */
+      if (fpMode && camMoved < 6 && !camRepeated) {
+        if (camButton === 0) digBlock();
+        else if (camButton === 2) placeBlock();
       }
+      camRepeated = false;
     });
     canvasWorld.addEventListener('wheel', function (e) {
       e.preventDefault();
       camDistance = Math.max(3.2, Math.min(16, camDistance + e.deltaY * 0.006));
     }, { passive: false });
-    canvasWorld.addEventListener('dblclick', function () {
-      camYaw = charYawCurrent;
-      camPitch = 0.24;
-      camDistance = 7.2;
+    /* 以前双击会把相机硬拽回角色背后，快速拖两下就被当成双击，
+       看着像"往一边转能转、往另一边一转就弹回去"。现在不给它重置了。 */
+    window.addEventListener('pointercancel', function () {
+      camDragging = false;
+      if (canvasWorld) canvasWorld.style.cursor = 'grab';
     });
   }
 
@@ -2004,11 +2344,22 @@
   var fpLastX = null;
   var fpLastY = null;
   var fpPitch = 0;
+  /* 第一人称能一直看到天顶和脚底，只留 1° 不让视线上下的 up 向量完全平行。 */
+  var FP_PITCH_MAX = 1.05;
   var camDragging = false;
   var camLastX = 0;
   var camLastY = 0;
-  /* 这一轮按下拖了多远：小于阈值就当单击，进第一人称。 */
+  /* 这一轮按下拖了多远：小于阈值就当单击。 */
   var camMoved = 0;
+  /* 这一轮按的是哪个键，松手时要按它决定挖还是放。 */
+  var camButton = 0;
+  /* 按住不放的连挖连放：按下的时刻、上次动土的时刻、这一轮是否已经连续挖过。 */
+  var camHoldAt = 0;
+  var camHoldLast = 0;
+  var camRepeated = false;
+  /* 按住 0.28 秒还没挪动，就开始连挖；之后每 0.18 秒一下。 */
+  var HOLD_DELAY = 280;
+  var HOLD_REPEAT = 180;
   var modelName = '默认 VRM';
   var motionData = null;
 
@@ -2821,6 +3172,20 @@
       publishRoamState(renderOnly ? 'render-only' : (!world ? 'no-world' : 'no-model'), {});
       return;
     }
+    /* Q/E 转视角：不依赖鼠标和指针锁，按住就一直转，松手即停。 */
+    if (keys.KeyQ) camYaw += 2.0 * dt;
+    if (keys.KeyE) camYaw -= 2.0 * dt;
+    /* 按住左/右键不挪：0.28 秒后开始连挖连放，之后每 0.18 秒一下。
+       鼠标一挪超过阈值就当成在转视角，连挖立刻停，不会边走边刨。 */
+    if (fpMode && camDragging && camMoved < 6 && camHoldAt) {
+      var holdNow = performance.now();
+      if (holdNow - camHoldAt >= HOLD_DELAY && holdNow - camHoldLast >= HOLD_REPEAT) {
+        camHoldLast = holdNow;
+        camRepeated = true;
+        if (camButton === 0) digBlock();
+        else if (camButton === 2) placeBlock();
+      }
+    }
     var forward = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
     var strafe = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
     if (keys.ArrowUp) forward += 1;
@@ -3034,7 +3399,23 @@
         target[2] + (desiredTarget[2] - target[2]) * smooth
       ];
     }
-    var view = M4.lookAt(M4.create(), eye, target, [0, 1, 0]);
+    /* 第一人称看到近乎垂直时，up 得跟着视线一起转，否则 up 和视线平行、
+       叉乘退化，画面会突然跳成一片远山。平视附近仍用竖直 up，避免视角
+       带一点滚转。两种 up 之间按 cos(pitch) 平滑接上。 */
+    var camUp = [0, 1, 0];
+    if (fpMode) {
+      var upCp = Math.cos(fpPitch);
+      var upW = 1 - Math.min(1, Math.abs(upCp) / 0.15);
+      if (upW > 0) {
+        var upSp = Math.sin(fpPitch);
+        var ux = Math.sin(camYaw) * upSp * upW;
+        var uy = (1 - upW) + upCp * upW;
+        var uz = Math.cos(camYaw) * upSp * upW;
+        var ul = Math.sqrt(ux * ux + uy * uy + uz * uz) || 1;
+        camUp = [ux / ul, uy / ul, uz / ul];
+      }
+    }
+    var view = M4.lookAt(M4.create(), eye, target, camUp);
     var proj = M4.perspective(M4.create(), FOV, W / H, 0.08, 700);
     M4.mult(viewProj, view, proj);
     cameraPos = eye;
@@ -3042,7 +3423,7 @@
     if (camBroadcast >= 15) {
       camBroadcast = 0;
       document.documentElement.setAttribute('data-cam', JSON.stringify({
-        yaw: +camYaw.toFixed(3), pitch: +camPitch.toFixed(3), distance: +camDistance.toFixed(2)
+        yaw: +camYaw.toFixed(3), pitch: +camPitch.toFixed(3), fp: +fpPitch.toFixed(3), distance: +camDistance.toFixed(2)
       }));
     }
     if (world && world.camera) {
@@ -3874,8 +4255,11 @@
     if (PLAIN) {
       trees = [];
       grass = [];
-      /* 页面里先加载的方块世界已经挂在 window 上，接过来变成一堆三角形。 */
-      if (window.AEVUM_WORLD_SOLID) attachSolid(window.AEVUM_WORLD_SOLID);
+      /* 页面里先加载的方块世界已经挂在 window 上，先种树，再接成三角形。 */
+      if (window.AEVUM_WORLD_SOLID) {
+        plantGrove(window.AEVUM_WORLD_SOLID, world.terrain);
+        attachSolid(window.AEVUM_WORLD_SOLID);
+      }
     }
 
     world.water.setWaterLevel(WATER_LEVEL);

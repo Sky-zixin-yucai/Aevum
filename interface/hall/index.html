@@ -68,7 +68,7 @@
     </div>
   </div>
 
-  <div class="roam-hint" id="roamHint">WASD 走 · Shift 跑 · 空格 跳 · 左键拖动转视角 · 单击进第一人称 · F 切换</div>
+  <div class="roam-hint" id="roamHint">WASD 走 · Shift 跑 · 空格 跳 · 拖动转视角 · 单击挖/放 按住连挖 · F 切第一人称 · Q/E 也能转</div>
   <div class="player-tags" id="playerTags" aria-hidden="true"></div>
 
   <!-- 准星与选中框：引擎只报“打中多远”，这里用 CSS 贴在屏幕正中 -->
@@ -82,7 +82,7 @@
   <script>window.AEVUM_WORLD_PLAIN = true;</script>
 
   <!-- 网络荒野：方块世界本体，只出顶点和碰撞答案，不碰 WebGL -->
-  <script src="js/network-wild.js?v=7"></script>
+  <script src="js/network-wild.js?v=10"></script>
 
   <!-- engine 世界管线（原样引用） -->
   <script src="/engine/math/math.js"></script>
@@ -110,7 +110,7 @@
   <script src="/engine/render/retarget/animation-retarget.js"></script>
   <script src="/engine/world/pipeline/world-pipeline.js"></script>
 
-  <script src="/interface/web/js/scene/world/world-scene.bundle.js?v=42"></script>
+  <script src="/interface/web/js/scene/world/world-scene.bundle.js?v=66"></script>
 
   <!-- 选中框 / 准星 / 手持栏：引擎报坐标和方块表，页面负责画成 DOM -->
   <script>
@@ -195,6 +195,105 @@
         document.documentElement.setAttribute('data-diag', 'n=' + n);
       });
     }
+
+    /* 世界记录：启动时向服务器拉一次，之后每秒把攒下的改动发回去。
+       页面里不出现任何“存档/读档”按钮——玩家不需要知道这件事，
+       它只是让服务器重启后世界接着上次。服务器没起来时静默跳过。 */
+    (function () {
+      var w = window.AEVUM_WORLD_SOLID;
+      if (!w || typeof w.takeOps !== 'function') return;
+      var lastSaved = 0;
+      var lastCount = 0;
+
+      function postChunk(ops, done) {
+        try {
+          fetch('/world', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ops: ops })
+          }).then(function (r) {
+            if (!r.ok) throw new Error('http ' + r.status);
+            return r.json();
+          }).then(function (r) {
+            if (r && typeof r.count === 'number') lastCount = r.count;
+            document.documentElement.setAttribute('data-push-ack', 'ack=' + lastCount + ' sent=' + ops.length);
+            done(true);
+          }).catch(function (e) {
+            document.documentElement.setAttribute('data-push-err', String(e));
+            done(false);
+          });
+        } catch (err) {
+          document.documentElement.setAttribute('data-push-err', 'sync:' + err);
+          done(false);
+        }
+      }
+
+      /* 一次改上千格（比如刚种下的整片树）不能塞进一个请求：
+         拆成小片依次发，发不出去就把剩下的还回队列，下一轮接着来。 */
+      function pushOps() {
+        var ops = w.takeOps();
+        if (!ops || !ops.length) return;
+        lastSaved = ops.length;
+        document.documentElement.setAttribute('data-push', 'pending=' + ops.length + ' bc=' + (w.blockCount || 0));
+        var i = 0;
+        (function next() {
+          if (i >= ops.length) return;
+          var from = i;
+          var piece = ops.slice(from, from + 400);
+          i = from + 400;
+          postChunk(piece, function (ok) {
+            if (ok) next();
+            else w.ops = ops.slice(from).concat(w.ops);
+          });
+        })();
+      }
+
+      function loop() {
+        pushOps();
+        setTimeout(loop, 1000);
+      }
+
+      fetch('/world', { cache: 'no-store' })
+        .then(function (r) { if (!r.ok) throw new Error('no world endpoint'); return r.json(); })
+        .then(function (data) {
+          if (!data || data.initialized === false) {
+            /* 服务器手上还没有这份世界：把出厂的整份交上去当起点。
+               之后每次只发改动的那几格。 */
+            var snap = w.serialize();
+            var ops = [];
+            Object.keys(snap.cells).forEach(function (k) {
+              var p = k.split(',');
+              ops.push([parseInt(p[0], 10), parseInt(p[1], 10), parseInt(p[2], 10), snap.cells[k]]);
+            });
+            if (ops.length) {
+              try {
+                fetch('/world', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ ops: ops })
+                }).catch(function () {});
+              } catch (err) { /* 发不出去就算了，下一轮改动还会带上新的 */ }
+            }
+            return;
+          }
+          var keys = data.cells ? Object.keys(data.cells).length : 0;
+          if (!keys) return;
+          var n = w.restore(data);
+          if (n && window.AEVUM_WORLD_ATTACH_SOLID) {
+            /* 树也占格子，必须种在 restore 之后 —— 先种会被这里整张换掉。
+               之前攒的改动同样作废：它们记的是出厂世界，回写会盖掉玩家改过的部分。 */
+            if (typeof w.clearOps === 'function') w.clearOps();
+            if (window.AEVUM_PLANT_GROVE) window.AEVUM_PLANT_GROVE();
+            else window.AEVUM_WORLD_ATTACH_SOLID(w);
+          }
+        })
+        .catch(function () { /* 老服务器没有 /world，就当出厂世界玩 */ })
+        .then(loop);
+
+      /* 关页面/切走时再补发一次，免得最后几块丢在内存里。 */
+      window.addEventListener('pagehide', pushOps);
+      window.addEventListener('beforeunload', pushOps);
+    })();
 
     function frame() {
       var t = window.AEVUM_WORLD_TARGET;
