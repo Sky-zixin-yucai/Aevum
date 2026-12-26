@@ -37,6 +37,15 @@ class WorldHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=WorldHandler.root, **kwargs)
 
+    # 这是本机开发服务器：页面和脚本改完就要立刻看到，一律不许缓存。
+    # 否则 index.html 命中缓存时，里面引用的脚本版本号根本没机会变，
+    # 改了 network-wild.js 却看着像没改。
+    def end_headers(self):
+        self.send_header('Cache-Control', 'no-store, must-revalidate')
+        self.send_header('Pragma', 'no-cache')
+        self.send_header('Expires', '0')
+        super().end_headers()
+
     # 静态资源不刷屏，只把 /world 的读写记一行
     def log_message(self, fmt, *args):
         line = fmt % args
