@@ -1805,6 +1805,16 @@
     window.addEventListener('keyup', function (e) {
       if (capture(e.code)) keys[e.code] = false;
     });
+    /* 焦点一跑（切标签、点别的窗口）keyup 就收不到，人会自动一直走。
+       失焦和页面隐藏时把所有键松开。 */
+    function releaseAll() {
+      var k;
+      for (k in keys) keys[k] = false;
+    }
+    window.addEventListener('blur', releaseAll);
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) releaseAll();
+    });
   }
 
   function initCameraInput() {
@@ -1821,20 +1831,15 @@
         return;
       }
       if (document.pointerLockElement === canvasWorld) return;
-      if (e.button === 2) {
-        camDragging = true;
-        camLastX = e.clientX;
-        camLastY = e.clientY;
-        canvasWorld.style.cursor = 'grabbing';
-        e.preventDefault();
-        return;
-      }
-      if (e.button !== 0) return;
-      /* 拿不到指针锁（内嵌页、自动化环境）就安静退回按键模式，不能把页面弄崩。 */
-      if (canvasWorld.requestPointerLock) {
-        var req = canvasWorld.requestPointerLock();
-        if (req && typeof req.catch === 'function') req.catch(function () {});
-      }
+      /* 左键和右键都用来拖视角：按下先记起点，拖动就转，没拖才算单击进第一人称。
+         以前只有右键能转，很多人以为相机是钉死的。 */
+      if (e.button !== 0 && e.button !== 2) return;
+      camDragging = true;
+      camMoved = 0;
+      camLastX = e.clientX;
+      camLastY = e.clientY;
+      canvasWorld.style.cursor = 'grabbing';
+      e.preventDefault();
     });
     document.addEventListener('pointerlockchange', function () {
       fpMode = document.pointerLockElement === canvasWorld;
@@ -1892,6 +1897,7 @@
       var dy = e.clientY - camLastY;
       camLastX = e.clientX;
       camLastY = e.clientY;
+      camMoved += Math.abs(dx) + Math.abs(dy);
       if (fpMode) {
         camYaw -= dx * 0.0040;
         fpPitch = Math.max(-1.30, Math.min(1.30, fpPitch - dy * 0.0040));
@@ -1900,10 +1906,15 @@
       camYaw -= dx * 0.0042;
       camPitch = Math.max(0.04, Math.min(1.05, camPitch + dy * 0.0032));
     });
-    window.addEventListener('pointerup', function () {
+    window.addEventListener('pointerup', function (e) {
       if (!camDragging) return;
       camDragging = false;
       canvasWorld.style.cursor = 'grab';
+      /* 按下去几乎没动 = 单击，左键才进第一人称。拿不到指针锁就安静退回按键模式。 */
+      if (camMoved < 6 && e.button === 0 && !fpMode && canvasWorld.requestPointerLock) {
+        var req = canvasWorld.requestPointerLock();
+        if (req && typeof req.catch === 'function') req.catch(function () {});
+      }
     });
     canvasWorld.addEventListener('wheel', function (e) {
       e.preventDefault();
@@ -1996,6 +2007,8 @@
   var camDragging = false;
   var camLastX = 0;
   var camLastY = 0;
+  /* 这一轮按下拖了多远：小于阈值就当单击，进第一人称。 */
+  var camMoved = 0;
   var modelName = '默认 VRM';
   var motionData = null;
 
@@ -2829,15 +2842,12 @@
       if (canWalkAt(nextX, nextZ, charPos[0], charPos[2])) {
         charPos[0] = nextX;
         charPos[2] = nextZ;
-        charYaw = Math.atan2(dx, dz);
         moved = true;
       } else if (canWalkAt(nextX, charPos[2], charPos[0], charPos[2])) {
         charPos[0] = nextX;
-        charYaw = Math.atan2(dx, 0);
         moved = true;
       } else if (canWalkAt(charPos[0], nextZ, charPos[0], charPos[2])) {
         charPos[2] = nextZ;
-        charYaw = Math.atan2(0, dz);
         moved = true;
       } else {
         var baseYaw = Math.atan2(dx, dz);
@@ -2846,15 +2856,22 @@
           var ao = baseYaw + deflects[di];
           var ox = charPos[0] + Math.sin(ao) * speed * dt;
           var oz = charPos[2] + Math.cos(ao) * speed * dt;
-          if (canWalkAt(ox, oz)) {
+          if (canWalkAt(ox, oz, charPos[0], charPos[2])) {
             charPos[0] = ox;
             charPos[2] = oz;
-            charYaw = ao;
             moved = true;
           }
         }
       }
-      if (!moved) moving = false;
+      /* 朝向只看前后：往前朝镜头方向，往后转身，光按 A/D 侧移不转身。
+         以前按移动方向转，斜走和侧移都会把人拧过去，看着像乱飘。 */
+      if (!moved) {
+        moving = false;
+      } else if (forward > 0) {
+        charYaw = camYaw;
+      } else if (forward < 0) {
+        charYaw = camYaw + Math.PI;
+      }
     }
     /* 支撑面：脚下最高的实心顶面（盒子压到的每一列都查）。挖穿了就退回地形高度，
        所以挖掉自己脚下那格会真的掉下去，不是浮着。 */
