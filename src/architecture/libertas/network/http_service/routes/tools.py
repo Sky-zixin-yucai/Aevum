@@ -54,7 +54,19 @@ def _unauthorized():
 
 
 def _library(request: Request):
+    # 对话里的多步循环没有 HTTP 请求可搭，只能靠装配时注册的那一个库。
+    if request is None:
+        return _DEFAULT_LIBRARY
     return getattr(request.app.state.runtime.components, "tools", None)
+
+
+_DEFAULT_LIBRARY = None
+
+
+def set_default_library(library) -> None:
+    """让脱离 HTTP 的调用（对话循环）也能拿到工具库。"""
+    global _DEFAULT_LIBRARY
+    _DEFAULT_LIBRARY = library
 
 
 def _memory(request: Request):
@@ -245,6 +257,10 @@ def _needs_confirm(tool) -> bool:
 def _archive(request: Request, user, tool_name: str, params: Dict[str, Any],
              command: str, result) -> Dict[str, Any]:
     """把这一次执行原样写进扫描记忆。失败不吞结果，只标记 archive_error。"""
+    if request is None:
+        # 对话循环里没有 HTTP 请求，也拿不到记忆组件；归档本来就是旁路，
+        # 跳过它不影响执行结果本身。
+        return {}
     memory = _memory(request)
     raw = result.raw_output or ""
     via = (result.metadata or {}).get("via", "")
@@ -617,6 +633,59 @@ async def tools_check(request: Request):
             "external_installed": _installed(external),
             "total_available": _installed(curated) + _installed(external),
             "total": len(tools),
+        },
+    }
+
+
+@router.get("/tools/list")
+async def tools_list(request: Request):
+    """完整工具清单：名字、用途、参数、风险、本机装没装。
+
+    存在的理由：调度要能看得见全量能力。只给统计数字（/tools/check）时，
+    模型和界面都只能摸到写死的那几个能力，另外一百多个装了也等于没装。
+    """
+    library = _library(request)
+    if library is None:
+        return JSONResponse({"success": False, "error": "工具库没有装配"}, status_code=503)
+    rows = []
+    for tool in library.list_tools():
+        params = []
+        for param in getattr(tool, "parameters", None) or []:
+            params.append(
+                {
+                    "name": getattr(param, "name", ""),
+                    "type": getattr(param, "type", "string"),
+                    "required": bool(getattr(param, "required", False)),
+                    "description": getattr(param, "description", ""),
+                    "default": getattr(param, "default", None),
+                }
+            )
+        command = getattr(tool, "command", "") or ""
+        binary = command.split()[0].strip('"') if command else getattr(tool, "name", "")
+        installed = False
+        try:
+            installed = bool(binary and launcher.resolve_via(binary)[0])
+        except Exception:
+            installed = False
+        rows.append(
+            {
+                "name": getattr(tool, "name", ""),
+                "description": getattr(tool, "description", ""),
+                "category": getattr(tool, "category", ""),
+                "risk": getattr(tool, "risk_level", ""),
+                "command": command,
+                "tags": getattr(tool, "tags", []) or [],
+                "parameters": params,
+                "installed": installed,
+            }
+        )
+    rows.sort(key=lambda r: (not r["installed"], r["category"] or "", r["name"]))
+    return {
+        "success": True,
+        "data": {
+            "total": len(rows),
+            "installed": sum(1 for r in rows if r["installed"]),
+            "tools": rows,
         },
     }
 

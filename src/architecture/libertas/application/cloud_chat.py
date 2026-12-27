@@ -407,11 +407,19 @@ def chat_history(messages: List[Dict[str, str]], timeout: int = 180,
         body = str(raw_text or "").strip()
 
     if not quiet:
-        _log("云端多轮 <—— HTTP %s %.0fms 正文%d字" % (response.status_code, elapsed_ms, len(body)))
+        usage = data.get("usage") or {}
+        _log("云端多轮 <—— HTTP %s %.0fms 正文%d字 轮数=%d 命中=%s 未命中=%s" % (
+            response.status_code, elapsed_ms, len(body), len(messages),
+            usage.get("prompt_cache_hit_tokens"), usage.get("prompt_cache_miss_tokens")))
     return {
         "ok": True,
         "text": body,
         "thinking": thinking,
+        # 历史里要存模型自己说出的原文，而不是拆过 thinking 的正文：
+        # 存后者，下一轮拼出的 assistant 消息与上一轮模型输出不一致，
+        # 前缀就在这一条断开，之后全部按全价重算。
+        "raw": raw_text,
+        "usage": data.get("usage") or {},
         "endpoint": endpoint,
         "model": model,
         "elapsed_ms": int(elapsed_ms),

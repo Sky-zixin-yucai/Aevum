@@ -59,6 +59,11 @@ class ServiceRuntime:
             self.system.set_identity_provider(self._active_identity)
         except Exception as exc:
             terminal.warn(f"身份档案接入对话失败: {exc}", "http_service")
+        # 人格设置里的开关同理：思考过程关掉了，对话那边就不能再要思考段。
+        try:
+            self.system.set_prompt_provider(lambda: self.load_state("prompt", {}))
+        except Exception as exc:
+            terminal.warn(f"人格设置接入对话失败: {exc}", "http_service")
 
     def _active_identity(self, user_id: str = ""):
         """当前登录人自己的活跃身份档案；没有登录人就不取（不拿别人的顶）。"""

@@ -74,6 +74,10 @@ PROMPT_DEFAULTS: Dict[str, Any] = {
     "custom_instructions": [],
     "search_auth_level": 2,
     "cloud_privacy": True,
+    # 人格设置里那两粒「显示思考 / 关闭思考」的圆点。前端读的字段名是
+    # thinking_enabled，写的是 POST /api/prompt/thinking；以前后端两样都没有，
+    # 所以点完 404、重载又跳回「显示思考」。
+    "thinking_enabled": True,
 }
 
 PROMPT_PRESETS = [
@@ -358,6 +362,8 @@ def _prompt_view(runtime, data: Dict[str, Any]) -> Dict[str, Any]:
         "preview": preview,
         # 原来这里写死 True，前端那个「云端隐私」开关不管怎么点，重载后都显示已开启。
         "cloud_privacy": bool(data.get("cloud_privacy", True)),
+        # 同一个毛病：思考开关重载后要显示它真实的状态。
+        "thinking_enabled": bool(data.get("thinking_enabled", True)),
         "runtime_mode": runtime.settings.model_runtime_mode,
     }
 
@@ -460,6 +466,8 @@ async def post_prompt_config(request: Request):
     elif action == "cloud_privacy":
         # 前端「云端隐私」开关打的就是这个动作，而这里以前没有分支，一律 501。
         data["cloud_privacy"] = bool(payload.get("value"))
+    elif action == "thinking":
+        data["thinking_enabled"] = bool(payload.get("enabled", payload.get("value", True)))
     else:
         return JSONResponse(
             {"success": False, "error": f"未支持的配置动作: {action}", "action": action},
@@ -468,6 +476,26 @@ async def post_prompt_config(request: Request):
 
     runtime.save_state("prompt", data)
     return _prompt_view(runtime, data)
+
+
+@router.post("/prompt/thinking")
+async def post_prompt_thinking(request: Request):
+    """人格设置里的「显示思考 / 关闭思考」。
+
+    前端一直打的就是这个地址、这个字段名，而后端从来没有这条路由：
+    点一下 404，重载后 loadPromptConfig 又把它读回「显示思考」，
+    看起来就是「开关在，但没生效」。
+    """
+    runtime = _runtime(request)
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    data = runtime.load_state("prompt", PROMPT_DEFAULTS)
+    enabled = payload.get("enabled", payload.get("value", True))
+    data["thinking_enabled"] = not (enabled is False or str(enabled).lower() in ("false", "off", "0"))
+    runtime.save_state("prompt", data)
+    return {"success": True, "thinking_enabled": data["thinking_enabled"]}
 
 
 def _public_tool(tool):

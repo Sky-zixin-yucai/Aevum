@@ -67,6 +67,15 @@ class LibertasSystem:
         if self._conversation is not None:
             self._conversation.identity_provider = provider
 
+    def set_prompt_provider(self, provider) -> None:
+        """人格设置里的开关要真的作用到对话。
+
+        思考过程这类开关以前只是窗口上的两粒圆点：点了不存、存了不读。
+        把读取口交给运行时，设置窗口写进去什么，对话就按什么走。
+        """
+        if self._conversation is not None:
+            self._conversation.prompt_provider = provider
+
     def status(self) -> Dict[str, Any]:
         return self.state.snapshot()
 

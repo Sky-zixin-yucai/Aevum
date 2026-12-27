@@ -5,7 +5,8 @@ from __future__ import annotations
 import time
 from typing import Dict, List
 
-from libertas.application import cloud_chat
+from libertas.application import agent_loop, cloud_chat
+from libertas.application.chat_memory import ChatHistory
 from libertas.application.components import ApplicationComponents
 from libertas.application.state import ApplicationState
 from libertas.foundation.terminal import terminal
@@ -25,9 +26,13 @@ class ConversationService:
         # 当前激活的身份档案（/api/auth/subusers 里 active 那条）由运行时注入；
         # 没有激活项时返回 None。
         self.identity_provider = None
+        # 人格设置里那些开关（思考过程等）的读取口，同样由运行时注入。
+        self.prompt_provider = None
         # 最近一轮的模型推理（来自 <thinking> 段或 reasoning_content），
         # 对话流把它作为「思考过程」发给前端；规则回复时为空。
         self.last_thinking = ""
+        # 对话历史：内存态由中继持有，落盘是 jsonl，两条路读回逐字一致。
+        self.history = ChatHistory(data_dir or "")
 
     def respond(self, user_input: str, user_id: str = "anonymous") -> str:
         text = self._normalize(user_input)
@@ -153,14 +158,53 @@ class ConversationService:
             "如果他要的是「我这台机器/这个站有什么问题」，一句话「瞄准 <域名或IP> 体检一下」就够了。"
             "这类检查只用于他自己的资产，别对别人的目标给出同样的建议。"
         )
+        # 思考过程开关在人格设置里。关掉之后不再要求模型吐思考段，直接回答，
+        # 也省掉那一段输出；开着就照旧。
+        thinking_on = True
+        if self.prompt_provider is not None:
+            try:
+                thinking_on = bool((self.prompt_provider() or {}).get("thinking_enabled", True))
+            except Exception:
+                thinking_on = True
+        if thinking_on:
+            system_prompt += cloud_chat.THINKING_INSTRUCTION
+        # 能力卡：名字、参数、一个例子。只给名字模型照样把 paths 写成裸域名。
+        system_prompt += "\n\n" + agent_loop.TOOL_CARD
+        # 记忆片段不进 system：它每轮都变，塞进固定前缀会把缓存从中间劈开。
+        # 放在历史之后、当前问题之前，每轮只有尾部一段是新的。
+        memory_block = ""
         if related:
-            system_prompt += "\n可参考的用户历史记录（片段）：\n" + "\n".join("  - " + item for item in related)
+            memory_block = "可参考的用户历史记录（片段）：\n" + "\n".join("  - " + item for item in related)
 
-        result = cloud_chat.chat_once(text, system_prompt=system_prompt)
+        session = user_id or "anonymous"
+        history = self.history.load(session)
+        messages = [{"role": "system", "content": system_prompt}]
+        messages.extend(history)
+        if memory_block:
+            messages.append({"role": "system", "content": memory_block})
+        messages.append({"role": "user", "content": text})
+
+        def _chat(msgs, timeout=40.0):
+            return cloud_chat.chat_history(msgs, timeout=int(timeout), quiet=False)
+
+        def _execute(lines):
+            # 六个能力是本机 socket/urllib 操作，不依赖 HTTP 上下文；headers 与
+            # ports 走的是工具库，所以先把装配好的库交给路由层，再以 None 请求调用。
+            from libertas.network.http_service.routes import tools as tools_route
+
+            tools_route.set_default_library(getattr(self.components, "tools", None))
+            return tools_route._dispatch_sync(None, None, lines)
+
+        result = agent_loop.run_agent(messages, _chat, _execute)
         if result.get("ok"):
             self.last_thinking = str(result.get("thinking") or "").strip()
             reply = str(result.get("text") or "").strip()
             if reply:
+                # 历史只收实际发出去的那两段：user 原文、模型原文。
+                # 存处理后的正文会让下一轮的 assistant 消息与模型上次输出不一致，
+                # 前缀就在那一条断开。
+                self.history.append(session, "user", text)
+                self.history.append(session, "assistant", str(result.get("raw") or reply))
                 # 联网查过就把出处摊在回复末尾：正文里的 [编号] 要靠它才能对上，
                 # 不给清单等于让他只能信我。没有来源就不加这段。
                 sources = result.get("sources") or []

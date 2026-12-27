@@ -20,6 +20,8 @@
     var busy = false;
     var abortCtl = null;
     var turns = 0;
+    var mediaSeen = {};
+    var mediaTimer = null;
 
     function $(id) { return document.getElementById(id); }
 
@@ -49,7 +51,81 @@
         return node;
     }
 
+    // ---- 生成产物：轮询 /media，好了就贴播放器 ------------------------
+    function mediaSrc(u) {
+        var raw = String(u || '').trim();
+        if (!raw) return '';
+        if (/^https?:\/\//i.test(raw) || /^data:/i.test(raw)) return raw;
+        return '/api/media/local?path=' + encodeURIComponent(raw);
+    }
+
+    function appendMedia(it) {
+        var box = $('quiet-messages');
+        if (!box) return;
+        var src = mediaSrc(it.url || it.path || '');
+        if (!src) return;
+        var wrap = el('div', 'q-msg q-ai');
+        var tag = document.createElement(it.kind === 'image' ? 'img' : 'video');
+        tag.src = src;
+        tag.style.maxWidth = '100%';
+        tag.style.borderRadius = '8px';
+        tag.style.border = '1px solid #d8dbe0';
+        if (it.kind === 'image') {
+            tag.loading = 'lazy';
+            tag.style.cursor = 'zoom-in';
+        } else {
+            tag.controls = true;
+            tag.preload = 'metadata';
+            tag.style.maxHeight = '420px';
+            tag.style.background = '#000';
+        }
+        wrap.appendChild(tag);
+        var cap = el('div', null,
+            (it.label || '') + ' · ' + String(it.prompt || '') +
+            (it.elapsed_s ? ' · ' + it.elapsed_s + 's' : ''));
+        cap.style.cssText = 'font-size:0.7rem;color:#888;margin-top:4px;word-break:break-all;';
+        wrap.appendChild(cap);
+        box.appendChild(wrap);
+        scrollDown();
+    }
+
+    function stopPolling() {
+        if (mediaTimer) { clearInterval(mediaTimer); mediaTimer = null; }
+    }
+
+    function pollMedia(done) {
+        var mine = sid;
+        if (!mine) return;
+        fetch('/api/chat/quiet/media?session_id=' + encodeURIComponent(mine), {
+            credentials: 'include'
+        }).then(function (r) { return r.json(); }).then(function (d) {
+            if (!d || !d.success) return;
+            var running = 0;
+            (d.items || []).forEach(function (it) {
+                if (it.status === 'running') { running++; return; }
+                if (mediaSeen[it.id]) return;
+                mediaSeen[it.id] = true;
+                if (it.status === 'done') {
+                    appendMedia(it);
+                } else if (it.status === 'failed') {
+                    append('q-sys', '❌ ' + (it.label || '生成') + '失败：' + (it.error || '未知原因'));
+                }
+            });
+            if (!running) stopPolling();
+        }).catch(function () {}).then(function () {
+            if (done) done();
+        });
+    }
+
+    function startPolling() {
+        if (mediaTimer) return;
+        pollMedia();
+        mediaTimer = setInterval(pollMedia, 5000);
+    }
+
     function showSetup() {
+        stopPolling();
+        mediaSeen = {};
         $('quiet-setup').style.display = 'block';
         $('quiet-room').style.display = 'none';
         $('quiet-messages').textContent = '';
@@ -68,6 +144,8 @@
     function burn(silent) {
         var mine = sid;
         sid = '';
+        stopPolling();
+        mediaSeen = {};
         if (abortCtl) { try { abortCtl.abort(); } catch (e) {} abortCtl = null; }
         if (!mine) return Promise.resolve();
         return fetch(API_DROP, {
@@ -161,6 +239,9 @@
                             shell.textContent = data.content || '出错了';
                         } else if (data.type === 'done') {
                             if (typeof data.turns === 'number') turns = data.turns;
+                            // 有生成任务在跑（或刚跑完）就把产物取回来
+                            pollMedia();
+                            if (data.media_running) startPolling();
                         }
                     });
                     return pump();
