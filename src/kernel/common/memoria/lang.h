@@ -151,4 +151,42 @@ mem_u32 bp_size(void);
 mem_u32 bp_get(void *out, mem_u32 cap);
 int bp_set(const void *in, mem_u32 n);
 
+/*
+ * 标准主路径（gpt2 同构）。冲突一律按 gpt2：
+ *   LayerNorm、绝对位置表、单头注意力、tied 词嵌入、
+ *   c_attn / c_fc / c_proj 的 (in, out) 形状。
+ * 切片、卷积子核、阀门、成熟度是"我们的"，语义包装成私有旁路，不占标准键。
+ */
+#ifndef BP_LAYER
+#define BP_LAYER 9          /* 3 单元 x 3 子网，一个子网一层 */
+#endif
+#ifndef BP_FF
+#define BP_FF (4 * BP_EMB)  /* gpt2 的 intermediate，4 倍于 n_embd */
+#endif
+
+/* 1 = 走标准稠密路径（默认），0 = 走老的切片路径。 */
+void bp_set_std(int on);
+int bp_std_on(void);
+
+/* 把标准权重写成 dir/model.safetensors + dir/config.json，命名按 gpt2。 */
+int bpstd_export(const char *dir);
+
+/* 反过来：读别人的 dir/model.safetensors，按 gpt2 命名灌进标准层与嵌入表。 */
+int bp_std_load(const char *dir);
+
+/*
+ * 标准层的训练（主机侧，双精度）。
+ * bp 走的是切片路径，标准层要自己一套反向：前向 + 反向一步，梯度累加不覆盖，
+ * 调用方按批自己清零。返回自然对数交叉熵。
+ */
+void   bps_grad_zero(void);
+double bps_back_step(const unsigned short *ctx, int base, unsigned int target,
+                     int win);
+double bps_apply(double lr, double clip);
+void   bpstd_print_grad(const unsigned short *ctx);
+
+/* 数值梯度校验，只在小配置下用；返回最大相对误差。 */
+double bpstd_gradcheck(const unsigned short *ctx, int base, unsigned int target,
+                       int per_tbl, double eps, char *detail, int dcap);
+
 #endif

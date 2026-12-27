@@ -6,6 +6,12 @@
 #include "lang.h"
 #include "project_math.h"
 
+#ifdef _WIN32
+#include <direct.h>
+#else
+#include <sys/stat.h>
+#endif
+
 /*
  * 定点前馈：嵌入查表 → 隐藏 → 输出，误差逐层回传。
  *
@@ -486,6 +492,7 @@ void bp_set_noatt(int on)
 #define BP_MAGIC4 0x42505234u
 /* BPR5：词表 256 字节 → 4096 字符，宽度全变，旧档一律拒收。 */
 #define BP_MAGIC5 0x42505252u  /* 子核改为各带上下文窗口，旧档作废 */
+#define BP_MAGIC6 0x42505253u  /* 落盘只剩标准层：老切片/成熟度/att 块全部摘除 */
 
 static int bp_rand(void)
 {
@@ -878,6 +885,1373 @@ mem_u32 bp_steps(void)
     return bpstep;
 }
 
+/* ================= 标准主路径：gpt2 同构 ================= */
+/*
+ * 冲突一律按 gpt2：LayerNorm 带 weight/bias、绝对位置表、单头、
+ * c_attn / c_fc / c_proj 的权重是 (in, out)、输出与词嵌入绑定。
+ * 切片、卷积子核、阀门、成熟度仍留在老路径里，bp_set_std(0) 切回；
+ * 它们是"我们的"，语义包装成私有旁路，不去抢标准键的位置。
+ *
+ * 权重存 float32，与 safetensors 里的字节逐位一致，导出即所见。
+ */
+static int bp_std = 1;
+
+void bp_set_std(int on) { bp_std = on ? 1 : 0; }
+int bp_std_on(void) { return bp_std; }
+
+static float *bs_ln1w, *bs_ln1b;
+static float *bs_aw,  *bs_wo;
+static float *bs_ab,  *bs_aob;
+static float *bs_ln2w, *bs_ln2b;
+static float *bs_fw,  *bs_fb;
+static float *bs_pw,  *bs_pb;
+static float *bs_lnfw, *bs_lnfb;
+/*
+ * 词嵌入与位置表在标准层里必须是 float。
+ * 老路径那份是 Q20 定点（bpe/bppos），精度 1e-6；训练时一步的权重增量在 1e-7 量级，
+ * 落到整数上直接被截断成 0——实测 lr 从 0.05 加到 3 都学不动，只有抖动。
+ * 所以训练与前向都读这两张 float 表，bpe/bppos 只作落盘与导出的 Q20 表示。
+ */
+static float *bs_wte, *bs_wpe;
+static double *bs_act;
+
+/*
+ * 反向要用的两笔账：
+ *   - 梯度与权重一一对应，用 double 记账，最后一步才落到 float 上。
+ *   - 逐层前向缓存。一层存下 x_in / a1 / qkv / o / x_mid / a2n / h_pre / h / att，
+ *     反向时不用重算前向，省一半时间，代价是 9 层约 19 MB。
+ */
+static double *g_ln1w, *g_ln1b, *g_aw, *g_ab, *g_aob;
+static double *g_wo, *g_ln2w, *g_ln2b;
+static double *g_fw, *g_fb, *g_pw, *g_pb;
+static double *g_lnfw, *g_lnfb;
+static double *g_wte, *g_wpe;
+static double *bs_gtmp;
+static double *bs_groot;      /* 梯度整块，become 一次清零 */
+static double *bs_gbk;        /* 反向工作区 */
+static double *bs_logit;      /* 输出层的双精度分数，训练侧不走 Q20 */
+/*
+ * 输出层是整条链上最大的一块：一窗 64 位、词表 50257，前向一次
+ * 64×50257×256 ≈ 8.2 亿次乘加，反向还要再走一遍同样规模。
+ * 为了能并行，整窗分数一次性铺成 64×50257（约 26 MB），
+ * 每行留 max / sum / 目标 / 该行损失，反向再按词表列切给各线程。
+ */
+static double *bs_glg;        /* BP_CTX × BP_OUT 整窗分数 */
+static double *bs_glm;        /* 每行 softmax 的 max */
+static double *bs_gls;        /* 每行 softmax 的和 */
+static double *bs_glo;        /* 每行的损失 */
+static int    *bs_glt;        /* 每行的目标 id */
+
+/* 从末层激活直接算一遍 logits（double）：
+ * bps_run 会把结果压成 Q20 写进 bpl，那是给推理用的；
+ * 训练要的是没量化的数，否则数值梯度会被 1e-6 的台阶淹掉。 */
+static void bps_logits(int n, double *out)
+{
+    const int D = (int)BP_EMB;
+    const double *xl = bs_act + (size_t)(n - 1) * D;
+    int f, d;
+
+    for (f = 0; f < BP_OUT; f++) {
+        const float *e = bs_wte + (size_t)f * D;
+        double s = 0.0;
+
+        for (d = 0; d < D; d++) s += xl[d] * (double)e[d];
+        out[f] = s;
+    }
+}
+
+/* 同上，但指定是哪一行——整窗训练要对每个位置各算一次。
+ * par=1 时按词表列并行；外层已经在并行时传 0，避免嵌套抢线程。 */
+static void bps_logits_row_n(int row, double *out, int par)
+{
+    const int D = (int)BP_EMB;
+    const double *xl = bs_act + (size_t)row * D;
+    int f, d;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) private(f, d) if (par)
+#endif
+    for (f = 0; f < BP_OUT; f++) {
+        const float *e = bs_wte + (size_t)f * D;
+        double s = 0.0;
+
+        for (d = 0; d < D; d++) s += xl[d] * (double)e[d];
+        out[f] = s;
+    }
+}
+
+static void bps_logits_row(int row, double *out)
+{
+    bps_logits_row_n(row, out, 1);
+}
+/* 一层缓存的列数：8 个 D 段 + 2 个 FF 段 + 一张 att */
+#define BS_GRW ((size_t)8 * BP_EMB + (size_t)2 * BP_FF)
+#define BS_GRSZ ((size_t)BP_CTX * BS_GRW + (size_t)BP_CTX * BP_CTX)
+/* 反向工作区：dx / da / dtp 各一层 D，dq 一层 3D，dt2 一层 FF，另加一张 n×n */
+#define BS_GBK ((size_t)BP_CTX * ((size_t)6 * BP_EMB + BP_FF) + \
+                (size_t)BP_CTX * BP_CTX)
+/* 梯度总元素数，和 BS_WSTD 对齐，另外加上绑定词嵌入与位置表 */
+#define BS_GTOT ((size_t)BS_WSTD + (size_t)BP_OUT * BP_EMB + (size_t)BP_CTX * BP_EMB)
+#define BS_SZ_D  ((size_t)BP_EMB)
+#define BS_SZ_F  ((size_t)BP_FF)
+#define BS_SZ_L  ((size_t)BP_LAYER)
+#define BS_SZ_Q  ((size_t)3 * BP_EMB)
+
+/* 标准层权重的元素总数（float 与 mem_fx 都是 4 字节，可共用同一段字节流）。 */
+#define BS_WSTD (BS_SZ_L * (BS_SZ_D * 2 + BS_SZ_D * BS_SZ_Q + BS_SZ_Q + \
+                  BS_SZ_D * BS_SZ_D + BS_SZ_D + BS_SZ_D * 2 + \
+                  BS_SZ_D * BS_SZ_F + BS_SZ_F + BS_SZ_F * BS_SZ_D + \
+                  BS_SZ_D) + BS_SZ_D * 2)
+
+static float *bs_new(size_t n)
+{
+    float *p = (float *)calloc(n ? n : 1, sizeof(float));
+    if (!p) { fprintf(stderr, "bp_std: oom %zu\n", n); exit(1); }
+    return p;
+}
+
+static void bs_fill(float *p, size_t n, float s)
+{
+    size_t i;
+    for (i = 0; i < n; i++)
+        p[i] = ((float)rand() / (float)RAND_MAX * 2.0f - 1.0f) * s;
+}
+
+static void bs_set1(float *p, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) p[i] = 1.0f;
+}
+
+static void bs_alloc(void)
+{
+    if (bs_ln1w) return;
+    bs_ln1w = bs_new(BS_SZ_L * BS_SZ_D); bs_ln1b = bs_new(BS_SZ_L * BS_SZ_D);
+    bs_aw   = bs_new(BS_SZ_L * BS_SZ_D * BS_SZ_Q);
+    bs_wo   = bs_new(BS_SZ_L * BS_SZ_D * BS_SZ_D);
+    bs_ab   = bs_new(BS_SZ_L * BS_SZ_Q);
+    bs_aob  = bs_new(BS_SZ_L * BS_SZ_D);
+    bs_ln2w = bs_new(BS_SZ_L * BS_SZ_D); bs_ln2b = bs_new(BS_SZ_L * BS_SZ_D);
+    bs_fw   = bs_new(BS_SZ_L * BS_SZ_D * BS_SZ_F);
+    bs_fb   = bs_new(BS_SZ_L * BS_SZ_F);
+    bs_pw   = bs_new(BS_SZ_L * BS_SZ_F * BS_SZ_D);
+    bs_pb   = bs_new(BS_SZ_L * BS_SZ_D);
+    bs_lnfw = bs_new(BS_SZ_D); bs_lnfb = bs_new(BS_SZ_D);
+    bs_wte  = bs_new((size_t)BP_OUT * BP_EMB);
+    bs_wpe  = bs_new((size_t)BP_CTX * BP_EMB);
+    /*
+     * 工作区：x / a / qkv(3D) / att(n·n) / o / h(FF) / t(FF)。
+     * 列数是 7D + 2FF —— t 和 h 各占一段 FF，少算一段就会越界写后面的梯度块。
+     */
+    bs_act  = (double *)calloc((size_t)BP_CTX * (BS_SZ_D * 7 + BS_SZ_F * 2) +
+                               (size_t)BP_CTX * BP_CTX, sizeof(double));
+    if (!bs_act) { fprintf(stderr, "bp_std: oom act\n"); exit(1); }
+    /* gpt2 的初值：权重 U(-0.02, 0.02)，LayerNorm 权重 1、偏置 0 */
+    bs_fill(bs_aw, BS_SZ_L * BS_SZ_D * BS_SZ_Q, 0.02f);
+    bs_fill(bs_wo, BS_SZ_L * BS_SZ_D * BS_SZ_D, 0.02f);
+    bs_fill(bs_fw, BS_SZ_L * BS_SZ_D * BS_SZ_F, 0.02f);
+    bs_fill(bs_fb, BS_SZ_L * BS_SZ_F, 0.02f);
+    bs_fill(bs_pw, BS_SZ_L * BS_SZ_F * BS_SZ_D, 0.02f);
+    bs_fill(bs_pb, BS_SZ_L * BS_SZ_D, 0.02f);
+    bs_set1(bs_ln1w, BS_SZ_L * BS_SZ_D);
+    bs_set1(bs_ln2w, BS_SZ_L * BS_SZ_D);
+    bs_set1(bs_lnfw, BS_SZ_D);
+    bs_fill(bs_wte, (size_t)BP_OUT * BP_EMB, 0.02f);
+    bs_fill(bs_wpe, (size_t)BP_CTX * BP_EMB, 0.01f);
+    /* 梯度和前向缓存：一整块切开，顺序只在自己手里，不与落盘格式绑定 */
+    {
+        size_t o = 0;
+        double *g = (double *)calloc(BS_GTOT, sizeof(double));
+        if (!g) { fprintf(stderr, "bp_std: oom grad\n"); exit(1); }
+        bs_groot = g;
+        g_ln1w = g + o; o += BS_SZ_L * BS_SZ_D;
+        g_ln1b = g + o; o += BS_SZ_L * BS_SZ_D;
+        g_aw   = g + o; o += BS_SZ_L * BS_SZ_D * BS_SZ_Q;
+        g_ab   = g + o; o += BS_SZ_L * BS_SZ_Q;
+        g_aob  = g + o; o += BS_SZ_L * BS_SZ_D;
+        g_wo   = g + o; o += BS_SZ_L * BS_SZ_D * BS_SZ_D;
+        g_ln2w = g + o; o += BS_SZ_L * BS_SZ_D;
+        g_ln2b = g + o; o += BS_SZ_L * BS_SZ_D;
+        g_fw   = g + o; o += BS_SZ_L * BS_SZ_D * BS_SZ_F;
+        g_fb   = g + o; o += BS_SZ_L * BS_SZ_F;
+        g_pw   = g + o; o += BS_SZ_L * BS_SZ_F * BS_SZ_D;
+        g_pb   = g + o; o += BS_SZ_L * BS_SZ_D;
+        g_lnfw = g + o; o += BS_SZ_D;
+        g_lnfb = g + o; o += BS_SZ_D;
+        g_wte  = g + o; o += (size_t)BP_OUT * BP_EMB;
+        g_wpe  = g + o; o += (size_t)BP_CTX * BP_EMB;
+        if (o != BS_GTOT) { fprintf(stderr, "bp_std: grad size %zu != %zu\n", o, BS_GTOT); exit(1); }
+    }
+    /* 多开一槽：最后一层输出（LNf 之前）也要留一份，LNf 是原地改写 */
+    bs_gtmp = (double *)calloc(((size_t)BS_SZ_L + 1) * BS_GRSZ, sizeof(double));
+    if (!bs_gtmp) { fprintf(stderr, "bp_std: oom tmp\n"); exit(1); }
+    bs_gbk = (double *)calloc(BS_GBK, sizeof(double));
+    if (!bs_gbk) { fprintf(stderr, "bp_std: oom bk\n"); exit(1); }
+    bs_logit = (double *)calloc((size_t)BP_OUT, sizeof(double));
+    if (!bs_logit) { fprintf(stderr, "bp_std: oom logit\n"); exit(1); }
+    bs_glg = (double *)calloc((size_t)BP_CTX * (size_t)BP_OUT, sizeof(double));
+    bs_glm = (double *)calloc((size_t)BP_CTX, sizeof(double));
+    bs_gls = (double *)calloc((size_t)BP_CTX, sizeof(double));
+    bs_glo = (double *)calloc((size_t)BP_CTX, sizeof(double));
+    bs_glt = (int *)calloc((size_t)BP_CTX, sizeof(int));
+    if (!bs_glg || !bs_glm || !bs_gls || !bs_glo || !bs_glt) {
+        fprintf(stderr, "bp_std: oom logit grid\n");
+        exit(1);
+    }
+}
+
+/* 落盘的 Q20 定点 → 标准层的 float 表（读档之后调一次）。 */
+static void bps_from_q20(void)
+{
+    const double q20 = 1048576.0;
+    size_t k, nte = (size_t)BP_OUT * BP_EMB, npe = (size_t)BP_CTX * BP_EMB;
+
+    if (!bs_wte) return;
+    if (bpe)
+        for (k = 0; k < nte; k++) bs_wte[k] = (float)((double)bpe[k] / q20);
+    if (bppos)
+        for (k = 0; k < npe; k++) bs_wpe[k] = (float)((double)bppos[k] / q20);
+}
+
+/* float 表 → Q20 定点（落盘与导出之前调一次，保证两边一致）。 */
+static void bps_to_q20(void)
+{
+    const double q20 = 1048576.0;
+    size_t k, nte = (size_t)BP_OUT * BP_EMB, npe = (size_t)BP_CTX * BP_EMB;
+
+    if (!bs_wte) return;
+    if (bpe)
+        for (k = 0; k < nte; k++)
+            bpe[k] = (mem_fx)((double)bs_wte[k] * q20);
+    if (bppos)
+        for (k = 0; k < npe; k++)
+            bppos[k] = (mem_fx)((double)bs_wpe[k] * q20);
+}
+
+static void bs_lnorm(double *v, int n, const float *w, const float *b)
+{
+    const int D = (int)BP_EMB;
+    int i, d;
+    for (i = 0; i < n; i++) {
+        double *r = v + (size_t)i * D;
+        double mu = 0.0, var = 0.0, inv;
+        for (d = 0; d < D; d++) mu += r[d];
+        mu /= (double)D;
+        for (d = 0; d < D; d++) { double t = r[d] - mu; var += t * t; }
+        var /= (double)D;
+        inv = 1.0 / sqrt(var + 1e-5);
+        for (d = 0; d < D; d++)
+            r[d] = (r[d] - mu) * inv * (double)w[d] + (double)b[d];
+    }
+}
+
+static double bs_gelu(double v)
+{
+    return 0.5 * v * (1.0 + tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)));
+}
+
+/* (in, out) 的稠密乘：a 是 n 行 IN 列，W 是 IN×OUT，o 是 n 行 OUT 列 */
+static void bs_mm(const double *a, int n, const float *W, int IN, int OUT,
+                  double *o)
+{
+    int i, d, u;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) private(i, d, u)
+#endif
+    for (i = 0; i < n; i++) {
+        const double *ai = a + (size_t)i * IN;
+        double *oi = o + (size_t)i * OUT;
+        for (u = 0; u < OUT; u++) {
+            double s = 0.0;
+            for (d = 0; d < IN; d++) s += ai[d] * (double)W[(size_t)d * OUT + u];
+            oi[u] = s;
+        }
+    }
+}
+
+/*
+ * 一次前向只算 base 那一位往前的 causal 窗，取末位分数。
+ * 输入直接复用 bpxw（bpe + bppos 的 Q20 结果），所以与老路径共用同一张
+ * 词嵌入表和位置表——换的是隐层，不是语言。
+ */
+static void bps_run(int base, const unsigned short *ctx)
+{
+    const int D = (int)BP_EMB;
+    const int FF = (int)BP_FF;
+    const double scale = 1.0 / sqrt((double)D);
+    int n = base + 1, l, i, j, d, f;
+    double *x, *a, *qkv, *att, *o, *h, *t;
+    double *rg, *rgx, *rga1, *rgq, *rgo, *rgm, *rg2, *rghp, *rgh, *rgat;
+
+    if (n < 1) n = 1;
+    if (n > BP_CTX) n = BP_CTX;
+    bs_alloc();
+
+    x   = bs_act;
+    a   = x + (size_t)n * D;
+    qkv = a + (size_t)n * D;
+    att = qkv + (size_t)n * (size_t)D * 3;
+    o   = att + (size_t)n * n;
+    h   = o + (size_t)n * D;
+    t   = h + (size_t)n * FF;
+
+    /* 训练/前向读 float 表；只有老推理路径（没有 ctx）才退回 bpxw 的 Q20 结果。 */
+    for (i = 0; i < n; i++)
+        for (d = 0; d < D; d++)
+            x[(size_t)i * D + d] = ctx
+                ? ((double)bs_wte[(size_t)ctx[i] * D + d] +
+                   (double)bs_wpe[(size_t)i * D + d])
+                : (double)bpxw[(size_t)i * D + d] / 1048576.0;
+
+    for (l = 0; l < (int)BS_SZ_L; l++) {
+        const float *ln1w = bs_ln1w + (size_t)l * D;
+        /*
+         * 反向缓存：只有训练侧才立 bs_gtmp。推理时不进这一段，
+         * 免得每步白白多写 19 MB。
+         */
+        if (bs_gtmp) {
+            rg   = bs_gtmp + (size_t)l * BS_GRSZ;
+            rgx  = rg;
+            rga1 = rgx  + (size_t)n * D;
+            rgq  = rga1 + (size_t)n * D;
+            rgo  = rgq  + (size_t)n * 3 * D;
+            rgm  = rgo  + (size_t)n * D;
+            rg2  = rgm  + (size_t)n * D;
+            rghp = rg2  + (size_t)n * D;
+            rgh  = rghp + (size_t)n * FF;
+            rgat = rgh  + (size_t)n * FF;
+            for (i = 0; i < n; i++)
+                for (d = 0; d < D; d++)
+                    rgx[(size_t)i * D + d] = x[(size_t)i * D + d];
+        }
+        const float *ln1b = bs_ln1b + (size_t)l * D;
+        const float *W    = bs_aw   + (size_t)l * D * 3 * D;
+        const float *Wo   = bs_wo   + (size_t)l * D * D;
+        const float *ab   = bs_ab   + (size_t)l * 3 * D;
+        const float *aob  = bs_aob  + (size_t)l * D;
+        const float *ln2w = bs_ln2w + (size_t)l * D;
+        const float *ln2b = bs_ln2b + (size_t)l * D;
+        const float *Wf   = bs_fw   + (size_t)l * D * FF;
+        const float *bf   = bs_fb   + (size_t)l * FF;
+        const float *Wp   = bs_pw   + (size_t)l * FF * D;
+        const float *pb   = bs_pb   + (size_t)l * D;
+
+        for (i = 0; i < n; i++)
+            for (d = 0; d < D; d++) a[(size_t)i * D + d] = x[(size_t)i * D + d];
+        bs_lnorm(a, n, ln1w, ln1b);
+        if (bs_gtmp)
+            for (i = 0; i < n; i++)
+                for (d = 0; d < D; d++) rga1[(size_t)i * D + d] = a[(size_t)i * D + d];
+        bs_mm(a, n, W, D, 3 * D, qkv);
+        for (i = 0; i < n; i++)
+            for (d = 0; d < 3 * D; d++)
+                qkv[(size_t)i * 3 * D + d] += (double)ab[d];
+        if (bs_gtmp)
+            for (i = 0; i < n; i++)
+                for (d = 0; d < 3 * D; d++) rgq[(size_t)i * 3 * D + d] = qkv[(size_t)i * 3 * D + d];
+
+        for (i = 0; i < n; i++) {
+            const double *qi = qkv + (size_t)i * 3 * D;
+            double mx = -1e30, sum = 0.0;
+            for (j = 0; j <= i; j++) {
+                const double *kj = qkv + (size_t)j * 3 * D + D;
+                double s = 0.0;
+                for (d = 0; d < D; d++) s += qi[d] * kj[d];
+                s *= scale;
+                att[(size_t)i * n + j] = s;
+                if (s > mx) mx = s;
+            }
+            for (j = 0; j <= i; j++) {
+                double e = exp(att[(size_t)i * n + j] - mx);
+                att[(size_t)i * n + j] = e;
+                sum += e;
+            }
+            for (j = 0; j <= i; j++) att[(size_t)i * n + j] /= sum;
+            for (j = i + 1; j < n; j++) att[(size_t)i * n + j] = 0.0;
+        }
+        if (bs_gtmp)
+            for (i = 0; i < n; i++)
+                for (j = 0; j < n; j++) rgat[(size_t)i * n + j] = att[(size_t)i * n + j];
+        for (i = 0; i < n; i++) {
+            double *oi = o + (size_t)i * D;
+            for (d = 0; d < D; d++) oi[d] = 0.0;
+            for (j = 0; j <= i; j++) {
+                const double *vj = qkv + (size_t)j * 3 * D + 2 * D;
+                double w = att[(size_t)i * n + j];
+                for (d = 0; d < D; d++) oi[d] += w * vj[d];
+            }
+        }
+        if (bs_gtmp)
+            for (i = 0; i < n; i++)
+                for (d = 0; d < D; d++) rgo[(size_t)i * D + d] = o[(size_t)i * D + d];
+        bs_mm(o, n, Wo, D, D, t);
+        for (i = 0; i < n; i++)
+            for (d = 0; d < D; d++)
+                x[(size_t)i * D + d] += t[(size_t)i * D + d] + (double)aob[d];
+        if (bs_gtmp)
+            for (i = 0; i < n; i++)
+                for (d = 0; d < D; d++) rgm[(size_t)i * D + d] = x[(size_t)i * D + d];
+
+        for (i = 0; i < n; i++)
+            for (d = 0; d < D; d++) a[(size_t)i * D + d] = x[(size_t)i * D + d];
+        bs_lnorm(a, n, ln2w, ln2b);
+        if (bs_gtmp)
+            for (i = 0; i < n; i++)
+                for (d = 0; d < D; d++) rg2[(size_t)i * D + d] = a[(size_t)i * D + d];
+        bs_mm(a, n, Wf, D, FF, h);
+        for (i = 0; i < n; i++)
+            for (f = 0; f < FF; f++) {
+                double u = h[(size_t)i * FF + f] + (double)bf[f];
+                if (bs_gtmp) rghp[(size_t)i * FF + f] = u;
+                h[(size_t)i * FF + f] = bs_gelu(u);
+            }
+        if (bs_gtmp)
+            for (i = 0; i < n; i++)
+                for (f = 0; f < FF; f++) rgh[(size_t)i * FF + f] = h[(size_t)i * FF + f];
+        bs_mm(h, n, Wp, FF, D, t);
+        for (i = 0; i < n; i++)
+            for (d = 0; d < D; d++)
+                x[(size_t)i * D + d] += t[(size_t)i * D + d] + (double)pb[d];
+    }
+
+    if (bs_gtmp) {
+        double *rf = bs_gtmp + (size_t)BS_SZ_L * BS_GRSZ;
+        for (i = 0; i < n; i++)
+            for (d = 0; d < D; d++) rf[(size_t)i * D + d] = x[(size_t)i * D + d];
+    }
+    bs_lnorm(x, n, bs_lnfw, bs_lnfb);
+
+    /* 输出与词嵌入绑定：末位与整张 float 词嵌入点积，bpb2 不在标准键里，不参与 */
+    {
+        const double *xl = x + (size_t)(n - 1) * D;
+        for (f = 0; f < BP_OUT; f++) {
+            const float *e = bs_wte + (size_t)f * D;
+            double s = 0.0, q;
+            for (d = 0; d < D; d++) s += xl[d] * (double)e[d];
+            q = s * 1048576.0;
+            if (q > 2147483000.0) q = 2147483000.0;
+            if (q < -2147483000.0) q = -2147483000.0;
+            bpl[f] = (mem_fx)(long long)(q >= 0 ? q + 0.5 : q - 0.5);
+        }
+    }
+}
+
+/* ---------------- 标准层反向（主机侧，双精度记账） ---------------- */
+
+/*
+ * 这里的每一行都和 bps_run 一一对应：前向写下的中间量在 bs_gtmp 里，
+ * 反向只读它，不重算前向。causal 遮罩在前向已经落进 att（上三角为 0），
+ * softmax 反向顺着这个形状走就行，不需要再判断 j<=i。
+ */
+
+/* C = A@W 的梯度：dW += A^T@dC；dA = dC@W^T（dA 传 NULL 就跳过） */
+static void bs_bp_mm(const double *A, int n, int IN, const float *W, int OUT,
+                     const double *dC, double *dW, double *dA)
+{
+    int i, d, u;
+    double g;
+
+    /*
+     * dW 按 out 列切给各线程：同一列只被一个线程写，跨步访存换掉累加冲突。
+     * 若按行并行，dW[d*OUT+u] 会同时被多行写，得加原子操作，比串行还慢。
+     */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) private(i, d, u, g)
+#endif
+    for (u = 0; u < OUT; u++) {
+        for (i = 0; i < n; i++) {
+            const double *Ai = A + (size_t)i * IN;
+
+            g = dC[(size_t)i * OUT + u];
+            if (g == 0.0) continue;
+            for (d = 0; d < IN; d++)
+                dW[(size_t)d * OUT + u] += Ai[d] * g;
+        }
+    }
+    if (!dA) return;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) private(i, d, u, g)
+#endif
+    for (i = 0; i < n; i++) {
+        const double *dCi = dC + (size_t)i * OUT;
+        double *dAi = dA + (size_t)i * IN;
+
+        for (d = 0; d < IN; d++) dAi[d] = 0.0;
+        for (u = 0; u < OUT; u++) {
+            g = dCi[u];
+            if (g == 0.0) continue;
+            for (d = 0; d < IN; d++)
+                dAi[d] += g * (double)W[(size_t)d * OUT + u];
+        }
+    }
+}
+
+/* LayerNorm 反向：x 是 LN 的输入，dy 是输出梯度，dx 可传 NULL（只收参数梯度） */
+static void bs_bp_ln(const double *x, const double *dy, int n,
+                     const float *w, double *dw, double *db, double *dx)
+{
+    const int D = (int)BP_EMB;
+    int i, d;
+    double mu, var, inv, mx, s2, xh, dxh;
+
+    for (i = 0; i < n; i++) {
+        const double *xi = x + (size_t)i * D;
+        const double *yi = dy + (size_t)i * D;
+
+        mu = 0.0;
+        for (d = 0; d < D; d++) mu += xi[d];
+        mu /= (double)D;
+        var = 0.0;
+        for (d = 0; d < D; d++) { double t = xi[d] - mu; var += t * t; }
+        var /= (double)D;
+        inv = 1.0 / sqrt(var + 1e-5);
+        mx = 0.0;
+        s2 = 0.0;
+        for (d = 0; d < D; d++) {
+            xh = (xi[d] - mu) * inv;
+            dxh = yi[d] * (double)w[d];
+            dw[d] += yi[d] * xh;
+            db[d] += yi[d];
+            mx += dxh;
+            s2 += dxh * xh;
+        }
+        if (!dx) continue;
+        mx /= (double)D;
+        s2 /= (double)D;
+        for (d = 0; d < D; d++) {
+            xh = (xi[d] - mu) * inv;
+            dx[(size_t)i * D + d] = (yi[d] * (double)w[d] - mx - xh * s2) * inv;
+        }
+    }
+}
+
+/* tanh 版 gelu 的导数，必须和 bs_gelu 同一个近似，否则校验对不上 */
+static double bs_gelu_d(double v)
+{
+    const double c = 0.7978845608028654;
+    double t = tanh(c * (v + 0.044715 * v * v * v));
+
+    return 0.5 * (1.0 + t) +
+           0.5 * v * (1.0 - t * t) * c * (1.0 + 3.0 * 0.044715 * v * v);
+}
+
+/* 只前向拿一次交叉熵，给数值梯度校验用（不改任何权重）。
+ * win 与 bps_back 同口径：0 = 只算末位，1 = 整窗平均。 */
+static double bps_fwd_loss(const unsigned short *ctx, int base,
+                           unsigned int target, int win)
+{
+    int f, i0, n = base + 1;
+    double loss = 0.0;
+
+    if (n < 1) n = 1;
+    if (n > (int)BP_CTX) n = (int)BP_CTX;
+
+    bp_put(ctx);
+    bps_run(base, ctx);
+    {
+        const double inv_n = win ? 1.0 / (double)n : 1.0;
+
+        for (i0 = (win ? 0 : n - 1); i0 < n; i0++) {
+            int tgt = (i0 == n - 1) ? (int)target : (int)ctx[i0 + 1];
+            double mx = -1e300, s = 0.0;
+
+            bps_logits_row(i0, bs_logit);
+            for (f = 0; f < BP_OUT; f++)
+                if (bs_logit[f] > mx) mx = bs_logit[f];
+            for (f = 0; f < BP_OUT; f++) s += exp(bs_logit[f] - mx);
+            loss += ((mx + log(s)) - bs_logit[tgt]) * inv_n;
+        }
+    }
+    return loss;
+}
+
+/*
+ * 一步：前向 + 反向，梯度累加进 g_*（不清零，调用方自己按批清零）。
+ * ctx 是这一窗的 token id，用来给词嵌入与位置表记账；
+ * base 是"窗里第几位当末位"，与 bp_run 同口径。返回自然对数交叉熵。
+ *
+ * 只有末位那一行有题，但 causal 让它依赖整窗，所以梯度铺满 n 行。
+ */
+static double bps_back(const unsigned short *ctx, int base, unsigned int target,
+                       int win)
+{
+    const int D = (int)BP_EMB, FF = (int)BP_FF, L = (int)BS_SZ_L;
+    const double q20 = 1048576.0;
+    const double scale = 1.0 / sqrt((double)BP_EMB);
+    int n = base + 1, l, i, j, d, f, c;
+    double loss, mx, sum, s, gg;
+    double *dx, *da, *dq, *dt2, *dtp, *dat, *xfin, *rgf;
+    double *rg, *rgx, *rga1, *rgq, *rgo, *rgm, *rg2, *rghp, *rgh, *rgat;
+
+    if (!bs_ln1w) bs_alloc();
+    if (n < 1) n = 1;
+    if (n > (int)BP_CTX) n = (int)BP_CTX;
+
+    bp_put(ctx);                         /* 窗口必须先落地，否则前向读的是上一轮的 */
+    bps_run(base, ctx);                       /* 顺手把中间量写进 bs_gtmp */
+    xfin = bs_act;                       /* LNf 之后 */
+
+    dx  = bs_gbk;
+    da  = dx  + (size_t)BP_CTX * D;
+    dq  = da  + (size_t)BP_CTX * D;
+    dt2 = dq  + (size_t)BP_CTX * 3 * D;
+    dtp = dt2 + (size_t)BP_CTX * FF;
+    dat = dtp + (size_t)BP_CTX * D;
+
+    /*
+     * ---- 输出层：tied 词嵌入 ----
+     * win=0：只有末位有题，给数值梯度校验用（与 bps_fwd_loss 同口径）。
+     * win=1：整窗每个位置都有题（第 i 位预测 ctx[i+1]，末位预测 target），
+     *        损失与梯度都按 n 取平均——不然一步只能学一个 token，CPU 上永远训不出来。
+     */
+    for (i = 0; i < n; i++)
+        for (d = 0; d < D; d++) dx[(size_t)i * D + d] = 0.0;
+
+    loss = 0.0;
+    {
+        const double inv_n = win ? 1.0 / (double)n : 1.0;
+        int i0, start = win ? 0 : n - 1;
+
+        /*
+         * 第一段：整窗分数一次铺成 n×BP_OUT，每行留 max / sum / 目标 / 损失。
+         * 第二段：按词表列并行反传，词嵌入梯度每列只归一个线程写；
+         *         对 x 的梯度会冲突，所以每线程先记本地缓冲，最后并进 dx。
+         */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) private(i0, f)
+#endif
+        for (i0 = start; i0 < n; i0++) {
+            double *row = bs_glg + (size_t)i0 * BP_OUT;
+            double lmx = -1e300, lsum = 0.0;
+
+            bps_logits_row_n(i0, row, 0);
+            for (f = 0; f < BP_OUT; f++)
+                if (row[f] > lmx) lmx = row[f];
+            for (f = 0; f < BP_OUT; f++) lsum += exp(row[f] - lmx);
+            bs_glm[i0] = lmx;
+            bs_gls[i0] = lsum;
+            bs_glt[i0] = (i0 == n - 1) ? (int)target : (int)ctx[i0 + 1];
+            bs_glo[i0] = ((lmx + log(lsum)) - row[bs_glt[i0]]) * inv_n;
+        }
+        for (i0 = start; i0 < n; i0++) loss += bs_glo[i0];
+
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+        {
+            double *ldx = (double *)calloc((size_t)n * D, sizeof(double));
+
+            if (!ldx) {
+                fprintf(stderr, "bp_std: oom ldx\n");
+                exit(1);
+            }
+#ifdef _OPENMP
+#pragma omp for schedule(static) private(i0, d, gg)
+#endif
+            for (f = 0; f < BP_OUT; f++) {
+                double *grow = g_wte + (size_t)f * D;
+                const float *e = bs_wte + (size_t)f * D;
+
+                for (i0 = start; i0 < n; i0++) {
+                    const double *row = bs_glg + (size_t)i0 * BP_OUT;
+                    const double *xl = xfin + (size_t)i0 * D;
+                    double gg = (exp(row[f] - bs_glm[i0]) / bs_gls[i0] -
+                                 (f == bs_glt[i0] ? 1.0 : 0.0)) * inv_n;
+
+                    if (gg == 0.0) continue;
+                    for (d = 0; d < D; d++) {
+                        grow[d] += gg * xl[d];
+                        ldx[(size_t)i0 * D + d] += gg * (double)e[d];
+                    }
+                }
+            }
+#ifdef _OPENMP
+#pragma omp critical
+#endif
+            for (i0 = start; i0 < n; i0++)
+                for (d = 0; d < D; d++)
+                    dx[(size_t)i0 * D + d] += ldx[(size_t)i0 * D + d];
+            free(ldx);
+        }
+    }
+
+    /* ---- 末层 LN ---- */
+    rgf = bs_gtmp + (size_t)L * BS_GRSZ;
+    bs_bp_ln(rgf, dx, n, bs_lnfw, g_lnfw, g_lnfb, dtp);
+    for (i = 0; i < n; i++)
+        for (d = 0; d < D; d++) dx[(size_t)i * D + d] = dtp[(size_t)i * D + d];
+
+    /* ---- 逐层回传 ---- */
+    for (l = L - 1; l >= 0; l--) {
+        const float *ln1w  = bs_ln1w + (size_t)l * D;
+        const float *ln2w  = bs_ln2w + (size_t)l * D;
+        const float *W     = bs_aw   + (size_t)l * D * 3 * D;
+        const float *Wo    = bs_wo   + (size_t)l * D * D;
+        const float *Wf    = bs_fw   + (size_t)l * D * FF;
+        const float *Wp    = bs_pw   + (size_t)l * FF * D;
+        double *gaw  = g_aw  + (size_t)l * D * 3 * D;
+        double *gwo  = g_wo  + (size_t)l * D * D;
+        double *gfw  = g_fw  + (size_t)l * D * FF;
+        double *gpw  = g_pw  + (size_t)l * FF * D;
+        double *gaob = g_aob + (size_t)l * D;
+        double *gpb  = g_pb  + (size_t)l * D;
+        double *gfb  = g_fb  + (size_t)l * FF;
+        double *gab  = g_ab  + (size_t)l * 3 * D;
+        double *gln1w = g_ln1w + (size_t)l * D;
+        double *gln1b = g_ln1b + (size_t)l * D;
+        double *gln2w = g_ln2w + (size_t)l * D;
+        double *gln2b = g_ln2b + (size_t)l * D;
+
+        rg   = bs_gtmp + (size_t)l * BS_GRSZ;
+        rgx  = rg;
+        rga1 = rgx  + (size_t)n * D;
+        rgq  = rga1 + (size_t)n * D;
+        rgo  = rgq  + (size_t)n * 3 * D;
+        rgm  = rgo  + (size_t)n * D;
+        rg2  = rgm  + (size_t)n * D;
+        rghp = rg2  + (size_t)n * D;
+        rgh  = rghp + (size_t)n * FF;
+        rgat = rgh  + (size_t)n * FF;
+
+        /* ① 后一个残差：x_out = x_mid + t2 + pb */
+        for (d = 0; d < D; d++) {
+            s = 0.0;
+            for (i = 0; i < n; i++) s += dx[(size_t)i * D + d];
+            gpb[d] += s;
+        }
+        /* ② t2 = h @ Wp → dh 进 dt2 */
+        bs_bp_mm(rgh, n, FF, Wp, D, dx, gpw, dt2);
+
+        /* ③ gelu 反向：rghp 里存的是 u = h_pre + bf */
+        for (i = 0; i < n; i++)
+            for (f = 0; f < FF; f++) {
+                gg = dt2[(size_t)i * FF + f] * bs_gelu_d(rghp[(size_t)i * FF + f]);
+                dt2[(size_t)i * FF + f] = gg;
+                gfb[f] += gg;
+            }
+
+        /* ④ h_pre = a2n @ Wf → da2n 进 da */
+        bs_bp_mm(rg2, n, D, Wf, FF, dt2, gfw, da);
+
+        /* ⑤ LN2 反向：输入是 x_mid（rgm），得到对 x_mid 的贡献 */
+        bs_bp_ln(rgm, da, n, ln2w, gln2w, gln2b, dtp);
+        for (i = 0; i < n; i++)
+            for (d = 0; d < D; d++) dx[(size_t)i * D + d] += dtp[(size_t)i * D + d];
+
+        /* ⑥ 前一个残差：x_mid = x_in + t1 + aob */
+        for (d = 0; d < D; d++) {
+            s = 0.0;
+            for (i = 0; i < n; i++) s += dx[(size_t)i * D + d];
+            gaob[d] += s;
+        }
+        /* ⑦ t1 = o @ Wo → do 进 dtp */
+        bs_bp_mm(rgo, n, D, Wo, D, dx, gwo, dtp);
+
+        /* ⑧ o = att @ v：datt 进 dat，dv 直接落进 dq 的 v 段 */
+        for (i = 0; i < n; i++)
+            for (c = 0; c < 3 * D; c++) dq[(size_t)i * 3 * D + c] = 0.0;
+        for (i = 0; i < n; i++) {
+            for (j = 0; j <= i; j++) {
+                s = 0.0;
+                for (d = 0; d < D; d++)
+                    s += dtp[(size_t)i * D + d] * rgq[(size_t)j * 3 * D + 2 * D + d];
+                dat[(size_t)i * n + j] = s;
+            }
+        }
+        for (j = 0; j < n; j++) {
+            for (d = 0; d < D; d++) {
+                s = 0.0;
+                for (i = j; i < n; i++)
+                    s += rgat[(size_t)i * n + j] * dtp[(size_t)i * D + d];
+                dq[(size_t)j * 3 * D + 2 * D + d] = s;
+            }
+        }
+
+        /* ⑨ softmax 反向（causal：j 只到 i），顺手把 scale 并进去 */
+        for (i = 0; i < n; i++) {
+            s = 0.0;
+            for (j = 0; j <= i; j++)
+                s += rgat[(size_t)i * n + j] * dat[(size_t)i * n + j];
+            for (j = 0; j <= i; j++)
+                dat[(size_t)i * n + j] =
+                    rgat[(size_t)i * n + j] * (dat[(size_t)i * n + j] - s) * scale;
+        }
+
+        /* ⑩ dq / dk：q 在 0..D-1，k 在 D..2D-1 */
+        for (i = 0; i < n; i++) {
+            for (d = 0; d < D; d++) {
+                s = 0.0;
+                for (j = 0; j <= i; j++)
+                    s += dat[(size_t)i * n + j] * rgq[(size_t)j * 3 * D + D + d];
+                dq[(size_t)i * 3 * D + d] += s;
+            }
+        }
+        for (j = 0; j < n; j++) {
+            for (d = 0; d < D; d++) {
+                s = 0.0;
+                for (i = j; i < n; i++)
+                    s += dat[(size_t)i * n + j] * rgq[(size_t)i * 3 * D + d];
+                dq[(size_t)j * 3 * D + D + d] += s;
+            }
+        }
+
+        /* ⑪ qkv = a1 @ W + ab → da1 进 da */
+        for (i = 0; i < n; i++)
+            for (c = 0; c < 3 * D; c++) gab[c] += dq[(size_t)i * 3 * D + c];
+        bs_bp_mm(rga1, n, D, W, 3 * D, dq, gaw, da);
+
+        /* ⑫ LN1 反向：输入是层输入 rgx；x_in 的梯度 = 残差直通 + 经 LN1 的那份 */
+        bs_bp_ln(rgx, da, n, ln1w, gln1w, gln1b, dtp);
+        for (i = 0; i < n; i++)
+            for (d = 0; d < D; d++)
+                dx[(size_t)i * D + d] = dtp[(size_t)i * D + d] + dx[(size_t)i * D + d];
+    }
+
+    /* ---- 输入 = (bpe[ctx[i]] + bppos[i]) / BONE，两条表各拿一份梯度 ---- */
+    for (i = 0; i < n; i++) {
+        unsigned int tk = (unsigned int)ctx[i];
+        double *gw, *gp;
+
+        if (tk >= (unsigned int)BP_OUT) tk = 0;
+        gw = g_wte + (size_t)tk * D;
+        gp = g_wpe + (size_t)i * D;
+        for (d = 0; d < D; d++) {
+            gg = dx[(size_t)i * D + d];   /* 输入是 float 表，不再折 Q20 */
+            gw[d] += gg;
+            gp[d] += gg;
+        }
+    }
+    return loss;
+}
+
+/* 训练器入口：清梯度、算一步、取梯度。 */
+void bps_grad_zero(void)
+{
+    if (!bs_ln1w) bs_alloc();
+    memset(bs_groot, 0, BS_GTOT * sizeof(double));
+}
+
+/* 对照用：把几段梯度的开头打出来，和 PyTorch 的 autograd 比 */
+void bpstd_print_grad(const unsigned short *ctx)
+{
+    size_t k = (size_t)ctx[0] * (size_t)BP_EMB;
+
+    printf("[g] lnfw %.8e %.8e %.8e %.8e\n",
+           g_lnfw[0], g_lnfw[1], g_lnfw[2], g_lnfw[3]);
+    printf("[g] lnfb %.8e %.8e %.8e %.8e\n",
+           g_lnfb[0], g_lnfb[1], g_lnfb[2], g_lnfb[3]);
+    printf("[g] aw   %.8e %.8e %.8e %.8e\n",
+           g_aw[0], g_aw[1], g_aw[2], g_aw[3]);
+    printf("[g] wo   %.8e %.8e %.8e %.8e\n",
+           g_wo[0], g_wo[1], g_wo[2], g_wo[3]);
+    printf("[g] aob  %.8e %.8e %.8e %.8e\n",
+           g_aob[0], g_aob[1], g_aob[2], g_aob[3]);
+    printf("[g] fw   %.8e %.8e %.8e %.8e\n",
+           g_fw[0], g_fw[1], g_fw[2], g_fw[3]);
+    printf("[g] pw   %.8e %.8e %.8e %.8e\n",
+           g_pw[0], g_pw[1], g_pw[2], g_pw[3]);
+    printf("[g] wte  %.8e %.8e %.8e %.8e\n",
+           g_wte[k + 0], g_wte[k + 1], g_wte[k + 2], g_wte[k + 3]);
+    printf("[g] wpe  %.8e %.8e %.8e %.8e\n",
+           g_wpe[0], g_wpe[1], g_wpe[2], g_wpe[3]);
+}
+
+double bps_back_step(const unsigned short *ctx, int base, unsigned int target,
+                     int win)
+{
+    return bps_back(ctx, base, target, win);
+}
+
+/*
+ * 梯度更新：全局范数裁剪后做一步 SGD，写回 14 张 float 表与两张 Q20 表。
+ * 不用 Adam：词嵌入 1288 万个数，Adam 要再加两份 8 字节状态 ≈ 206 MB，
+ * 而标准层每次前向本来就慢，先要的是"能降"，不是"降得快"。
+ * bpe/bppos 是 Q20 定点，梯度是 double，折算回去要乘 q20 再取整。
+ */
+double bps_apply(double lr, double clip)
+{
+    const double q20 = 1048576.0;
+    double ss = 0.0, sc;
+    size_t k;
+
+    if (!bs_ln1w) bs_alloc();
+    for (k = 0; k < BS_GTOT; k++) ss += bs_groot[k] * bs_groot[k];
+    ss = sqrt(ss);
+    sc = (clip > 0.0 && ss > clip) ? clip / ss : 1.0;
+
+    /* 每张表各自一块内存，必须逐表更新，不能当成一整块连续写。 */
+#define BS_APPLY(p, gp, n)                                              \
+    do {                                                                \
+        size_t _k;                                                      \
+        for (_k = 0; _k < (size_t)(n); _k++)                            \
+            (p)[_k] -= (float)(lr * sc * (gp)[_k]);                     \
+    } while (0)
+    BS_APPLY(bs_ln1w, g_ln1w, BS_SZ_L * BS_SZ_D);
+    BS_APPLY(bs_ln1b, g_ln1b, BS_SZ_L * BS_SZ_D);
+    BS_APPLY(bs_aw,   g_aw,   BS_SZ_L * BS_SZ_D * BS_SZ_Q);
+    BS_APPLY(bs_ab,   g_ab,   BS_SZ_L * BS_SZ_Q);
+    BS_APPLY(bs_aob,  g_aob,  BS_SZ_L * BS_SZ_D);
+    BS_APPLY(bs_wo,   g_wo,   BS_SZ_L * BS_SZ_D * BS_SZ_D);
+    BS_APPLY(bs_ln2w, g_ln2w, BS_SZ_L * BS_SZ_D);
+    BS_APPLY(bs_ln2b, g_ln2b, BS_SZ_L * BS_SZ_D);
+    BS_APPLY(bs_fw,   g_fw,   BS_SZ_L * BS_SZ_D * BS_SZ_F);
+    BS_APPLY(bs_fb,   g_fb,   BS_SZ_L * BS_SZ_F);
+    BS_APPLY(bs_pw,   g_pw,   BS_SZ_L * BS_SZ_F * BS_SZ_D);
+    BS_APPLY(bs_pb,   g_pb,   BS_SZ_L * BS_SZ_D);
+    BS_APPLY(bs_lnfw, g_lnfw, BS_SZ_D);
+    BS_APPLY(bs_lnfb, g_lnfb, BS_SZ_D);
+    BS_APPLY(bs_wte,  g_wte,  (size_t)BP_OUT * BP_EMB);
+    BS_APPLY(bs_wpe,  g_wpe,  (size_t)BP_CTX * BP_EMB);
+#undef BS_APPLY
+
+    /* 落盘用的是 Q20 那一份，训练完立刻同步过去，免得存档比自己晚一步。 */
+    bps_to_q20();
+    return ss;
+}
+
+/*
+ * 数值梯度校验：对每张表挑几个元素做中心差分，与反向结果比。
+ * 只在小配置下跑（-DBP_VOCAB=16 -DATT_DIM=8 -DBP_LAYER=2 -DATT_CTX=4）：
+ * 全尺寸时一次前向就要几百毫秒，校验要跑几百次，不现实。
+ * 返回最大相对误差；detail 里写最差的那一条。
+ */
+typedef struct { const char *nm; float *w; double *g; size_t n; } bs_tbl_t;
+
+double bpstd_gradcheck(const unsigned short *ctx, int base, unsigned int target,
+                       int per_tbl, double eps, char *detail, int dcap)
+{
+    bs_tbl_t T[16];
+    int nt = 0, t, k;
+    double worst = 0.0;
+
+    if (!bs_ln1w) bs_alloc();
+    if (per_tbl < 1) per_tbl = 1;
+    if (detail && dcap > 1) detail[0] = 0;
+
+#define BS_TB(nm_, w_, g_, n_)                                  \
+    do {                                                        \
+        T[nt].nm = (nm_); T[nt].w = (w_); T[nt].g = (g_);       \
+        T[nt].n = (n_); nt++;                                   \
+    } while (0)
+    BS_TB("ln1w", bs_ln1w, g_ln1w, BS_SZ_L * BS_SZ_D);
+    BS_TB("ln1b", bs_ln1b, g_ln1b, BS_SZ_L * BS_SZ_D);
+    BS_TB("aw",   bs_aw,   g_aw,   BS_SZ_L * BS_SZ_D * BS_SZ_Q);
+    BS_TB("ab",   bs_ab,   g_ab,   BS_SZ_L * BS_SZ_Q);
+    BS_TB("aob",  bs_aob,  g_aob,  BS_SZ_L * BS_SZ_D);
+    BS_TB("wo",   bs_wo,   g_wo,   BS_SZ_L * BS_SZ_D * BS_SZ_D);
+    BS_TB("ln2w", bs_ln2w, g_ln2w, BS_SZ_L * BS_SZ_D);
+    BS_TB("ln2b", bs_ln2b, g_ln2b, BS_SZ_L * BS_SZ_D);
+    BS_TB("fw",   bs_fw,   g_fw,   BS_SZ_L * BS_SZ_D * BS_SZ_F);
+    BS_TB("fb",   bs_fb,   g_fb,   BS_SZ_L * BS_SZ_F);
+    BS_TB("pw",   bs_pw,   g_pw,   BS_SZ_L * BS_SZ_F * BS_SZ_D);
+    BS_TB("pb",   bs_pb,   g_pb,   BS_SZ_L * BS_SZ_D);
+    BS_TB("lnfw", bs_lnfw, g_lnfw, BS_SZ_D);
+    BS_TB("lnfb", bs_lnfb, g_lnfb, BS_SZ_D);
+#undef BS_TB
+
+    bps_grad_zero();
+    (void)bps_back(ctx, base, target, 0);
+
+    if (getenv("BS_GDBG")) {
+        double a0 = bps_fwd_loss(ctx, base, target, 0);
+        double a1 = bps_fwd_loss(ctx, base, target, 0);
+        double a2;
+
+        bs_aw[0] += 0.1f;
+        a2 = bps_fwd_loss(ctx, base, target, 0);
+        bs_aw[0] -= 0.1f;
+        printf("[dbg] loss %.12f %.12f  aw[0]+0.1 -> %.12f\n", a0, a1, a2);
+        printf("[dbg] bpe=%d bppos=%d ln1b0=%.6f ab0=%.6f aob0=%.6f aw0=%.6f\n",
+               (int)bpe[(size_t)ctx[0] * BP_EMB], (int)bppos[0],
+               (double)bs_ln1b[0], (double)bs_ab[0], (double)bs_aob[0],
+               (double)bs_aw[0]);
+        printf("[dbg] bpl[0..3]=%d %d %d %d\n",
+               (int)bpl[0], (int)bpl[1], (int)bpl[2], (int)bpl[3]);
+    }
+
+    for (t = 0; t < nt; t++) {
+        size_t n = T[t].n;
+        double tw = 0.0;
+
+        if (!n) continue;
+        for (k = 0; k < per_tbl; k++) {
+            size_t idx = ((size_t)(k + 1) * 7919u + 13u) % n;
+            float orig = T[t].w[idx];
+            double lp, lm, num, ana, rel;
+
+            T[t].w[idx] = orig + (float)eps;
+            lp = bps_fwd_loss(ctx, base, target, 0);
+            T[t].w[idx] = orig - (float)eps;
+            lm = bps_fwd_loss(ctx, base, target, 0);
+            T[t].w[idx] = orig;
+            num = (lp - lm) / (2.0 * eps);
+            ana = T[t].g[idx];
+            rel = fabs(num - ana) / (fabs(num) + fabs(ana) + 1e-12);
+            if (rel > tw) tw = rel;
+            if (getenv("BS_GDBG"))
+                printf("    %-5s[%zu] num=%.6e ana=%.6e rel=%.3e\n",
+                       T[t].nm, idx, num, ana, rel);
+            if (rel > worst) {
+                worst = rel;
+                if (detail && dcap > 1)
+                    snprintf(detail, (size_t)dcap, "%s[%zu] num=%.6e ana=%.6e",
+                             T[t].nm, idx, num, ana);
+            }
+        }
+        printf("  %-5s worst_rel=%.3e\n", T[t].nm, tw);
+    }
+
+    /* 词嵌入与位置表在标准层已经是 float，按 float 扰动；Q20 那份只是落盘表示 */
+    {
+        const double eq = 1e-3;
+
+        for (k = 0; k < per_tbl; k++) {
+            size_t idx = ((size_t)(k + 1) * 104729u + 7u) %
+                         ((size_t)BP_OUT * BP_EMB);
+            float orig = bs_wte[idx];
+            double lp, lm, num, ana, rel;
+
+            bs_wte[idx] = orig + (float)eq;
+            lp = bps_fwd_loss(ctx, base, target, 0);
+            bs_wte[idx] = orig - (float)eq;
+            lm = bps_fwd_loss(ctx, base, target, 0);
+            bs_wte[idx] = orig;
+            num = (lp - lm) / (2.0 * eq);
+            ana = g_wte[idx];
+            rel = fabs(num - ana) / (fabs(num) + fabs(ana) + 1e-12);
+            if (rel > worst) {
+                worst = rel;
+                if (detail && dcap > 1)
+                    snprintf(detail, (size_t)dcap, "wte[%zu] num=%.6e ana=%.6e",
+                             idx, num, ana);
+            }
+        }
+        for (k = 0; k < per_tbl; k++) {
+            size_t idx = ((size_t)(k + 1) * 65537u + 3u) %
+                         ((size_t)BP_CTX * BP_EMB);
+            float orig = bs_wpe[idx];
+            double lp, lm, num, ana, rel;
+
+            bs_wpe[idx] = orig + (float)eq;
+            lp = bps_fwd_loss(ctx, base, target, 0);
+            bs_wpe[idx] = orig - (float)eq;
+            lm = bps_fwd_loss(ctx, base, target, 0);
+            bs_wpe[idx] = orig;
+            num = (lp - lm) / (2.0 * eq);
+            ana = g_wpe[idx];
+            rel = fabs(num - ana) / (fabs(num) + fabs(ana) + 1e-12);
+            if (rel > worst) {
+                worst = rel;
+                if (detail && dcap > 1)
+                    snprintf(detail, (size_t)dcap, "wpe[%zu] num=%.6e ana=%.6e",
+                             idx, num, ana);
+            }
+        }
+    }
+    return worst;
+}
+
+/* ---------------- 导出：safetensors + config.json ---------------- */
+
+static int bs_wr(FILE *f, const void *p, size_t n)
+{
+    return fwrite(p, 1, n, f) == n;
+}
+
+int bpstd_export(const char *dir)
+{
+    typedef struct { char nm[64]; int n0, n1; const void *src; int zero; int q20; } bt_t;
+    bt_t T[128];
+    int k = 0, l, i;
+    char path[512];
+    char *hdr;
+    size_t hcap = 1 << 16, hlen = 0, off = 0, total = 0;
+    FILE *f;
+
+    if (!bs_ln1w) bs_alloc();
+    bps_to_q20();   /* 档/导出都用 Q20 那份，先对齐再说 */
+
+#ifdef _WIN32
+    _mkdir(dir);
+#else
+    mkdir(dir, 0755);
+#endif
+
+#define BS_ADD(nm_, a_, b_, p_, z_, q_)                       \
+    do {                                                      \
+        snprintf(T[k].nm, sizeof(T[k].nm), "%s", (nm_));      \
+        T[k].n0 = (a_); T[k].n1 = (b_); T[k].src = (p_);      \
+        T[k].zero = (z_); T[k].q20 = (q_); k++;               \
+    } while (0)
+
+    BS_ADD("transformer.wte.weight", BP_OUT, (int)BP_EMB, bs_wte, 0, 0);
+    BS_ADD("transformer.wpe.weight", BP_CTX, (int)BP_EMB, bs_wpe, 0, 0);
+
+    for (l = 0; l < (int)BS_SZ_L; l++) {
+        const int D = (int)BP_EMB, FF = (int)BP_FF;
+        char nm[64];
+        snprintf(nm, sizeof(nm), "transformer.h.%d.ln_1.weight", l);
+        BS_ADD(nm, D, 0, bs_ln1w + (size_t)l * D, 0, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.ln_1.bias", l);
+        BS_ADD(nm, D, 0, bs_ln1b + (size_t)l * D, 0, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.attn.c_attn.weight", l);
+        BS_ADD(nm, D, 3 * D, bs_aw + (size_t)l * D * 3 * D, 0, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.attn.c_attn.bias", l);
+        BS_ADD(nm, 3 * D, 0, bs_ab + (size_t)l * 3 * D, 0, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.attn.c_proj.weight", l);
+        BS_ADD(nm, D, D, bs_wo + (size_t)l * D * D, 0, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.attn.c_proj.bias", l);
+        BS_ADD(nm, D, 0, bs_aob + (size_t)l * D, 0, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.ln_2.weight", l);
+        BS_ADD(nm, D, 0, bs_ln2w + (size_t)l * D, 0, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.ln_2.bias", l);
+        BS_ADD(nm, D, 0, bs_ln2b + (size_t)l * D, 0, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.mlp.c_fc.weight", l);
+        BS_ADD(nm, D, FF, bs_fw + (size_t)l * D * FF, 0, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.mlp.c_fc.bias", l);
+        BS_ADD(nm, FF, 0, bs_fb + (size_t)l * FF, 0, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.mlp.c_proj.weight", l);
+        BS_ADD(nm, FF, D, bs_pw + (size_t)l * FF * D, 0, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.mlp.c_proj.bias", l);
+        BS_ADD(nm, D, 0, bs_pb + (size_t)l * D, 0, 0);
+    }
+    BS_ADD("transformer.ln_f.weight", (int)BP_EMB, 0, bs_lnfw, 0, 0);
+    BS_ADD("transformer.ln_f.bias", (int)BP_EMB, 0, bs_lnfb, 0, 0);
+#undef BS_ADD
+
+    hdr = (char *)calloc(hcap, 1);
+    if (!hdr) return -1;
+    hlen += (size_t)snprintf(hdr + hlen, hcap - hlen, "{");
+    for (i = 0; i < k; i++) {
+        size_t n = (size_t)T[i].n0 * (T[i].n1 ? T[i].n1 : 1);
+        size_t bytes = n * sizeof(float);
+        if (T[i].n1)
+            hlen += (size_t)snprintf(hdr + hlen, hcap - hlen,
+                "%s\"%s\":{\"dtype\":\"F32\",\"shape\":[%d,%d],\"data_offsets\":[%zu,%zu]}",
+                i ? "," : "", T[i].nm, T[i].n0, T[i].n1, off, off + bytes);
+        else
+            hlen += (size_t)snprintf(hdr + hlen, hcap - hlen,
+                "%s\"%s\":{\"dtype\":\"F32\",\"shape\":[%d],\"data_offsets\":[%zu,%zu]}",
+                i ? "," : "", T[i].nm, T[i].n0, off, off + bytes);
+        off += bytes;
+        total += bytes;
+    }
+    hlen += (size_t)snprintf(hdr + hlen, hcap - hlen,
+        ",\"__metadata__\":{\"format\":\"pt\"}}");
+    while (hlen % 8) hdr[hlen++] = ' ';
+
+    snprintf(path, sizeof(path), "%s/model.safetensors", dir);
+    f = fopen(path, "wb");
+    if (!f) { free(hdr); return -2; }
+    {
+        unsigned long long hl = (unsigned long long)hlen;
+        bs_wr(f, &hl, 8);
+        bs_wr(f, hdr, hlen);
+    }
+    free(hdr);
+    for (i = 0; i < k; i++) {
+        size_t n = (size_t)T[i].n0 * (T[i].n1 ? T[i].n1 : 1);
+        size_t j;
+        if (T[i].zero || !T[i].src) {
+            float z = 0.0f;
+            for (j = 0; j < n; j++) bs_wr(f, &z, sizeof(z));
+        } else if (T[i].q20) {
+            const mem_fx *p = (const mem_fx *)T[i].src;
+            for (j = 0; j < n; j++) {
+                float v = (float)((double)p[j] / 1048576.0);
+                bs_wr(f, &v, sizeof(v));
+            }
+        } else {
+            bs_wr(f, T[i].src, n * sizeof(float));
+        }
+    }
+    fclose(f);
+
+    snprintf(path, sizeof(path), "%s/config.json", dir);
+    f = fopen(path, "wb");
+    if (!f) return -3;
+    {
+        char cfg[1024];
+        int cl = snprintf(cfg, sizeof(cfg),
+            "{\n"
+            "  \"model_type\": \"gpt2\",\n"
+            "  \"architectures\": [\"GPT2LMHeadModel\"],\n"
+            "  \"vocab_size\": %d,\n"
+            "  \"n_positions\": %d,\n"
+            "  \"n_ctx\": %d,\n"
+            "  \"n_embd\": %d,\n"
+            "  \"n_layer\": %d,\n"
+            "  \"n_head\": %d,\n"
+            "  \"n_inner\": %d,\n"
+            "  \"activation_function\": \"gelu_new\",\n"
+            "  \"layer_norm_epsilon\": 1e-05,\n"
+            "  \"tie_word_embeddings\": true,\n"
+            "  \"_aevum\": {\"origin\": \"c-bp-std\", \"hid\": %d, \"ff\": %d, \"layers\": %d,\n"
+            "             \"subcore\": \"bpcvk/bpcfw/bpcn/bpcs\", \"bias2\": \"bpb2\"}\n"
+            "}\n",
+            BP_OUT, BP_CTX, BP_CTX, (int)BP_EMB, (int)BP_LAYER, 1, (int)BP_FF,
+            (int)BP_EMB, (int)BP_FF, (int)BP_LAYER);
+        bs_wr(f, cfg, (size_t)cl);
+    }
+    fclose(f);
+
+    fprintf(stderr, "bp_std export: %d tensors, %zu bytes -> %s\n", k, total, dir);
+    return 0;
+}
+
+/* ---------------- 读取：别人的 safetensors ---------------- */
+
+static int st_scan(const char *hdr, const char *name, int *n0, int *n1,
+                   size_t *o0, size_t *o1)
+{
+    char pat[96];
+    const char *p, *q;
+
+    snprintf(pat, sizeof(pat), "\"%s\"", name);
+    p = strstr(hdr, pat);
+    if (!p)
+        return 0;
+    p = strstr(p, "\"shape\":[");
+    if (!p)
+        return 0;
+    q = p + 9;
+    *n0 = (int)strtol(q, NULL, 10);
+    *n1 = 0;
+    while (*q && *q != ']') {
+        if (*q == ',') {
+            *n1 = (int)strtol(q + 1, NULL, 10);
+            break;
+        }
+        q++;
+    }
+    p = strstr(p, "\"data_offsets\":[");
+    if (!p)
+        return 0;
+    q = p + 16;
+    *o0 = (size_t)strtoull(q, NULL, 10);
+    *o1 = *o0;
+    while (*q && *q != ']') {
+        if (*q == ',') {
+            *o1 = (size_t)strtoull(q + 1, NULL, 10);
+            break;
+        }
+        q++;
+    }
+    return 1;
+}
+
+static void st_q(mem_fx *dst, size_t n, const unsigned char *p)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        double v = (double)((const float *)p)[i] * 1048576.0;
+        if (v > 2147483000.0) v = 2147483000.0;
+        if (v < -2147483000.0) v = -2147483000.0;
+        dst[i] = (mem_fx)(long long)(v >= 0 ? v + 0.5 : v - 0.5);
+    }
+}
+
+/*
+ * 吃别人的草：读 dir/model.safetensors，按 gpt2 命名灌进标准层与 bpe/bppos。
+ * 词嵌入与位置表是 Q20，进来时转定点；其余是 float，原样。
+ */
+int bp_std_load(const char *dir)
+{
+    char path[512];
+    FILE *f;
+    unsigned char *buf;
+    long sz;
+    unsigned long long hl;
+    const char *hdr;
+    size_t base;
+    int n0, n1, l, got = 0;
+    size_t o0, o1;
+
+    if (!bs_ln1w)
+        bs_alloc();
+
+    snprintf(path, sizeof(path), "%s/model.safetensors", dir);
+    f = fopen(path, "rb");
+    if (!f)
+        return -1;
+    if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) <= 16) {
+        fclose(f);
+        return -1;
+    }
+    rewind(f);
+    buf = (unsigned char *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return -1; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf); fclose(f); return -1;
+    }
+    fclose(f);
+
+    memcpy(&hl, buf, 8);
+    if ((size_t)hl + 8 > (size_t)sz) { free(buf); return -1; }
+    hdr = (const char *)buf + 8;
+    base = 8 + (size_t)hl;
+
+#define ST_F(dst_, nm_, N0, N1)                                         \
+    do {                                                                \
+        if (st_scan(hdr, nm_, &n0, &n1, &o0, &o1) && n0 == (N0) &&       \
+            n1 == (N1)) {                                               \
+            memcpy((dst_), buf + base + o0, (size_t)(o1) - (o0));        \
+            got++;                                                      \
+        }                                                               \
+    } while (0)
+
+#define ST_Q(dst_, nm_, N0)                                             \
+    do {                                                                \
+        if (st_scan(hdr, nm_, &n0, &n1, &o0, &o1) && n0 == (N0) &&       \
+            n1 == (int)BP_EMB) {                                        \
+            st_q((dst_), (size_t)(N0) * (size_t)(n1), buf + base + o0);  \
+            got++;                                                      \
+        }                                                               \
+    } while (0)
+
+    ST_F(bs_wte, "transformer.wte.weight", BP_OUT, (int)BP_EMB);
+    ST_F(bs_wpe, "transformer.wpe.weight", BP_CTX, (int)BP_EMB);
+
+    for (l = 0; l < (int)BS_SZ_L; l++) {
+        const int D = (int)BP_EMB, FF = (int)BP_FF;
+        char nm[64];
+        snprintf(nm, sizeof(nm), "transformer.h.%d.ln_1.weight", l);
+        ST_F(bs_ln1w + (size_t)l * D, nm, D, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.ln_1.bias", l);
+        ST_F(bs_ln1b + (size_t)l * D, nm, D, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.attn.c_attn.weight", l);
+        ST_F(bs_aw + (size_t)l * D * 3 * D, nm, D, 3 * D);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.attn.c_attn.bias", l);
+        ST_F(bs_ab + (size_t)l * 3 * D, nm, 3 * D, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.attn.c_proj.weight", l);
+        ST_F(bs_wo + (size_t)l * D * D, nm, D, D);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.attn.c_proj.bias", l);
+        ST_F(bs_aob + (size_t)l * D, nm, D, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.ln_2.weight", l);
+        ST_F(bs_ln2w + (size_t)l * D, nm, D, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.ln_2.bias", l);
+        ST_F(bs_ln2b + (size_t)l * D, nm, D, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.mlp.c_fc.weight", l);
+        ST_F(bs_fw + (size_t)l * D * FF, nm, D, FF);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.mlp.c_fc.bias", l);
+        ST_F(bs_fb + (size_t)l * FF, nm, FF, 0);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.mlp.c_proj.weight", l);
+        ST_F(bs_pw + (size_t)l * FF * D, nm, FF, D);
+        snprintf(nm, sizeof(nm), "transformer.h.%d.mlp.c_proj.bias", l);
+        ST_F(bs_pb + (size_t)l * D, nm, D, 0);
+    }
+    ST_F(bs_lnfw, "transformer.ln_f.weight", (int)BP_EMB, 0);
+    ST_F(bs_lnfb, "transformer.ln_f.bias", (int)BP_EMB, 0);
+#undef ST_F
+#undef ST_Q
+
+    free(buf);
+    fprintf(stderr, "bp_std load: %d/%d tensors <- %s\n",
+            got, 4 + (int)BS_SZ_L * 12, dir);
+    return got > 0 ? 0 : -2;
+}
+
 /* 把窗口摊成输入：每个字节查自己那 32 维，叠上位置，按时间顺序排。
  * 查表与叠位置的实现只有一份，在 project_math.c 的 mem_emb_place；
  * 这里只负责把 id 抄进 bpctx。 */
@@ -903,6 +2277,7 @@ static void bp_put(const unsigned short *ctx)
     const mem_fx *pos;
 
     pos = bp_noatt ? bpxw : att_pos();
+    if (bp_std) { bps_run(base, bpctx); return; }
     for (k = 0; k < (unsigned int)ATT_TAIL; k++) {
         int t = base - (ATT_TAIL - 1) + (int)k;
 
@@ -3996,7 +5371,7 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
 {
     int loss_sum = 0;
     int i;
-    unsigned int j;
+    int j;
     double *lps;
 
     if (!bpe)
@@ -4050,7 +5425,7 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-        for (j = 0; j < (unsigned int)BP_OUT * BP_EMB; j++) {
+        for (j = 0; j < (int)(BP_OUT * BP_EMB); j++) {
             mem_i64 v = pbpge[j];
 
             pbpge[j] = 0;
@@ -4062,7 +5437,7 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-        for (j = 0; j < (unsigned int)BP_HID * BP_L2W; j++) {
+        for (j = 0; j < (int)(BP_HID * BP_L2W); j++) {
             mem_i64 v = pbpg2w[j];
 
             pbpg2w[j] = 0;
@@ -4074,7 +5449,7 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-        for (j = 0; j < (unsigned int)BP_HID * BP_IN; j++) {
+        for (j = 0; j < (int)(BP_HID * BP_IN); j++) {
             mem_i64 v = pbpg1[j];
 
             pbpg1[j] = 0;
@@ -4086,7 +5461,7 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-        for (j = 0; j < (unsigned int)BP_HID * BP_EMB; j++) {
+        for (j = 0; j < (int)(BP_HID * BP_EMB); j++) {
             mem_i64 v = pbpgs[j];
 
             pbpgs[j] = 0;
@@ -4098,7 +5473,7 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-        for (j = 0; j < (unsigned int)BP_HID; j++) {
+        for (j = 0; j < (int)(BP_HID); j++) {
             mem_i64 v = pbpga1[j];
 
             pbpga1[j] = 0;
@@ -4110,7 +5485,7 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-        for (j = 0; j < (unsigned int)BP_OUT; j++) {
+        for (j = 0; j < (int)(BP_OUT); j++) {
             mem_i64 v = pbpga2[j];
 
             pbpga2[j] = 0;
@@ -4122,7 +5497,7 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-        for (j = 0; j < (unsigned int)BP_CTX * BP_EMB; j++) {
+        for (j = 0; j < (int)(BP_CTX * BP_EMB); j++) {
             mem_i64 v = pbpgpos[j];
 
             pbpgpos[j] = 0;
@@ -4134,7 +5509,7 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-        for (j = 0; j < (unsigned int)BP_HID * BP_IN; j++) {
+        for (j = 0; j < (int)(BP_HID * BP_IN); j++) {
             mem_i64 v = pbcgcf[j];
 
             pbcgcf[j] = 0;
@@ -4146,7 +5521,7 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-        for (j = 0; j < (unsigned int)BP_HID * BPCV_N * BPCV_W * BP_EMB; j++) {
+        for (j = 0; j < (int)(BP_HID * BPCV_N * BPCV_W * BP_EMB); j++) {
             mem_i64 v = pbcgck[j];
 
             pbcgck[j] = 0;
@@ -4158,7 +5533,7 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-        for (j = 0; j < (unsigned int)BP_HID; j++) {
+        for (j = 0; j < (int)(BP_HID); j++) {
             mem_i64 v = pbcgcs[j];
 
             pbcgcs[j] = 0;
@@ -4170,7 +5545,7 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-        for (j = 0; j < (unsigned int)BP_HID * BPCV_N; j++) {
+        for (j = 0; j < (int)(BP_HID * BPCV_N); j++) {
             mem_i64 v = pbcgcn[j];
 
             pbcgcn[j] = 0;
@@ -4419,20 +5794,14 @@ unsigned int bp_pick(const mem_fx *score, int temp_q, unsigned int topk)
 
 mem_u32 bp_size(void)
 {
-    size_t w = (size_t)BP_OUT * BP_EMB + (size_t)BP_HID * BP_IN + BP_HID +
-               (size_t)BP_HID * BP_EMB + BP_OUT +
-               (size_t)BP_HID * BP_IN + (size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB + BP_HID + (size_t)BP_HID * BPCV_N +
-               (size_t)BP_HID * BP_L2W;
-    /* 成熟度只跟着三张带梯度的表走，b1/b2 没有，不能算进 w。 */
-    size_t m = (size_t)BP_OUT * BP_EMB + (size_t)BP_HID * BP_IN +
-               (size_t)BP_HID * BP_EMB;
-
     /*
-     * 魔数 + 步数 + 权重四字节 + 成熟度一字节 + 位置表四字节 + 注意力整块。
+     * 魔数 + 步数 + 词嵌入（Q20）+ 标准层 float + 位置表（Q20）。
      * 步数必须存：学习率按步数衰减，重载后从零算等于把 lr 顶回初值，
      * 续训会把已经学到的东西冲掉——实测续训两万步 loss 反涨。
+     * 老切片、子核、成熟度、att 整块不再进档：标准层不读它们。
      */
-    return (mem_u32)(8 + 4 * w + m + 4 * (size_t)(BP_CTX * BP_EMB) + att_size());
+    return (mem_u32)(8 + 4 * (size_t)(BP_OUT * BP_EMB) + 4 * BS_WSTD +
+                     4 * (size_t)(BP_CTX * BP_EMB));
 }
 
 mem_u32 bp_get(void *out, mem_u32 cap)
@@ -4443,48 +5812,42 @@ mem_u32 bp_get(void *out, mem_u32 cap)
 
     if (!out || cap < need || !bpe)
         return 0;
-    memcpy(z + off, &(mem_u32){BP_MAGIC5}, 4);
+    if (!bs_ln1w)
+        bs_alloc();
+    if (!bs_ln1w)
+        return 0;
+    memcpy(z + off, &(mem_u32){BP_MAGIC6}, 4);
     off += 4;
     memcpy(z + off, &bpstep, 4);
     off += 4;
 #define BP_PUT(ptr, n)                                         \
     do {                                                       \
         memcpy(z + off, (ptr), (size_t)(n) * sizeof(mem_fx));  \
-        off += (size_t)(n) * sizeof(mem_fx);                   \
+        off += (mem_u32)((size_t)(n) * sizeof(mem_fx));        \
     } while (0)
-    BP_PUT(bpe, (size_t)BP_OUT * BP_EMB);
-    BP_PUT(bpw1, (size_t)BP_HID * BP_IN);
-    BP_PUT(bpcfw, (size_t)BP_HID * BP_IN);
-    BP_PUT(bpcvk, (size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB);
-    BP_PUT(bpcn, (size_t)BP_HID * BPCV_N);
-    BP_PUT(bpcs, BP_HID);
-    BP_PUT(bpw2, (size_t)BP_HID * BP_L2W);
-    BP_PUT(bpb1, BP_HID);
-    BP_PUT(bpwp, (size_t)BP_HID * BP_EMB);
-    BP_PUT(bpb2, BP_OUT);
+#define BS_PUT(ptr, n)                                         \
+    do {                                                       \
+        memcpy(z + off, (ptr), (size_t)(n) * sizeof(float));   \
+        off += (mem_u32)((size_t)(n) * sizeof(float));         \
+    } while (0)
+    BS_PUT(bs_wte, (size_t)BP_OUT * BP_EMB);
+    BS_PUT(bs_ln1w, BS_SZ_L * BS_SZ_D);
+    BS_PUT(bs_ln1b, BS_SZ_L * BS_SZ_D);
+    BS_PUT(bs_aw,   BS_SZ_L * BS_SZ_D * BS_SZ_Q);
+    BS_PUT(bs_ab,   BS_SZ_L * BS_SZ_Q);
+    BS_PUT(bs_aob,  BS_SZ_L * BS_SZ_D);
+    BS_PUT(bs_wo,   BS_SZ_L * BS_SZ_D * BS_SZ_D);
+    BS_PUT(bs_ln2w, BS_SZ_L * BS_SZ_D);
+    BS_PUT(bs_ln2b, BS_SZ_L * BS_SZ_D);
+    BS_PUT(bs_fw,   BS_SZ_L * BS_SZ_D * BS_SZ_F);
+    BS_PUT(bs_fb,   BS_SZ_L * BS_SZ_F);
+    BS_PUT(bs_pw,   BS_SZ_L * BS_SZ_F * BS_SZ_D);
+    BS_PUT(bs_pb,   BS_SZ_L * BS_SZ_D);
+    BS_PUT(bs_lnfw, BS_SZ_D);
+    BS_PUT(bs_lnfb, BS_SZ_D);
+    BS_PUT(bs_wpe, (size_t)(BP_CTX * BP_EMB));
+#undef BS_PUT
 #undef BP_PUT
-    /*
-     * 成熟度只有训练那一侧才立表。核进程只做前向，这三张是空的——
-     * 空着就写零，长度照旧，读侧对不上时自己会按"没有成熟度"处理。
-     */
-    if (bpme && bpm1 && bpm2) {
-        { size_t _k, _n = (size_t)BP_OUT * BP_EMB; for (_k = 0; _k < _n; _k++) z[(size_t)off + _k] = (unsigned char)(bpme[_k] > 255 ? 255 : bpme[_k]); }
-        off += (mem_u32)((size_t)BP_OUT * BP_EMB);
-        { size_t _k, _n = (size_t)BP_HID * BP_IN; for (_k = 0; _k < _n; _k++) z[(size_t)off + _k] = (unsigned char)(bpm1[_k] > 255 ? 255 : bpm1[_k]); }
-        off += (mem_u32)((size_t)BP_HID * BP_IN);
-        { size_t _k, _n = (size_t)BP_HID * BP_EMB; for (_k = 0; _k < _n; _k++) z[(size_t)off + _k] = (unsigned char)(bpm2[_k] > 255 ? 255 : bpm2[_k]); }
-        off += (mem_u32)((size_t)BP_HID * BP_EMB);
-    } else {
-        memset(z + off, 0, (size_t)BP_OUT * BP_EMB);
-        off += (mem_u32)((size_t)BP_OUT * BP_EMB);
-        memset(z + off, 0, (size_t)BP_HID * BP_IN);
-        off += (mem_u32)((size_t)BP_HID * BP_IN);
-        memset(z + off, 0, (size_t)BP_HID * BP_EMB);
-        off += (mem_u32)((size_t)BP_HID * BP_EMB);
-    }
-    memcpy(z + off, bppos, sizeof(mem_fx) * (size_t)(BP_CTX * BP_EMB));
-    off += (mem_u32)(sizeof(mem_fx) * (size_t)(BP_CTX * BP_EMB));
-    off += att_get(z + off, need - off);
     return off;
 }
 
@@ -4493,78 +5856,57 @@ int bp_set(const void *in, mem_u32 n)
     const unsigned char *z = (const unsigned char *)in;
     mem_u32 off = 0;
     mem_u32 magic;
-    size_t w = (size_t)BP_OUT * BP_EMB + (size_t)BP_HID * BP_IN + BP_HID +
-               (size_t)BP_HID * BP_EMB + BP_OUT +
-               (size_t)BP_HID * BP_IN + (size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB + BP_HID + (size_t)BP_HID * BPCV_N +
-               (size_t)BP_HID * BP_L2W;
-    size_t m = (size_t)BP_OUT * BP_EMB + (size_t)BP_HID * BP_IN +
-               (size_t)BP_HID * BP_EMB;
-    int has_meta;
-    int has_att;
 
     if (!in || n < 8)
         return 0;
     memcpy(&magic, z, 4);
-    if (magic != BP_MAGIC5)
+    /*
+     * 只认新档。老档（BP_MAGIC5）里装的是 3328 宽的切片/子核参数，
+     * 标准层一个字节都用不上，硬读进来只会得到一份形状对、数值无意义的表，
+     * 所以直接拒掉，不去猜。
+     */
+    if (magic != BP_MAGIC6)
         return 0;
-    has_meta = 1;
-    has_att = 1;
     memcpy(&bpstep, z + 4, 4);
     off = 8;
-    if (n < 8 + 4 * (mem_u32)w + (has_meta ? (mem_u32)m : 0u) +
-                (has_att ? (mem_u32)(4 * (size_t)(BP_CTX * BP_EMB) + att_size()) : 0u))
+    if (n < bp_size())
         return 0;
     if (!bpe)
         bp_init();
-#define BP_TAKE(ptr, cnt)                                       \
-    do {                                                        \
-        memcpy((ptr), z + off, (size_t)(cnt) * sizeof(mem_fx)); \
-        off += (size_t)(cnt) * sizeof(mem_fx);                  \
+    if (!bs_ln1w)
+        bs_alloc();
+    if (!bs_ln1w)
+        return 0;
+#define BP_TAKE(ptr, n)                                              \
+    do {                                                             \
+        memcpy((ptr), z + off, (size_t)(n) * sizeof(mem_fx));        \
+        off += (mem_u32)((size_t)(n) * sizeof(mem_fx));              \
     } while (0)
-    BP_TAKE(bpe, (size_t)BP_OUT * BP_EMB);
-    BP_TAKE(bpw1, (size_t)BP_HID * BP_IN);
-    BP_TAKE(bpcfw, (size_t)BP_HID * BP_IN);
-    BP_TAKE(bpcvk, (size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB);
-    BP_TAKE(bpcn, (size_t)BP_HID * BPCV_N);
-    BP_TAKE(bpcs, BP_HID);
-    BP_TAKE(bpw2, (size_t)BP_HID * BP_L2W);
-    BP_TAKE(bpb1, BP_HID);
-    BP_TAKE(bpwp, (size_t)BP_HID * BP_EMB);
-    BP_TAKE(bpb2, BP_OUT);
+#define BS_TAKE(ptr, n)                                              \
+    do {                                                             \
+        memcpy((ptr), z + off, (size_t)(n) * sizeof(float));         \
+        off += (mem_u32)((size_t)(n) * sizeof(float));               \
+    } while (0)
+    BS_TAKE(bs_wte, (size_t)BP_OUT * BP_EMB);
+    BS_TAKE(bs_ln1w, BS_SZ_L * BS_SZ_D);
+    BS_TAKE(bs_ln1b, BS_SZ_L * BS_SZ_D);
+    BS_TAKE(bs_aw,   BS_SZ_L * BS_SZ_D * BS_SZ_Q);
+    BS_TAKE(bs_ab,   BS_SZ_L * BS_SZ_Q);
+    BS_TAKE(bs_aob,  BS_SZ_L * BS_SZ_D);
+    BS_TAKE(bs_wo,   BS_SZ_L * BS_SZ_D * BS_SZ_D);
+    BS_TAKE(bs_ln2w, BS_SZ_L * BS_SZ_D);
+    BS_TAKE(bs_ln2b, BS_SZ_L * BS_SZ_D);
+    BS_TAKE(bs_fw,   BS_SZ_L * BS_SZ_D * BS_SZ_F);
+    BS_TAKE(bs_fb,   BS_SZ_L * BS_SZ_F);
+    BS_TAKE(bs_pw,   BS_SZ_L * BS_SZ_F * BS_SZ_D);
+    BS_TAKE(bs_pb,   BS_SZ_L * BS_SZ_D);
+    BS_TAKE(bs_lnfw, BS_SZ_D);
+    BS_TAKE(bs_lnfb, BS_SZ_D);
+    BS_TAKE(bs_wpe, (size_t)(BP_CTX * BP_EMB));
+#undef BS_TAKE
 #undef BP_TAKE
-    if (has_meta) {
-        /*
-         * 成熟度只对训练有用。核进程只立前向要用的表，这三张是空的；
-         * 这时照原样跳过，但偏移要照样往前走，否则后面的注意力块会错位。
-         */
-        if (bpme && bpm1 && bpm2) {
-            memcpy(bpme, z + off, (size_t)BP_OUT * BP_EMB);
-            off += (mem_u32)((size_t)BP_OUT * BP_EMB);
-            memcpy(bpm1, z + off, (size_t)BP_HID * BP_IN);
-            off += (mem_u32)((size_t)BP_HID * BP_IN);
-            memcpy(bpm2, z + off, (size_t)BP_HID * BP_EMB);
-            off += (mem_u32)((size_t)BP_HID * BP_EMB);
-        } else {
-            off += (mem_u32)((size_t)BP_OUT * BP_EMB + (size_t)BP_HID * BP_IN +
-                             (size_t)BP_HID * BP_EMB);
-        }
-    } else {
-        /* 旧模型没有成熟度，按全零起步，就当每一步都在长。 */
-        if (bpme)
-            memset(bpme, 0, (size_t)BP_OUT * BP_EMB * sizeof(mem_m32));
-        if (bpm1)
-            memset(bpm1, 0, (size_t)BP_HID * BP_IN * sizeof(mem_m32));
-        if (bpm2)
-            memset(bpm2, 0, (size_t)BP_HID * BP_EMB * sizeof(mem_m32));
-    }
-    if (has_att) {
-        memcpy(bppos, z + off, sizeof(mem_fx) * (size_t)(BP_CTX * BP_EMB));
-        off += (mem_u32)(sizeof(mem_fx) * (size_t)(BP_CTX * BP_EMB));
-        att_set(z + off, n - off);
-    }
     return 1;
 }
-
 #endif  /* BP_DEVICE：装载、落盘、批结算都是主机侧的活 */
 
 
