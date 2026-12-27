@@ -33,6 +33,7 @@ STATE = None
 VOCAB = None
 CTX = 64
 MCPK_MAGIC = 0x4B50434D
+BP_MAGIC6 = 0x42505253
 WBK_MAGIC = 0x314B4257
 SEG_LANG = 4
 
@@ -62,10 +63,21 @@ class Decoder:
     def __init__(self, vocab_path):
         t2b = _bytes_to_unicode()
         self.id2b = {}
+        seq = 0
         with open(vocab_path, "r", encoding="utf-8") as f:
             for line in f:
-                i, t = line.rstrip("\n").split("\t", 1)
-                self.id2b[int(i)] = bytes(t2b[c] for c in t if c in t2b)
+                line = line.rstrip("\n")
+                if not line:
+                    continue
+                if "\t" in line:
+                    # 常见形态：id<TAB>token
+                    i, t = line.split("\t", 1)
+                    tid = int(i)
+                else:
+                    # 只有 token 的形态：按行号当 id
+                    tid, t = seq, line
+                seq += 1
+                self.id2b[tid] = bytes(t2b[c] for c in t if c in t2b)
         self.buf = b""
 
     def feed(self, tid):
@@ -84,16 +96,30 @@ class Decoder:
 
 
 def read_head(path):
-    """MCPK v5 头 32 字节：bytes@8、dim@12、steps@16、crc@20、sections@24。"""
+    """认两种档：老主件 MCPK v5（32 字节头）、新标准层 BP_MAGIC6（8 字节头）。
+
+    老：bytes@8、dim@12、steps@16、crc@20、sections@24。
+    新：magic@0、step@4，之后直接是张量，没有段表。
+    """
     try:
         st = path.stat()
         with open(path, "rb") as f:
             h = f.read(32)
-        if len(h) < 32:
+        if len(h) < 8:
             return None
-        if struct.unpack("<I", h[0:4])[0] != MCPK_MAGIC:
+        magic = struct.unpack("<I", h[0:4])[0]
+        if magic == BP_MAGIC6:
+            return {
+                "size": st.st_size,
+                "mtime": st.st_mtime,
+                "steps": struct.unpack("<I", h[4:8])[0],
+                "dim": 0,
+                "sections": 1,
+                "kind": "std",
+            }
+        if magic != MCPK_MAGIC:
             return None
-        if st.st_size < 1_000_000:
+        if len(h) < 32 or st.st_size < 1_000_000:
             return None
         return {
             "size": st.st_size,
@@ -101,6 +127,7 @@ def read_head(path):
             "steps": struct.unpack("<I", h[16:20])[0],
             "dim": struct.unpack("<I", h[12:16])[0],
             "sections": struct.unpack("<I", h[24:28])[0],
+            "kind": "mcpk",
         }
     except OSError:
         return None
@@ -191,23 +218,32 @@ def _repo_root():
     return Path(__file__).resolve().parents[5]
 
 
-def _guess_exe():
-    """按文件名里的规模提示找 chat_cpu 系列，新的排前面。"""
+def _guess_exe(kind):
+    """按档挑后端：新档要 std_chat，老档要 chat_cpu；新的排前面。"""
     root = _repo_root()
+    pre = "std_chat" if kind == "std" else "chat_cpu"
     names = []
     for d in (root / "build", root / "dist" / "bin"):
         if d.is_dir():
-            names += [p for p in d.glob("chat_cpu*.exe") if p.is_file()]
+            names += [p for p in d.glob(pre + "*.exe") if p.is_file()]
     names.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return names
+
+
+def resolve_main(state, kind):
+    """新档原样交给 std_chat；老档才需要剥段重写成临时主件。"""
+    if kind == "std":
+        return state, "标准层 BP_MAGIC6（原样交给 std_chat）"
+    return cached_main(state)
 
 
 class Engine:
     """常驻的 chat_cpu 子进程；权重换代时整只换掉，旧版等新版起来再收。"""
 
-    def __init__(self, exes, temp, topk):
+    def __init__(self, exes, temp, topk, kind):
         self.exes = list(exes)
         self.exe = None
+        self.kind = kind
         self.temp_q = int(temp * 65536)
         self.topk = topk
         self.proc = None
@@ -268,8 +304,13 @@ class Engine:
 
     def forward(self, ids):
         ctx = list(ids)[-CTX:]
-        ctx = [0] * (CTX - len(ctx)) + ctx
-        self.proc.stdin.write(" ".join(map(str, ctx)) + "\n")
+        if self.kind == "std":
+            # 新档：把有效长度一起发过去，窗口从位置 0 开始贴。
+            self.proc.stdin.write(str(len(ctx)) + " " + " ".join(map(str, ctx)) + "\n")
+        else:
+            # 老档：chat_cpu 固定按第 CTX-1 位出结果，只能前面补 eos 顶上。
+            ctx = [0] * (CTX - len(ctx)) + ctx
+            self.proc.stdin.write(" ".join(map(str, ctx)) + "\n")
         self.proc.stdin.flush()
         return int(self.proc.stdout.readline())
 
@@ -358,16 +399,19 @@ def main():
             pass
 
     tok = Tokenizer.from_file(str(TOK))
-    main_file, why = cached_main(STATE)
+    head = read_head(STATE)
+    kind = head["kind"] if head else "mcpk"
+    main_file, why = resolve_main(STATE, kind)
     print(f"[权重] {STATE} → {why}", file=sys.stderr)
 
-    exes = [Path(a.exe)] if a.exe else _guess_exe()
+    exes = [Path(a.exe)] if a.exe else _guess_exe(kind)
     if not exes:
-        raise SystemExit("找不到 chat_cpu*.exe，请用 --exe 指定")
+        raise SystemExit("找不到后端 exe（新档要 std_chat*.exe，老档要 chat_cpu*.exe），"
+                         "请用 --exe 指定")
     if a.exe:
         exes = [Path(a.exe)]
 
-    eng = Engine(exes, temp, topk)
+    eng = Engine(exes, temp, topk, kind)
     eng.ensure(main_file)
     if not eng.proc:
         print(f"权重读不进来：{main_file}", file=sys.stderr)
@@ -383,8 +427,8 @@ def main():
             prompts += [ln.strip() for ln in f if ln.strip()]
 
     def one_round(text):
-        main_file, _why = cached_main(STATE)
-        eng.ensure(main_file)
+        f2, _why = resolve_main(STATE, kind)
+        eng.ensure(f2)
         if not eng.proc:
             return
         ids = tok.encode(text).ids
