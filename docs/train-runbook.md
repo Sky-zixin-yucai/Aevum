@@ -248,6 +248,60 @@ argmax 两侧同为 18762；分词 `encode/decode` 与源分词器逐 id 一致�
 
 1. **速度只够验证，不够真训**。0.53 秒/步 × 10 万步约 15 小时。GPU 侧（`train.cu`）尚未接标准层。
 2. **优化器是 SGD + 全局裁剪**，无动量、无 Adam；词嵌入与各层共用一个学习率。
-3. **分词器只在导出侧**。C 执行器读的是 `.u16` 词元流，自身不做 BPE 编码。
+3. **分词器已进内核侧**（见第十节），但执行器主链仍走 `.u16`；接进 chat/推理的改动尚未做。
 4. `bp_std_load` 只认单文件 `model.safetensors`，未支持分片，也不读 `config.json` 做形状校验。
 5. 老档（`BP_MAGIC5`、3328 宽）与新档互不收；`bp_set` 见到不认识的魔数直接返回失败，不做猜测。
+
+## 十、内核侧分词（byte-level BPE）
+
+执行器自己吃文本、出 token id，不再依赖 `.u16` 词元流。实现只依赖内存里的
+`tokenizer.json` 镜像：不读文件、不打印、不 malloc 大块以外的东西，可直接搬进内核侧。
+
+### 10.1 文件
+
+| 文件 | 作用 |
+|---|---|
+| `<memoria>/bpe.c` | 解析、预切分、合并、编码、解码 |
+| `<memoria>/bpe.h` | 对外 API |
+| `<memoria>/bpe_uni.h` | Unicode 15.1 字母/数字/空白区间表，脚本生成 |
+| `<tools>/gen_uni_table.py` | 重新生成 `bpe_uni.h`（换 Unicode 版本时用） |
+| `<tools>/compat/check_bpe.py` | 与 HF 分词器逐 id 对拍 |
+
+### 10.2 接口
+
+`bpe_load(json, n)` 吃整个 `tokenizer.json` 字节；`bpe_size()` / `bpe_merges()`
+返回表大小；`bpe_encode(text, len, out, cap)` 出 id 数组；`bpe_decode(ids, n, out, cap)`
+回文本；`bpe_free()` 释放。编码走 GPT-2 语法预切分：缩写（`'s` `'ll` `'ve` 等）、
+字母块、数字块、标点块、空白块，块内按 merges 的 rank 做全局最小优先合并。
+
+### 10.3 编译与自测
+
+```
+cl /nologo /utf-8 /O2 /I<memoria> /Fe:<build>\bpe_test.exe /Fo:<build>\ ^
+   <build>\bpe_test.c <memoria>\bpe.c
+```
+
+`bpe_test <tokenizer.json>` 跑内置用例并做 encode/decode 往返；
+`bpe_test pairs <tokenizer.json>` 打印若干关键 pair 的 rank（排查表问题用）。
+
+### 10.4 对拍
+
+```
+python <tools>/compat/check_bpe.py <tokenizer.json> <build>\bpe_test.exe [N]
+```
+
+固定用例覆盖缩写、数字与小数、中文标点、日文、韩文、希腊/俄/阿/希伯来文、emoji、
+连续空格与制表符，另加 N 条随机样本（默认 200）。
+
+实测：219 条逐 id 与 HF 一致，`PASS`。
+
+踩过的三个坑：merges 是嵌套数组且带换行缩进，元素分隔要跳过空白；arena 偏移必须用
+`unsigned int`，`unsigned short` 在 400 KB 以上会溢出；合并候选的 rank 上限不能写
+`0x7FFF`，GPT-2 的 5 万条 merges 里 rank 超过 32767 的合并不少，写小了这些合并不生效，
+表现为 "` don`" 被切成 "` d`"+"`on`"。
+
+### 10.5 已知边界
+
+1. 只认 `tokenizer.json` 的 BPE model；sentencepiece（llama 系）不支持。
+2. `added_tokens` 只取 vocab 内已有的特殊标记，不做额外插入。
+3. 常驻内存约等于 `tokenizer.json` 的 vocab+merges 部分（数 MB），内核侧要给得出这块。
