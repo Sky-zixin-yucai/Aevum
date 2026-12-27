@@ -286,6 +286,70 @@ argmax 两侧同为 18762；分词 `encode/decode` 与源分词器逐 id 一致�
 4. `bp_std_load` 只认单文件 `model.safetensors`，未支持分片，也不读 `config.json` 做形状校验。
 5. 老档（`BP_MAGIC5`、3328 宽）与新档互不收；`bp_set` 见到不认识的魔数直接返回失败，不做猜测。
 
+### 9.7 吃别人的预训练权重（gpt2）
+
+这一节是"接上生态"的实证：别人的权重装进来、前向跟人家一样、再用我们的训练器接着训。
+
+1. **编译**（形状全按 gpt2，窗取 64）
+
+```
+gcc -O2 -std=c99 -fopenmp -DATT_DIM=768 -DBP_VOCAB=50257 -DBP_LAYER=12 \
+    -DBP_HEAD=12 -DATT_CTX=64 -DBP_HID=1024 -Isrc/kernel/common/memoria \
+    <工具>.c lang.c lang_att.c project_math.c bpe.c -lm -o <工具>
+```
+
+`BP_HEAD` 在 `lang.h`（默认 1）；`BP_FF = 4*BP_EMB` 自动变成 3072，不用另给。
+
+2. **分词器必须是官方那份**
+
+`dist/corpus/bpe50257/tokenizer.json` 要换成 gpt2 仓库里的 `tokenizer.json`（约 1.3 MB）。
+自导出那份（约 4.2 MB）是另一套词表：切出来的 id 喂进 gpt2 的 `wte` 等于换了词，
+现象是 loss 一直在 10 以上、生成全是乱码。`bpe.c` 的 merges 解析现在两种写法都认：
+官方 `"左 右"` 单字符串、自导出 `["左","右"]` 二元素数组。
+
+3. **落成我们的档**
+
+```
+std_import <放 model.safetensors 的目录> <out.state>
+```
+
+`bp_std_load` 必须报 `148/148 tensors` 才算全（gpt2 是 `12*12+4`）。
+
+4. **对拍（三方）**
+
+```
+load_check <dir> [ctx.bin] [base]          # 落 <dir>/logits_c.bin
+python tools/compat/check_gpt2.py <dir> gpt2
+python tools/compat/np_gpt2.py <dir> "The cat sat on the mat."
+```
+
+实测 C vs transformers vs numpy 三方一致：max|diff| 6.10e-05、corr 1.0000000000、
+argmax 与 top5 全同。`np_gpt2.py` 是不看 transformers 实现的手写前向，当独立裁判用。
+
+5. **生成（纯 C 执行器）**
+
+```
+std_say <state> dist/corpus/bpe50257/tokenizer.json "The meaning of life is" 24 0.0
+```
+
+实测输出 `The meaning of life is not the same as the meaning of death.`
+
+6. **接着训练**
+
+```
+std_train <state> <语料.txt> <步数> 0.0005 20 0 <out>
+```
+
+`lr 5e-4` + 裁剪阈值 `20` 是 124M 参数下能动的区间：60 步 loss
+4.495833 → 3.793933 → 2.940049 → 2.643077。
+`lr 1e-3` 会把已经训好的权重打坏（生成退化成几个词），`lr 1e-4` 基本不动。
+`bps_back_step` 第 4 个参数是整窗标志（见 `tools/std_train.c:181` 一带），`win=1` 才是整窗交叉熵。
+
+7. **这一节的边界**
+- CPU 上 124M 参数约 3.5 秒/步；仍是 SGD + 全局范数裁剪，没有动量与 Adam。
+- 窗 64：位置表只取 gpt2 的前 64 行；超出才滑窗，滑窗后位置从 0 重排，属已知偏差。
+- `bp_std_load` 只读单文件 `model.safetensors`，不支持分片，不读 `config.json` 校验形状。
+
 ## 十、内核侧分词（byte-level BPE）
 
 执行器自己吃文本、出 token id，不再依赖 `.u16` 词元流。实现只依赖内存里的
