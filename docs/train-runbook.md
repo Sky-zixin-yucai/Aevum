@@ -185,39 +185,47 @@ pwsh -NoProfile -File tools\drive\train_long.ps1 `
 
 ### 9.1 编译
 
-在 `<repo>/src/kernel/common/memoria` 下，用 VS2022 BuildTools 的 `vcvars64.bat` 起环境：
+一条命令编全套（分词自测、训练、生成、导出、自检）：
 
 ```powershell
-cl /nologo /utf-8 /O2 /openmp `
-   /DATT_DIM=256 /DBP_VOCAB=50257 /DBP_LAYER=9 /DATT_CTX=64 /DBP_HID=1024 /I. `
-   /Fe:<repo>\build\std_train.exe /Fo:<repo>\build\ `
-   <repo>\tools\std_train.c lang.c lang_att.c project_math.c
+.\tools\build.ps1 -What standard     # std_train / std_say / std_export / std_check
+.\tools\build.ps1 -What bpe          # bpe_test
 ```
 
-`/openmp` 必须给，否则 `bs_mm`/`bs_bp_mm`/输出层的并行段全部退回单线程（约 5 倍差距）。
-小配置自测把宏换成 `/DATT_DIM=8 /DBP_VOCAB=16 /DBP_LAYER=2 /DATT_CTX=4`，其余用头文件默认。
+`build.ps1` 里的 `$stdDefs` 是这一路的口径：`-DATT_DIM=256 -DBP_VOCAB=50257 -DBP_LAYER=9
+-DATT_CTX=64 -DBP_HID=1024`，与 `-Wide`（12M 那套 3328 宽）不是一回事。
+`-fopenmp` 由脚本带上，去掉后 `bs_mm`/`bs_bp_mm`/输出层的并行段全部退回单线程（约 5 倍差距）。
+小配置自测要手工编，把宏换成 `-DATT_DIM=8 -DBP_VOCAB=16 -DBP_LAYER=2 -DATT_CTX=4`，其余用头文件默认。
 
 ### 9.2 训练
 
 ```powershell
-.\build\std_train.exe - <语料 .u16> <步数> <lr> [裁剪] [落盘间隔] [输出名]
+.\build\std_train.exe <起点> <语料> <步数> <lr> [裁剪] [落盘间隔] [输出名] [tokenizer.json]
 ```
 
 | 参数 | 位置 | 默认 | 含义 |
 | --- | --- | --- | --- |
-| `state` | `tools/std_train.c:46` | `-` | 起点权重；`-` 表示从随机初值起步 |
-| `corpus` | `:47` | 必填 | `.u16` 词元流，每词元 2 字节 |
-| `steps` | `:48` | 200 | 训练步数，一步一窗（64 词元） |
-| `lr` | `:49` | 0.01 | 学习率，全局一个值 |
-| `clip` | `:50` | 1.0 | 全局范数裁剪阈值 |
-| `save_every` | `:51` | 0 | 每多少步落一次盘；0 表示只在末尾落 |
-| `out` | `:52` | `std_out` | 输出名，末尾写成 `<out>.state` |
+| `state` | `tools/std_train.c:113` | `-` | 起点权重；`-` 表示从随机初值起步 |
+| `corpus` | `:114` | 必填 | `.u16` 词元流，或任意 `.txt`（走内核侧 BPE 现切） |
+| `steps` | `:115` | 200 | 训练步数，一步一窗（64 词元） |
+| `lr` | `:116` | 0.01 | 学习率，全局一个值 |
+| `clip` | `:117` | 1.0 | 全局范数裁剪阈值 |
+| `save_every` | `:118` | 0 | 每多少步落一次盘；0 表示只在末尾落 |
+| `out` | `:119` | `std_out` | 输出名，末尾写成 `<out>.state` |
+| `tok` | `:120` | `dist\corpus\bpe50257\tokenizer.json` | 文本语料用的分词器 |
+
+语料判据只看扩展名：`.u16` 走原来的字节流；别的名字一律当 UTF-8 文本，读全文、用 BPE
+切一遍、整篇留在内存里随机取窗（`tools/std_train.c:53` 判名、`:61` 切词）。
+所以外部给什么格式都行：别人丢一段纯文本进来就能训，不用先自己转 `.u16`。
 
 一步的损失是整窗交叉熵：窗里每个位置都出一题（第 i 位预测第 i+1 个词元，末位预测下一个），
 损失与梯度都按窗长平均。所以一步学 64 个词元，不是一个。
 
 实测（全尺寸、`bpe_0000.u16`、`steps 60`、`lr 0.3`、`clip 1.0`）：损失 `10.82 → 9.735466`，
 60 步共 32.4 秒，**0.53 秒/步**；`OMP_NUM_THREADS` 给 8 即够，给 16 无额外收益。落盘 79,962,120 字节。
+
+文本语料实测（`steps 200`、`lr 0.5`、`clip 1.0`、385 字节四行中英重复句）：切成 137 个词元，
+损失 `10.79 → 0.267646`。
 
 ### 9.3 导出给别人用
 
@@ -244,11 +252,37 @@ python tools\compat\verify_tok.py  <导出目录>    # 分词往返、generate
 实测：加载 `112/112`，无 missing/unexpected；`max|diff| 8.345e-07`、`corr 1.00000000`，
 argmax 两侧同为 18762；分词 `encode/decode` 与源分词器逐 id 一致。
 
-### 9.5 已知边界
+### 9.5 文本进、文本出
+
+```powershell
+.\build\std_say.exe <权重.state> <tokenizer.json> <文本|文本文件> [生成个数] [温度]
+```
+
+| 参数 | 位置 | 默认 | 含义 |
+| --- | --- | --- | --- |
+| `state` | `tools/std_say.c:47` | `-` | 起点权重；`-` 只用来验链路，输出是噪声 |
+| `tok` | `:48` | `dist\corpus\bpe50257\tokenizer.json` | 分词器 |
+| `text` | `:49` | `Hello` | 文件存在就按文件读，否则当字面句子 |
+| `gen` | `:50` | 24 | 生成多少个 token |
+| `temp` | `:51` | 0.0 | 0 走 argmax（可复现）；正数按温度采样，种子固定 |
+
+流程：入参 → BPE 切 id → 最近 63 个词元贴窗末、前面补 0（这套 BPE 的 eos 就是 0 号）→
+逐 token 前向取下一个 → 收齐后整段 BPE 解回文本。前向走 `bps_forward`
+（`lang.c:1770`，声明在 `lang.h:188`），只前向不出梯度，logits 是未量化的 float。
+
+实测：60 步的 `full_trained.state` 配 `"Hello, world."`，id 与 HF 一致 `[40,2388,3011,12,17575,14]`，
+生成 16 个 token 输出 `Hello, world.,,,,,,,,,,,,,,,,`（60 步只学会了逗号）。
+换成文本语料训 200 步的小模型，输入 `今天天气很好`（3 个 id：1997 4612 4480），输出能接上原句。
+
+中文不要走命令行：Windows 控制台会按本地代码页转码，传进去就成乱码字节。
+中文输入写进 UTF-8 文件再传文件名。
+
+### 9.6 已知边界
 
 1. **速度只够验证，不够真训**。0.53 秒/步 × 10 万步约 15 小时。GPU 侧（`train.cu`）尚未接标准层。
 2. **优化器是 SGD + 全局裁剪**，无动量、无 Adam；词嵌入与各层共用一个学习率。
-3. **分词器已进内核侧**（见第十节），但执行器主链仍走 `.u16`；接进 chat/推理的改动尚未做。
+3. **标准层这一路不再碰 `.u16` 转换**：训练语料可以直接给文本，生成也直接出文本（9.2 / 9.5）。
+   老主链（`driver.exe --serve` 那台机器人核）仍用贪心词表匹配认字，没接 BPE。
 4. `bp_std_load` 只认单文件 `model.safetensors`，未支持分片，也不读 `config.json` 做形状校验。
 5. 老档（`BP_MAGIC5`、3328 宽）与新档互不收；`bp_set` 见到不认识的魔数直接返回失败，不做猜测。
 
@@ -276,18 +310,18 @@ argmax 两侧同为 18762；分词 `encode/decode` 与源分词器逐 id 一致�
 
 ### 10.3 编译与自测
 
-```
-cl /nologo /utf-8 /O2 /I<memoria> /Fe:<build>\bpe_test.exe /Fo:<build>\ ^
-   <build>\bpe_test.c <memoria>\bpe.c
+```powershell
+.\tools\build.ps1 -What bpe
 ```
 
 `bpe_test <tokenizer.json>` 跑内置用例并做 encode/decode 往返；
+`bpe_test <tokenizer.json> <文本文件> [ids]` 按行切并打印 id；
 `bpe_test pairs <tokenizer.json>` 打印若干关键 pair 的 rank（排查表问题用）。
 
 ### 10.4 对拍
 
-```
-python <tools>/compat/check_bpe.py <tokenizer.json> <build>\bpe_test.exe [N]
+```powershell
+python tools\compat\check_bpe.py <tokenizer.json> build\bpe_test.exe [N]
 ```
 
 固定用例覆盖缩写、数字与小数、中文标点、日文、韩文、希腊/俄/阿/希伯来文、emoji、
@@ -305,3 +339,5 @@ python <tools>/compat/check_bpe.py <tokenizer.json> <build>\bpe_test.exe [N]
 1. 只认 `tokenizer.json` 的 BPE model；sentencepiece（llama 系）不支持。
 2. `added_tokens` 只取 vocab 内已有的特殊标记，不做额外插入。
 3. 常驻内存约等于 `tokenizer.json` 的 vocab+merges 部分（数 MB），内核侧要给得出这块。
+4. 已接上的是标准层这一路（训练语料可以直接给文本、生成直接出文本，见 9.2 / 9.5）；
+   `driver.exe --serve` 那台老的机器人核还在用贪心词表匹配认字，没换。
