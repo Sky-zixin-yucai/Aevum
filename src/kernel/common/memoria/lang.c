@@ -2087,10 +2087,13 @@ int bpstd_export(const char *dir)
             "  \"activation_function\": \"gelu_new\",\n"
             "  \"layer_norm_epsilon\": 1e-05,\n"
             "  \"tie_word_embeddings\": true,\n"
+            "  \"eos_token_id\": %d,\n"
+            "  \"bos_token_id\": %d,\n"
             "  \"_aevum\": {\"origin\": \"c-bp-std\", \"hid\": %d, \"ff\": %d, \"layers\": %d,\n"
             "             \"subcore\": \"bpcvk/bpcfw/bpcn/bpcs\", \"bias2\": \"bpb2\"}\n"
             "}\n",
             BP_OUT, BP_CTX, BP_CTX, (int)BP_EMB, (int)BP_LAYER, 1, (int)BP_FF,
+            BP_OUT - 1, BP_OUT - 1,
             (int)BP_EMB, (int)BP_FF, (int)BP_LAYER);
         bs_wr(f, cfg, (size_t)cl);
     }
@@ -2098,6 +2101,136 @@ int bpstd_export(const char *dir)
 
     fprintf(stderr, "bp_std export: %d tensors, %zu bytes -> %s\n", k, total, dir);
     return 0;
+}
+
+/* 把分词器一起放进导出目录：别人 AutoTokenizer.from_pretrained(那个目录) 就能用。 */
+static int bs_copy_file(const char *dst, const char *src)
+{
+    FILE *in = fopen(src, "rb"), *out;
+    char buf[65536];
+    size_t n;
+
+    if (!in) return -1;
+    out = fopen(dst, "wb");
+    if (!out) { fclose(in); return -2; }
+    while ((n = fread(buf, 1, sizeof buf, in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) { fclose(in); fclose(out); return -3; }
+    }
+    fclose(in);
+    fclose(out);
+    return 0;
+}
+
+/* 从 tokenizer.json 的 added_tokens 里读 <|endoftext|> 的编号；读不到返回 -1。 */
+static int bs_tok_eos(const char *path)
+{
+    FILE *f;
+    long n;
+    char *b;
+    const char *p;
+    int id = -1;
+
+    if (!path) return -1;
+    f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    n = ftell(f);
+    if (n <= 0 || n > (1L << 26)) { fclose(f); return -1; }
+    rewind(f);
+    b = (char *)malloc((size_t)n + 1);
+    if (!b) { fclose(f); return -1; }
+    if (fread(b, 1, (size_t)n, f) != (size_t)n) {
+        free(b);
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    b[n] = 0;
+    p = strstr(b, "<|endoftext|>");
+    if (p) {
+        const char *q = p;
+
+        while (q > b + 5) {
+            q--;
+            if (!strncmp(q, "\"id\":", 5)) { id = atoi(q + 5); break; }
+        }
+    }
+    free(b);
+    return id;
+}
+
+/* 把 config.json 里 eos/bos 两行改成实际编号（长度按需挪动，不假定位数）。 */
+static void bs_cfg_eos(const char *path, int eos)
+{
+    FILE *f = fopen(path, "rb");
+    char buf[4096];
+    long n;
+    size_t len;
+    int k;
+    const char *keys[2] = { "\"eos_token_id\": ", "\"bos_token_id\": " };
+
+    if (!f) return;
+    n = (long)fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    if (n <= 0) return;
+    buf[n] = 0;
+
+    for (k = 0; k < 2; k++) {
+        char *p = strstr(buf, keys[k]);
+        char num[16];
+        long oldlen, newlen;
+
+        if (!p) continue;
+        p += strlen(keys[k]);
+        oldlen = 0;
+        {
+            char *q = p;
+
+            while (*q >= '0' && *q <= '9') { q++; oldlen++; }
+            if (strncmp(q, ",\n", 2) == 0 || *q == ',') { /* 保持分隔符原样 */ }
+        }
+        if (!oldlen) continue;
+        snprintf(num, sizeof num, "%d", eos);
+        newlen = (long)strlen(num);
+        len = (size_t)n;
+        if (newlen != oldlen) {
+            memmove(p + newlen, p + oldlen, len - (size_t)(p - buf) -
+                    (size_t)oldlen + 1);
+            n = (long)(len - (size_t)oldlen + newlen);
+        }
+        memcpy(p, num, (size_t)newlen);
+    }
+    f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(buf, 1, (size_t)n, f);
+    fclose(f);
+}
+
+int bpstd_copy_tok(const char *dir, const char *tokdir)
+{
+    char dst[1024], src[1024], tok[1024];
+    int r1, r2, eos;
+
+    if (!dir || !tokdir) return -1;
+    snprintf(tok, sizeof tok, "%s/tokenizer.json", dir);
+    snprintf(src, sizeof src, "%s/tokenizer.json", tokdir);
+    r1 = bs_copy_file(tok, src);
+    snprintf(dst, sizeof dst, "%s/vocab.txt", dir);
+    snprintf(src, sizeof src, "%s/vocab.txt", tokdir);
+    r2 = bs_copy_file(dst, src);
+    /*
+     * 结束符编号由分词器自己定，不是词表末位。这套 BPE 把 <|endoftext|>
+     * 放在 0 号，config.json 里写成 50256 就和分词器对不上，生成时停不下来。
+     * 所以从 tokenizer.json 里读一次，把 config 的两行改过来。
+     */
+    eos = bs_tok_eos(r1 == 0 ? tok : NULL);
+    if (eos >= 0) {
+        snprintf(dst, sizeof dst, "%s/config.json", dir);
+        bs_cfg_eos(dst, eos);
+    }
+    fprintf(stderr, "bp_std tok: tokenizer.json %s, vocab.txt %s, eos %d -> %s\n",
+            r1 == 0 ? "ok" : "miss", r2 == 0 ? "ok" : "miss", eos, dir);
+    return (r1 == 0 && r2 == 0) ? 0 : -1;
 }
 
 /* ---------------- 读取：别人的 safetensors ---------------- */

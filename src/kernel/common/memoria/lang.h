@@ -170,6 +170,7 @@ int bp_std_on(void);
 
 /* 把标准权重写成 dir/model.safetensors + dir/config.json，命名按 gpt2。 */
 int bpstd_export(const char *dir);
+int bpstd_copy_tok(const char *dir, const char *tokdir);
 
 /* 反过来：读别人的 dir/model.safetensors，按 gpt2 命名灌进标准层与嵌入表。 */
 int bp_std_load(const char *dir);
