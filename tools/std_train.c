@@ -178,6 +178,11 @@ int main(int argc, char **argv)
         }
 
         bps_grad_zero();
+        /*
+         * win=1 = 整窗交叉熵（窗口内每一位都当一次答案，内部自己 shift）。
+         * 曾经试过 win=0 单点、base=BP_CTX-2：那是把 base 当"用第几位预测"，
+         * 但这一层还拿 ctx[base] 当输入末位，等于错开一位，loss 直接回到 10.9。
+         */
         loss = bps_back_step(ctx, BP_CTX - 1, ctx[BP_CTX - 1], 1);
         (void)bps_apply(lr, clip);
 

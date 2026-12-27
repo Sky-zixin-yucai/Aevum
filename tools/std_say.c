@@ -55,7 +55,7 @@ int main(int argc, char **argv)
     double *prob = NULL;
     unsigned char *tj, *tx;
     long tn = 0, txlen = 0;
-    int got, total, i, j, cap;
+    int got, total, i, j, cap, cur = 0, base = 0;
 
     bp_init();
     bp_set_std(1);
@@ -123,14 +123,18 @@ int main(int argc, char **argv)
         printf(" %u", ids[i]);
     printf("\n");
 
-    /* 灌窗：最近 BP_CTX-1 个 token 贴末尾，前面补 0（这套 BPE 的 eos 就是 0 号）。 */
+    /*
+     * 灌窗：从位置 0 开始贴。位置表是按"第几个字"学的，前面塞一堆 eos
+     * 会让位置语义整个错位（实测 gpt2 权重会吐乱码）。
+     */
     for (i = 0; i < (int)BP_CTX; i++) win[i] = 0;
     {
-        int start = total > (int)BP_CTX - 1 ? total - ((int)BP_CTX - 1) : 0;
-        int k = (int)BP_CTX - (total - start);
+        int start = total > (int)BP_CTX ? total - (int)BP_CTX : 0;
 
-        for (i = start; i < total; i++) win[k++] = ids[i];
+        cur = total - start;
+        for (i = start; i < total; i++) win[i - start] = ids[i];
     }
+    base = cur - 1;
 
     logits = (float *)malloc(sizeof(float) * (size_t)BP_OUT);
     if (!logits) { free(ids); return 1; }
@@ -142,7 +146,7 @@ int main(int argc, char **argv)
     for (j = 0; j < gen; j++) {
         int next = 0, f;
 
-        if (bps_forward(win, (int)BP_CTX - 1, logits, (int)BP_OUT) != (int)BP_OUT) {
+        if (bps_forward(win, base, logits, (int)BP_OUT) != (int)BP_OUT) {
             fprintf(stderr, "forward failed\n");
             break;
         }
@@ -170,9 +174,16 @@ int main(int argc, char **argv)
             printf("hit eos at %d\n", j);
             break;
         }
+        if (getenv("BP_SAY_ID")) fprintf(stderr, "%u ", next);
         ids[total++] = (unsigned short)next;
-        memmove(win, win + 1, sizeof win - sizeof win[0]);
-        win[BP_CTX - 1] = (unsigned short)next;
+        if (cur < (int)BP_CTX) {        /* 窗还没满：往右长，位置跟着走 */
+            win[cur++] = (unsigned short)next;
+            base = cur - 1;
+        } else {                        /* 满了才滑窗，位置从 0 重排（已知偏差） */
+            memmove(win, win + 1, sizeof win - sizeof win[0]);
+            win[BP_CTX - 1] = (unsigned short)next;
+            base = (int)BP_CTX - 1;
+        }
     }
 
     {

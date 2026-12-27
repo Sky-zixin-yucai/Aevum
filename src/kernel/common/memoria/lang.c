@@ -984,12 +984,12 @@ static void bps_logits_row(int row, double *out)
 {
     bps_logits_row_n(row, out, 1);
 }
-/* 一层缓存的列数：8 个 D 段 + 2 个 FF 段 + 一张 att */
+/* 一层缓存的列数：8 个 D 段 + 2 个 FF 段 + H 张 att（每头一张 n×n） */
 #define BS_GRW ((size_t)8 * BP_EMB + (size_t)2 * BP_FF)
-#define BS_GRSZ ((size_t)BP_CTX * BS_GRW + (size_t)BP_CTX * BP_CTX)
-/* 反向工作区：dx / da / dtp 各一层 D，dq 一层 3D，dt2 一层 FF，另加一张 n×n */
+#define BS_GRSZ ((size_t)BP_CTX * BS_GRW + (size_t)BP_CTX * BP_CTX * BP_HEAD)
+/* 反向工作区：dx / da / dtp 各一层 D，dq 一层 3D，dt2 一层 FF，另加 H 张 n×n */
 #define BS_GBK ((size_t)BP_CTX * ((size_t)6 * BP_EMB + BP_FF) + \
-                (size_t)BP_CTX * BP_CTX)
+                (size_t)BP_CTX * BP_CTX * BP_HEAD)
 /* 梯度总元素数，和 BS_WSTD 对齐，另外加上绑定词嵌入与位置表 */
 #define BS_GTOT ((size_t)BS_WSTD + (size_t)BP_OUT * BP_EMB + (size_t)BP_CTX * BP_EMB)
 #define BS_SZ_D  ((size_t)BP_EMB)
@@ -1040,11 +1040,11 @@ static void bs_alloc(void)
     bs_wte  = bs_new((size_t)BP_OUT * BP_EMB);
     bs_wpe  = bs_new((size_t)BP_CTX * BP_EMB);
     /*
-     * 工作区：x / a / qkv(3D) / att(n·n) / o / h(FF) / t(FF)。
+     * 工作区：x / a / qkv(3D) / att(H 张 n·n) / o / h(FF) / t(FF)。
      * 列数是 7D + 2FF —— t 和 h 各占一段 FF，少算一段就会越界写后面的梯度块。
      */
     bs_act  = (double *)calloc((size_t)BP_CTX * (BS_SZ_D * 7 + BS_SZ_F * 2) +
-                               (size_t)BP_CTX * BP_CTX, sizeof(double));
+                               (size_t)BP_CTX * BP_CTX * BP_HEAD, sizeof(double));
     if (!bs_act) { fprintf(stderr, "bp_std: oom act\n"); exit(1); }
     /* gpt2 的初值：权重 U(-0.02, 0.02)，LayerNorm 权重 1、偏置 0 */
     bs_fill(bs_aw, BS_SZ_L * BS_SZ_D * BS_SZ_Q, 0.02f);
@@ -1179,8 +1179,10 @@ static void bps_run(int base, const unsigned short *ctx)
 {
     const int D = (int)BP_EMB;
     const int FF = (int)BP_FF;
-    const double scale = 1.0 / sqrt((double)D);
-    int n = base + 1, l, i, j, d, f;
+    const int H = (int)BP_HEAD;
+    const int HD = D / H;                /* 每头维数，gpt2-small 是 64 */
+    const double scale = 1.0 / sqrt((double)HD);
+    int n = base + 1, l, i, j, d, f, hh, a0;
     double *x, *a, *qkv, *att, *o, *h, *t;
     double *rg, *rgx, *rga1, *rgq, *rgo, *rgm, *rg2, *rghp, *rgh, *rgat;
 
@@ -1192,7 +1194,7 @@ static void bps_run(int base, const unsigned short *ctx)
     a   = x + (size_t)n * D;
     qkv = a + (size_t)n * D;
     att = qkv + (size_t)n * (size_t)D * 3;
-    o   = att + (size_t)n * n;
+    o   = att + (size_t)n * n * H;
     h   = o + (size_t)n * D;
     t   = h + (size_t)n * FF;
 
@@ -1251,35 +1253,53 @@ static void bps_run(int base, const unsigned short *ctx)
             for (i = 0; i < n; i++)
                 for (d = 0; d < 3 * D; d++) rgq[(size_t)i * 3 * D + d] = qkv[(size_t)i * 3 * D + d];
 
-        for (i = 0; i < n; i++) {
-            const double *qi = qkv + (size_t)i * 3 * D;
-            double mx = -1e30, sum = 0.0;
-            for (j = 0; j <= i; j++) {
-                const double *kj = qkv + (size_t)j * 3 * D + D;
-                double s = 0.0;
-                for (d = 0; d < D; d++) s += qi[d] * kj[d];
-                s *= scale;
-                att[(size_t)i * n + j] = s;
-                if (s > mx) mx = s;
+        /* 多头注意力：q/k/v 各 D 维按 hd 切 H 份，每头一套自己的 n×n 权重。
+           gpt2 的 c_attn 就是按这个切法分的，单头整宽等于算错。 */
+        for (hh = 0; hh < H; hh++) {
+            const int off = hh * HD;
+
+            for (i = 0; i < n; i++) {
+                const double *qi = qkv + (size_t)i * 3 * D + off;
+                double mx = -1e30, sum = 0.0;
+
+                for (j = 0; j <= i; j++) {
+                    const double *kj = qkv + (size_t)j * 3 * D + D + off;
+                    double s = 0.0;
+
+                    for (d = 0; d < HD; d++) s += qi[d] * kj[d];
+                    s *= scale;
+                    att[((size_t)hh * n + i) * n + j] = s;
+                    if (s > mx) mx = s;
+                }
+                for (j = 0; j <= i; j++) {
+                    double e = exp(att[((size_t)hh * n + i) * n + j] - mx);
+
+                    att[((size_t)hh * n + i) * n + j] = e;
+                    sum += e;
+                }
+                for (j = 0; j <= i; j++) att[((size_t)hh * n + i) * n + j] /= sum;
+                for (j = i + 1; j < n; j++) att[((size_t)hh * n + i) * n + j] = 0.0;
             }
-            for (j = 0; j <= i; j++) {
-                double e = exp(att[(size_t)i * n + j] - mx);
-                att[(size_t)i * n + j] = e;
-                sum += e;
-            }
-            for (j = 0; j <= i; j++) att[(size_t)i * n + j] /= sum;
-            for (j = i + 1; j < n; j++) att[(size_t)i * n + j] = 0.0;
         }
         if (bs_gtmp)
-            for (i = 0; i < n; i++)
-                for (j = 0; j < n; j++) rgat[(size_t)i * n + j] = att[(size_t)i * n + j];
+            for (i = 0; i < H * n * n; i++) rgat[i] = att[i];
         for (i = 0; i < n; i++) {
             double *oi = o + (size_t)i * D;
+
             for (d = 0; d < D; d++) oi[d] = 0.0;
-            for (j = 0; j <= i; j++) {
-                const double *vj = qkv + (size_t)j * 3 * D + 2 * D;
-                double w = att[(size_t)i * n + j];
-                for (d = 0; d < D; d++) oi[d] += w * vj[d];
+        }
+        for (hh = 0; hh < H; hh++) {
+            const int off = hh * HD;
+
+            for (i = 0; i < n; i++) {
+                double *oi = o + (size_t)i * D + off;
+
+                for (j = 0; j <= i; j++) {
+                    const double *vj = qkv + (size_t)j * 3 * D + 2 * D + off;
+                    double w = att[((size_t)hh * n + i) * n + j];
+
+                    for (d = 0; d < HD; d++) oi[d] += w * vj[d];
+                }
             }
         }
         if (bs_gtmp)
@@ -1477,9 +1497,10 @@ static double bps_back(const unsigned short *ctx, int base, unsigned int target,
                        int win)
 {
     const int D = (int)BP_EMB, FF = (int)BP_FF, L = (int)BS_SZ_L;
+    const int H = (int)BP_HEAD, HD = (int)BP_EMB / (int)BP_HEAD;
     const double q20 = 1048576.0;
-    const double scale = 1.0 / sqrt((double)BP_EMB);
-    int n = base + 1, l, i, j, d, f, c;
+    const double scale = 1.0 / sqrt((double)HD);
+    int n = base + 1, l, i, j, d, f, c, hh;
     double loss, mx, sum, s, gg;
     double *dx, *da, *dq, *dt2, *dtp, *dat, *xfin, *rgf;
     double *rg, *rgx, *rga1, *rgq, *rgo, *rgm, *rg2, *rghp, *rgh, *rgat;
@@ -1648,52 +1669,58 @@ static double bps_back(const unsigned short *ctx, int base, unsigned int target,
         /* ⑦ t1 = o @ Wo → do 进 dtp */
         bs_bp_mm(rgo, n, D, Wo, D, dx, gwo, dtp);
 
-        /* ⑧ o = att @ v：datt 进 dat，dv 直接落进 dq 的 v 段 */
+        /* ⑧ o = att @ v（逐头）：datt 进 dat，dv 直接落进 dq 的 v 段 */
         for (i = 0; i < n; i++)
             for (c = 0; c < 3 * D; c++) dq[(size_t)i * 3 * D + c] = 0.0;
-        for (i = 0; i < n; i++) {
-            for (j = 0; j <= i; j++) {
-                s = 0.0;
-                for (d = 0; d < D; d++)
-                    s += dtp[(size_t)i * D + d] * rgq[(size_t)j * 3 * D + 2 * D + d];
-                dat[(size_t)i * n + j] = s;
-            }
-        }
-        for (j = 0; j < n; j++) {
-            for (d = 0; d < D; d++) {
-                s = 0.0;
-                for (i = j; i < n; i++)
-                    s += rgat[(size_t)i * n + j] * dtp[(size_t)i * D + d];
-                dq[(size_t)j * 3 * D + 2 * D + d] = s;
-            }
-        }
+        for (hh = 0; hh < H; hh++) {
+            const int off = hh * HD;
 
-        /* ⑨ softmax 反向（causal：j 只到 i），顺手把 scale 并进去 */
-        for (i = 0; i < n; i++) {
-            s = 0.0;
-            for (j = 0; j <= i; j++)
-                s += rgat[(size_t)i * n + j] * dat[(size_t)i * n + j];
-            for (j = 0; j <= i; j++)
-                dat[(size_t)i * n + j] =
-                    rgat[(size_t)i * n + j] * (dat[(size_t)i * n + j] - s) * scale;
-        }
+            for (i = 0; i < n; i++)
+                for (j = 0; j <= i; j++) {
+                    s = 0.0;
+                    for (d = 0; d < HD; d++)
+                        s += dtp[(size_t)i * D + off + d] *
+                             rgq[(size_t)j * 3 * D + 2 * D + off + d];
+                    dat[((size_t)hh * n + i) * n + j] = s;
+                }
+            for (j = 0; j < n; j++)
+                for (d = 0; d < HD; d++) {
+                    s = 0.0;
+                    for (i = j; i < n; i++)
+                        s += rgat[((size_t)hh * n + i) * n + j] *
+                             dtp[(size_t)i * D + off + d];
+                    dq[(size_t)j * 3 * D + 2 * D + off + d] = s;
+                }
 
-        /* ⑩ dq / dk：q 在 0..D-1，k 在 D..2D-1 */
-        for (i = 0; i < n; i++) {
-            for (d = 0; d < D; d++) {
+            /* ⑨ softmax 反向（causal：j 只到 i），顺手把 scale 并进去 */
+            for (i = 0; i < n; i++) {
                 s = 0.0;
                 for (j = 0; j <= i; j++)
-                    s += dat[(size_t)i * n + j] * rgq[(size_t)j * 3 * D + D + d];
-                dq[(size_t)i * 3 * D + d] += s;
+                    s += rgat[((size_t)hh * n + i) * n + j] *
+                         dat[((size_t)hh * n + i) * n + j];
+                for (j = 0; j <= i; j++)
+                    dat[((size_t)hh * n + i) * n + j] =
+                        rgat[((size_t)hh * n + i) * n + j] *
+                        (dat[((size_t)hh * n + i) * n + j] - s) * scale;
             }
-        }
-        for (j = 0; j < n; j++) {
-            for (d = 0; d < D; d++) {
-                s = 0.0;
-                for (i = j; i < n; i++)
-                    s += dat[(size_t)i * n + j] * rgq[(size_t)i * 3 * D + d];
-                dq[(size_t)j * 3 * D + D + d] += s;
-            }
+
+            /* ⑩ dq / dk：q 在 0..HD-1，k 在 D..D+HD-1，v 在 2D..2D+HD-1 */
+            for (i = 0; i < n; i++)
+                for (d = 0; d < HD; d++) {
+                    s = 0.0;
+                    for (j = 0; j <= i; j++)
+                        s += dat[((size_t)hh * n + i) * n + j] *
+                             rgq[(size_t)j * 3 * D + D + off + d];
+                    dq[(size_t)i * 3 * D + off + d] += s;
+                }
+            for (j = 0; j < n; j++)
+                for (d = 0; d < HD; d++) {
+                    s = 0.0;
+                    for (i = j; i < n; i++)
+                        s += dat[((size_t)hh * n + i) * n + j] *
+                             rgq[(size_t)i * 3 * D + off + d];
+                    dq[(size_t)j * 3 * D + D + off + d] += s;
+                }
         }
 
         /* ⑪ qkv = a1 @ W + ab → da1 进 da */
@@ -1985,7 +2012,8 @@ static int bs_wr(FILE *f, const void *p, size_t n)
 int bpstd_export(const char *dir)
 {
     typedef struct { char nm[64]; int n0, n1; const void *src; int zero; int q20; } bt_t;
-    bt_t T[128];
+    /* 张量数 = 4 个全局 + 每层 12 个；按 BS_SZ_L 算，写死 128 装不进 12 层 */
+    bt_t T[4 + BS_SZ_L * 12];
     int k = 0, l, i;
     char path[512];
     char *hdr;
@@ -2014,29 +2042,29 @@ int bpstd_export(const char *dir)
     for (l = 0; l < (int)BS_SZ_L; l++) {
         const int D = (int)BP_EMB, FF = (int)BP_FF;
         char nm[64];
-        snprintf(nm, sizeof(nm), "transformer.h.%d.ln_1.weight", l);
+        snprintf(nm, sizeof(nm), "h.%d.ln_1.weight", l);
         BS_ADD(nm, D, 0, bs_ln1w + (size_t)l * D, 0, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.ln_1.bias", l);
+        snprintf(nm, sizeof(nm), "h.%d.ln_1.bias", l);
         BS_ADD(nm, D, 0, bs_ln1b + (size_t)l * D, 0, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.attn.c_attn.weight", l);
+        snprintf(nm, sizeof(nm), "h.%d.attn.c_attn.weight", l);
         BS_ADD(nm, D, 3 * D, bs_aw + (size_t)l * D * 3 * D, 0, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.attn.c_attn.bias", l);
+        snprintf(nm, sizeof(nm), "h.%d.attn.c_attn.bias", l);
         BS_ADD(nm, 3 * D, 0, bs_ab + (size_t)l * 3 * D, 0, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.attn.c_proj.weight", l);
+        snprintf(nm, sizeof(nm), "h.%d.attn.c_proj.weight", l);
         BS_ADD(nm, D, D, bs_wo + (size_t)l * D * D, 0, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.attn.c_proj.bias", l);
+        snprintf(nm, sizeof(nm), "h.%d.attn.c_proj.bias", l);
         BS_ADD(nm, D, 0, bs_aob + (size_t)l * D, 0, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.ln_2.weight", l);
+        snprintf(nm, sizeof(nm), "h.%d.ln_2.weight", l);
         BS_ADD(nm, D, 0, bs_ln2w + (size_t)l * D, 0, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.ln_2.bias", l);
+        snprintf(nm, sizeof(nm), "h.%d.ln_2.bias", l);
         BS_ADD(nm, D, 0, bs_ln2b + (size_t)l * D, 0, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.mlp.c_fc.weight", l);
+        snprintf(nm, sizeof(nm), "h.%d.mlp.c_fc.weight", l);
         BS_ADD(nm, D, FF, bs_fw + (size_t)l * D * FF, 0, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.mlp.c_fc.bias", l);
+        snprintf(nm, sizeof(nm), "h.%d.mlp.c_fc.bias", l);
         BS_ADD(nm, FF, 0, bs_fb + (size_t)l * FF, 0, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.mlp.c_proj.weight", l);
+        snprintf(nm, sizeof(nm), "h.%d.mlp.c_proj.weight", l);
         BS_ADD(nm, FF, D, bs_pw + (size_t)l * FF * D, 0, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.mlp.c_proj.bias", l);
+        snprintf(nm, sizeof(nm), "h.%d.mlp.c_proj.bias", l);
         BS_ADD(nm, D, 0, bs_pb + (size_t)l * D, 0, 0);
     }
     BS_ADD("transformer.ln_f.weight", (int)BP_EMB, 0, bs_lnfw, 0, 0);
@@ -2266,6 +2294,14 @@ static int st_scan(const char *hdr, const char *name, int *n0, int *n1,
 
     snprintf(pat, sizeof(pat), "\"%s\"", name);
     p = strstr(hdr, pat);
+    if (!p) {
+        /*
+         * 两种存法都要认：官方仓库的那份带 transformer. 前缀，
+         * 由 pytorch_model.bin 直接转出来的那份把前缀剥了（键就是 h.0....）。
+         */
+        snprintf(pat, sizeof(pat), "\"transformer.%s\"", name);
+        p = strstr(hdr, pat);
+    }
     if (!p)
         return 0;
     p = strstr(p, "\"shape\":[");
@@ -2366,39 +2402,48 @@ int bp_std_load(const char *dir)
         }                                                               \
     } while (0)
 
-    ST_F(bs_wte, "transformer.wte.weight", BP_OUT, (int)BP_EMB);
-    ST_F(bs_wpe, "transformer.wpe.weight", BP_CTX, (int)BP_EMB);
+    ST_F(bs_wte, "wte.weight", BP_OUT, (int)BP_EMB);
+    /*
+     * 位置表：别人的长度是 n_positions（gpt2 是 1024），我们的窗只有 BP_CTX 行，
+     * 只取前 BP_CTX 行。写死按 (BP_CTX, D) 匹配会让整张表装不进来。
+     */
+    if (st_scan(hdr, "wpe.weight", &n0, &n1, &o0, &o1) &&
+        n1 == (int)BP_EMB && n0 >= (int)BP_CTX &&
+        (size_t)(o1 - o0) >= (size_t)BP_CTX * BP_EMB * sizeof(float)) {
+        memcpy(bs_wpe, buf + base + o0, (size_t)BP_CTX * BP_EMB * sizeof(float));
+        got++;
+    }
 
     for (l = 0; l < (int)BS_SZ_L; l++) {
         const int D = (int)BP_EMB, FF = (int)BP_FF;
         char nm[64];
-        snprintf(nm, sizeof(nm), "transformer.h.%d.ln_1.weight", l);
+        snprintf(nm, sizeof(nm), "h.%d.ln_1.weight", l);
         ST_F(bs_ln1w + (size_t)l * D, nm, D, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.ln_1.bias", l);
+        snprintf(nm, sizeof(nm), "h.%d.ln_1.bias", l);
         ST_F(bs_ln1b + (size_t)l * D, nm, D, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.attn.c_attn.weight", l);
+        snprintf(nm, sizeof(nm), "h.%d.attn.c_attn.weight", l);
         ST_F(bs_aw + (size_t)l * D * 3 * D, nm, D, 3 * D);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.attn.c_attn.bias", l);
+        snprintf(nm, sizeof(nm), "h.%d.attn.c_attn.bias", l);
         ST_F(bs_ab + (size_t)l * 3 * D, nm, 3 * D, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.attn.c_proj.weight", l);
+        snprintf(nm, sizeof(nm), "h.%d.attn.c_proj.weight", l);
         ST_F(bs_wo + (size_t)l * D * D, nm, D, D);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.attn.c_proj.bias", l);
+        snprintf(nm, sizeof(nm), "h.%d.attn.c_proj.bias", l);
         ST_F(bs_aob + (size_t)l * D, nm, D, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.ln_2.weight", l);
+        snprintf(nm, sizeof(nm), "h.%d.ln_2.weight", l);
         ST_F(bs_ln2w + (size_t)l * D, nm, D, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.ln_2.bias", l);
+        snprintf(nm, sizeof(nm), "h.%d.ln_2.bias", l);
         ST_F(bs_ln2b + (size_t)l * D, nm, D, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.mlp.c_fc.weight", l);
+        snprintf(nm, sizeof(nm), "h.%d.mlp.c_fc.weight", l);
         ST_F(bs_fw + (size_t)l * D * FF, nm, D, FF);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.mlp.c_fc.bias", l);
+        snprintf(nm, sizeof(nm), "h.%d.mlp.c_fc.bias", l);
         ST_F(bs_fb + (size_t)l * FF, nm, FF, 0);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.mlp.c_proj.weight", l);
+        snprintf(nm, sizeof(nm), "h.%d.mlp.c_proj.weight", l);
         ST_F(bs_pw + (size_t)l * FF * D, nm, FF, D);
-        snprintf(nm, sizeof(nm), "transformer.h.%d.mlp.c_proj.bias", l);
+        snprintf(nm, sizeof(nm), "h.%d.mlp.c_proj.bias", l);
         ST_F(bs_pb + (size_t)l * D, nm, D, 0);
     }
-    ST_F(bs_lnfw, "transformer.ln_f.weight", (int)BP_EMB, 0);
-    ST_F(bs_lnfb, "transformer.ln_f.bias", (int)BP_EMB, 0);
+    ST_F(bs_lnfw, "ln_f.weight", (int)BP_EMB, 0);
+    ST_F(bs_lnfb, "ln_f.bias", (int)BP_EMB, 0);
 #undef ST_F
 #undef ST_Q
 

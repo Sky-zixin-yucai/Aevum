@@ -348,16 +348,37 @@ int bpe_load(const char *json, unsigned long n)
 
             while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t' || *p == ',')) p++;
             if (p >= end || *p == ']') break;
-            while (p < end && *p != '[') p++;
-            if (p >= end) break;
-            p++;
-            while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++;
-            al = js_str(&p, end, a, (int)sizeof a);
-            while (p < end && (*p == ' ' || *p == ',' || *p == '\n' ||
-                               *p == '\r' || *p == '\t')) p++;
-            bl = js_str(&p, end, b, (int)sizeof b);
-            while (p < end && *p != ']') p++;
-            if (p < end) p++;
+            if (*p == '"') {
+                /*
+                 * 官方 tokenizer.json 的 merges 是 "左边 右边" 这种单字符串，
+                 * 只有自己导出的那种才是 ["左边","右边"] 二元素数组。两种都要认。
+                 */
+                char s[1024];
+                int sl = js_str(&p, end, s, (int)sizeof s);
+                int cut = -1, t;
+
+                for (t = 0; t < sl; t++)
+                    if (s[t] == ' ') { cut = t; break; }
+                if (cut <= 0 || cut >= sl - 1) { rank++; continue; }
+                al = cut;
+                memcpy(a, s, (size_t)cut);
+                bl = sl - cut - 1;
+                memcpy(b, s + cut + 1, (size_t)bl);
+                a[al] = 0;
+                b[bl] = 0;
+                while (p < end && *p != ',' && *p != ']') p++;
+            } else {
+                while (p < end && *p != '[') p++;
+                if (p >= end) break;
+                p++;
+                while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++;
+                al = js_str(&p, end, a, (int)sizeof a);
+                while (p < end && (*p == ' ' || *p == ',' || *p == '\n' ||
+                                   *p == '\r' || *p == '\t')) p++;
+                bl = js_str(&p, end, b, (int)sizeof b);
+                while (p < end && *p != ']') p++;
+                if (p < end) p++;
+            }
             if (al < 1 || bl < 1) break;
             al = unmap(a, al, ab, 256);
             bl = unmap(b, bl, ab + al, 256);

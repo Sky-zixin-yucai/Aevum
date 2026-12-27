@@ -163,6 +163,10 @@ int bp_set(const void *in, mem_u32 n);
 #ifndef BP_FF
 #define BP_FF (4 * BP_EMB)  /* gpt2 的 intermediate，4 倍于 n_embd */
 #endif
+#ifndef BP_HEAD
+#define BP_HEAD 1           /* 标准层注意力头数；1 = 单头整宽，gpt2-small 是 12 */
+#endif
+
 
 /* 1 = 走标准稠密路径（默认），0 = 走老的切片路径。 */
 void bp_set_std(int on);
