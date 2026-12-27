@@ -6,11 +6,13 @@
 #   .\build.ps1 -What fresh        编 initbig 并跑一次，产出一份全新 .state（随机初值，不继承旧件）
 #   .\build.ps1 -What train         编 GPU 训练器（train.cu），产出 build\train12m.exe
 #   .\build.ps1 -What gram          生成 grammar\（手写三件 + 统计出来的 zh.auto），只出数据，不编代码
+#   .\build.ps1 -What bpe           编分词器自测，产出 build\bpe_test.exe
+#   .\build.ps1 -What standard      编标准层那一路（std_train / std_say / std_export / std_check）
 #   .\build.ps1 -What all           都来一遍
 #
 # 形状与词表只写在这一段：改宽度、改词表就改这里，别再靠记命令行。
 param(
-    [ValidateSet('driver', 'board', 'initbig', 'fresh', 'train', 'merge', 'langput', 'gram', 'all')][string]$What = 'driver',
+    [ValidateSet('driver', 'board', 'initbig', 'fresh', 'train', 'merge', 'langput', 'gram', 'bpe', 'standard', 'all')][string]$What = 'driver',
     [int]$Vocab = 50257,      # 子词表尺寸
     [int]$Hid = 3328,         # 12M 那份的隐藏宽度
     [int]$Dim = 128,          # 注意力/嵌入宽度
@@ -64,6 +66,17 @@ $langSources = @(
 )
 
 $shapeDefs = @("-DBP_HID=$Hid", "-DATT_DIM=$Dim", "-DATT_CTX=$Ctx", "-DBP_VOCAB=$Vocab")
+
+# 标准层（gpt2 形状）一整套的口径，跟上面 -Wide 的 12M 那套不是一回事：
+# 层数、FF 宽度由头文件默认推出来，这里只钉死 256/1024/9/64。
+$stdDefs = @("-DATT_DIM=256", "-DBP_VOCAB=$Vocab", "-DBP_LAYER=9",
+             "-DATT_CTX=$Ctx", "-DBP_HID=1024")
+$stdSources = @(
+    'src/kernel/common/memoria/lang.c'
+    'src/kernel/common/memoria/lang_att.c'
+    'src/kernel/common/memoria/project_math.c'
+    'src/kernel/common/memoria/bpe.c'
+)
 
 function Build-Driver {
     New-Item -ItemType Directory -Force -Path build | Out-Null
@@ -147,6 +160,27 @@ function Build-LangPut {
     "编好 build\langput.exe（langput <主件> <训练产物>）"
 }
 
+# 分词器自测：只吃 tokenizer.json，不需要模型。
+function Build-Bpe {
+    New-Item -ItemType Directory -Force -Path build | Out-Null
+    & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria `
+        tools\bpe_test.c src/kernel/common/memoria/bpe.c -o build\bpe_test.exe
+    if ($LASTEXITCODE -ne 0) { throw "编 bpe_test 失败，退出码 $LASTEXITCODE" }
+    "编好 build\bpe_test.exe  {0} 字节  （bpe_test <tokenizer.json>）" -f (Get-Item build\bpe_test.exe).Length
+}
+
+# 标准层那一路：形状固定按 gpt2，四个程序共用同一份 lang.c。
+function Build-Standard {
+    New-Item -ItemType Directory -Force -Path build | Out-Null
+    $defs = @("-fopenmp") + $stdDefs
+    foreach ($t in @('std_train', 'std_say', 'std_export', 'std_check')) {
+        & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria @defs `
+            "tools\$t.c" @stdSources -lm -o "build\$t.exe"
+        if ($LASTEXITCODE -ne 0) { throw "编 $t 失败，退出码 $LASTEXITCODE" }
+        "编好 build\{0}.exe  {1} 字节" -f $t, (Get-Item "build\$t.exe").Length
+    }
+}
+
 # grammar\ 不进版本库，但 driver 跑 --gram 要读它。手写源在 tools\gram\src\，
 # zh.auto 现场统计出来——别人克隆仓库后跑这一条就能得到自己那份。
 function Build-Gram {
@@ -169,5 +203,7 @@ switch ($What) {
     'merge'   { Build-Merge }
     'langput' { Build-LangPut }
     'gram'    { Build-Gram }
-    'all'     { Build-Driver; Build-InitBig; Build-Train; Build-Merge; Build-LangPut; Build-Gram }
+    'bpe'     { Build-Bpe }
+    'standard' { Build-Standard }
+    'all'     { Build-Driver; Build-InitBig; Build-Train; Build-Merge; Build-LangPut; Build-Gram; Build-Bpe; Build-Standard }
 }

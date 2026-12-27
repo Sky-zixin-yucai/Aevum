@@ -183,6 +183,9 @@ int bp_std_load(const char *dir);
 void   bps_grad_zero(void);
 double bps_back_step(const unsigned short *ctx, int base, unsigned int target,
                      int win);
+
+/* 只前向：第 base 位的 logits（float，未量化）。返回写入个数，失败 0。 */
+int    bps_forward(const unsigned short *ctx, int base, float *out, int cap);
 double bps_apply(double lr, double clip);
 void   bpstd_print_grad(const unsigned short *ctx);
 

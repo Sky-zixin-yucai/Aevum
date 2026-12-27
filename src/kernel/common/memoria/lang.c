@@ -1764,6 +1764,29 @@ double bps_back_step(const unsigned short *ctx, int base, unsigned int target,
 }
 
 /*
+ * 只前向，不要梯度：把第 base 位的 logits 以 float 交出去（没量化）。
+ * 生成与别人侧核对都走这条；base 与 bp_run 同口径，窗里第几位当末位。
+ */
+int bps_forward(const unsigned short *ctx, int base, float *out, int cap)
+{
+    double *tmp;
+    int i;
+
+    if (!bs_ln1w) bs_alloc();
+    if (!ctx || !out || cap < BP_OUT) return 0;
+    if (base < 0) base = 0;
+    if (base > (int)BP_CTX - 1) base = (int)BP_CTX - 1;
+    tmp = (double *)malloc(sizeof(double) * (size_t)BP_OUT);
+    if (!tmp) return 0;
+    bp_put(ctx);
+    bps_run(base, ctx);
+    bps_logits_row(base, tmp);
+    for (i = 0; i < BP_OUT; i++) out[i] = (float)tmp[i];
+    free(tmp);
+    return BP_OUT;
+}
+
+/*
  * 梯度更新：全局范数裁剪后做一步 SGD，写回 14 张 float 表与两张 Q20 表。
  * 不用 Adam：词嵌入 1288 万个数，Adam 要再加两份 8 字节状态 ≈ 206 MB，
  * 而标准层每次前向本来就慢，先要的是"能降"，不是"降得快"。

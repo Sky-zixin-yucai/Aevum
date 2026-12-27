@@ -4,7 +4,11 @@
  * 复用 lang.c 里同一份标准层（bps_run / bps_back / bps_apply），不另写模型：
  * 读 .state 或随机起、按窗取语料、逐窗整窗算损失、SGD 一步、定期落盘。
  *
- *   std_train <state|-> <corpus.u16> <steps> <lr> [clip] [save_every] [out]
+ *   std_train <state|-> <corpus> <steps> <lr> [clip] [save_every] [out] [tok]
+ *
+ * 语料吃两种：`.u16` 是已切好的词元流（每 token 两个字节）；
+ * 其余按 UTF-8 文本处理，先用内核侧 BPE 切一遍再训，
+ * tokenizer.json 路径取最后一个参数，不给就用 dist 下那份。
  *
  * 这里的用途是把链路跑通并看损失降不降；GPU 那条腿还没接，先不假装它快。
  */
@@ -13,8 +17,13 @@
 #include <string.h>
 #include <math.h>
 #include "lang.h"
+#include "bpe.h"
 
 static unsigned int g_rng = 20261227u;
+
+/* 文本语料编码后的 id 流；走 .u16 时保持为空。 */
+static unsigned short *g_ids;
+static long g_nids;
 
 static unsigned int rnd(void)
 {
@@ -41,6 +50,64 @@ static unsigned char *slurp(const char *p, long *pn)
     return b;
 }
 
+static int is_u16_name(const char *p)
+{
+    size_t l = strlen(p);
+
+    return l > 4 && strcmp(p + l - 4, ".u16") == 0;
+}
+
+/* 文本 -> id 流：读 tokenizer.json 装进 BPE，再把整篇切一遍。 */
+static int load_text_corpus(const char *path, const char *tok)
+{
+    long n = 0, tn = 0;
+    unsigned char *b = slurp(path, &n);
+    unsigned char *tj;
+    long cap;
+    int got;
+
+    if (!b) {
+        fprintf(stderr, "cannot read text %s\n", path);
+        return 0;
+    }
+    tj = slurp(tok, &tn);
+    if (!tj) {
+        fprintf(stderr, "cannot read tokenizer %s\n", tok);
+        free(b);
+        return 0;
+    }
+    if (bpe_load((const char *)tj, (unsigned long)tn) != 0) {
+        fprintf(stderr, "tokenizer rejected (%ld bytes)\n", tn);
+        free(tj);
+        free(b);
+        return 0;
+    }
+    free(tj);
+
+    cap = n;                            /* 每个字节最多出一个 token */
+    g_ids = (unsigned short *)malloc((size_t)cap * sizeof(unsigned short));
+    if (!g_ids) {
+        free(b);
+        return 0;
+    }
+    got = bpe_encode((const char *)b, (int)n, g_ids, (int)cap);
+    free(b);
+    if (got <= 0) {
+        fprintf(stderr, "encode failed: %d\n", got);
+        free(g_ids);
+        g_ids = 0;
+        return 0;
+    }
+    g_nids = got;
+    printf("text ok: %ld bytes -> %ld tokens (vocab %d, merges %d)\n",
+           n, g_nids, bpe_size(), bpe_merges());
+    if (g_nids <= BP_CTX) {
+        fprintf(stderr, "text too short: %ld tokens, need > %d\n", g_nids, BP_CTX);
+        return 0;
+    }
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     const char *state = argc > 1 ? argv[1] : "-";
@@ -50,14 +117,17 @@ int main(int argc, char **argv)
     double clip = argc > 5 ? atof(argv[5]) : 1.0;
     long save_every = argc > 6 ? atol(argv[6]) : 0;
     const char *out = argc > 7 ? argv[7] : "std_out";
+    const char *tok = argc > 8 ? argv[8] : "dist\\corpus\\bpe50257\\tokenizer.json";
     unsigned short ctx[BP_CTX];
-    FILE *fp;
-    long ntok, i;
+    FILE *fp = NULL;
+    long ntok = 0;
+    long i;
     double acc = 0.0;
     int seen = 0;
 
     if (!corpus) {
-        fprintf(stderr, "usage: std_train <state|-> <corpus.u16> <steps> <lr> [clip] [save_every] [out]\n");
+        fprintf(stderr, "usage: std_train <state|-> <corpus> <steps> <lr> "
+                        "[clip] [save_every] [out] [tokenizer.json]\n");
         return 1;
     }
 
@@ -80,18 +150,32 @@ int main(int argc, char **argv)
         printf("fresh init\n");
     }
 
-    fp = fopen(corpus, "rb");
-    if (!fp) { fprintf(stderr, "cannot read corpus\n"); return 1; }
-    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return 1; }
-    ntok = ftell(fp) / 2;
-    if (ntok <= BP_CTX) { fclose(fp); return 1; }
+    if (is_u16_name(corpus)) {
+        fp = fopen(corpus, "rb");
+        if (!fp) { fprintf(stderr, "cannot read corpus\n"); return 1; }
+        if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return 1; }
+        ntok = ftell(fp) / 2;
+        if (ntok <= BP_CTX) {
+            fprintf(stderr, "corpus too short: %ld tokens\n", ntok);
+            fclose(fp);
+            return 1;
+        }
+    } else if (!load_text_corpus(corpus, tok)) {
+        return 1;
+    }
 
     for (i = 0; i < steps; i++) {
-        long off = (long)(rnd() % (unsigned)(ntok - BP_CTX));
+        long off;
         double loss;
 
-        if (fseek(fp, off * 2, SEEK_SET) != 0) break;
-        if (fread(ctx, sizeof(unsigned short), BP_CTX, fp) != (size_t)BP_CTX) break;
+        if (g_ids) {
+            off = (long)(rnd() % (unsigned)(g_nids - BP_CTX));
+            memcpy(ctx, g_ids + off, sizeof ctx);
+        } else {
+            off = (long)(rnd() % (unsigned)(ntok - BP_CTX));
+            if (fseek(fp, off * 2, SEEK_SET) != 0) break;
+            if (fread(ctx, sizeof(unsigned short), BP_CTX, fp) != (size_t)BP_CTX) break;
+        }
 
         bps_grad_zero();
         loss = bps_back_step(ctx, BP_CTX - 1, ctx[BP_CTX - 1], 1);
@@ -120,7 +204,7 @@ int main(int argc, char **argv)
             free(b);
         }
     }
-    fclose(fp);
+    if (fp) fclose(fp);
 
     if (save_every <= 0) {
         unsigned n = bp_size();
