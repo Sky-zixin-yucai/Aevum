@@ -43,6 +43,8 @@ archive/backend-python/monitor/build/
 *.safetensors
 *.ckpt
 checkpoint*/
+# 本地模型档与训练日志：只在工作机，不进版本库
+/models/
 build/trainer.out.log
 build/trainer.err.log
 build/training_metrics.jsonl
