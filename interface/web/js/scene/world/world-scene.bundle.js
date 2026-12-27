@@ -43,6 +43,11 @@
   var FOV = 56 * Math.PI / 180;
   var TERRAIN_SIZE = 200;
   var WATER_LEVEL = -3.2;
+  /* 地形体素化：地面不用这张平滑三角网，改用 0.5 米方块一级一级抬上来。
+     范围就是核心区整块 200×200 米（±100 米 / ±200 格，625 个区块），
+     再往外是流式地形，靠雾收边。开关一关就退回三角网，别的都不用改。 */
+  var VOXEL_TERRAIN = true;
+  var VOXEL_BOUNDS = { x0: -200, x1: 199, z0: -200, z1: 199 };
   /* 平原模式：不要山、不要湖、不要树、不要草，只留一块长得没有边的地。
      由页面在加载本脚本之前声明 window.AEVUM_WORLD_PLAIN = true。 */
   var PLAIN = !!window.AEVUM_WORLD_PLAIN;
@@ -158,7 +163,10 @@
     'in vec3 aPos; in vec3 aNormal; in vec3 aColor;\n' +
     'uniform mat4 uViewProj; uniform mat4 uModel;\n' +
     'out vec3 vNormal; out vec3 vColor; out vec3 vWorld;\n' +
-    'void main(){ vec4 wp=uModel*vec4(aPos,1.0); vNormal=aNormal; vColor=aColor; vWorld=wp.xyz; gl_Position=uViewProj*wp; }',
+    'void main(){ vec4 wp=uModel*vec4(aPos,1.0);\n' +
+    '  float vedge = max(abs(wp.x), abs(wp.z));\n' +
+    '  wp.y -= (1.0 - smoothstep(96.0, 100.0, vedge)) * ' + (VOXEL_TERRAIN ? '10.0' : '0.0') + ';\n' +
+    '  vNormal=aNormal; vColor=aColor; vWorld=wp.xyz; gl_Position=uViewProj*wp; }',
     '#version 300 es\n' +
     'precision highp float;\n' +
     'float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }\n' +
@@ -1113,16 +1121,24 @@
     selectBlock((i + delta + solidOrder.length) % solidOrder.length);
   }
 
-  /* 左键：挖掉准星指着的那一格。 */
+  /* 左键：挖掉准星指着的那一格。方块一块一块挖，泥土地也一样一块一块挖，
+     一直挖到基岩为止 —— 不整片塌，也不给“铲一下去一层”。 */
   function digBlock() {
-    if (!solidSource || typeof solidSource.unset !== 'function') return;
+    if (!solidSource) return;
     var hit = pickSolid();
     if (!hit) { addSystemLine('准星没指到方块'); return; }
-    if (hit.ground) { addSystemLine('草地还不是方块，挖不了；先往上放一块'); return; }
     var before = solidSource.get ? solidSource.get(hit.x, hit.y, hit.z) : null;
-    if (!before) return;
-    solidSource.unset(hit.x, hit.y, hit.z);
-    addSystemLine('挖掉 ' + blockLabel(before) + ' @' + hit.x + ',' + hit.y + ',' + hit.z);
+    if (before) {
+      solidSource.unset(hit.x, hit.y, hit.z);
+      addSystemLine('挖掉 ' + blockLabel(before) + ' @' + hit.x + ',' + hit.y + ',' + hit.z);
+      return;
+    }
+    /* 不是方块，就是地形。地形只读，挖掉记在 dug 里，服务器存成 air。 */
+    if (typeof solidSource.dig === 'function' && solidSource.dig(hit.x, hit.y, hit.z)) {
+      addSystemLine('挖掉泥土 @' + hit.x + ',' + hit.y + ',' + hit.z);
+      return;
+    }
+    addSystemLine('这里挖不动了（到底或者本来就没东西）');
   }
 
   /* 右键：贴着被打中的那一面，往外放一格。
@@ -1135,6 +1151,11 @@
     var y = hit.ground ? hit.y : hit.y + hit.ny;
     var z = hit.ground ? hit.z : hit.z + hit.nz;
     if (solidSource.solid && solidSource.solid(x, y, z)) return;
+    /* 目标格是土就把这块土挖掉，方块占这一格——不然贴着坡放会插进地里。 */
+    if (typeof solidSource.dig === 'function' && typeof solidSource.terrainSolid === 'function' &&
+        solidSource.terrainSolid(x, y, z)) {
+      solidSource.dig(x, y, z);
+    }
     /* 别把方块塞进自己身上：新格中心离眼睛太近就拒绝。 */
     var c = solidSource.centerOf(x, y, z);
     var dx = c[0] - eye[0], dy = c[1] - eye[1], dz = c[2] - eye[2];
@@ -1210,6 +1231,18 @@
     if (!solidSource || typeof solidSource.allChunks !== 'function') return null;
     if (solidSource.types) solidTypes = solidSource.types;
     if (solidSource.order && solidSource.order.length) solidOrder = solidSource.order;
+    /* 把高度图交给方块层：它按 0.5 米格子采样，抬成台阶地面。
+       world 可能还没建好，包一层判断，别让初始化顺序决定能不能跑。 */
+    if (VOXEL_TERRAIN) {
+      solidSource.heightFn = function (gx, gz) {
+        if (!world || !world.terrain) return 0;
+        return streamHeightAt(world.terrain, gx * 0.5, gz * 0.5);
+      };
+      solidSource.voxelBounds = VOXEL_BOUNDS;
+    } else {
+      solidSource.heightFn = null;
+      solidSource.voxelBounds = null;
+    }
     publishBlocks();
     var list = solidSource.allChunks();
     for (var i = 0; i < list.length; i += 1) {
@@ -1246,7 +1279,22 @@
   function groundHeightAt(x, z) {
     if (!world || !world.terrain || typeof world.terrain.getHeight !== 'function') return null;
     var h = streamHeightAt(world.terrain, x, z);
-    return (typeof h === 'number' && isFinite(h)) ? h : null;
+    if (typeof h !== 'number' || !isFinite(h)) return null;
+    /* 方块层铺了地面的话，脚要踩在方块顶面，不是高度图上那个平滑值；
+       不然人会陷进台阶半格。方块那层知道自己哪几格被挖了，
+       所以坑要问它，不能自己拿 ceil(h/0.5) 蒙。 */
+    if (VOXEL_TERRAIN) {
+      var vgx = Math.floor(x / 0.5), vgz = Math.floor(z / 0.5);
+      if (vgx >= VOXEL_BOUNDS.x0 && vgx <= VOXEL_BOUNDS.x1 &&
+          vgz >= VOXEL_BOUNDS.z0 && vgz <= VOXEL_BOUNDS.z1) {
+        if (solidSource && typeof solidSource.groundAt === 'function') {
+          var vg = solidSource.groundAt(x, z);
+          if (typeof vg === 'number') return vg;
+        }
+        return Math.ceil(h / 0.5) * 0.5;
+      }
+    }
+    return h;
   }
 
   function pickGround(origin, dir, maxDist) {
@@ -1301,7 +1349,10 @@
     if (solidSource && typeof solidSource.pick === 'function') {
       cellHit = solidSource.pick(eye[0], eye[1], eye[2], dir[0], dir[1], dir[2], 5);
     }
-    var groundHit = pickGround(eye, dir, 5);
+    /* 地面已经是方块了，就不再拿高度图去蹭：地形格自己会被 pick 命中。
+       两套同时开着的话高度图那套永远更近，准星永远停在“草地”上，挖不下去。 */
+    var voxelGround = !!(VOXEL_TERRAIN && solidSource && solidSource.heightFn);
+    var groundHit = voxelGround ? null : pickGround(eye, dir, 5);
     solidPick = (groundHit && (!cellHit || groundHit.dist < cellHit.dist)) ? groundHit : cellHit;
     /* 选中框交给页面用 DOM 画：只把“打中多远”报出去，屏幕正中那块由 CSS 负责。
        引擎里新建 mesh 在运行期画不出来（共享 buffer 管理器的问题），不值得为一条框去趟这坑。 */
@@ -3316,13 +3367,29 @@
         charYaw = camYaw + Math.PI;
       }
     }
+    /* 一格台阶：canWalkAt 已经确认抬脚 STEP 能过，这里把脚真的抬到不撞为止。
+       抬脚只在这里做，不放进 supportAt——支撑面只回答"脚下有什么"，
+       混进"能迈多高"之后，跳跃时头顶那一格也会被当成落脚点，
+       三米高的台一跳就上去了。 */
+    if (moved && solidSource && typeof solidSource.boxHits === 'function') {
+      var lift = (solidSource.step || 0.62);
+      while (lift > 0 && solidSource.boxHits(charPos[0], charPos[1], charPos[2], PLAYER_HALF, PLAYER_HEIGHT)) {
+        charPos[1] += 0.05;
+        lift -= 0.05;
+      }
+    }
     /* 支撑面：脚下最高的实心顶面（盒子压到的每一列都查）。挖穿了就退回地形高度，
        所以挖掉自己脚下那格会真的掉下去，不是浮着。 */
     var supportY = null;
     if (solidSource && typeof solidSource.supportAt === 'function') {
       supportY = solidSource.supportAt(charPos[0], charPos[2], charPos[1], PLAYER_HALF);
     }
-    if (supportY === null) supportY = streamHeightAt(world.terrain, charPos[0], charPos[2]);
+    if (supportY === null) {
+      /* 兜底也要问方块层：坑里没有"脚下一格"可踩时如果退回平滑高度图，
+         人会瞬间被抬回坑口那个平面，看着像滑出坑底。 */
+      var gh = groundHeightAt(charPos[0], charPos[2]);
+      supportY = (typeof gh === 'number') ? gh : streamHeightAt(world.terrain, charPos[0], charPos[2]);
+    }
 
     /* 起跳：只有踩着地才行，空中不给第二次。 */
     if (keys.Space && grounded) {

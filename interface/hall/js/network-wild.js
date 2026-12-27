@@ -121,6 +121,17 @@
     /* 还没上报的改动。玩家没有存档这回事，但服务器要留着这份记录，
        所以每一格改动都记一笔，页面定时取走发给服务器。 */
     this.ops = [];
+    /* 地形体素化的两个入口，由引擎注进来（引擎才有那张高度图）：
+         heightFn(格x, 格z) -> 该列地面高度（米）
+         voxelBounds {x0,x1,z0,z1} -> 只在这一片格子里出地形
+       两个都为 null 时，这个文件的行为和以前一模一样。 */
+    this.heightFn = null;
+    this.voxelBounds = null;
+    /* 被挖掉的地形格："x,y,z"。地形本身不进 cells（十六万列存不下），
+       只有被挖过的才记一笔，所以这个集合平时是空的，挖一个长一个。
+       记录跟方块走同一条路：序列化成 cells 里的一条 "air"，
+       服务器不用认识它，照样按 {"x,y,z": 类型} 存。 */
+    this.dug = new Set();
   }
 
   /* 标脏：一格动了，本块要重建；贴在块边上还要带上旁边那块，
@@ -199,6 +210,9 @@
   World.prototype.serialize = function () {
     var cells = {};
     this.cells.forEach(function (type, k) { cells[k] = type; });
+    /* 挖掉的地形折进同一张表，标成 air：服务器只认“这格当前是什么”，
+       不需要为地形单开一个字段。 */
+    this.dug.forEach(function (k) { cells[k] = 'air'; });
     return { unit: UNIT, count: this.blockCount, cells: cells };
   };
 
@@ -215,11 +229,18 @@
     var n = 0;
     Object.keys(data.cells).forEach(function (k) {
       var t = data.cells[k];
-      if (!t || !TYPES[t]) return;
       var p = String(k).split(',');
       if (p.length !== 3) return;
       var x = parseInt(p[0], 10), y = parseInt(p[1], 10), z = parseInt(p[2], 10);
       if (!isFinite(x) || !isFinite(y) || !isFinite(z)) return;
+      /* air 不是方块，是“这块地形被挖掉了”。它不进 cells，
+         进 dug，不然它会当成一种实心材料参与碰撞和面剔除。 */
+      if (t === 'air') {
+        self.dug.add(key(x, y, z));
+        self.dirty.add(chunkKey(chunkOf(x), chunkOf(z)));
+        return;
+      }
+      if (!t || !TYPES[t]) return;
       self.cells.set(key(x, y, z), t);
       self.blockCount += 1;
       var ck = x + ',' + z;
@@ -280,6 +301,47 @@
     var base = 0;
     var cells = this.cells;
 
+    /* 一片面带颜色推进去。地形层要按格号批量出面，跟方块那套内联写法
+       逻辑一样，抽出来省得写六遍。 */
+    function pushFace(fi, gx, gy, gz, lc, k) {
+      var pf = FACES[fi];
+      var pk = pf.s * k;
+      var pr = Math.min(1, lc[0] * pk);
+      var pg = Math.min(1, lc[1] * pk);
+      var pb = Math.min(1, lc[2] * pk);
+      var pxx = gx * UNIT, pyy = gy * UNIT, pzz = gz * UNIT;
+      for (var pi = 0; pi < 4; pi += 1) {
+        var pv = pf.v[pi];
+        positions.push(pxx + pv[0] * UNIT, pyy + pv[1] * UNIT, pzz + pv[2] * UNIT);
+        normals.push(pf.n[0], pf.n[1], pf.n[2]);
+        colors.push(pr, pg, pb);
+      }
+      indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+      base += 4;
+    }
+
+    /* 一片叶子：格内任意尺寸的小盒，六个面照常出，明暗跟着 FACES 走。
+       返回顶点数，调用处累加到 base。 */
+    function pushLeafBox(px, py, pz, sx, sy, sz, rgb, k) {
+      var n = 0;
+      for (var lf = 0; lf < 6; lf += 1) {
+        var lface = FACES[lf];
+        var ls = lface.s * k;
+        var lr = Math.min(1, rgb[0] * ls);
+        var lg = Math.min(1, rgb[1] * ls);
+        var lb = Math.min(1, rgb[2] * ls);
+        for (var li = 0; li < 4; li += 1) {
+          var lv = lface.v[li];
+          positions.push(px + lv[0] * sx * UNIT, py + lv[1] * sy * UNIT, pz + lv[2] * sz * UNIT);
+          normals.push(lface.n[0], lface.n[1], lface.n[2]);
+          colors.push(lr, lg, lb);
+        }
+        indices.push(base + n, base + n + 1, base + n + 2, base + n, base + n + 2, base + n + 3);
+        n += 4;
+      }
+      return n;
+    }
+
     cells.forEach(function (type, k) {
       var p = k.split(',');
       var x = +p[0], z = +p[2];
@@ -290,6 +352,46 @@
       /* 逐格 3% 的明暗差：纯顶点色没有贴图，整片一个色看着像塑料。
          按格取而不是按面取，一格的六个面还得是同一种材料。 */
       var grain = 1 + ((hash3(x, y, z) % 1000) / 1000 - 0.5) * 0.06;
+
+      /* 树叶不画整块立方体：先看哪几面朝空气，把一格拆成几片薄叶，
+         朝空气的那侧整体推出去形成毛刺，被完全包住的格子不画。
+         MC 的树叶是每个面贴同一张 2D 图，转角处对不上；这里靠邻接信息，
+         空隙在三维里是连续的，从侧面能看进去。 */
+      if (type === 'leaf') {
+        var exposed = 0, eox = 0, eoy = 0, eoz = 0;
+        for (var d = 0; d < 6; d += 1) {
+          var en = FACES[d].n;
+          if (!cells.has(key(x + en[0], y + en[1], z + en[2]))) {
+            exposed += 1;
+            eox += en[0]; eoy += en[1]; eoz += en[2];
+          }
+        }
+        if (exposed === 0) return;
+        /* 越靠外越碎：三个方向都透气的角格撒满十二片，贴着一面墙的八片。
+           片要小到像叶子（5~13 厘米），所以数量得多。 */
+        var tufts = exposed <= 2 ? 8 : (exposed <= 4 ? 10 : 12);
+        var em = Math.sqrt(eox * eox + eoy * eoy + eoz * eoz) || 1;
+        var bxp = (eox / em) * 0.10, byp = (eoy / em) * 0.10, bzp = (eoz / em) * 0.10;
+        for (var t = 0; t < tufts; t += 1) {
+          var ta = (hash3(x * 7 + t, y * 13 + t * 3, z * 11 + t * 5) % 1000) / 1000;
+          var tb = (hash3(x * 17 + t * 3, y * 3 + t * 7, z * 23 + t) % 1000) / 1000;
+          var tc = (hash3(x * 5 + t * 11, y * 19 + t * 2, z * 7 + t * 9) % 1000) / 1000;
+          /* 先按 2×3×2 的槽位摊开再抖，不然十二片会挤成一团 */
+          var gx = t % 2, gy = Math.floor(t / 2) % 3, gz = Math.floor(t / 6) % 2;
+          var ccx = 0.25 + gx * 0.5 + (ta - 0.5) * 0.46 + bxp;
+          var ccy = 0.20 + gy * 0.30 + (tb - 0.5) * 0.34 + byp;
+          var ccz = 0.25 + gz * 0.5 + (tc - 0.5) * 0.46 + bzp;
+          /* 横向 0.10~0.26 格（5~13 厘米），竖向压到 0.08~0.20 */
+          var tsx = 0.10 + ta * 0.16;
+          var tsy = 0.08 + tb * 0.12;
+          var tsz = 0.10 + tc * 0.16;
+          base += pushLeafBox(wx + (ccx - tsx * 0.5) * UNIT,
+                              wy + (ccy - tsy * 0.5) * UNIT,
+                              wz + (ccz - tsz * 0.5) * UNIT,
+                              tsx, tsy, tsz, def.color, grain * (0.86 + ta * 0.26));
+        }
+        return;
+      }
 
       for (var f = 0; f < 6; f += 1) {
         var face = FACES[f];
@@ -316,6 +418,112 @@
       }
     });
 
+    /* ---- 地形体素层 ---------------------------------------------------
+       地面不再交给引擎那张平滑三角网，改由这里按 0.5 米的格子抬成台阶。
+       高度还是从高度图采样（heightFn），地形形状一点没变，
+       变的只是"坡"变成"一级一级的台"。
+       地形只读：挖和放照旧进 cells；cells 里有方块的地形格直接让位，
+       所以房子和树是站在台阶上的，不会和地面打架。 */
+    var hfn = this.heightFn;
+    var vb = this.voxelBounds;
+    if (hfn && vb) {
+      var DIR_FACE = [0, 1, 4, 5];
+      var DIR_OPP = [1, 0, 3, 2, 5, 4];
+      var DIR_OX = [1, -1, 0, 0];
+      var DIR_OZ = [0, 0, 1, -1];
+      /* 颜色对齐现在这张草地的观感，不用 TYPES.grass：
+         那套色是给方块表看的，直接拿来比地面暗一截。 */
+      var C_TOP = [0.30, 0.60, 0.22];
+      var C_EDGE = [0.24, 0.40, 0.16];
+      var C_DIRT = [0.43, 0.31, 0.21];
+      var C_ROCK = [0.50, 0.50, 0.51];
+      var tgx0 = Math.max(x0, vb.x0), tgx1 = Math.min(x1, vb.x1);
+      var tgz0 = Math.max(z0, vb.z0), tgz1 = Math.min(z1, vb.z1);
+      var selfW = this;
+      /* 整个区块（带一圈边界）的顶面一次算完：每列要查自己加四个邻居，
+         逐次调 columnTop 就是 5×9 次采样；摊到网格上每格只采 9 次。 */
+      var WIN = CHUNK + 2;
+      var topGrid = new Int16Array(WIN * WIN);
+      for (var wi0 = 0; wi0 < WIN; wi0 += 1) {
+        for (var wj0 = 0; wj0 < WIN; wj0 += 1) {
+          topGrid[wi0 * WIN + wj0] = selfW.baseTop(x0 - 1 + wi0, z0 - 1 + wj0);
+        }
+      }
+      var localTop = function (lgx, lgz) {
+        var bt = topGrid[(lgx - x0 + 1) * WIN + (lgz - z0 + 1)];
+        if (!selfW.dug.size) return bt;
+        var ly = bt, lfl = bt - DEPTH;
+        while (ly > lfl && selfW.dug.has(key(lgx, ly, lgz))) ly -= 1;
+        return ly;
+      };
+      var localBase = function (lgx, lgz) {
+        return topGrid[(lgx - x0 + 1) * WIN + (lgz - z0 + 1)];
+      };
+      /* 这一列被挖掉了几层。顶面配色按这个数分层，不走 baseTop 相减——
+         挖过之后 baseTop 只是原始量化高度，跟真实顶面能否对上不该由它决定。 */
+      var localDig = function (lgx, lgz) {
+        if (!selfW.dug.size) return 0;
+        var bi = (lgx - x0 + 1) * WIN + (lgz - z0 + 1);
+        var by = topGrid[bi];
+        var ly = by, n = 0, lfl = by - DEPTH;
+        while (ly > lfl && selfW.dug.has(key(lgx, ly, lgz))) { ly -= 1; n += 1; }
+        return n;
+      };
+      for (var tgx = tgx0; tgx <= tgx1; tgx += 1) {
+        for (var tgz = tgz0; tgz <= tgz1; tgz += 1) {
+          /* 顶面取 ceil：方块顶永远不低于真实地面，
+             这样旧的三角网地形被整个盖在下面，不会从缝里冒出来。 */
+          var ttop = localTop(tgx, tgz);
+          /* 挖过的列，顶面已经在地表以下：从草变成土，再深变成石头。
+             不然挖两米深的坑底还是绿草，看着像一块地毯而不是一个坑。 */
+          var digd = localDig(tgx, tgz);
+          var topC = digd === 0 ? C_TOP : (digd <= 2 ? C_DIRT : C_ROCK);
+          /* 这一格已经被方块占了（房子地基、树干），地形让位 */
+          if (cells.has(key(tgx, ttop, tgz))) continue;
+          var tg = 1 + ((hash3(tgx, 97, tgz) % 1000) / 1000 - 0.5) * 0.10;
+          if (!cells.has(key(tgx, ttop + 1, tgz))) {
+            pushFace(2, tgx, ttop, tgz, topC, tg);
+          }
+          for (var td = 0; td < 4; td += 1) {
+            var nx = tgx + DIR_OX[td], nz = tgz + DIR_OZ[td];
+            var ntop = localTop(nx, nz);
+            /* 邻列不比本列低，这一面就是埋着的，不画 */
+            if (ntop >= ttop) continue;
+            var low = Math.max(ntop + 1, ttop - DEPTH + 1);
+            for (var ty = ttop; ty >= low; ty -= 1) {
+              if (cells.has(key(tgx, ty, tgz))) continue;
+              if (cells.has(key(nx, ty, nz))) continue;
+              var lay = ttop - ty;
+              /* 侧壁也跟着挖深分层：挖开的坑，最上面一层不是草边，是土。 */
+              var lc;
+              if (lay === 0) lc = digd === 0 ? C_EDGE : C_DIRT;
+              else lc = (digd + lay) <= 3 ? C_DIRT : C_ROCK;
+              pushFace(DIR_FACE[td], tgx, ty, tgz, lc, tg);
+            }
+          }
+        }
+      }
+      /* 掏进去的洞（横着挖）：那一格自己不出面，四周还是实心的邻居
+         要把朝向洞的那一面补上，不然看进去是一张空洞的皮。
+         竖着挖的情况上面的“列间侧面”已经盖住了。 */
+      if (this.dug.size) {
+        this.dug.forEach(function (dk) {
+          var dp = dk.split(',');
+          var dx = +dp[0], dy = +dp[1], dz = +dp[2];
+          if (dx < tgx0 || dx > tgx1 || dz < tgz0 || dz > tgz1) return;
+          for (var df = 0; df < 6; df += 1) {
+            var dn = FACES[df].n;
+            var mx = dx + dn[0], my = dy + dn[1], mz = dz + dn[2];
+            if (cells.has(key(mx, my, mz))) continue;
+            if (!selfW.terrainSolid(mx, my, mz)) continue;
+            var mlay = localTop(mx, mz) - my;
+            var mlc = mlay === 0 ? C_EDGE : (mlay === 1 ? C_DIRT : C_ROCK);
+            pushFace(DIR_OPP[df], mx, my, mz, mlc, 1);
+          }
+        });
+      }
+    }
+
     return {
       positions: positions,
       normals: normals,
@@ -333,6 +541,15 @@
       var p = k.split(',');
       seen.add(chunkKey(chunkOf(+p[0]), chunkOf(+p[2])));
     });
+    /* 地形铺到哪儿，那些区块就都得建出来：它们没有格子记录，
+       只靠 cells 遍历的话一个都不会出现。 */
+    if (this.heightFn && this.voxelBounds) {
+      var vbx0 = chunkOf(this.voxelBounds.x0), vbx1 = chunkOf(this.voxelBounds.x1);
+      var vbz0 = chunkOf(this.voxelBounds.z0), vbz1 = chunkOf(this.voxelBounds.z1);
+      for (var vcx = vbx0; vcx <= vbx1; vcx += 1) {
+        for (var vcz = vbz0; vcz <= vbz1; vcz += 1) seen.add(chunkKey(vcx, vcz));
+      }
+    }
     var out = [];
     seen.forEach(function (ck) {
       var parts = ck.split(',');
@@ -356,6 +573,66 @@
       out.push({ key: keys[i], cx: cx, cz: cz, data: this.buildChunk(cx, cz) });
     }
     return out;
+  };
+
+  /* ---- 地形（方块土地） ------------------------------------------------
+     地形不进 cells：十六万列 × 几十层存不下，也没必要——
+     它由高度图确定性算出来，只有被挖过的格子才留记录（dug）。
+     所以下面每个函数都是“现算 + 查 dug”，不占内存。 */
+
+  /* 一列最多能挖多深（层）。64 层 = 32 米，到底算基岩，再挖不动。 */
+  var DEPTH = 64;
+
+  /* 原始顶面层（不管挖没挖）。3×3 平均挡住量化乱跳。 */
+  World.prototype.baseTop = function (gx, gz) {
+    var hfn = this.heightFn;
+    if (!hfn) return 0;
+    var sum = 0;
+    for (var si = -1; si <= 1; si += 1) {
+      for (var sj = -1; sj <= 1; sj += 1) sum += hfn(gx + si, gz + sj);
+    }
+    return Math.ceil((sum / 9) / UNIT) - 1;
+  };
+
+  /* 这一列现在最高的实心层。先做 3×3 平均再量化：
+     直接对原始高度 ceil 的话，缓坡上整片地面都挤在同一个阈值附近，
+     相邻列会在两层之间乱跳，地面就成一片孤立的方块疙瘩，不是连续台阶。 */
+  World.prototype.columnTop = function (gx, gz) {
+    if (!this.heightFn) return null;
+    var top = this.baseTop(gx, gz);
+    if (!this.dug.size) return top;
+    var y = top;
+    var floor = top - DEPTH;
+    while (y > floor && this.dug.has(key(gx, y, gz))) y -= 1;
+    return y;
+  };
+
+  /* 这一格是不是实心地形（被挖空的格不算）。 */
+  World.prototype.terrainSolid = function (gx, gy, gz) {
+    if (!this.heightFn) return false;
+    var top = this.columnTop(gx, gz);
+    return gy <= top && gy > top - DEPTH;
+  };
+
+  /* 挖掉一格地形。已经到底就什么都不做，返回 false。 */
+  World.prototype.dig = function (x, y, z) {
+    if (!this.heightFn) return false;
+    var top = this.columnTop(x, z);
+    if (y > top || y <= top - DEPTH) return false;
+    if (!this.dug.add(key(x, y, z))) return false;
+    this._touch(x, z);
+    this.ops.push([x, y, z, 'air']);
+    return true;
+  };
+
+  /* 这一列脚下站多高（米，方块顶面）。引擎的站立判定问这里，
+     不是问高度图，不然挖了坑人还站在坑口。 */
+  World.prototype.groundAt = function (wx, wz) {
+    if (!this.heightFn) return null;
+    var gx = Math.floor(wx / UNIT), gz = Math.floor(wz / UNIT);
+    var top = this.columnTop(gx, gz);
+    if (top === null) return null;
+    return (top + 1) * UNIT;
   };
 
   /* ---- 回答站立问题 ---------------------------------------------------- */
@@ -395,43 +672,46 @@
      和任何实心格重叠就算撞上。e 让“正好贴着面”不算撞，
      不然站在格边会一直判定为卡住。 */
   World.prototype.boxHits = function (x, y, z, hw, h) {
-    if (!this.blockCount) return false;
     var e = 1e-4;
     var ix0 = Math.floor((x - hw) / UNIT), ix1 = Math.floor((x + hw - e) / UNIT);
     var iz0 = Math.floor((z - hw) / UNIT), iz1 = Math.floor((z + hw - e) / UNIT);
     var iy0 = Math.floor(y / UNIT), iy1 = Math.floor((y + h - e) / UNIT);
     for (var ix = ix0; ix <= ix1; ix += 1) {
       for (var iz = iz0; iz <= iz1; iz += 1) {
-        if (!this.columns.has(ix + ',' + iz)) continue;
         for (var iy = iy0; iy <= iy1; iy += 1) {
-          if (this.cells.has(key(ix, iy, iz))) return true;
+          if (this.solidAt(ix, iy, iz)) return true;
         }
       }
     }
     return false;
   };
 
-  /* 脚能踩到的最高面（米）。盒子压到的每一列都查，取最高那块，
-     所以站在台阶边缘不会掉，也不会半只脚陷进去。
-     抬高不超过 STEP 的才算能踩：一格 0.5 能上，两层 1.0 就得跳了。
-     没东西返回 null，让引擎退回地形高度。 */
+  /* 脚底踩着的那个面（米）。只看脚底及以下，不往上找——
+     往上找就等于"跳起来会被头顶的台面吸上去"，三米高的墙一跳就站上去了。
+     一格台阶的抬脚由引擎在移动时做，不归这里。 */
   World.prototype.supportAt = function (x, z, y, hw) {
     var e = 1e-4;
     var ix0 = Math.floor((x - hw) / UNIT), ix1 = Math.floor((x + hw - e) / UNIT);
     var iz0 = Math.floor((z - hw) / UNIT), iz1 = Math.floor((z + hw - e) / UNIT);
-    var top = Math.floor((y + STEP) / UNIT);
-    var reach = y + STEP + e;
+    var top = Math.floor(y / UNIT);
+    var reach = y + e;
     var best = null;
     for (var ix = ix0; ix <= ix1; ix += 1) {
       for (var iz = iz0; iz <= iz1; iz += 1) {
-        if (!this.columns.has(ix + ',' + iz)) continue;
-        for (var iy = top; iy >= top - 24; iy -= 1) {
-          if (this.cells.has(key(ix, iy, iz))) {
-            var surf = (iy + 1) * UNIT;
-            /* 高过抬脚的够不着——这一列当没踩到，别把人硬顶上去。 */
-            if (surf <= reach && (best === null || surf > best)) best = surf;
-            break;
-          }
+        /* 脚所在的那一格本身就是实心：人被挤进方块里面了（贴边、掉在半格上、
+           抬脚抬早了一帧都会），这时往下找永远找不到"脚下的面"，
+           结果是走不动、跳起来立刻撞头按回去，就是卡死。
+           这种情况把人顶到这一格的顶面，一格以内才算，别从深处把人拽上来。 */
+        if (this.solidAt(ix, top, iz)) {
+          var up = (top + 1) * UNIT;
+          if (up - y <= UNIT + e && (best === null || up > best)) best = up;
+          continue;
+        }
+        for (var iy = top - 1; iy >= top - 24; iy -= 1) {
+          if (!this.solidAt(ix, iy, iz)) continue;
+          var surf = (iy + 1) * UNIT;
+          if (surf <= reach && (best === null || surf > best)) best = surf;
+          break;
         }
       }
     }
@@ -439,6 +719,12 @@
   };
 
   /* ---- 射线拾取（DDA 走格子） ------------------------------------------ */
+
+  /* 这一格挡不挡射线：玩家放的方块，或没被挖掉的地形。 */
+  World.prototype.solidAt = function (gx, gy, gz) {
+    if (this.cells.has(key(gx, gy, gz))) return true;
+    return this.terrainSolid(gx, gy, gz);
+  };
 
   /* 从 (ox,oy,oz) 沿单位方向 (dx,dy,dz) 走，返回第一个实心格：
        { x, y, z, nx, ny, nz, dist }
@@ -468,7 +754,7 @@
     var t = 0;
 
     /* 起点已经在方块里（眼睛贴墙），直接算命中。 */
-    if (this.cells.has(key(ix, iy, iz))) {
+    if (this.solidAt(ix, iy, iz)) {
       return { x: ix, y: iy, z: iz, nx: 0, ny: 1, nz: 0, dist: 0 };
     }
 
@@ -484,7 +770,7 @@
         nx = 0; ny = 0; nz = -stepZ;
       }
       if (t > maxT) break;
-      if (this.cells.has(key(ix, iy, iz))) {
+      if (this.solidAt(ix, iy, iz)) {
         return { x: ix, y: iy, z: iz, nx: nx, ny: ny, nz: nz, dist: t * UNIT };
       }
     }

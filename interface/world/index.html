@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aevum · World</title>
+<link rel="stylesheet" href="css/world.css">
+</head>
+<body>
+  <!-- 世界画布：尺寸、矩阵、地形、水、植被全部由 engine 负责，这里只给一个容器 -->
+  <div class="world">
+    <canvas id="worldCanvas" width="1600" height="900"></canvas>
+  </div>
+
+  <!-- 角色画布：VRM 蒙皮由 engine/render/vrm 负责 -->
+  <canvas id="model" width="1600" height="900"></canvas>
+
+  <div class="hud">
+    <b id="liveState">BOOTING</b>
+    <span id="metaStat"></span>
+    <span id="metaSize">AUTO / WEBGL2</span>
+    <span id="metaSystems">WORLD 0</span>
+  </div>
+
+  <!-- 世界内其余面板：保留结构（引擎按 id 取），默认不显示 -->
+  <div class="world-controls" id="worldControls" hidden>
+    <div class="control-head"><span>WORLD CONTROL</span><span id="controlState">BOOTING</span></div>
+    <div class="control-group">
+      <div class="control-label"><span>TIME OF DAY</span><b id="timeLabel">--:--</b></div>
+      <input id="timeSlider" type="range" min="0" max="1439" step="1" value="1036">
+      <div class="control-chips" id="timeChips">
+        <button type="button" data-time="432">黎明</button>
+        <button type="button" data-time="720">正午</button>
+        <button type="button" data-time="1032">黄昏</button>
+        <button type="button" data-time="1296">夜晚</button>
+      </div>
+    </div>
+    <div class="control-group">
+      <div class="control-label"><span>WEATHER</span><b id="weatherLabel">--</b></div>
+      <div class="control-chips" id="weatherChips">
+        <button type="button" data-weather="clear">晴</button>
+        <button type="button" data-weather="cloudy">多云</button>
+        <button type="button" data-weather="rain">雨</button>
+        <button type="button" data-weather="storm">暴风雨</button>
+        <button type="button" data-weather="snow">雪</button>
+        <button type="button" data-weather="fog">雾</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="social-panel" id="socialPanel" hidden>
+    <div class="social-head">
+      <div><b>WORLD CHANNEL</b><span id="roomLabel">ROOM · world-lobby</span></div>
+      <span class="social-online" id="roomOnline">0 ONLINE</span>
+    </div>
+    <div class="identity-row">
+      <label for="nameInput">NAME</label>
+      <input id="nameInput" maxlength="20" placeholder="你的名字" autocomplete="off" aria-label="玩家名字">
+      <button type="button" id="nameApply">应用</button>
+    </div>
+    <div class="chat-log" id="chatLog" aria-live="polite"></div>
+    <form class="chat-form" id="chatForm" autocomplete="off">
+      <input id="chatInput" maxlength="200" placeholder="说点什么…" aria-label="世界聊天输入">
+      <button type="submit" id="chatSend">发送</button>
+    </form>
+    <div class="model-row">
+      <button type="button" id="modelPick">加载角色模型</button>
+      <span id="modelState">未加载角色</span>
+      <input type="file" id="modelFile" accept=".vrm,.zip,application/zip,application/octet-stream" hidden>
+    </div>
+  </div>
+
+  <div class="roam-hint" id="roamHint">WASD 走 · Shift 跑 · 鼠标拖动转视角 · 滚轮缩放</div>
+  <div class="player-tags" id="playerTags" aria-hidden="true"></div>
+
+  <div class="loading" id="loading"><div class="loading-text">地形 / 水 / 植被 / 模型</div><div class="bar"></div></div>
+
+  <!-- engine 世界管线（原样引用，顺序与 interface/web/world.html 一致） -->
+  <script src="/engine/math/math.js"></script>
+  <script src="/engine/character/skin/skin-system.js"></script>
+  <script src="/engine/graphics/gl/math.js"></script>
+  <script src="/engine/graphics/gl/skeleton.js"></script>
+  <script src="/engine/graphics/gl/animation.js"></script>
+  <script src="/engine/graphics/gl/physics.js"></script>
+  <script src="/engine/graphics/gl/interaction.js"></script>
+  <script src="/engine/graphics/gl/behavior.js"></script>
+  <script src="/engine/graphics/gl/pbr.js"></script>
+  <script src="/engine/graphics/gl/post.js"></script>
+  <script src="/engine/graphics/gl/shader.js"></script>
+  <script src="/engine/graphics/gl/index.js"></script>
+  <script src="/engine/graphics/extensions/gl-extensions.js"></script>
+  <script src="/engine/graphics/shaders/shader-geometry.js"></script>
+  <script src="/engine/graphics/textures/texture-buffer-pipeline.js"></script>
+  <script src="/engine/graphics/post/gl-compute-post.js"></script>
+  <script src="/engine/world/advanced/world-advanced.js"></script>
+  <script src="/engine/formats/gltf/glb.js"></script>
+  <script src="/engine/formats/gltf/gltf-accessor.js"></script>
+  <script src="/engine/formats/gltf/gltf-animation.js"></script>
+  <script src="/engine/formats/vrm/vrm.js"></script>
+  <script src="/engine/render/vrm/vrm-renderer.js"></script>
+  <script src="/engine/render/retarget/animation-retarget.js"></script>
+  <script src="/engine/world/pipeline/world-pipeline.js"></script>
+
+  <!-- 世界场景（绘制驱动、WASD 漫游、状态口） -->
+  <script src="/interface/web/js/scene/world/world-scene.bundle.js?v=4"></script>
+</body>
+</html>

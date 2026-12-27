@@ -82,7 +82,7 @@
   <script>window.AEVUM_WORLD_PLAIN = true;</script>
 
   <!-- 网络荒野：方块世界本体，只出顶点和碰撞答案，不碰 WebGL -->
-  <script src="js/network-wild.js?v=12"></script>
+  <script src="js/network-wild.js?v=28"></script>
 
   <!-- engine 世界管线（原样引用） -->
   <script src="/engine/math/math.js"></script>
@@ -110,7 +110,7 @@
   <script src="/engine/render/retarget/animation-retarget.js"></script>
   <script src="/engine/world/pipeline/world-pipeline.js"></script>
 
-  <script src="/interface/web/js/scene/world/world-scene.bundle.js?v=68"></script>
+  <script src="/interface/web/js/scene/world/world-scene.bundle.js?v=74"></script>
 
   <!-- 选中框 / 准星 / 手持栏：引擎报坐标和方块表，页面负责画成 DOM -->
   <script>
@@ -177,6 +177,36 @@
           for (var x = f.x0; x <= f.x1; x += 1) {
             for (var z = f.z0; z <= f.z1; z += 1) {
               if (w.solid(x, f.y, z)) { w.unset(x, f.y, z); n += 1; }
+            }
+          }
+        }
+        if (w && d.tops && typeof w.columnTop === 'function') {
+          /* 直接读地形层算出来的顶面层号：挖了没生效、还是算出来是空，一眼能分开。 */
+          var tp = d.tops;
+          var trows = [];
+          for (var tz = tp.z0; tz <= tp.z1; tz += 1) {
+            var trow = [];
+            for (var tx = tp.x0; tx <= tp.x1; tx += 1) trow.push(w.columnTop(tx, tz));
+            trows.push(tz + '=' + trow.join(','));
+          }
+          document.documentElement.setAttribute('data-diag', trows.join(' | '));
+          return;
+        }
+        if (w && d.count) {
+          document.documentElement.setAttribute('data-diag',
+            'blocks=' + w.blockCount + ' dug=' + (w.dug ? w.dug.size : -1) + ' hfn=' + (w.heightFn ? 'yes' : 'no'));
+          return;
+        }
+        if (w && d.rebuild) {
+          /* 整份重建一次：用来分辨“改了没显示”是增量的路坏了，还是建 mesh 本身不行。 */
+          n = window.AEVUM_WORLD_ATTACH_SOLID ? window.AEVUM_WORLD_ATTACH_SOLID(w) : -1;
+        }
+        if (w && d.dig && typeof w.dig === 'function') {
+          /* 挖地形：和玩家一块一块挖同一条路，只多一个“能挖到基岩”。 */
+          var g = d.dig;
+          for (var gx = g.x0; gx <= g.x1; gx += 1) {
+            for (var gz = g.z0; gz <= g.z1; gz += 1) {
+              for (var gy = g.y0; gy <= g.y1; gy += 1) { if (w.dig(gx, gy, gz)) n += 1; }
             }
           }
         }
