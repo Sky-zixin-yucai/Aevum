@@ -6,6 +6,11 @@
   <p><a href="README.md">English</a> · <b>简体中文</b></p>
   <p><a href="https://origintech.live/products/aevum?o=00dc650"><img src="https://origintech.live/badge.svg" width="200" height="44" alt="Featured on Origin Tech"></a></p>
   <p><a href="https://gitcode.com/AevumArk/Aevum"><img src="https://gitcode.com/AevumArk/Aevum/star/new_badge.svg" height="44" alt="Aevum on AtomGit"></a></p>
+  <p>
+    <a href="https://github.com/Sky-zixin-yucai/Aevum/actions/workflows/ci.yml"><img src="https://github.com/Sky-zixin-yucai/Aevum/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-blue" alt="License: MPL-2.0"></a>
+    <img src="https://img.shields.io/badge/toolchain-gcc%20%C2%B7%20MSVC-informational" alt="Toolchain">
+  </p>
   <p><sub>国内托管在 <a href="https://gitcode.com/AevumArk/Aevum">AtomGit</a>，与 GitHub 同一份提交，国内访问更快。</sub></p>
 </div>
 
@@ -85,7 +90,7 @@ engine/
 在仓库根目录启动静态 HTTP 服务：
 
 ```powershell
-python -m http.server 8766 --directory D:\Aevum
+python -m http.server 8766 --directory .
 ```
 
 - 渲染验证页：`http://127.0.0.1:8766/engine/validate.html`
@@ -395,15 +400,15 @@ Forge 的 `TOY OFFROAD` 是 3R 控制链上的车辆 avatar：车身、`FL/FR/RL
 | 开发者工具 · 候选遍历 | 数字范围、定长字符集、清单、常见路径四类规则；单次最多 25 万条、并发到 256；请求头支持 `{x}`（候选）与 `{ip}`（随机地址）模板；命中即停并回显原文 |
 | 只读层 / 瞄准镜 | 先加白名单再动手：按路径普查整站、单步带凭据请求、原始 HTML、HTTP/2、判定同时扫正文与响应头；指纹按 NVD 官方版本区间核对，候选排成队列交给排序层 |
 
-两条边界写清楚。第一，遍历再快也只有一条出口，靶点按真实 IP 限速时该慢还是慢——绕过要换出口，不是加并发。第二，这些能力只对白名单里的自有资产开放，白名单存在 `D:\LibertasData\ctf_allow.json`，口令与 flag 一律不进仓库。
+两条边界写清楚。第一，遍历再快也只有一条出口，靶点按真实 IP 限速时该慢还是慢——绕过要换出口，不是加并发。第二，这些能力只对白名单里的自有资产开放，白名单存在 `<数据目录>\ctf_allow.json`，口令与 flag 一律不进仓库。
 
 ## 快速验证
 
 渲染引擎：
 
 ```powershell
-cd D:\Aevum
-python -m http.server 8766 --directory D:\Aevum
+cd aevum
+python -m http.server 8766 --directory .
 ```
 
 ```text
@@ -445,7 +450,7 @@ make run-disk
 桌面网关：
 
 ```powershell
-cd D:\Aevum
+cd aevum
 .\venv\Scripts\python.exe mrhua.py serve
 ```
 

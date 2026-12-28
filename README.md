@@ -6,6 +6,11 @@
   <p><b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
   <p><a href="https://origintech.live/products/aevum?o=00dc650"><img src="https://origintech.live/badge.svg" width="200" height="44" alt="Featured on Origin Tech"></a></p>
   <p><a href="https://gitcode.com/AevumArk/Aevum"><img src="https://gitcode.com/AevumArk/Aevum/star/new_badge.svg" height="44" alt="Aevum on AtomGit"></a></p>
+  <p>
+    <a href="https://github.com/Sky-zixin-yucai/Aevum/actions/workflows/ci.yml"><img src="https://github.com/Sky-zixin-yucai/Aevum/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-blue" alt="License: MPL-2.0"></a>
+    <img src="https://img.shields.io/badge/toolchain-gcc%20%C2%B7%20MSVC-informational" alt="Toolchain">
+  </p>
   <p><sub>Hosted on <a href="https://gitcode.com/AevumArk/Aevum">AtomGit</a> — the domestic open-source platform: same commits, faster access from mainland China.</sub></p>
 </div>
 
@@ -85,7 +90,7 @@ engine/
 Run it from the repository root:
 
 ```powershell
-python -m http.server 8766 --directory D:\Aevum
+python -m http.server 8766 --directory .
 ```
 
 - Verification page: `http://127.0.0.1:8766/engine/validate.html`

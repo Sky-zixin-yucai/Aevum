@@ -15,6 +15,15 @@
 | [../interface/web/README.md](../interface/web/README.md) | 社区平台本体 |
 | [architecture/overview.md](architecture/overview.md) | 运行面、分层与边界 |
 | [architecture/code-map.md](architecture/code-map.md) | 入口、领域模块与拆分规则 |
+| [../SECURITY.md](../SECURITY.md) | 漏洞上报通道、处理时限与已知的设计选择 |
+
+## 构建与流水线
+
+| 文档 | 内容 |
+| --- | --- |
+| [contributing/guidelines.md](contributing/guidelines.md) | 编译口径、形状档、文档规范、提交与流水线判据 |
+| [../tools/build.sh](../tools/build.sh) | Linux / macOS / CI 的编译入口，与 `build.ps1` 同一份口径 |
+| [../.github/workflows/ci.yml](../.github/workflows/ci.yml) | 推送后自动跑的编译与检查 |
 
 ## 训练与权重
 
