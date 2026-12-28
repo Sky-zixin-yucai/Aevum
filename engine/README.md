@@ -37,7 +37,7 @@ engine/
 ## 运行
 
 ```powershell
-python -m http.server 8766 --directory D:\Aevum
+python -m http.server 8766 --directory <repo>
 ```
 
 渲染验证：`http://127.0.0.1:8766/engine/validate.html`。左侧按“模型与格式 / 材质与光照 / 网格与调试 / 姿态与动作 / 相机”分组；模型下拉由清单的 `models` 路径列表生成，格式按后缀自动判断。模型切换用 `?model=<清单里的路径>`，格式筛选用 `?format=vrm|pmx|live2d`，动作可用 `?action=idle|walk|run|greet`，模型清单用 `?catalog=<url>` 指向另一份 YAML；`catalog` 末尾误带的 `\` 会自动归一化。

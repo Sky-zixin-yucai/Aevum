@@ -25,6 +25,10 @@
 
 形状宏一改，旧 `.state` 全部作废，提交说明里必须写出来。
 
+Windows 上重编前先确认没有同名 exe 在跑（`std_chat` 这类常驻进程、正在对话的
+`chat_talk.py` 都会占住文件），否则链接阶段报 `cannot open output file: Permission denied`，
+看起来像代码错了，其实只是文件被占。
+
 ## 文档规范
 
 - 路径一律写占位：`<repo>/tools/build.sh`、`<state 路径>`、`<编译产物目录>`。**不许出现本机盘符路径**，包括示例命令里的 `cd`。

@@ -6,8 +6,8 @@
 ## 直接运行
 
 ```powershell
-cd D:\Aevum\interface\desktop\qml-world
-D:\venv\Scripts\python.exe qml_world.py --room my_era
+cd <repo>\interface\desktop\qml-world
+python qml_world.py --room my_era
 ```
 
 外壳会：
@@ -31,14 +31,14 @@ D:\venv\Scripts\python.exe qml_world.py --room my_era
 不会带 `desktop.html`、`index.html`、监控台或其它页面。当前产物约 40MB。
 
 ```powershell
-cd D:\Aevum\interface\desktop\qml-world
+cd <repo>\interface\desktop\qml-world
 .\collect_world.ps1
 ```
 
 ## 打包成应用
 
 ```powershell
-cd D:\Aevum\interface\desktop\qml-world
+cd <repo>\interface\desktop\qml-world
 .\build_world_shell.ps1
 ```
 

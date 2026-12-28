@@ -31,7 +31,7 @@ python mrhua.py serve    # 起本地网关，默认 127.0.0.1:33652
 macOS/Linux 把 `python` 换成 `python3`。`serve` 支持 `--port`、`--host`、`--data-dir`、`--open`（起完自动开页面）；
 裸跑 `python mrhua.py` 等同 `serve`。页面地址 `http://127.0.0.1:33652/interface/web/mrhua/`。
 
-数据目录不用手配：`config.yaml` 里写的是不带盘符的 `LibertasData/...`，Windows 落到 `D:\LibertasData`，
+数据目录不用手配：`config.yaml` 里写的是不带盘符的 `LibertasData/...`，Windows 落到 `<数据目录>`，
 macOS/Linux 落到 `~/LibertasData`。想换地方就设 `LIBERTAS_DATA_DIR`，或 `--data-dir`。
 
 依赖在 macOS 上要按本机重新装（Windows 的 wheelhouse 是 win_amd64 的包，换个平台用不了）：

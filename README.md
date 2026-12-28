@@ -400,15 +400,15 @@ The model is `toy_offroad.gltf`: 36 nodes, 8 meshes, 792 triangles, 6 wheel join
 | Dev tools · candidate sweep | Four rule kinds: numeric range, fixed-length charset, list, common paths; up to 250k candidates per run, up to 256 in flight; headers accept `{x}` (candidate) and `{ip}` (random address) templates; stops on the first hit and shows the raw response |
 | Read-only layer / scope | Allowlist first: whole-site path sweep, single requests with credentials, raw HTML, HTTP/2, matching against both body and headers; fingerprints checked against official NVD version ranges, and candidates queued for the ranking pass |
 
-Two limits, stated plainly. First, no matter how fast the sweep is, it leaves through one egress IP — a target that rate-limits on the real address still slows you down, and getting around that takes another egress, not more concurrency. Second, these capabilities only act on allowlisted assets you own; the allowlist is `D:\LibertasData\ctf_allow.json`, and credentials and flags never enter the repository.
+Two limits, stated plainly. First, no matter how fast the sweep is, it leaves through one egress IP — a target that rate-limits on the real address still slows you down, and getting around that takes another egress, not more concurrency. Second, these capabilities only act on allowlisted assets you own; the allowlist is `<数据目录>\ctf_allow.json`, and credentials and flags never enter the repository.
 
 ## Quick checks
 
 Engine:
 
 ```powershell
-cd D:\Aevum
-python -m http.server 8766 --directory D:\Aevum
+cd <repo>
+python -m http.server 8766 --directory <repo>
 ```
 
 ```text
@@ -450,7 +450,7 @@ make run-disk
 Desktop gateway:
 
 ```powershell
-cd D:\Aevum
+cd <repo>
 .\venv\Scripts\python.exe mrhua.py serve
 ```
 

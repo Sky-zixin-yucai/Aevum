@@ -37,7 +37,7 @@ runtime/p2p/
 可用环境变量 `LIBERTAS_P2P_DATA_DIR` 覆盖根目录，例如：
 
 ```powershell
-$env:LIBERTAS_P2P_DATA_DIR = "D:\Aevum\runtime\p2p"
+$env:LIBERTAS_P2P_DATA_DIR = "<repo>\runtime\p2p"
 ```
 
 路径常量集中在 `paths.py`，`P2PNode`、`NodeIdentity`、`DHTNode`、`ConsensusEngine`、`DataPersistenceEngine` 等默认参数全部引用这里，不再各自写 `./p2p_certs`、`./p2p_state`、`./dht_data`。

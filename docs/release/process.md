@@ -14,7 +14,7 @@
 ## 打一份包
 
 ```powershell
-D:\venv\Scripts\python.exe -X utf8 ops\scripts\pack\build_pack.py
+python -X utf8 ops\scripts\pack\build_pack.py
 # → dist\pack-<版本>.zip
 ```
 
@@ -23,7 +23,7 @@ D:\venv\Scripts\python.exe -X utf8 ops\scripts\pack\build_pack.py
   不用维护一长串排除规则。
 - 离线依赖一起进 `vendor/wheelhouse/`（默认开，`--no-wheelhouse` 可关）。
 - 包内 `pack.json` 会被改写成 `data.mode = "inner"`：别人解压后数据落在
-  `<包根>/pack-data`，不会覆盖回原机器的 `D:\LibertasData`。
+  `<包根>/pack-data`，不会覆盖回原机器的 `<数据目录>`。
 - 包内 `MANIFEST.json` 现算，记每个文件的 sha256 + 体积，外加 `pack_id` / 版本 /
   源提交。仓库里不躺一份会过期的副本。
 - 已经是压缩格式的（`.whl` / `.png` / `.zip` …）按 STORED 存，不白烧 CPU。

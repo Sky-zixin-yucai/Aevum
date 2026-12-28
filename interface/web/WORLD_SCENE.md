@@ -61,7 +61,7 @@ scope. Browser `<script>` tags do not share top-level `var` state reliably, so
 the page loads the generated bundle. Rebuild it with:
 
 ```powershell
-cd D:\Aevum
+cd <repo>
 $mods = "interface/web/js/scene/world"
 $order = @(
   "world-context.js",

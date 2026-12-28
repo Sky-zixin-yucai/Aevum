@@ -15,7 +15,7 @@
 仓库根的排除目录里已经有一份浅克隆：
 
 ```text
-D:\Aevum\.excluded\linux      v6.18, depth=1
+<repo>\.excluded\linux      v6.18, depth=1
 ```
 
 Windows 文件系统不区分大小写，克隆时 Linux 源码里的大小写同名文件会碰撞（例如 `xt_MARK.c` / `xt_mark.c`）。所以：

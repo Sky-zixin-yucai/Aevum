@@ -16,7 +16,7 @@ python mrhua.py check          # 起不来时先跑这个：解释器、依赖�
 等价的底层写法（需要在 `src/architecture` 下执行）：
 
 ```powershell
-D:\venv\Scripts\python.exe -m libertas.network.http_service
+python -m libertas.network.http_service
 ```
 
 默认监听 `config.yaml` 的 `server.host` / `server.port`（`0.0.0.0:33652`），可用 `--host` / `--port` 覆盖。
@@ -63,8 +63,8 @@ D:\venv\Scripts\python.exe -m libertas.network.http_service
 ## 自验
 
 ```powershell
-D:\venv\Scripts\python.exe D:\Aevum\.excluded\test_http_service.py
+python <repo>\.excluded\test_http_service.py
 ```
 
 该脚本用临时数据目录跑注册 → 登录 → 激活 → 对话 → 子用户 → 订阅 → 设置
-全流程，不写 `D:\LibertasData`。
+全流程，不写 `<数据目录>`。

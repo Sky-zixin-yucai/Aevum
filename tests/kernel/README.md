@@ -43,7 +43,7 @@ tests/kernel/
 Linux 源码浅克隆在仓库根的排除目录：
 
 ```text
-D:\Aevum\.excluded\linux      v6.18，depth=1，仅作参考
+<repo>\.excluded\linux      v6.18，depth=1，仅作参考
 ```
 
 `.excluded/` 已在 `.gitignore` 里；不要把它移进 `tests/`，也不要提交。

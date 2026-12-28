@@ -4,7 +4,7 @@
 
 ## 1. 构建设置
 
-- 源码目录：`D:\Aevum\src\kernel\host\console\robot`
+- 源码目录：`<repo>\src\kernel\host\console\robot`
 - 构建：WSL Debian，`gcc 16.2.0-3`、`ld 2.46`、`nasm`，`make clean && make kernel.bin && make disk.img`
 - QEMU：`qemu-system-i386` 11.1.0，`-m 32M`，`-display none`，TCG（未使用 KVM）
 - 镜像：`disk.img=1,474,560` 字节
@@ -74,12 +74,12 @@ B 行三任务 ticks 相加为 702，PIT TICKS 为 700；这是同一帧页面�
 
 ## 7. 证据文件
 
-- `D:\Aevum\build\p6-baseline\p60-cpu-a.png`：A 采样
-- `D:\Aevum\build\p6-baseline\p60-cpu-b.png`：B 采样
-- `D:\Aevum\build\p6-baseline\p60-g-late.png`：G 页重挂后
-- `D:\Aevum\build\p6-baseline\p60-vtree.png`：V 页 TREE
-- `D:\Aevum\build\p6-baseline\bootf-00.png`：首帧采样（PNG，已从 PPM 转换）
-- `D:\Aevum\src\kernel\host\console\robot\kernel.bin`、`disk.img`：本轮 clean 产物
+- `<repo>\build\p6-baseline\p60-cpu-a.png`：A 采样
+- `<repo>\build\p6-baseline\p60-cpu-b.png`：B 采样
+- `<repo>\build\p6-baseline\p60-g-late.png`：G 页重挂后
+- `<repo>\build\p6-baseline\p60-vtree.png`：V 页 TREE
+- `<repo>\build\p6-baseline\bootf-00.png`：首帧采样（PNG，已从 PPM 转换）
+- `<repo>\src\kernel\host\console\robot\kernel.bin`、`disk.img`：本轮 clean 产物
 
 ## 8. P7.5 阻塞等待观测
 

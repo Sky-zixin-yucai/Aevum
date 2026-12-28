@@ -86,7 +86,7 @@ http://127.0.0.1:8799/mrhua/?embed=wanshare
 只能做静态预览，注册、登录、对话、广域网都会失败：
 
 ```powershell
-cd D:\Aevum\interface\web
+cd <repo>\interface\web
 python -m http.server 8799
 ```
 
@@ -105,7 +105,7 @@ python -m http.server 8799
 ## 已做验证
 
 2026-11-15 在 `--port 8799` 的 `desktop_server.py`、临时数据目录
-`C:\Temp\aevum-auth-test` 下用真实 HTTP 和无头 Edge 点击验证：
+`<临时目录>` 下用真实 HTTP 和无头 Edge 点击验证：
 
 - `GET /api/auth/status`、`GET /api/current_user`：未登录返回未登录，登录后返回
   `username`、`identity_id`、`activated`。

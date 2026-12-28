@@ -7,7 +7,7 @@
 先启动本地静态服务：
 
 ```powershell
-cd D:\Aevum\interface\web
+cd <repo>\interface\web
 python -m http.server 8799
 ```
 

@@ -12,16 +12,16 @@
 先启动静态页面服务：
 
 ```powershell
-cd D:\Aevum\interface\web
+cd <repo>\interface\web
 python -m http.server 8799
 ```
 
 再启动 QML 外壳：
 
 ```powershell
-$env:LIBERTAS_DATA_DIR='D:\LibertasData\AevumData'
-$env:PYTHONPATH='D:\Aevum\src;D:\Aevum'
-D:\venv\Scripts\python.exe D:\Aevum\interface\desktop\qml\qml_shell.py
+$env:LIBERTAS_DATA_DIR='<数据目录>\AevumData'
+$env:PYTHONPATH='<repo>\src;<repo>'
+python <repo>\interface\desktop\qml\qml_shell.py
 ```
 
 `8799` 是场景页和健康检查的来源；QML 外壳本身只监听本机，不另外开端口。

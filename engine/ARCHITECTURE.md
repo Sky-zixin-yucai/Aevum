@@ -21,7 +21,7 @@ Aevum 是一个独立的 WebGL 角色渲染引擎，支持三类角色资产：
 在仓库根目录启动静态服务：
 
 ```powershell
-python -m http.server 8766 --directory D:\Aevum
+python -m http.server 8766 --directory <repo>
 ```
 
 然后打开：

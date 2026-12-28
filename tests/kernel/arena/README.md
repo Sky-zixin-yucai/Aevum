@@ -14,7 +14,7 @@
 在仓库根启动静态服务器：
 
 ```powershell
-python -m http.server 8766 --directory D:\Aevum
+python -m http.server 8766 --directory <repo>
 ```
 
 打开：

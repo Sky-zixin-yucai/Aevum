@@ -5,7 +5,7 @@
 可复算的静态审计：
 
 ```powershell
-D:\venv\Scripts\python.exe ops\tools\analyze.py
+python ops\tools\analyze.py
 ```
 
 核心与控制平面的编译回归：

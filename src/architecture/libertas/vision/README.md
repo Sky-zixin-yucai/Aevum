@@ -39,14 +39,14 @@ OCR 依赖可选包 `rapidocr_onnxruntime`，图像处理依赖 `Pillow`。未�
 
 ## 验证
 
-在项目虚拟环境 `D:\venv` 中验证，依赖版本：
+在项目虚拟环境 `<venv>` 中验证，依赖版本：
 
 - Pillow 12.2.0
 - rapidocr-onnxruntime 1.2.3
 
 ```powershell
-D:\venv\Scripts\python.exe -m compileall -q src\architecture\libertas\vision
-D:\venv\Scripts\python.exe -c "import sys; sys.path.insert(0,'src'); import libertas.vision"
+python -m compileall -q src\architecture\libertas\vision
+python -c "import sys; sys.path.insert(0,'src'); import libertas.vision"
 ```
 
 真实图像测试使用 Pillow 生成 900×240 的 `ABC123` 测试图，结果：
