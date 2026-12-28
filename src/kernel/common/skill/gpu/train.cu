@@ -3144,7 +3144,7 @@ static int tf_selftest(void)
         unsigned char *dmem = 0;
         size_t nb = bp_dev_tf_bytes();
         size_t lf = bp_dev_tf_lflt(), lfw = lf * (size_t)BP_LAYER;
-        struct tf_cach cach;
+        struct tf_cach *cach;   /* 每层一份——反向要用每层自己的 h1/qkv/att，共用一份只有末层是对的 */
         float *hb, *dx2 = 0, *ro;
         int l2, bad4 = 0, i3;
         clock_t c0, c1;
@@ -3152,7 +3152,8 @@ static int tf_selftest(void)
 
         hb = (float *)malloc(lfw * sizeof(float));
         ro = (float *)malloc((size_t)n * D * sizeof(float));
-        if (!hb || !ro) return 1;
+        cach = (struct tf_cach *)calloc((size_t)BP_LAYER, sizeof(struct tf_cach));
+        if (!hb || !ro || !cach) return 1;
         for (i3 = 0; i3 < (int)lfw; i3++)
             hb[i3] = ((float)rand() / (float)RAND_MAX - 0.5f) * 0.02f;
         /* 两个 LN 的 weight 设 1、bias 设 0，否则 0.02 的权重层层衰减，12 层后就归零了。 */
@@ -3183,16 +3184,17 @@ static int tf_selftest(void)
         /* 权重段不是从 dmem 开头开始的（前面还有 wte/wpe），必须按 tf.lay 落进去。 */
         cudaMemcpy(tf.lay, hb, lfw * sizeof(float), cudaMemcpyHostToDevice);
         cudaMalloc(&dx2, (size_t)n * D * sizeof(float));
-        if (tf_cach_alloc(&cach, n, D, (int)BP_FF, (int)BP_HEAD)) {
-            fprintf(stderr, "tfsel: cache alloc failed\n");
-            return 1;
-        }
+        for (l2 = 0; l2 < (int)BP_LAYER; l2++)
+            if (tf_cach_alloc(&cach[l2], n, D, (int)BP_FF, (int)BP_HEAD)) {
+                fprintf(stderr, "tfsel: cache alloc failed at L%d\n", l2);
+                return 1;
+            }
         cudaMemcpy(dx2, hx, (size_t)n * D * sizeof(float), cudaMemcpyHostToDevice);
         cudaDeviceSynchronize();
         c0 = clock();
         for (l2 = 0; l2 < tf.L; l2++) {
             bp_dev_tf_lbind(&one, tf.lay + (size_t)l2 * lf);
-            tf_layer_fwd(&one, dx2, n, D, (int)BP_FF, (int)BP_HEAD, &cach);
+            tf_layer_fwd(&one, dx2, n, D, (int)BP_FF, (int)BP_HEAD, &cach[l2]);
         }
         e = cudaDeviceSynchronize();
         c1 = clock();
@@ -3231,7 +3233,7 @@ static int tf_selftest(void)
 
                 bp_dev_tf_lbind(&one, tf.lay + (size_t)l3 * lf);
                 bp_dev_tf_lbind(&gv, tf.glay + (size_t)l3 * lf);
-                tf_layer_bwd(&one, &gv, n, D, (int)BP_FF, (int)BP_HEAD, &cach,
+                tf_layer_bwd(&one, &gv, n, D, (int)BP_FF, (int)BP_HEAD, &cach[l3],
                              even ? dxb : dyb, even ? dyb : dxb,
                              dffn, dff, dh2, dxa2, dao2, dqkv2, dh1b);
             }
@@ -3267,7 +3269,7 @@ static int tf_selftest(void)
                     printf("  probe L0: ln1w=%.3e wf1=%.3e wf2=%.3e wqkv=%.3e bf2=%.3e\n",
                            pr[0], pr[1], pr[2], pr[3], pr[4]);
                     printf("  probe L9: ln1w=%.3e wf2=%.3e wqkv=%.3e\n", pr[5], pr[6], pr[7]);
-                    cudaMemcpy(&pr[8], cach.ga, 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(&pr[8], cach[tf.L - 1].ga, 4, cudaMemcpyDeviceToHost);
                     cudaMemcpy(&pr[9], dyb, 4, cudaMemcpyDeviceToHost);
                     printf("  probe src: ga[0]=%.3e dyb[0]=%.3e\n", pr[8], pr[9]);
                 }
@@ -3296,26 +3298,26 @@ static int tf_selftest(void)
                         wv = ws + eps;
                         cudaMemcpy(one.wf2, &wv, 4, cudaMemcpyHostToDevice);
                         cudaMemcpy(x3, hx, (size_t)n * D * sizeof(float), cudaMemcpyHostToDevice);
-                        tf_layer_fwd(&one, x3, n, D, (int)BP_FF, (int)BP_HEAD, &cach);
+                        tf_layer_fwd(&one, x3, n, D, (int)BP_FF, (int)BP_HEAD, &cach[0]);
                         cudaMemcpy(hout, x3, (size_t)n * D * sizeof(float), cudaMemcpyDeviceToHost);
                         for (i6 = 0; i6 < n * D; i6++) Jp += (double)hout[i6];
 
                         wv = ws - eps;
                         cudaMemcpy(one.wf2, &wv, 4, cudaMemcpyHostToDevice);
                         cudaMemcpy(x3, hx, (size_t)n * D * sizeof(float), cudaMemcpyHostToDevice);
-                        tf_layer_fwd(&one, x3, n, D, (int)BP_FF, (int)BP_HEAD, &cach);
+                        tf_layer_fwd(&one, x3, n, D, (int)BP_FF, (int)BP_HEAD, &cach[0]);
                         cudaMemcpy(hout, x3, (size_t)n * D * sizeof(float), cudaMemcpyDeviceToHost);
                         for (i6 = 0; i6 < n * D; i6++) Jm += (double)hout[i6];
 
                         /* 权重复原，再前向一次把 cache 填成 w 处的值 */
                         cudaMemcpy(one.wf2, &ws, 4, cudaMemcpyHostToDevice);
                         cudaMemcpy(x3, hx, (size_t)n * D * sizeof(float), cudaMemcpyHostToDevice);
-                        tf_layer_fwd(&one, x3, n, D, (int)BP_FF, (int)BP_HEAD, &cach);
+                        tf_layer_fwd(&one, x3, n, D, (int)BP_FF, (int)BP_HEAD, &cach[0]);
 
                         for (i6 = 0; i6 < n * D; i6++) hone[i6] = 1.0f;
                         cudaMemcpy(dya, hone, (size_t)n * D * sizeof(float), cudaMemcpyHostToDevice);
                         cudaMemset(tf.glay, 0, lfw * sizeof(float));
-                        tf_layer_bwd(&one, &gy, n, D, (int)BP_FF, (int)BP_HEAD, &cach,
+                        tf_layer_bwd(&one, &gy, n, D, (int)BP_FF, (int)BP_HEAD, &cach[0],
                                      dya, x3, dffn, dff, dh2, dxa2, dao2, dqkv2, dh1b);
                         cudaMemcpy(&gdv, gy.wf2, 4, cudaMemcpyDeviceToHost);
 
@@ -3325,6 +3327,75 @@ static int tf_selftest(void)
                     }
                     free(hone);
                     free(hout);
+                }
+                {
+                    /*
+                     * 12 层复合数值梯度：J = 0.5*sum(out^2)，dy 取前向出层值，
+                     * 与上面 layer-bwd 的口径一致（那里 dyb 就是 dx2），所以
+                     * gy 的梯度可以直接拿来比，验的是整条链而不是单层。
+                     */
+                    struct bp_dev_tf_lay o5, g5, o6;
+                    const float e4 = 1.0e-3f;
+                    float ws0 = 0.0f, wv0 = 0.0f, gd0 = 0.0f, *x4 = 0, *ho4;
+                    double Jp = 0.0, Jm = 0.0, n4;
+                    int l5, i8;
+
+                    ho4 = (float *)malloc((size_t)n * D * sizeof(float));
+                    cudaMalloc(&x4, (size_t)n * D * sizeof(float));
+                    if (ho4 && x4) {
+                        bp_dev_tf_lbind(&o5, tf.lay);
+                        bp_dev_tf_lbind(&g5, tf.glay);
+                        cudaMemcpy(&ws0, o5.wf2, 4, cudaMemcpyDeviceToHost);
+
+                        wv0 = ws0 + e4;
+                        cudaMemcpy(o5.wf2, &wv0, 4, cudaMemcpyHostToDevice);
+                        cudaMemcpy(x4, hx, (size_t)n * D * sizeof(float), cudaMemcpyHostToDevice);
+                        for (l5 = 0; l5 < tf.L; l5++) {
+                            bp_dev_tf_lbind(&o6, tf.lay + (size_t)l5 * lf);
+                            tf_layer_fwd(&o6, x4, n, D, (int)BP_FF, (int)BP_HEAD, &cach[l5]);
+                        }
+                        cudaMemcpy(ho4, x4, (size_t)n * D * sizeof(float), cudaMemcpyDeviceToHost);
+                        for (i8 = 0; i8 < n * D; i8++) Jp += 0.5 * (double)ho4[i8] * (double)ho4[i8];
+
+                        wv0 = ws0 - e4;
+                        cudaMemcpy(o5.wf2, &wv0, 4, cudaMemcpyHostToDevice);
+                        cudaMemcpy(x4, hx, (size_t)n * D * sizeof(float), cudaMemcpyHostToDevice);
+                        for (l5 = 0; l5 < tf.L; l5++) {
+                            bp_dev_tf_lbind(&o6, tf.lay + (size_t)l5 * lf);
+                            tf_layer_fwd(&o6, x4, n, D, (int)BP_FF, (int)BP_HEAD, &cach[l5]);
+                        }
+                        cudaMemcpy(ho4, x4, (size_t)n * D * sizeof(float), cudaMemcpyDeviceToHost);
+                        for (i8 = 0; i8 < n * D; i8++) Jm += 0.5 * (double)ho4[i8] * (double)ho4[i8];
+
+                        /*
+                         * 单层对拍那段 memset 过 tf.glay，12 层的梯度已经没了。
+                         * 这里自己重跑一遍：权重复原 → 前向把 cach 填成 ws0 处 →
+                         * 12 层反向，dy 取前向出层值（与 J = 0.5*sum(out^2) 同口径）。
+                         */
+                        cudaMemcpy(o5.wf2, &ws0, 4, cudaMemcpyHostToDevice);
+                        cudaMemcpy(x4, hx, (size_t)n * D * sizeof(float), cudaMemcpyHostToDevice);
+                        for (l5 = 0; l5 < tf.L; l5++) {
+                            bp_dev_tf_lbind(&o6, tf.lay + (size_t)l5 * lf);
+                            tf_layer_fwd(&o6, x4, n, D, (int)BP_FF, (int)BP_HEAD, &cach[l5]);
+                        }
+                        cudaMemcpy(dyb, x4, (size_t)n * D * sizeof(float), cudaMemcpyDeviceToDevice);
+                        cudaMemset(tf.glay, 0, lfw * sizeof(float));
+                        for (l3 = tf.L - 1; l3 >= 0; l3--) {
+                            int ev2 = (tf.L - 1 - l3) & 1;
+
+                            bp_dev_tf_lbind(&o6, tf.lay + (size_t)l3 * lf);
+                            bp_dev_tf_lbind(&g5, tf.glay + (size_t)l3 * lf);
+                            tf_layer_bwd(&o6, &g5, n, D, (int)BP_FF, (int)BP_HEAD, &cach[l3],
+                                         ev2 ? dxb : dyb, ev2 ? dyb : dxb,
+                                         dffn, dff, dh2, dxa2, dao2, dqkv2, dh1b);
+                        }
+                        bp_dev_tf_lbind(&g5, tf.glay);
+                        cudaMemcpy(&gd0, g5.wf2, 4, cudaMemcpyDeviceToHost);
+                        n4 = (Jp - Jm) / (2.0 * (double)e4);
+                        printf("grad-12L:    dwf2[0] num=%+.6e dev=%+.6e rel=%.3e\n",
+                               n4, (double)gd0, fabs(n4 - (double)gd0) / (fabs(n4) + 1e-30));
+                    }
+                    free(ho4);
                 }
             }
         }
