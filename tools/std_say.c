@@ -14,6 +14,7 @@
 #include <math.h>
 #include "lang.h"
 #include "bpe.h"
+#include "base_family.h"
 
 static unsigned int g_rng = 20261227u;
 
@@ -45,7 +46,8 @@ static unsigned char *slurp(const char *p, long *pn)
 int main(int argc, char **argv)
 {
     const char *state = argc > 1 ? argv[1] : "-";
-    const char *tok = argc > 2 ? argv[2] : "dist\\corpus\\bpe50257\\tokenizer.json";
+    const char *tok = (argc > 2 && strcmp(argv[2], "-") != 0) ? argv[2] : NULL;
+    char vocab[512];
     const char *text = argc > 3 ? argv[3] : "Hello";
     int gen = argc > 4 ? atoi(argv[4]) : 24;
     double temp = argc > 5 ? atof(argv[5]) : 0.0;
@@ -79,6 +81,23 @@ int main(int argc, char **argv)
         printf("fresh init（没读权重，输出只可能是噪声）\n");
     }
 
+    /* 词表是器官，与主件同名派生：<主件>.vocab。没有这份才退回 dist 下那份。 */
+    if (!tok) {
+        if (strcmp(state, "-") != 0 &&
+            mem_vocab(vocab, sizeof vocab, state) == 0) {
+            FILE *probe = fopen(vocab, "rb");
+
+            if (probe) {
+                fclose(probe);
+                tok = vocab;
+            }
+        }
+        if (!tok)
+            tok = "dist\\corpus\\bpe50257\\tokenizer.json";
+    }
+
+    printf("vocab %s\n", tok);
+    fflush(stdout);
     tj = slurp(tok, &tn);
     if (!tj) {
         fprintf(stderr, "cannot read tokenizer %s\n", tok);

@@ -12,6 +12,11 @@
  *   <id>.state.v         价值头（纯文本）
  *   <id>.state.w         心情评分（纯文本）
  *   <id>.state.exps      整张专家表（首行条数）
+ *   <id>.state.vocab     词表（tokenizer.json 原文，BPE 解析器直接吃）
+ *
+ * 后缀分两类：act/rig/v/w/exps 是数值旁注，宽度由加载端约定；vocab 是
+ * 数据器官，内容就是那份 JSON，没有定长宽度。两者都外放在主件之外，
+ * 都不占权重段。
  *
  * 名字只在这里生成。不许在落盘、加载、训练、归档任何一处手写
  * "%s.rig"——那会把主件名的 .state 丢掉，生出 x.rig 这种不同族的
@@ -32,6 +37,7 @@
 #define MEM_SIDE_V    "v"
 #define MEM_SIDE_W    "w"
 #define MEM_SIDE_EXPS "exps"
+#define MEM_SIDE_VOCAB "vocab"
 
 /* 主件名是不是合族：必须以 ".state" 结尾。 */
 static inline int mem_is_main(const char *p)
@@ -108,6 +114,14 @@ static inline int mem_side(char *out, size_t cap, const char *main,
         return -1;
     }
     return 0;
+}
+
+/* 词表器官名：<主件>.vocab。词表是能力而不是权重段的一部分——换一套词表
+   权重段的长度不变，但那些行学到的语义要重来，所以它必须和主件同名派生，
+   不能各工具各写一处路径。 */
+static inline int mem_vocab(char *out, size_t cap, const char *main)
+{
+    return mem_side(out, cap, main, MEM_SIDE_VOCAB);
 }
 
 #endif

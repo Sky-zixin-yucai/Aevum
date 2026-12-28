@@ -19,26 +19,28 @@ fortuna-tiny.lang.state     它的语言器官主件
 
 ## 一、一个个体 = 一份主件 + 若干旁注
 
-```
+```c
 forest.state          主件
 forest.state.act      动作头
 forest.state.rig      位置、行程、rewards
 forest.state.v        价值头
 forest.state.w        心情评分
 forest.state.exps     整张专家表
+forest.state.vocab    词表
 ```
 
-旁注的名字接在**主件全名**后面，所以完整后缀是 `.state.act`、`.state.rig` 这类。`forest.state` 不是"forest 加后缀 state"，它是主件的全名。
+旁注的名字接在**主件全名**后面，所以完整后缀是 `.state.act`、`.state.vocab` 这类。`forest.state` 不是"forest 加后缀 state"，它是主件的全名。
 
 反例：`x.act`。它看起来像同族，其实把 `.state` 丢了，读侧派生旁注名时会派到另一个文件上，静默读空。这个名字永远不会被生成出来。
 
 ## 二、名字只从一个地方生成
 
-`src/kernel/common/memoria/mem_family.h` 是唯一入口：
+`src/kernel/common/memoria/base_family.h` 是唯一入口：
 
 ```c
 mem_main(out, cap, id);                                  /* <id>.state */
 mem_side(out, cap, "<id>.state", MEM_SIDE_ACT);          /* <id>.state.act */
+mem_vocab(out, cap, "<id>.state");                       /* <id>.state.vocab */
 mem_is_main("<id>.state");                               /* 1 */
 mem_side(out, cap, id, MEM_SIDE_ACT);                    /* 拒绝，返回 -1 */
 ```
@@ -70,12 +72,24 @@ mem_side(side, sizeof side, main_name, MEM_SIDE_ACT);   /* mything.state.act */
 | `.state.w` | 心情评分 | 纯文本定点 | `6×8`，车是 48 |
 | `.state.rig` | 位姿、行程、rewards | 纯文本 | 14 项 |
 | `.state.exps` | 整张专家表 | 纯文本 | 首行条数，其后每条 `rec` 个数 |
+| `.state.vocab` | 词表 | JSON 原文，逐字节照搬 | 不定宽，条数与 merges 数都在文件里 |
+
+前五行是**数值旁注**，宽度由加载端按当前 `ACT_IN` 一类常量算出来，文件里不记。`vocab` 不是这一类：它是数据器官，内容就是那份 `tokenizer.json` 的原样字节，谁都不许重排、不许裁行——BPE 解析器直接吃它，条数和 merges 条数从 JSON 自己读。
 
 宽度是**加载端的约定**，不是文件里自带的。动作头与价值头都是"全有或全无"：数不对就整份不认，不会按位置硬套。改 `ACT_IN` 就要同时改这里和 `act.h`，否则旧档会被判为不可读而从头学——这是有意的，比错位对接安全。
 
 ## 四、二进制只能进 `.state`
 
-`.state` 是 MCPK v5，头 32 字节（magic/version/bytes/dim/steps/crc/sections/flags），其后是段表：`id + bytes`，段 1 是权重，段 2 是状态，段 3 是可塑性，段 4 是语言头（`m12mk` 拼的 54 MB），段 5 是学习参数（`LPRM`，120 字节）。CRC 覆盖头之后全部负载。段号全族唯一：学习参数排在语言头后面，不占段 4。
+`.state` 底下现在有两种容器，靠头 4 字节的 magic 分：
+
+| magic | 谁在用 | 头 | 结构 |
+|---|---|---|---|
+| `MCPK` v5 | 行为核、小车 | 32 B | 段表 `id + bytes`，段 1 权重、段 2 状态、段 3 可塑性、段 4 语言头、段 5 学习参数 |
+| `BPRT` v1 | 标准层语言权重 | 96 B | 一个权重段 + 一个成熟度段，20 个 u32 加 16 B 标签 |
+
+命名规则不区分容器，`<id>.state` 里装哪一种由它服务的那一侧定。BPRT 那一支没有段号：权重段的长度由形状算出来（见 `lang-import.md`），所以它装不下第二种东西——一份 BPRT 主件就是**一份权重**，多出来的能力全在旁注器官里。这是"一个权重几个器官"的落法。
+
+MCPK 那一支细节如下。头 32 字节（magic/version/bytes/dim/steps/crc/sections/flags），其后是段表：`id + bytes`，段 1 是权重，段 2 是状态，段 3 是可塑性，段 4 是语言头（`m12mk` 拼的 54 MB），段 5 是学习参数（`LPRM`，120 字节）。CRC 覆盖头之后全部负载。段号全族唯一：学习参数排在语言头后面，不占段 4。
 
 尺寸不再是一道门：`driver` 的 `state_load` 只防病态文件（上限 256 MiB），核要的部分由 `mem_restore` 按段号取，段 4 那 54 MB 它根本不读。
 
@@ -106,9 +120,18 @@ m12.state.act      ...
 
 段 1 的行为核与段 4 的语言专家是两个专家：同一个文件、同一套段号规则，参数不共用。合并只统一了"装在哪里"和"怎么读"，没有把两套权重并成一套。
 
+标准层走的是另一条：BPRT 主件只有一份权重，词表不在里面，靠旁注器官补上。
+
+```
+gpt2.state          494,810,220 B   权重（一个权重段，无旁注数值件）
+gpt2.state.vocab      4,257,783 B   词表（tokenizer.json 原样字节）
+```
+
+`gpt2.state.vocab` 由 `mem_vocab()` 从主件名派生，工具侧不再手写路径：`std_say` 与 `std_train` 的那个位置参数给 `-`，就从主件旁边找 `.vocab`，找不到才退回 `dist` 下那份。换词表就是换这一个文件，主件一个字节都不动。
+
 ## 六、新增一个个体或器官的流程
 
-1. 先定角色，再看要不要新后缀。绝大多数情况不需要——现有五个旁注覆盖了动作、价值、评分、位姿、专家表。
+1. 先定角色，再看要不要新后缀。现有六个旁注覆盖了动作、价值、评分、位姿、专家表、词表。还缺的通常是"又一个数据件"，那就照 `vocab` 的样子加：`base_family.h` 里一行 `MEM_SIDE_*`，再加一个像 `mem_vocab()` 那样的便捷函数。
 2. 主件名用 `mem_main()` 生成，不要手写。
 3. 主件若是二进制，必须走 MCPK v5 与同一套 CRC；段 1 放权重。
 4. 若它每 5 秒都要整份重写、且体积会吃掉写盘预算，就是另一个器官，另起 `<id>.<器官>.state`。

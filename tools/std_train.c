@@ -18,6 +18,7 @@
 #include <math.h>
 #include "lang.h"
 #include "bpe.h"
+#include "base_family.h"
 
 static unsigned int g_rng = 20261227u;
 
@@ -117,7 +118,8 @@ int main(int argc, char **argv)
     double clip = argc > 5 ? atof(argv[5]) : 1.0;
     long save_every = argc > 6 ? atol(argv[6]) : 0;
     const char *out = argc > 7 ? argv[7] : "std_out";
-    const char *tok = argc > 8 ? argv[8] : "dist\\corpus\\bpe50257\\tokenizer.json";
+    const char *tok = (argc > 8 && strcmp(argv[8], "-") != 0) ? argv[8] : NULL;
+    char vocab[512];
     unsigned short ctx[BP_CTX];
     FILE *fp = NULL;
     long ntok = 0;
@@ -129,6 +131,21 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: std_train <state|-> <corpus> <steps> <lr> "
                         "[clip] [save_every] [out] [tokenizer.json]\n");
         return 1;
+    }
+
+    /* 词表是器官，与主件同名派生：<主件>.vocab。没有这份才退回 dist 下那份。 */
+    if (!tok) {
+        if (strcmp(state, "-") != 0 &&
+            mem_vocab(vocab, sizeof vocab, state) == 0) {
+            FILE *probe = fopen(vocab, "rb");
+
+            if (probe) {
+                fclose(probe);
+                tok = vocab;
+            }
+        }
+        if (!tok)
+            tok = "dist\\corpus\\bpe50257\\tokenizer.json";
     }
 
     bp_init();
