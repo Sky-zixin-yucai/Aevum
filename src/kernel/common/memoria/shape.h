@@ -141,6 +141,21 @@
 #define AE_VOCAB_MAX 50257u
 #define AE_CTX_MAX   64u
 
+/* 表里的位次：设备侧与主机侧共用一个口径，所以放在 #ifdef 外面。 */
+#define AE_SR_DIM   0
+#define AE_SR_CTX   1
+#define AE_SR_HID   2
+#define AE_SR_VOCAB 3
+#define AE_SR_LAYER 4
+#define AE_SR_HEAD  5
+#define AE_SR_FF    6
+#define AE_SR_CVN   7
+#define AE_SR_CVW   8
+#define AE_SR_L1    9
+#define AE_SR_L1W   10
+#define AE_SR_L2W   11
+#define AE_SR_N     12
+
 #ifdef BP_DEVICE
 
 /* 先把档值固化成常量：下面一 #undef 就再也读不到那些宏了。 */
@@ -172,21 +187,6 @@ enum {
 #undef  BP_LAYER
 #undef  BP_HEAD
 #undef  BP_FF
-
-/* 表里的位次：设备侧所有循环与长度计算共用一个口径。 */
-#define AE_SR_DIM   0
-#define AE_SR_CTX   1
-#define AE_SR_HID   2
-#define AE_SR_VOCAB 3
-#define AE_SR_LAYER 4
-#define AE_SR_HEAD  5
-#define AE_SR_FF    6
-#define AE_SR_CVN   7
-#define AE_SR_CVW   8
-#define AE_SR_L1    9
-#define AE_SR_L1W   10
-#define AE_SR_L2W   11
-#define AE_SR_N     12
 
 /*
  * 两本表，同一组数：
@@ -226,6 +226,12 @@ extern mem_u32 ae_shape_h[AE_SR_N];
  * 用头里的数字覆盖它。两个入口都不去动上面的档名枚举。
  */
 
+void ae_shape_rt_init(void);
+void ae_shape_rt_set(const mem_u32 *tab);
+
+#else /* 主机侧：同一张表，按编译档名铺缺省，标准层读它；老切片路径仍用 BP_* 常量 */
+
+extern mem_u32 ae_shape_h[AE_SR_N];
 void ae_shape_rt_init(void);
 void ae_shape_rt_set(const mem_u32 *tab);
 

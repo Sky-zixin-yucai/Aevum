@@ -174,6 +174,50 @@ void ae_shape_rt_set(const mem_u32 *tab)
 }
 #endif
 
+#ifndef BP_DEVICE
+/*
+ * 主机侧同一张表。模型形状这一层走表：标准层（bs_* / bps_* / bp_wsize /
+ * bp_take_w）读它，老切片路径（bp_* 那套静态数组）仍读 BP_* 编译期常量——
+ * 那些数组的长度必须是常量，改不了，也不该改。
+ *
+ * 缺省按编译档名铺一遍；bp_set 读到 .state 头之后按文件覆盖。以后加一档，
+ * 只在 shape.h 的表里添一个位置，这里一行都不用动。
+ */
+mem_u32 ae_shape_h[AE_SR_N];
+
+static int ae_sh_ready;
+
+void ae_shape_rt_init(void)
+{
+    if (ae_sh_ready)
+        return;
+    ae_shape_h[AE_SR_DIM]   = (mem_u32)BP_EMB;
+    ae_shape_h[AE_SR_CTX]   = (mem_u32)BP_CTX;
+    ae_shape_h[AE_SR_HID]   = (mem_u32)BP_HID;
+    ae_shape_h[AE_SR_VOCAB] = (mem_u32)BP_VOCAB;
+    ae_shape_h[AE_SR_LAYER] = (mem_u32)BP_LAYER;
+    ae_shape_h[AE_SR_HEAD]  = (mem_u32)BP_HEAD;
+    ae_shape_h[AE_SR_FF]    = (mem_u32)BP_FF;
+    ae_shape_h[AE_SR_CVN]   = (mem_u32)BPCV_N;
+    ae_shape_h[AE_SR_CVW]   = (mem_u32)BPCV_W;
+    ae_shape_h[AE_SR_L1]    = (mem_u32)BP_L1;
+    ae_shape_h[AE_SR_L1W]   = (mem_u32)BP_L1W;
+    ae_shape_h[AE_SR_L2W]   = (mem_u32)BP_L2W;
+    ae_sh_ready = 1;
+}
+
+void ae_shape_rt_set(const mem_u32 *tab)
+{
+    int i;
+
+    if (tab == 0)
+        return;
+    ae_shape_rt_init();
+    for (i = 0; i < AE_SR_N; i++)
+        ae_shape_h[i] = tab[i];
+}
+#endif
+
 /* 一步 Adam：返回 Q20 位移（未乘成熟度）。结算和反向两边都要用。
  * 学习率走 double：没有整数截断，也没有任何夹子的位置。 */
 BP_PPF mem_i64 bp_adam(double *m, double *v, mem_i64 grad, double lr)
@@ -1041,18 +1085,31 @@ static void bps_logits_row(int row, double *out)
 {
     bps_logits_row_n(row, out, 1);
 }
+/*
+ * 标准层的形状：从表里来。
+ *
+ * 模型形状这一层按表走——BP_* 仍是编译期常量（老切片路径和那一批静态数组
+ * 靠它，数组长度改不了），标准层另用 SH* 这六个，读运行时表 ae_shape_h。
+ * 以后加一档，只在 shape.h 的表里添一个位置；这一段代码一行都不用动。
+ */
+#define SHD ((size_t)ae_shape_h[AE_SR_DIM])    /* 每层宽 */
+#define SHV ((size_t)ae_shape_h[AE_SR_VOCAB])  /* 词表 */
+#define SHL ((size_t)ae_shape_h[AE_SR_LAYER])  /* 层数 */
+#define SHH ((size_t)ae_shape_h[AE_SR_HEAD])   /* 头数 */
+#define SHF ((size_t)ae_shape_h[AE_SR_FF])     /* 前馈宽 */
+#define SHC ((size_t)ae_shape_h[AE_SR_CTX])    /* 窗口 */
+
 /* 一层缓存的列数：8 个 D 段 + 2 个 FF 段 + H 张 att（每头一张 n×n） */
-#define BS_GRW ((size_t)8 * BP_EMB + (size_t)2 * BP_FF)
-#define BS_GRSZ ((size_t)BP_CTX * BS_GRW + (size_t)BP_CTX * BP_CTX * BP_HEAD)
+#define BS_GRW ((size_t)8 * SHD + (size_t)2 * SHF)
+#define BS_GRSZ (SHC * BS_GRW + SHC * SHC * SHH)
 /* 反向工作区：dx / da / dtp 各一层 D，dq 一层 3D，dt2 一层 FF，另加 H 张 n×n */
-#define BS_GBK ((size_t)BP_CTX * ((size_t)6 * BP_EMB + BP_FF) + \
-                (size_t)BP_CTX * BP_CTX * BP_HEAD)
+#define BS_GBK (SHC * ((size_t)6 * SHD + SHF) + SHC * SHC * SHH)
 /* 梯度总元素数，和 BS_WSTD 对齐，另外加上绑定词嵌入与位置表 */
-#define BS_GTOT ((size_t)BS_WSTD + (size_t)BP_OUT * BP_EMB + (size_t)BP_CTX * BP_EMB)
-#define BS_SZ_D  ((size_t)BP_EMB)
-#define BS_SZ_F  ((size_t)BP_FF)
-#define BS_SZ_L  ((size_t)BP_LAYER)
-#define BS_SZ_Q  ((size_t)3 * BP_EMB)
+#define BS_GTOT ((size_t)BS_WSTD + SHV * SHD + SHC * SHD)
+#define BS_SZ_D  SHD
+#define BS_SZ_F  SHF
+#define BS_SZ_L  SHL
+#define BS_SZ_Q  ((size_t)3 * SHD)
 
 /* 标准层权重的元素总数（float 与 mem_fx 都是 4 字节，可共用同一段字节流）。 */
 #define BS_WSTD (BS_SZ_L * (BS_SZ_D * 2 + BS_SZ_D * BS_SZ_Q + BS_SZ_Q + \
@@ -1095,6 +1152,10 @@ void bps_set_fwd_only(int on)
 
 static void bs_alloc(void)
 {
+#ifndef BP_DEVICE
+    /* 主机侧：表按编译档名铺一遍（幂等），标准层的尺寸都从它拿。 */
+    ae_shape_rt_init();
+#endif
     if (bs_ln1w) {
         /* 权重已经就位，只缺成熟度表（老档读进来后补它）：单独补，别整块重建。 */
         if (!bs_mat) {
@@ -1114,8 +1175,8 @@ static void bs_alloc(void)
     bs_pw   = bs_new(BS_SZ_L * BS_SZ_F * BS_SZ_D);
     bs_pb   = bs_new(BS_SZ_L * BS_SZ_D);
     bs_lnfw = bs_new(BS_SZ_D); bs_lnfb = bs_new(BS_SZ_D);
-    bs_wte  = bs_new((size_t)BP_OUT * BP_EMB);
-    bs_wpe  = bs_new((size_t)BP_CTX * BP_EMB);
+    bs_wte  = bs_new(SHV * SHD);
+    bs_wpe  = bs_new(SHC * SHD);
     /* 成熟度与梯度同序同长：一格一字节，全零起步 = 每一格都最软。 */
     bs_mat = (unsigned char *)calloc((size_t)BS_GTOT, 1);
     if (!bs_mat) { fprintf(stderr, "bp_std: oom mat\n"); exit(1); }
@@ -1266,9 +1327,9 @@ static void bs_mm(const double *a, int n, const float *W, int IN, int OUT,
  */
 static void bps_run(int base, const unsigned short *ctx)
 {
-    const int D = (int)BP_EMB;
-    const int FF = (int)BP_FF;
-    const int H = (int)BP_HEAD;
+    const int D = (int)SHD;
+    const int FF = (int)SHF;
+    const int H = (int)SHH;
     const int HD = D / H;                /* 每头维数，gpt2-small 是 64 */
     const double scale = 1.0 / sqrt((double)HD);
     int n = base + 1, l, i, j, d, f, hh, a0;
@@ -1276,7 +1337,7 @@ static void bps_run(int base, const unsigned short *ctx)
     double *rg, *rgx, *rga1, *rgq, *rgo, *rgm, *rg2, *rghp, *rgh, *rgat;
 
     if (n < 1) n = 1;
-    if (n > BP_CTX) n = BP_CTX;
+    if (n > (int)SHC) n = (int)SHC;
     bs_alloc();
 
     x   = bs_act;
@@ -6203,8 +6264,8 @@ static mem_u32 bp_wsize(void)
      * 续训会把已经学到的东西冲掉——实测续训两万步 loss 反涨。
      * 老切片、子核、成熟度、att 整块不在这一段里：标准层不读它们。
      */
-    return (mem_u32)(8 + 4 * (size_t)(BP_OUT * BP_EMB) + 4 * BS_WSTD +
-                     4 * (size_t)(BP_CTX * BP_EMB));
+    return (mem_u32)(8 + 4 * (SHV * SHD) + 4 * BS_WSTD +
+                     4 * (SHC * SHD));
 }
 
 /* 把整张成熟度表填一个值：全 0 = 每一格都最软，全 255 = 全部定型。
@@ -6374,7 +6435,7 @@ static int bp_take_w(const unsigned char *z, mem_u32 n)
         memcpy((ptr), z + off, (size_t)(k) * sizeof(float));         \
         off += (size_t)(k) * sizeof(float);                          \
     } while (0)
-    BS_TAKE(bs_wte, (size_t)BP_OUT * BP_EMB);
+    BS_TAKE(bs_wte, SHV * SHD);
     BS_TAKE(bs_ln1w, BS_SZ_L * BS_SZ_D);
     BS_TAKE(bs_ln1b, BS_SZ_L * BS_SZ_D);
     BS_TAKE(bs_aw,   BS_SZ_L * BS_SZ_D * BS_SZ_Q);
@@ -6389,7 +6450,7 @@ static int bp_take_w(const unsigned char *z, mem_u32 n)
     BS_TAKE(bs_pb,   BS_SZ_L * BS_SZ_D);
     BS_TAKE(bs_lnfw, BS_SZ_D);
     BS_TAKE(bs_lnfb, BS_SZ_D);
-    BS_TAKE(bs_wpe, (size_t)(BP_CTX * BP_EMB));
+    BS_TAKE(bs_wpe, SHC * SHD);
 #undef BS_TAKE
     return 1;
 }
@@ -6420,12 +6481,10 @@ int bp_set(const void *in, mem_u32 n)
     if (magic == BP_MAGIC7) {
         const mem_u32 *h = (const mem_u32 *)z;
 
-#ifdef BP_DEVICE
         /*
-         * GPU 侧形状通用：档名只铺缺省，真形状以头里这七个数为准。
-         * 先把表按头写下去，下面那些 BP_* 比对读的就是表，自然一致。
-         * 已按旧表分配过的 bs_* 主块要作废，逼 bp_take_w 里的 bs_alloc 重来
-         * （旧块不 free：一次进程只换一次档，这份泄漏可忽略）。
+         * 形状按头走：模型形状这一层由文件决定，不再拿编译期常量去比对。
+         * 表写下去之后，标准层的 bs_alloc / bp_wsize / bp_take_w 全都跟着它走；
+         * 老切片路径那些静态数组仍按编译期常量，这里不碰它们。
          */
         {
             mem_u32 tab[AE_SR_N];
@@ -6445,7 +6504,6 @@ int bp_set(const void *in, mem_u32 n)
             bs_ln1w = 0;
             bs_mat = 0;
         }
-#endif
 
         if (n < BP_CHEAD + 4u || h[BPOH_VER] != BP_CVER) {
             fprintf(stderr, "bp_set: 头不完整，或版本不是 %u\n", (unsigned)BP_CVER);
@@ -6454,21 +6512,6 @@ int bp_set(const void *in, mem_u32 n)
         if (h[BPOH_BYTES] != n) {
             fprintf(stderr, "bp_set: 头记 %u B，实际 %u B\n",
                     (unsigned)h[BPOH_BYTES], (unsigned)n);
-            return 0;
-        }
-        if (h[BPOH_VOCAB] != (mem_u32)BP_OUT || h[BPOH_EMB] != (mem_u32)BP_EMB ||
-            h[BPOH_HID] != (mem_u32)BP_HID || h[BPOH_LAYER] != (mem_u32)BP_LAYER ||
-            h[BPOH_HEAD] != (mem_u32)BP_HEAD || h[BPOH_CTX] != (mem_u32)BP_CTX ||
-            h[BPOH_FF] != (mem_u32)BP_FF) {
-            fprintf(stderr,
-                    "bp_set: 形状不符\n"
-                    "  档里   词表 %u 嵌入 %u 隐藏 %u 层 %u 头 %u 窗口 %u 前馈 %u\n"
-                    "  这一版 词表 %u 嵌入 %u 隐藏 %u 层 %u 头 %u 窗口 %u 前馈 %u\n",
-                    (unsigned)h[BPOH_VOCAB], (unsigned)h[BPOH_EMB], (unsigned)h[BPOH_HID],
-                    (unsigned)h[BPOH_LAYER], (unsigned)h[BPOH_HEAD], (unsigned)h[BPOH_CTX],
-                    (unsigned)h[BPOH_FF],
-                    (unsigned)BP_OUT, (unsigned)BP_EMB, (unsigned)BP_HID,
-                    (unsigned)BP_LAYER, (unsigned)BP_HEAD, (unsigned)BP_CTX, (unsigned)BP_FF);
             return 0;
         }
         /*
