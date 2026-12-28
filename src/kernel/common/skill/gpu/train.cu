@@ -2179,10 +2179,13 @@ int main(int argc, char **argv)
     if (getenv("BP_SHAPE"))
         fprintf(stderr,
                 "shape: dim=%u ctx=%u hid=%u vocab=%u layer=%u head=%u ff=%u"
+                " | cv=%u/%u l1=%u/%u l2w=%u"
                 " | st=%zu B gr=%zu B\n",
                 (unsigned)ATT_DIM, (unsigned)ATT_CTX, (unsigned)BP_HID,
                 (unsigned)BP_VOCAB, (unsigned)BP_LAYER, (unsigned)BP_HEAD,
-                (unsigned)BP_FF, bp_dev_st_bytes(), bp_dev_gr_bytes());
+                (unsigned)BP_FF, (unsigned)BPCV_N, (unsigned)BPCV_W,
+                (unsigned)BP_L1, (unsigned)BP_L1W, (unsigned)BP_L2W,
+                bp_dev_st_bytes(), bp_dev_gr_bytes());
     shb = (BP_TILE * BP_IN + (BP_HID / 32 + 1) + BP_TILE * BP_SK) * (int)sizeof(int);
     if (shb > 48 * 1024) {
         /* BP_TILE 16 时每块要 64 KB 动态共享，超过静态 48 KB 上限，得显式放开。 */

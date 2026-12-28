@@ -128,16 +128,20 @@ __device__ unsigned long long bp_a_hi = 0ULL;   /* > 50% */
 
 #ifdef BP_DEVICE
 /*
- * GPU 侧的形状表。七个数字从 .state 头里读，不从头里来才退回编译档名定的缺省值。
+ * GPU 侧的形状表。数字从 .state 头里读；不从头里来，才退回编译档名定的缺省值。
  *
  * 主机侧没有这两本表：那边的形状是编译期常量，核里的数组按常量开。两条路
  * 编的不是同一份东西，共用的是同一份源码——这是 shape.h 末尾那两个分支的意思。
+ *
+ * 表长 AE_SR_N 项，一项一个量：dim ctx hid vocab layer head ff（档表里那七个），
+ * 再加 cvn cvw l1 l1w l2w（原先 lang.h 顶上 #ifndef 兜底的五个卷积/拼接宽度）。
+ * 后五个也在表里，GPU 侧就没有一处编译期尺寸了。
  *
  * 两本表同步写：device 侧读常量内存那份（循环边界每处都在读，常量内存最省），
  * host 侧读普通全局那份（算显存预算、打印，常量内存 host 读不到）。
  */
 /* ae_shape_d 的定义在 shape.h（单 TU 下那边就是定义）；这里只给 host 那本。 */
-mem_u32 ae_shape_h[7];
+mem_u32 ae_shape_h[AE_SR_N];
 
 void ae_shape_rt_init(void)
 {
@@ -148,18 +152,23 @@ void ae_shape_rt_init(void)
     ae_shape_h[AE_SR_LAYER] = (mem_u32)AE_DEF_LAYER;
     ae_shape_h[AE_SR_HEAD]  = (mem_u32)AE_DEF_HEAD;
     ae_shape_h[AE_SR_FF]    = (mem_u32)AE_DEF_FF;
+    ae_shape_h[AE_SR_CVN]   = (mem_u32)AE_DEF_CVN;
+    ae_shape_h[AE_SR_CVW]   = (mem_u32)AE_DEF_CVW;
+    ae_shape_h[AE_SR_L1]    = (mem_u32)AE_DEF_L1;
+    ae_shape_h[AE_SR_L1W]   = (mem_u32)AE_DEF_L1W;
+    ae_shape_h[AE_SR_L2W]   = (mem_u32)AE_DEF_L2W;
     cudaMemcpyToSymbol(ae_shape_d, ae_shape_h, sizeof(ae_shape_h), 0,
                        cudaMemcpyHostToDevice);
 }
 
-void ae_shape_rt_set(const mem_u32 *seven)
+void ae_shape_rt_set(const mem_u32 *tab)
 {
     int i;
 
-    if (seven == 0)
+    if (tab == 0)
         return;
-    for (i = 0; i < 7; i++)
-        ae_shape_h[i] = seven[i];
+    for (i = 0; i < AE_SR_N; i++)
+        ae_shape_h[i] = tab[i];
     cudaMemcpyToSymbol(ae_shape_d, ae_shape_h, sizeof(ae_shape_h), 0,
                        cudaMemcpyHostToDevice);
 }
@@ -6419,16 +6428,20 @@ int bp_set(const void *in, mem_u32 n)
          * （旧块不 free：一次进程只换一次档，这份泄漏可忽略）。
          */
         {
-            mem_u32 seven[7];
+            mem_u32 tab[AE_SR_N];
+            int ti;
 
-            seven[AE_SR_DIM]   = h[BPOH_EMB];
-            seven[AE_SR_CTX]   = h[BPOH_CTX];
-            seven[AE_SR_HID]   = h[BPOH_HID];
-            seven[AE_SR_VOCAB] = h[BPOH_VOCAB];
-            seven[AE_SR_LAYER] = h[BPOH_LAYER];
-            seven[AE_SR_HEAD]  = h[BPOH_HEAD];
-            seven[AE_SR_FF]    = h[BPOH_FF];
-            ae_shape_rt_set(seven);
+            /* 先拷当前表（含档名缺省）：头里只给七个数，卷积那五项的缺省要留住。 */
+            for (ti = 0; ti < AE_SR_N; ti++)
+                tab[ti] = ae_shape_h[ti];
+            tab[AE_SR_DIM]   = h[BPOH_EMB];
+            tab[AE_SR_CTX]   = h[BPOH_CTX];
+            tab[AE_SR_HID]   = h[BPOH_HID];
+            tab[AE_SR_VOCAB] = h[BPOH_VOCAB];
+            tab[AE_SR_LAYER] = h[BPOH_LAYER];
+            tab[AE_SR_HEAD]  = h[BPOH_HEAD];
+            tab[AE_SR_FF]    = h[BPOH_FF];
+            ae_shape_rt_set(tab);
             bs_ln1w = 0;
             bs_mat = 0;
         }

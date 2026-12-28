@@ -151,7 +151,18 @@ enum {
     AE_DEF_VOCAB = BP_VOCAB,
     AE_DEF_LAYER = BP_LAYER,
     AE_DEF_HEAD  = BP_HEAD,
-    AE_DEF_FF    = BP_FF
+    AE_DEF_FF    = BP_FF,
+    /*
+     * 这五个不在档表里，原本是 lang.h 顶上的 #ifndef 兜底
+     * （BPCV_N 6 / BPCV_W 1 / BP_L1 4096 / BP_L1W 16 / BP_L2W 16）。
+     * 它们同样是形状——12M 卷积与拼接层的宽度。收进表之后，GPU 侧
+     * 再没有一处编译期尺寸，换档只改这张表。
+     */
+    AE_DEF_CVN   = 6,
+    AE_DEF_CVW   = 1,
+    AE_DEF_L1    = 4096,
+    AE_DEF_L1W   = 16,
+    AE_DEF_L2W   = 16
 };
 
 #undef  ATT_DIM
@@ -170,6 +181,12 @@ enum {
 #define AE_SR_LAYER 4
 #define AE_SR_HEAD  5
 #define AE_SR_FF    6
+#define AE_SR_CVN   7
+#define AE_SR_CVW   8
+#define AE_SR_L1    9
+#define AE_SR_L1W   10
+#define AE_SR_L2W   11
+#define AE_SR_N     12
 
 /*
  * 两本表，同一组数：
@@ -182,8 +199,8 @@ enum {
  */
 /* 单 TU 下 nvcc 把 __constant__ 直接当定义（和 lang_dev.h 里 g_st 那套同一回事），
  * 所以这里写定义、不再另留一份 extern + 定义，否则报"重定义"。 */
-__constant__ mem_u32 ae_shape_d[7];
-extern mem_u32 ae_shape_h[7];
+__constant__ mem_u32 ae_shape_d[AE_SR_N];
+extern mem_u32 ae_shape_h[AE_SR_N];
 
 #ifdef __CUDA_ARCH__
 #define AE_SHAPE_AT(i) (ae_shape_d[i])
@@ -198,13 +215,19 @@ extern mem_u32 ae_shape_h[7];
 #define BP_LAYER   (AE_SHAPE_AT(AE_SR_LAYER))
 #define BP_HEAD    (AE_SHAPE_AT(AE_SR_HEAD))
 #define BP_FF      (AE_SHAPE_AT(AE_SR_FF))
+#define BPCV_N     (AE_SHAPE_AT(AE_SR_CVN))
+#define BPCV_W     (AE_SHAPE_AT(AE_SR_CVW))
+#define BP_L1      (AE_SHAPE_AT(AE_SR_L1))
+#define BP_L1W     (AE_SHAPE_AT(AE_SR_L1W))
+#define BP_L2W     (AE_SHAPE_AT(AE_SR_L2W))
 
 /*
  * 按编译档名铺缺省值（fresh 造新件、手编自检用）；bp_set 读到 .state 头之后
- * 用头里的七个数字覆盖它。两个入口都不去动上面的档名枚举。
+ * 用头里的数字覆盖它。两个入口都不去动上面的档名枚举。
  */
+
 void ae_shape_rt_init(void);
-void ae_shape_rt_set(const mem_u32 *seven);
+void ae_shape_rt_set(const mem_u32 *tab);
 
 #endif /* BP_DEVICE */
 
