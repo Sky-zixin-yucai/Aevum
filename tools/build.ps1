@@ -179,7 +179,7 @@ function Build-Bpe {
 function Build-Standard {
     New-Item -ItemType Directory -Force -Path build | Out-Null
     $defs = @("-fopenmp") + $stdDefs
-    foreach ($t in @('std_train', 'std_say', 'std_export', 'std_check', 'std_chat')) {
+    foreach ($t in @('std_train', 'std_say', 'std_export', 'std_check', 'std_chat', 'state_peek')) {
         & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria @defs `
             "tools\$t.c" @stdSources -lm -o "build\$t.exe"
         if ($LASTEXITCODE -ne 0) { throw "编 $t 失败，退出码 $LASTEXITCODE" }
