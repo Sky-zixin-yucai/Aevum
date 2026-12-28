@@ -7,12 +7,15 @@
 #   .\build.ps1 -What train         编 GPU 训练器（train.cu），产出 build\train12m.exe
 #   .\build.ps1 -What gram          生成 grammar\（手写三件 + 统计出来的 zh.auto），只出数据，不编代码
 #   .\build.ps1 -What bpe           编分词器自测，产出 build\bpe_test.exe
-#   .\build.ps1 -What standard      编标准层那一路（std_train / std_say / std_export / std_check）
+#   .\build.ps1 -What standard      编标准层那一路（std_train / std_say / std_export / std_check / std_chat）
+#   .\build.ps1 -What standard -Shape gpt2   同一路但按 768/12/12 编，能吃 gpt2 权重
+#   .\build.ps1 -What grad          编小配置梯度检查，产出 build\std_grad.exe
 #   .\build.ps1 -What all           都来一遍
 #
 # 形状与词表只写在这一段：改宽度、改词表就改这里，别再靠记命令行。
 param(
-    [ValidateSet('driver', 'board', 'initbig', 'fresh', 'train', 'merge', 'langput', 'gram', 'bpe', 'standard', 'all')][string]$What = 'driver',
+    [ValidateSet('driver', 'board', 'initbig', 'fresh', 'train', 'merge', 'langput', 'gram', 'bpe', 'standard', 'grad', 'all')][string]$What = 'driver',
+    [ValidateSet('std', 'gpt2')][string]$Shape = 'std',
     [int]$Vocab = 50257,      # 子词表尺寸
     [int]$Hid = 3328,         # 12M 那份的隐藏宽度
     [int]$Dim = 128,          # 注意力/嵌入宽度
@@ -67,10 +70,16 @@ $langSources = @(
 
 $shapeDefs = @("-DBP_HID=$Hid", "-DATT_DIM=$Dim", "-DATT_CTX=$Ctx", "-DBP_VOCAB=$Vocab")
 
-# 标准层（gpt2 形状）一整套的口径，跟上面 -Wide 的 12M 那套不是一回事：
-# 层数、FF 宽度由头文件默认推出来，这里只钉死 256/1024/9/64。
-$stdDefs = @("-DATT_DIM=256", "-DBP_VOCAB=$Vocab", "-DBP_LAYER=9",
-             "-DATT_CTX=$Ctx", "-DBP_HID=1024")
+# 标准层那一路的口径，跟上面 -Wide 的 12M 那套不是一回事。
+# -Shape std  ：256/1024/9/64，我们自己从零训的那套
+# -Shape gpt2 ：768/1024/12/12 头，直接吃 gpt2 的权重
+$stdDefs = if ($Shape -eq 'gpt2') {
+    @("-DATT_DIM=768", "-DBP_VOCAB=$Vocab", "-DBP_LAYER=12", "-DBP_HEAD=12",
+      "-DATT_CTX=$Ctx", "-DBP_HID=1024")
+} else {
+    @("-DATT_DIM=256", "-DBP_VOCAB=$Vocab", "-DBP_LAYER=9",
+      "-DATT_CTX=$Ctx", "-DBP_HID=1024")
+}
 $stdSources = @(
     'src/kernel/common/memoria/lang.c'
     'src/kernel/common/memoria/lang_att.c'
@@ -169,16 +178,29 @@ function Build-Bpe {
     "编好 build\bpe_test.exe  {0} 字节  （bpe_test <tokenizer.json>）" -f (Get-Item build\bpe_test.exe).Length
 }
 
-# 标准层那一路：形状固定按 gpt2，四个程序共用同一份 lang.c。
+# 标准层那一路：五个程序共用同一份 lang.c。std_chat 是常驻对话后端，
+# chat_talk.py 会按 .state 的 magic 自己挑它。
 function Build-Standard {
     New-Item -ItemType Directory -Force -Path build | Out-Null
     $defs = @("-fopenmp") + $stdDefs
-    foreach ($t in @('std_train', 'std_say', 'std_export', 'std_check')) {
+    foreach ($t in @('std_train', 'std_say', 'std_export', 'std_check', 'std_chat')) {
         & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria @defs `
             "tools\$t.c" @stdSources -lm -o "build\$t.exe"
         if ($LASTEXITCODE -ne 0) { throw "编 $t 失败，退出码 $LASTEXITCODE" }
-        "编好 build\{0}.exe  {1} 字节" -f $t, (Get-Item "build\$t.exe").Length
+        "编好 build\{0}.exe  {1} 字节  形状 {2}" -f $t, (Get-Item "build\$t.exe").Length, $Shape
     }
+}
+
+# 小配置梯度检查：全尺寸一次前向要几百毫秒，校验跑不动，只能缩小跑。
+function Build-Grad {
+    New-Item -ItemType Directory -Force -Path build | Out-Null
+    & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria `
+        -DATT_DIM=8 -DBP_VOCAB=16 -DBP_LAYER=2 -DATT_CTX=4 `
+        tools\std_grad.c src\kernel\common\memoria\lang.c `
+        src\kernel\common\memoria\lang_att.c src\kernel\common\memoria\project_math.c `
+        -lm -o build\std_grad.exe
+    if ($LASTEXITCODE -ne 0) { throw "编 std_grad 失败，退出码 $LASTEXITCODE" }
+    "编好 build\std_grad.exe（小配置 8/16/2/4）"
 }
 
 # grammar\ 不进版本库，但 driver 跑 --gram 要读它。手写源在 tools\gram\src\，
@@ -205,5 +227,6 @@ switch ($What) {
     'gram'    { Build-Gram }
     'bpe'     { Build-Bpe }
     'standard' { Build-Standard }
-    'all'     { Build-Driver; Build-InitBig; Build-Train; Build-Merge; Build-LangPut; Build-Gram; Build-Bpe; Build-Standard }
+    'grad'    { Build-Grad }
+    'all'     { Build-Driver; Build-InitBig; Build-Train; Build-Merge; Build-LangPut; Build-Gram; Build-Bpe; Build-Standard; Build-Grad }
 }
