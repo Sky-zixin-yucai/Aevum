@@ -260,6 +260,97 @@ __host__ __device__ static inline void bp_dev_gr_bind(struct bp_dev_gr *s, unsig
 }
 
 /*
+ * 通用 transformer 层容器：device 侧按表切张量。
+ *
+ * 这里没有任何模型的层内排布。gpt2 的 c_attn 怎么把 QKV 拼成一张 3D×D 的表、
+ * c_proj 是 Conv1D 要转置——这些在加载器 bp_take_w 那一侧就消化掉了，
+ * device 拿到的永远是分好的块：
+ *
+ *   一层 = ln1(w,b) | wqkv(3D×D) bqkv(3D) bo(D) | wo(D×D) | ln2(w,b) |
+ *          wf1(D×FF) bf1(FF) | wf2(FF×D) bf2(D)
+ *
+ * 层数、宽度、头数、前馈宽全从表来，所以一份二进制覆盖 std / tiny / gpt2，
+ * 表里加一个位置就多一个形状，这段代码不用动。
+ *
+ * 12M 那套单层加卷积子核不属于这个层族，仍走上面的 bp_dev_net，互不干扰。
+ */
+struct bp_dev_tf_lay {
+    mem_fx *ln1w, *ln1b;
+    mem_fx *wqkv, *bqkv, *bo;   /* QKV 合并投影与它的偏置、输出偏置 */
+    mem_fx *wo;                 /* 注意力输出投影 */
+    mem_fx *ln2w, *ln2b;
+    mem_fx *wf1, *bf1;          /* 前馈上 */
+    mem_fx *wf2, *bf2;          /* 前馈下 */
+};
+
+struct bp_dev_tf {
+    mem_fx *wte;      /* BP_OUT × BP_EMB，词嵌入 */
+    mem_fx *wpe;      /* BP_CTX × BP_EMB，位置表 */
+    mem_fx *lay;      /* BP_LAYER 层，每层 bp_dev_tf_lflt() 个 float */
+    mem_i64 *glay;    /* 与 lay 同长同序，梯度账 */
+    mem_m32 *mlay;    /* 与 lay 同长，一格一字节成熟度 */
+    mem_fx *lnfw, *lnfb;   /* 末层 LN */
+    mem_i64 *glnf;         /* 2 * BP_EMB，末层 LN 的梯度 */
+    int L;
+};
+
+/* 一层多少个 float。 */__host__ __device__ static inline size_t bp_dev_tf_lflt(void)
+{
+    size_t D = (size_t)BP_EMB, FF = (size_t)BP_FF;
+
+    return D * 2 + D * 3 * D + D * 3 + D + D * D + D * 2
+         + D * FF + FF + FF * D + D;
+}
+
+/* 把一层的起点按上面那串次序切开。层内按元素偏移，不需要额外对齐。 */
+__host__ __device__ static inline void bp_dev_tf_lbind(struct bp_dev_tf_lay *p, mem_fx *base)
+{
+    size_t D = (size_t)BP_EMB, FF = (size_t)BP_FF;
+    mem_fx *q = base;
+
+    p->ln1w = q; q += D;
+    p->ln1b = q; q += D;
+    p->wqkv = q; q += D * 3 * D;
+    p->bqkv = q; q += D * 3;
+    p->bo   = q; q += D;
+    p->wo   = q; q += D * D;
+    p->ln2w = q; q += D;
+    p->ln2b = q; q += D;
+    p->wf1  = q; q += D * FF;
+    p->bf1  = q; q += FF;
+    p->wf2  = q; q += FF * D;
+    p->bf2  = q; q += D;
+}
+
+__host__ __device__ static inline size_t bp_dev_tf_bytes(void)
+{
+    size_t lf = bp_dev_tf_lflt();
+
+    return AE_B16((size_t)BP_OUT * BP_EMB * sizeof(mem_fx))
+         + AE_B16((size_t)BP_CTX * BP_EMB * sizeof(mem_fx))
+         + AE_B16((size_t)BP_LAYER * lf * sizeof(mem_fx))
+         + AE_B16((size_t)BP_LAYER * lf * sizeof(mem_i64))
+         + AE_B16((size_t)BP_LAYER * lf)
+         + AE_B16((size_t)BP_EMB * 2 * sizeof(mem_fx))
+         + AE_B16((size_t)BP_EMB * 2 * sizeof(mem_i64));
+}
+
+__host__ __device__ static inline void bp_dev_tf_bind(struct bp_dev_tf *s, unsigned char *base)
+{
+    size_t o = 0, lf = bp_dev_tf_lflt();
+
+    s->wte  = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_OUT * BP_EMB * sizeof(mem_fx));
+    s->wpe  = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_CTX * BP_EMB * sizeof(mem_fx));
+    s->lay  = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_LAYER * lf * sizeof(mem_fx));
+    s->glay = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_LAYER * lf * sizeof(mem_i64));
+    s->mlay = (mem_m32 *)(void *)(base + o); o += AE_B16((size_t)BP_LAYER * lf);
+    s->lnfw = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_EMB * 2 * sizeof(mem_fx));
+    s->lnfb = s->lnfw + (size_t)BP_EMB;
+    s->glnf = (mem_i64 *)(void *)(base + o);
+    s->L    = (int)BP_LAYER;
+}
+
+/*
  * 单 TU 编译时 nvcc 会把 extern __device__ 当成本 TU 的 static 定义
  * （警告 20044），这正是我们要的语义，就地关掉，免得刷屏。
  */
