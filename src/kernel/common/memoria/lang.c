@@ -6136,6 +6136,23 @@ mem_u32 bp_size(void)
                      (size_t)bp_matbytes() + 4u);
 }
 
+/*
+ * 谱系名：这份件是从哪来的。
+ * 形状另有 7 个数字字段逐个比对（见 bp_set），这里记的是"血统"——
+ * 自训的、从 gpt2 导入的、生长出来的。16 字节，写在头 80 字节处
+ * （BPOH_TAG 那一格）。读进一份件时原样收下、再落盘时原样写回，
+ * 于是"基于谁的权重"这件事在导入导出之间不丢。
+ */
+static char bp_fam[17];
+void bp_fam_set(const char *s)
+{
+    size_t i;
+
+    if (!s) { bp_fam[0] = 0; return; }
+    for (i = 0; i < 16u && s[i]; i++) bp_fam[i] = s[i];
+    bp_fam[i] = 0;
+}
+
 mem_u32 bp_get(void *out, mem_u32 cap)
 {
     unsigned char *z = (unsigned char *)out;
@@ -6223,7 +6240,14 @@ mem_u32 bp_get(void *out, mem_u32 cap)
         h[BPOH_LRBASE]   = 0;
         h[BPOH_MATBYTES] = bp_matbytes();
         h[BPOH_SEGN]     = 1;
-        memcpy(z + 80, "aevum-std", 9);
+        {
+            /* 谱系：没指定过就记自训；导入的件保留它原来的来源名。 */
+            const char *fam = bp_fam[0] ? bp_fam : "aevum-std";
+            size_t fl = strlen(fam);
+
+            if (fl > 16u) fl = 16u;
+            memcpy(z + 80, fam, fl);   /* 头已 memset 0，不足自然补 0 */
+        }
         memcpy(z + off, &c, 4);
         off += 4;
     }
@@ -6321,6 +6345,18 @@ int bp_set(const void *in, mem_u32 n)
                     (unsigned)BP_OUT, (unsigned)BP_EMB, (unsigned)BP_HID,
                     (unsigned)BP_LAYER, (unsigned)BP_HEAD, (unsigned)BP_CTX, (unsigned)BP_FF);
             return 0;
+        }
+        /*
+         * 谱系不拒：记下来，落盘时原样写回。
+         * 它的作用是回答"这份权重基于谁"，不是判断能不能加载——
+         * 能不能加载由上面 7 个数字字段加权重段长度管。
+         */
+        {
+            size_t fi;
+
+            for (fi = 0; fi < 16u && z[80 + fi]; fi++)
+                bp_fam[fi] = (char)z[80 + fi];
+            bp_fam[fi] = 0;
         }
         if (h[BPOH_WBYTES] != bp_wsize()) {
             fprintf(stderr, "bp_set: 权重段 %u B，这一版要 %u B\n",

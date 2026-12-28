@@ -170,6 +170,28 @@ int main(void)
         }
     }
 
+    /* ---- 谱系：这份权重基于谁，读完再写不能丢 ---- */
+    {
+        bp_fam_set("gpt2-768x12");
+        ok("谱系名写进头 80 字节",
+           bp_get(a, n) == n && strncmp((char *)a + 80, "gpt2-768x12", 11) == 0 &&
+           a[80 + 11] == 0, "%s", (char *)a + 80);
+
+        ok("带谱系的自己认得", bp_set(a, n) == 1, "");
+        ok("读进再写，谱系名不丢",
+           bp_get(b, n) == n && strncmp((char *)b + 80, "gpt2-768x12", 11) == 0,
+           "%s", (char *)b + 80);
+
+        memcpy(t, a, n);
+        memcpy(t + 80, "other-arch", 10);
+        ok("谱系不同不拒（它只记来源，不判能不能加载）", bp_set(t, n) == 1, "");
+
+        bp_fam_set(NULL);
+        ok("没指定谱系 → 记 aevum-std",
+           bp_get(a, n) == n && strcmp((char *)a + 80, "aevum-std") == 0,
+           "%s", (char *)a + 80);
+    }
+
     printf("\n%s（%d 项不过）\n", fails ? "FAIL" : "PASS", fails);
     free(a); free(b); free(t);
     return fails ? 1 : 0;

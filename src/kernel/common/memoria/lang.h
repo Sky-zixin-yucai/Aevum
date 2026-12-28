@@ -149,6 +149,8 @@ int bp_train_par(const unsigned short *ctxs, const unsigned short *targets,
 /* 整模型存取：一块字节，调用方自己写文件。 */
 mem_u32 bp_size(void);
 mem_u32 bp_get(void *out, mem_u32 cap);
+/* 谱系名：这份件基于谁的权重。空串 = 自训（写回时记 aevum-std）。 */
+void bp_fam_set(const char *s);
 int bp_set(const void *in, mem_u32 n);
 
 /*
