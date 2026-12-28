@@ -275,21 +275,21 @@ __host__ __device__ static inline void bp_dev_gr_bind(struct bp_dev_gr *s, unsig
  * 12M 那套单层加卷积子核不属于这个层族，仍走上面的 bp_dev_net，互不干扰。
  */
 struct bp_dev_tf_lay {
-    mem_fx *ln1w, *ln1b;
-    mem_fx *wqkv, *bqkv, *bo;   /* QKV 合并投影与它的偏置、输出偏置 */
-    mem_fx *wo;                 /* 注意力输出投影 */
-    mem_fx *ln2w, *ln2b;
-    mem_fx *wf1, *bf1;          /* 前馈上 */
-    mem_fx *wf2, *bf2;          /* 前馈下 */
+    float *ln1w, *ln1b;
+    float *wqkv, *bqkv, *bo;   /* QKV 合并投影与它的偏置、输出偏置 */
+    float *wo;                 /* 注意力输出投影 */
+    float *ln2w, *ln2b;
+    float *wf1, *bf1;          /* 前馈上 */
+    float *wf2, *bf2;          /* 前馈下 */
 };
 
 struct bp_dev_tf {
-    mem_fx *wte;      /* BP_OUT × BP_EMB，词嵌入 */
-    mem_fx *wpe;      /* BP_CTX × BP_EMB，位置表 */
-    mem_fx *lay;      /* BP_LAYER 层，每层 bp_dev_tf_lflt() 个 float */
+    float *wte;       /* BP_OUT × BP_EMB，词嵌入 */
+    float *wpe;       /* BP_CTX × BP_EMB，位置表 */
+    float *lay;       /* BP_LAYER 层，每层 bp_dev_tf_lflt() 个 float */
     mem_i64 *glay;    /* 与 lay 同长同序，梯度账 */
     mem_m32 *mlay;    /* 与 lay 同长，一格一字节成熟度 */
-    mem_fx *lnfw, *lnfb;   /* 末层 LN */
+    float *lnfw, *lnfb;    /* 末层 LN */
     mem_i64 *glnf;         /* 2 * BP_EMB，末层 LN 的梯度 */
     int L;
 };
@@ -303,10 +303,10 @@ struct bp_dev_tf {
 }
 
 /* 把一层的起点按上面那串次序切开。层内按元素偏移，不需要额外对齐。 */
-__host__ __device__ static inline void bp_dev_tf_lbind(struct bp_dev_tf_lay *p, mem_fx *base)
+__host__ __device__ static inline void bp_dev_tf_lbind(struct bp_dev_tf_lay *p, float *base)
 {
     size_t D = (size_t)BP_EMB, FF = (size_t)BP_FF;
-    mem_fx *q = base;
+    float *q = base;
 
     p->ln1w = q; q += D;
     p->ln1b = q; q += D;
@@ -326,12 +326,12 @@ __host__ __device__ static inline size_t bp_dev_tf_bytes(void)
 {
     size_t lf = bp_dev_tf_lflt();
 
-    return AE_B16((size_t)BP_OUT * BP_EMB * sizeof(mem_fx))
-         + AE_B16((size_t)BP_CTX * BP_EMB * sizeof(mem_fx))
-         + AE_B16((size_t)BP_LAYER * lf * sizeof(mem_fx))
+    return AE_B16((size_t)BP_OUT * BP_EMB * sizeof(float))
+         + AE_B16((size_t)BP_CTX * BP_EMB * sizeof(float))
+         + AE_B16((size_t)BP_LAYER * lf * sizeof(float))
          + AE_B16((size_t)BP_LAYER * lf * sizeof(mem_i64))
          + AE_B16((size_t)BP_LAYER * lf)
-         + AE_B16((size_t)BP_EMB * 2 * sizeof(mem_fx))
+         + AE_B16((size_t)BP_EMB * 2 * sizeof(float))
          + AE_B16((size_t)BP_EMB * 2 * sizeof(mem_i64));
 }
 
@@ -339,12 +339,12 @@ __host__ __device__ static inline void bp_dev_tf_bind(struct bp_dev_tf *s, unsig
 {
     size_t o = 0, lf = bp_dev_tf_lflt();
 
-    s->wte  = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_OUT * BP_EMB * sizeof(mem_fx));
-    s->wpe  = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_CTX * BP_EMB * sizeof(mem_fx));
-    s->lay  = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_LAYER * lf * sizeof(mem_fx));
+    s->wte  = (float *)(void *)(base + o); o += AE_B16((size_t)BP_OUT * BP_EMB * sizeof(float));
+    s->wpe  = (float *)(void *)(base + o); o += AE_B16((size_t)BP_CTX * BP_EMB * sizeof(float));
+    s->lay  = (float *)(void *)(base + o); o += AE_B16((size_t)BP_LAYER * lf * sizeof(float));
     s->glay = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_LAYER * lf * sizeof(mem_i64));
     s->mlay = (mem_m32 *)(void *)(base + o); o += AE_B16((size_t)BP_LAYER * lf);
-    s->lnfw = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_EMB * 2 * sizeof(mem_fx));
+    s->lnfw = (float *)(void *)(base + o); o += AE_B16((size_t)BP_EMB * 2 * sizeof(float));
     s->lnfb = s->lnfw + (size_t)BP_EMB;
     s->glnf = (mem_i64 *)(void *)(base + o);
     s->L    = (int)BP_LAYER;
