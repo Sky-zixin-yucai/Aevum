@@ -189,6 +189,12 @@ int bp_std_load(const char *dir);
 void   bps_grad_zero(void);
 double bps_back_step(const unsigned short *ctx, int base, unsigned int target,
                      int win);
+/* 只前向算损失，不动权重：win=1 与训练同口径（整窗、内部 shift）。 */
+double bps_loss_window(const unsigned short *ctx, int base,
+                       unsigned int target, int win);
+/* 只前向的分配模式：不建梯度块（全尺寸 990 MB）。
+ * 开了之后 bps_back / bps_apply 会直接报错返回，不会静默算错。 */
+void bps_set_fwd_only(int on);
 
 /* 只前向：第 base 位的 logits（float，未量化）。返回写入个数，失败 0。 */
 int    bps_forward(const unsigned short *ctx, int base, float *out, int cap);

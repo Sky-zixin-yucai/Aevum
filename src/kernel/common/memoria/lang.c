@@ -1032,6 +1032,19 @@ static void bs_set1(float *p, size_t n)
     for (i = 0; i < n; i++) p[i] = 1.0f;
 }
 
+/*
+ * 只前向的开关。全尺寸下梯度一块 990 MB（BS_GTOT 个 double），
+ * 而算一次 nats 根本用不到它——实测那样的进程在 Windows 上 7 分钟只用了
+ * 6 秒 CPU、工作集 10 GB，时间全花在换页上。关掉它，前向就只占权重那点内存。
+ * 关掉之后 bps_back / bps_apply 会因为梯度块是空的而直接报错，不会静默算错。
+ */
+static int bs_fwd_only;
+
+void bps_set_fwd_only(int on)
+{
+    bs_fwd_only = on ? 1 : 0;
+}
+
 static void bs_alloc(void)
 {
     if (bs_ln1w) {
@@ -1078,7 +1091,16 @@ static void bs_alloc(void)
     bs_fill(bs_wte, (size_t)BP_OUT * BP_EMB, 0.02f);
     bs_fill(bs_wpe, (size_t)BP_CTX * BP_EMB, 0.01f);
     /* 梯度和前向缓存：一整块切开，顺序只在自己手里，不与落盘格式绑定 */
-    {
+    if (bs_fwd_only) {
+        /*
+         * 只前向：梯度块不建。这几张指针留空，反向与更新一碰就会报错，
+         * 不会拿空指针算出一份看起来正常的数。
+         */
+        bs_groot = NULL;
+        g_ln1w = g_ln1b = g_aw = g_ab = g_aob = g_wo = NULL;
+        g_ln2w = g_ln2b = g_fw = g_fb = g_pw = g_pb = NULL;
+        g_lnfw = g_lnfb = g_wte = g_wpe = NULL;
+    } else {
         size_t o = 0;
         double *g = (double *)calloc(BS_GTOT, sizeof(double));
         if (!g) { fprintf(stderr, "bp_std: oom grad\n"); exit(1); }
@@ -1520,6 +1542,11 @@ static double bps_back(const unsigned short *ctx, int base, unsigned int target,
     const double q20 = 1048576.0;
     const double scale = 1.0 / sqrt((double)HD);
     int n = base + 1, l, i, j, d, f, c, hh;
+
+    if (!bs_groot) {
+        fprintf(stderr, "bps_back: 这一路是只前向（bps_set_fwd_only），没有梯度块\n");
+        return 0.0;
+    }
     double loss, mx, sum, s, gg;
     double *dx, *da, *dq, *dt2, *dtp, *dat, *xfin, *rgf;
     double *rg, *rgx, *rga1, *rgq, *rgo, *rgm, *rg2, *rghp, *rgh, *rgat;
@@ -1775,6 +1802,7 @@ static double bps_back(const unsigned short *ctx, int base, unsigned int target,
 void bps_grad_zero(void)
 {
     if (!bs_ln1w) bs_alloc();
+    if (!bs_groot) return;   /* 只前向那一路没有梯度块，清零无从谈起 */
     memset(bs_groot, 0, BS_GTOT * sizeof(double));
 }
 
@@ -1801,6 +1829,18 @@ void bpstd_print_grad(const unsigned short *ctx)
            g_wte[k + 0], g_wte[k + 1], g_wte[k + 2], g_wte[k + 3]);
     printf("[g] wpe  %.8e %.8e %.8e %.8e\n",
            g_wpe[0], g_wpe[1], g_wpe[2], g_wpe[3]);
+}
+
+/*
+ * 只前向、不动权重，交出这一窗的平均交叉熵（nats）。
+ * 用处是给"同一份权重在这一版二进制里是多少 nats"一个数——
+ * 换个前向实现（比如搬到 GPU）就要拿它对齐，对不上就是搬错了。
+ * win=1 与 std_train 的训练口径完全一致（整窗、内部 shift）。
+ */
+double bps_loss_window(const unsigned short *ctx, int base,
+                       unsigned int target, int win)
+{
+    return bps_fwd_loss(ctx, base, target, win);
 }
 
 double bps_back_step(const unsigned short *ctx, int base, unsigned int target,
@@ -1849,6 +1889,10 @@ double bps_apply(double lr, double clip, int adv)
     if (!bs_mat) bs_alloc();
     if (!bs_mat) {
         fprintf(stderr, "bp_std: 成熟度表没建起来，拒绝更新\n");
+        return 0.0;
+    }
+    if (!bs_groot) {
+        fprintf(stderr, "bp_std: 这一路是只前向（bps_set_fwd_only），没有梯度块，拒绝更新\n");
         return 0.0;
     }
     for (k = 0; k < BS_GTOT; k++) ss += bs_groot[k] * bs_groot[k];
