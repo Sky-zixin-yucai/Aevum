@@ -2140,12 +2140,12 @@ int bpstd_export(const char *dir)
             "  \"tie_word_embeddings\": true,\n"
             "  \"eos_token_id\": %d,\n"
             "  \"bos_token_id\": %d,\n"
-            "  \"_aevum\": {\"origin\": \"c-bp-std\", \"hid\": %d, \"ff\": %d, \"layers\": %d,\n"
+            "  \"_aevum\": {\"origin\": \"c-bp-std\", \"hid\": %d, \"ff\": %d, \"layers\": %d, \"heads\": %d,\n"
             "             \"subcore\": \"bpcvk/bpcfw/bpcn/bpcs\", \"bias2\": \"bpb2\"}\n"
             "}\n",
-            BP_OUT, BP_CTX, BP_CTX, (int)BP_EMB, (int)BP_LAYER, 1, (int)BP_FF,
+            BP_OUT, BP_CTX, BP_CTX, (int)BP_EMB, (int)BP_LAYER, (int)BP_HEAD, (int)BP_FF,
             BP_OUT - 1, BP_OUT - 1,
-            (int)BP_EMB, (int)BP_FF, (int)BP_LAYER);
+            (int)BP_EMB, (int)BP_FF, (int)BP_LAYER, (int)BP_HEAD);
         bs_wr(f, cfg, (size_t)cl);
     }
     fclose(f);
