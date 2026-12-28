@@ -16,14 +16,13 @@
 # 形状与词表只写在这一段：改宽度、改词表就改这里，别再靠记命令行。
 param(
     [ValidateSet('driver', 'board', 'initbig', 'fresh', 'train', 'merge', 'langput', 'gram', 'bpe', 'standard', 'selftest', 'grad', 'all')][string]$What = 'driver',
-    [ValidateSet('std', 'gpt2')][string]$Shape = 'std',
-    [int]$Vocab = 50257,      # 子词表尺寸
-    [int]$Hid = 3328,         # 12M 那份的隐藏宽度
-    [int]$Dim = 128,          # 注意力/嵌入宽度
-    [int]$Ctx = 64,           # 窗口长度
-    [string]$State = '',      # -What fresh 时的产出路径，空则按词表名自动起
+    # 形状只有这几个档，名字与数值都写在 src/kernel/common/memoria/shape.h。
+    # 这里不再有 -Vocab/-Hid/-Dim/-Ctx：形状靠 -D 传数值就会漂（默认值是 64 宽 /
+    # 256 隐层，跟 gpt2 差着六倍），漏传一次编出来照样能跑，只是静默退回老形状。
+    [ValidateSet('std', 'gpt2', 'tiny')][string]$Shape = 'std',
+    [string]$State = '',      # -What fresh 时的产出路径，空则按档名自动起
     [string]$Gcc = 'C:\msys64\ucrt64\bin\gcc.exe',
-    [switch]$Wide,            # 核按 -Hid/-Dim 的形状编（12M 那边），默认仍是 256x64
+    [switch]$Wide,            # 核按 tiny 档编（12M 那边），默认仍是 legacy 档
     [string]$Vcvars = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
 )
 
@@ -69,18 +68,17 @@ $langSources = @(
     'src/kernel/common/memoria/project_math.c'
 )
 
-$shapeDefs = @("-DBP_HID=$Hid", "-DATT_DIM=$Dim", "-DATT_CTX=$Ctx", "-DBP_VOCAB=$Vocab")
+# 12M 小车那套（initbig / train.cu / 核的 -Wide）固定是 tiny 档。
+$shapeDefs = @("-DAEVUM_SHAPE_TINY")
 
-# 标准层那一路的口径，跟上面 -Wide 的 12M 那套不是一回事。
-# -Shape std  ：256/1024/9/64，我们自己从零训的那套
-# -Shape gpt2 ：768/1024/12/12 头，直接吃 gpt2 的权重
-$stdDefs = if ($Shape -eq 'gpt2') {
-    @("-DATT_DIM=768", "-DBP_VOCAB=$Vocab", "-DBP_LAYER=12", "-DBP_HEAD=12",
-      "-DATT_CTX=$Ctx", "-DBP_HID=1024")
-} else {
-    @("-DATT_DIM=256", "-DBP_VOCAB=$Vocab", "-DBP_LAYER=9",
-      "-DATT_CTX=$Ctx", "-DBP_HID=1024")
-}
+# 标准层那一路的口径，跟上面 12M 那套不是一回事。
+# -Shape std  ：256 宽 / 9 层，我们自己从零训的那套
+# -Shape gpt2 ：768 宽 / 12 层 / 12 头，直接吃 gpt2 的权重
+# -Shape tiny ：128 宽 / 3328 隐层，12M 那份
+$stdDefs = @()
+if ($Shape -eq 'gpt2') { $stdDefs += "-DAEVUM_SHAPE_GPT2" }
+elseif ($Shape -eq 'tiny') { $stdDefs += "-DAEVUM_SHAPE_TINY" }
+else { $stdDefs += "-DAEVUM_SHAPE_STD" }
 $stdSources = @(
     'src/kernel/common/memoria/lang.c'
     'src/kernel/common/memoria/lang_att.c'
@@ -90,20 +88,16 @@ $stdSources = @(
 
 function Build-Driver {
     New-Item -ItemType Directory -Force -Path build | Out-Null
-    $defs = @("-DBP_VOCAB=$Vocab")
-    # -Wide：跟训练那套形状对齐，段 4 的训练成果才装得进核（默认 256x64 那份不装）。
-    if ($Wide) {
-        $defs += $shapeDefs
-        $tag = 'wide'
-    } else {
-        $tag = 'default'
-    }
+    # -Wide：跟 12M 训练那套对齐，段 4 的训练成果才装得进核；默认是 legacy 档。
+    $defs = @()
+    if ($Wide) { $defs += $shapeDefs } else { $defs += "-DAEVUM_SHAPE_LEGACY" }
+    $tag = if ($Wide) { 'wide' } else { 'default' }
     & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria -Isrc/kernel/common/skill `
         -Itools/probe `
         @defs @kernelSources -lm -lws2_32 -o build\driver.exe
     if ($LASTEXITCODE -ne 0) { throw "编核失败，退出码 $LASTEXITCODE" }
     $sz = (Get-Item build\driver.exe).Length
-    "编好 build\driver.exe  {0} 字节  词表 {1}  形状 {2}" -f $sz, $Vocab, $tag
+    "编好 build\driver.exe  {0} 字节  形状 {1}" -f $sz, $tag
 }
 
 # board.exe：board.c 里 #include "driver.c"，所以清单里把 driver.c 去掉、换成 board.c。
@@ -113,7 +107,7 @@ function Build-Board {
     $srcs += 'tools/drive/board.c'
     & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria -Isrc/kernel/common/skill `
         -Isrc/kernel/common/control_proto -Isrc/kernel/common/geometry `
-        -Itools/probe "-DBP_VOCAB=$Vocab" `
+        -Itools/probe "-DAEVUM_SHAPE_LEGACY" `
         @srcs -lm -lws2_32 -o build\board.exe
     if ($LASTEXITCODE -ne 0) { throw "编 board 失败，退出码 $LASTEXITCODE" }
     "编好 build\board.exe  {0} 字节  （桥：build\board.exe COM7）" -f (Get-Item build\board.exe).Length
@@ -124,12 +118,12 @@ function Build-InitBig {
     & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria -Isrc/kernel/common/skill `
         @shapeDefs @langSources -lm -o build\initbig.exe
     if ($LASTEXITCODE -ne 0) { throw "编 initbig 失败，退出码 $LASTEXITCODE" }
-    "编好 build\initbig.exe  形状 {0}x{1}x{2}  词表 {3}" -f $Hid, $Dim, $Ctx, $Vocab
+    "编好 build\initbig.exe  tiny 档（128 宽 / 3328 隐层 / 50257 词表）"
 }
 
 function Build-Fresh {
     Build-InitBig
-    $out = if ($State) { $State } else { "dist\weights\fresh_v$Vocab.state" }
+    $out = if ($State) { $State } else { "dist\weights\fresh_$Shape.state" }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $out) | Out-Null
     if (Test-Path -LiteralPath $out) { throw "已有 $out；造新件不覆盖旧件，换个名字再来" }
     & build\initbig.exe $out
@@ -197,7 +191,7 @@ function Build-Standard {
 function Build-Selftest {
     New-Item -ItemType Directory -Force -Path build | Out-Null
     & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria `
-        -DATT_DIM=8 -DBP_VOCAB=16 -DBP_LAYER=2 -DATT_CTX=4 `
+        -DAEVUM_SHAPE_SELFTEST `
         tools\state_selftest.c src\kernel\common\memoria\lang.c `
         src\kernel\common\memoria\lang_att.c src\kernel\common\memoria\project_math.c `
         -lm -o build\state_selftest.exe
@@ -209,7 +203,7 @@ function Build-Selftest {
 function Build-Grad {
     New-Item -ItemType Directory -Force -Path build | Out-Null
     & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria `
-        -DATT_DIM=8 -DBP_VOCAB=16 -DBP_LAYER=2 -DATT_CTX=4 `
+        -DAEVUM_SHAPE_SELFTEST `
         tools\std_grad.c src\kernel\common\memoria\lang.c `
         src\kernel\common\memoria\lang_att.c src\kernel\common\memoria\project_math.c `
         -lm -o build\std_grad.exe

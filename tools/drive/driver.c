@@ -32,6 +32,7 @@
 #define SLEEP_MS(x) usleep((x) * 1000)
 #endif
 
+#include "shape.h"   /* 形状档：BP_VOCAB / BP_EMB 等从这里取，不再靠命令行 -D 传 */
 #include "score_mood.h"
 #include "project_math.h"
 #include "base_family.h"

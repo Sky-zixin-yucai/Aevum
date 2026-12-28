@@ -24,9 +24,10 @@ INC="-Isrc/kernel/common/memoria"
 BASE="-O2 -std=c99 -Wall $INC"
 COMMON="$MEM/lang.c $MEM/lang_att.c $MEM/project_math.c $MEM/bpe.c"
 
-STD="-DATT_DIM=256 -DBP_VOCAB=50257 -DBP_LAYER=9 -DATT_CTX=64 -DBP_HID=1024"
-GPT2="-DATT_DIM=768 -DBP_VOCAB=50257 -DBP_LAYER=12 -DBP_HEAD=12 -DATT_CTX=64 -DBP_HID=1024"
-SMALL="-DATT_DIM=8 -DBP_VOCAB=16 -DBP_LAYER=2 -DATT_CTX=4"
+# 形状只报表名，数值写在 src/kernel/common/memoria/shape.h。传数值会编译失败。
+STD="-DAEVUM_SHAPE_STD"
+GPT2="-DAEVUM_SHAPE_GPT2"
+SMALL="-DAEVUM_SHAPE_SELFTEST"
 
 mkdir -p build
 

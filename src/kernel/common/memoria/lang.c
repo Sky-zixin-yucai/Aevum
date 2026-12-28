@@ -2553,7 +2553,13 @@ static void bp_put(const unsigned short *ctx)
 {
     unsigned int t;
 
-    mem_emb_place(bpxw, BP_EMB, bpe, BP_EMB, ctx, BP_CTX, 0, bppos);
+    /*
+     * 标准层（bp_std）从 bs_wte 取词嵌入，不读 bpxw，也不读 bpe。
+     * 老路径才需要先把 64 个位置的字向量铺进 bpxw；这条分支省掉它，
+     * 顺带让只前向的核不必为 bpe 那张 BP_OUT×BP_EMB 的表再分一份内存。
+     */
+    if (!bp_std)
+        mem_emb_place(bpxw, BP_EMB, bpe, BP_EMB, ctx, BP_CTX, 0, bppos);
     for (t = 0; t < BP_CTX; t++)
         bpctx[t] = ctx[t];
 }
@@ -6462,6 +6468,37 @@ int bp_set(const void *in, mem_u32 n)
     fprintf(stderr, "bp_set: 认不得的魔数 %08x（认 %08x 容器 / %08x 老档）\n",
             (unsigned)magic, (unsigned)BP_MAGIC7, (unsigned)BP_MAGIC6);
     return 0;
+}
+
+/* ---------------- 标准层只前向：给 driver 的 --lang 用 ----------------
+ *
+ * 老路径（bp_forward_init / bp_forward_tick）建的是切片那套
+ * bpe/bpw1/bpw2/bpcvk/bplagw，一次前向只认 128 维的 BP_HID 隐层，走不到
+ * gpt2 的 12 层标准层。这一组是另一条路：表由 bs_alloc 立，前向就是 bps_run，
+ * 和 std_nats / bps_forward 完全同一份实现，不再有第二套。
+ */
+
+/* 立标准层 + 只前向模式。顺序不能反：bs_fwd_only 先置上，bs_alloc 才会跳过
+ * 那 990 MB 梯度块；反过来就先按全量分配了。权重随后由 bp_set 装进来。 */
+void bp_forward_init_std(void)
+{
+    bps_set_fwd_only(1);
+    bp_set_std(1);
+    bpstep = 0;
+}
+
+/* 第 base 位、LNf 之后的隐层（BP_EMB 个 float）。
+ * 器官的读出矩阵就吃这一份，不再经过 act_nin 那几十维感知特征。 */
+void bps_last_h(int base, float *out, int cap)
+{
+    int d;
+
+    if (!bs_act || !out || cap < (int)BP_EMB)
+        return;
+    if (base < 0) base = 0;
+    if (base > (int)BP_CTX - 1) base = (int)BP_CTX - 1;
+    for (d = 0; d < (int)BP_EMB; d++)
+        out[d] = (float)bs_act[(size_t)base * BP_EMB + d];
 }
 #endif  /* BP_DEVICE：装载、落盘、批结算都是主机侧的活 */
 

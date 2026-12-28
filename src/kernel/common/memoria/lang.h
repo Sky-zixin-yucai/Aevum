@@ -17,10 +17,7 @@
 
 #define BP_CTX ATT_CTX
 #define BP_EMB ATT_DIM
-/* 宽度可由外部覆盖：-DBP_HID=3328 -DATT_DIM=128 编 12M 那份，默认不动。 */
-#ifndef BP_HID
-#define BP_HID 256
-#endif
+/* 隐层宽度由形状档决定（shape.h），这里不再给默认值。 */
 /*
  * 词表从 256 个字节换成 4096 个字符。
  *
@@ -34,9 +31,7 @@
  * 后全片 14839 种字符各有自己的格，未登录归零。代价是嵌入表与输出偏置
  * 各涨八倍，.act 从 2.4 MB 涨到约 6.8 MB。
  */
-#ifndef BP_VOCAB
-#define BP_VOCAB 16384
-#endif
+/* 词表大小由形状档决定（shape.h），这里不再给默认值。 */
 #define BP_UNK (BP_VOCAB - 1)
 #define BP_OUT BP_VOCAB
 
@@ -159,15 +154,7 @@ int bp_set(const void *in, mem_u32 n);
  *   c_attn / c_fc / c_proj 的 (in, out) 形状。
  * 切片、卷积子核、阀门、成熟度是"我们的"，语义包装成私有旁路，不占标准键。
  */
-#ifndef BP_LAYER
-#define BP_LAYER 9          /* 3 单元 x 3 子网，一个子网一层 */
-#endif
-#ifndef BP_FF
-#define BP_FF (4 * BP_EMB)  /* gpt2 的 intermediate，4 倍于 n_embd */
-#endif
-#ifndef BP_HEAD
-#define BP_HEAD 1           /* 标准层注意力头数；1 = 单头整宽，gpt2-small 是 12 */
-#endif
+/* 层数、前馈宽度、头数也由形状档决定（shape.h），这里不再给默认值。 */
 
 
 /* 1 = 走标准稠密路径（默认），0 = 走老的切片路径。 */
@@ -198,6 +185,14 @@ void bps_set_fwd_only(int on);
 
 /* 只前向：第 base 位的 logits（float，未量化）。返回写入个数，失败 0。 */
 int    bps_forward(const unsigned short *ctx, int base, float *out, int cap);
+
+/*
+ * 标准层的只前向入口，给 driver 的 --lang 用。
+ * 老路径（bp_forward_init/tick/sig/top）走的是切片那套，隐层只有 BP_HID 维，
+ * 到不了 gpt2 的 12 层；这一组的前向就是 bps_run，与 std_nats 同一份实现。
+ */
+void bp_forward_init_std(void);
+void bps_last_h(int base, float *out, int cap);
 /*
  * adv = 这一批比基线好还是差，喂给成熟度记账：
  *   >0 有改进（被推过的格变硬），<0 退步（退一半，错的还改得动），0 不动账。
