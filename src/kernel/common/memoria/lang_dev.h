@@ -103,57 +103,161 @@ struct bp_dev_net {
     int cf_off;
 };
 
+/*
+ * 每块状态与每块账：字段全是指针，长度按运行时形状开。
+ *
+ * 原来这里是静态数组（pxw[BP_CTX * BP_EMB] 之类），尺寸必须是编译期常量，
+ * 形状就钉死在编译档上了。改成指针之后，一块状态要多大由 bp_dev_st_bytes()
+ * 按 ae_shape_rt 里的数算，权重换形状它跟着换。
+ *
+ * 对齐口径固定 16 字节：host 侧算出来的指针值和 device 侧解引用的是同一份
+ * 布局，不依赖编译器的结构体打包规则。两边调同一个 bind，不会各算一套。
+ */
 struct bp_dev_st {
-    mem_fx pxw[BP_CTX * BP_EMB];
-    mem_fx px[BP_IN];
-    mem_fx h[BP_HID];
-    mem_fx z[BP_HID];
-    mem_fx l[BP_OUT];
-    mem_fx dlog[BP_OUT];   /* 输出层梯度，pp_grad 写、pp_back 读 */
-    mem_fx dh[BP_HID];
-    mem_fx dax[BP_CTX * BP_EMB];
-    mem_fx zp[BP_EMB];
-    unsigned short ctx[BP_CTX];
-    mem_fx cf_n[BP_IN];
-    mem_fx cf_d[BP_IN];
-    mem_fx cv_n[BP_HID * BPCV_N];
-    mem_fx cv_c[BP_HID * BPCV_N];
-    mem_fx cs_n[BP_HID];
-    mem_fx a1n[BP_L1];
-    mem_fx a1[BP_L1];
-    mem_fx da1[BP_L1];
-    mem_fx dz[BP_EMB];     /* pp_back 的中间量，摊开给线程后要落在显存 */
-    mem_fx din[BP_IN];
-    mem_fx de[BP_IN];
+    mem_fx *pxw;           /* BP_CTX * BP_EMB */
+    mem_fx *px;            /* BP_IN */
+    mem_fx *h;             /* BP_HID */
+    mem_fx *z;             /* BP_HID */
+    mem_fx *l;             /* BP_OUT */
+    mem_fx *dlog;          /* BP_OUT，输出层梯度，pp_grad 写、pp_back 读 */
+    mem_fx *dh;            /* BP_HID */
+    mem_fx *dax;           /* BP_CTX * BP_EMB */
+    mem_fx *zp;            /* BP_EMB */
+    unsigned short *ctx;   /* BP_CTX */
+    mem_fx *cf_n;          /* BP_IN */
+    mem_fx *cf_d;          /* BP_IN */
+    mem_fx *cv_n;          /* BP_HID * BPCV_N */
+    mem_fx *cv_c;          /* BP_HID * BPCV_N */
+    mem_fx *cs_n;          /* BP_HID */
+    mem_fx *a1n;           /* BP_L1 */
+    mem_fx *a1;            /* BP_L1 */
+    mem_fx *da1;           /* BP_L1 */
+    mem_fx *dz;            /* BP_EMB，pp_back 的中间量 */
+    mem_fx *din;           /* BP_IN */
+    mem_fx *de;            /* BP_IN */
+    mem_i64 *sat1;         /* BP_L1，第一层饱和导数 */
+    mem_i64 *satv;         /* BP_HID * BPCV_N */
+    mem_fx *lagp;          /* BP_LAGD，饱和前的值 */
+    mem_fx *lagv;          /* BP_LAGD，末段 V */
+    double *sp;            /* BP_OUT，softmax 概率表 */
     int lmx;               /* 输出层最大分（整数比大小，与顺序无关） */
-    mem_i64 sat1[BP_L1];   /* 第一层饱和导数，一轮算好给两条通路共用 */
-    mem_i64 satv[BP_HID * BPCV_N];
-    /* LAG 末段：lagp 是饱和前的值，lagv 是末段 V —— 反向要这两份。 */
-    mem_fx lagp[BP_LAGD];
-    mem_fx lagv[BP_LAGD];
-    /*
-     * softmax 概率表。2048 字时 16 KB 放共享内存最省，扩到 16384 后
-     * 是 128 KB，超过 sm_120 的 48 KB 静态上限；改放每块一份的显存，
-     * 0 号线程仍按 0..BP_OUT-1 顺序累加，和 CPU 端逐位同序。
-     */
-    double sp[BP_OUT];
 };
 
 struct bp_dev_gr {
-    mem_i64 ge[BP_OUT * BP_EMB];
-    mem_i64 g1[BP_HID * BP_IN];
-    mem_i64 g2w[BP_HID * BP_L2W];
-    mem_i64 gs[BP_HID * BP_EMB];
-    mem_i64 ga1[BP_HID];
-    mem_i64 ga2[BP_OUT];
-    mem_i64 gpos[BP_CTX * BP_EMB];
-    mem_i64 gcf[BP_HID * BP_IN];
-    mem_i64 gck[BP_HID * BPCV_N * BPCV_W * BP_EMB];
-    mem_i64 gcn[BP_HID * BPCV_N];
-    mem_i64 gcs[BP_HID];
-    /* LAG 的 V 段投影（16×LAGN）——这条接线下只有它为输出负责。 */
-    mem_i64 glag[BP_LAGD * BP_LAGN];
+    mem_i64 *ge;           /* BP_OUT * BP_EMB */
+    mem_i64 *g1;           /* BP_HID * BP_IN */
+    mem_i64 *g2w;          /* BP_HID * BP_L2W */
+    mem_i64 *gs;           /* BP_HID * BP_EMB */
+    mem_i64 *ga1;          /* BP_HID */
+    mem_i64 *ga2;          /* BP_OUT */
+    mem_i64 *gpos;         /* BP_CTX * BP_EMB */
+    mem_i64 *gcf;          /* BP_HID * BP_IN */
+    mem_i64 *gck;          /* BP_HID * BPCV_N * BPCV_W * BP_EMB */
+    mem_i64 *gcn;          /* BP_HID * BPCV_N */
+    mem_i64 *gcs;          /* BP_HID */
+    mem_i64 *glag;         /* BP_LAGD * BP_LAGN */
 };
+
+/* 连续显存里的一格长度，一律补到 16 字节边界。 */
+#define AE_B16(n) (((size_t)(n) + 15u) & ~(size_t)15u)
+
+/* 一块状态要多少字节：按运行时形状算。 */
+__host__ __device__ static inline size_t bp_dev_st_bytes(void)
+{
+    return AE_B16((size_t)BP_CTX * BP_EMB * sizeof(mem_fx))
+         + AE_B16((size_t)BP_IN * sizeof(mem_fx))
+         + AE_B16((size_t)BP_HID * sizeof(mem_fx))
+         + AE_B16((size_t)BP_HID * sizeof(mem_fx))
+         + AE_B16((size_t)BP_OUT * sizeof(mem_fx))
+         + AE_B16((size_t)BP_OUT * sizeof(mem_fx))
+         + AE_B16((size_t)BP_HID * sizeof(mem_fx))
+         + AE_B16((size_t)BP_CTX * BP_EMB * sizeof(mem_fx))
+         + AE_B16((size_t)BP_EMB * sizeof(mem_fx))
+         + AE_B16((size_t)BP_CTX * sizeof(unsigned short))
+         + AE_B16((size_t)BP_IN * sizeof(mem_fx))
+         + AE_B16((size_t)BP_IN * sizeof(mem_fx))
+         + AE_B16((size_t)BP_HID * BPCV_N * sizeof(mem_fx))
+         + AE_B16((size_t)BP_HID * BPCV_N * sizeof(mem_fx))
+         + AE_B16((size_t)BP_HID * sizeof(mem_fx))
+         + AE_B16((size_t)BP_L1 * sizeof(mem_fx))
+         + AE_B16((size_t)BP_L1 * sizeof(mem_fx))
+         + AE_B16((size_t)BP_L1 * sizeof(mem_fx))
+         + AE_B16((size_t)BP_EMB * sizeof(mem_fx))
+         + AE_B16((size_t)BP_IN * sizeof(mem_fx))
+         + AE_B16((size_t)BP_IN * sizeof(mem_fx))
+         + AE_B16((size_t)BP_L1 * sizeof(mem_i64))
+         + AE_B16((size_t)BP_HID * BPCV_N * sizeof(mem_i64))
+         + AE_B16((size_t)BP_LAGD * sizeof(mem_fx))
+         + AE_B16((size_t)BP_LAGD * sizeof(mem_fx))
+         + AE_B16((size_t)BP_OUT * sizeof(double));
+}
+
+/* 把 base 起的一块字节按字段切开，填进指针。 */
+__host__ __device__ static inline void bp_dev_st_bind(struct bp_dev_st *s, unsigned char *base)
+{
+    size_t o = 0;
+    s->pxw  = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_CTX * BP_EMB * sizeof(mem_fx));
+    s->px   = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_IN * sizeof(mem_fx));
+    s->h    = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_HID * sizeof(mem_fx));
+    s->z    = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_HID * sizeof(mem_fx));
+    s->l    = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_OUT * sizeof(mem_fx));
+    s->dlog = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_OUT * sizeof(mem_fx));
+    s->dh   = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_HID * sizeof(mem_fx));
+    s->dax  = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_CTX * BP_EMB * sizeof(mem_fx));
+    s->zp   = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_EMB * sizeof(mem_fx));
+    s->ctx  = (unsigned short *)(void *)(base + o); o += AE_B16((size_t)BP_CTX * sizeof(unsigned short));
+    s->cf_n = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_IN * sizeof(mem_fx));
+    s->cf_d = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_IN * sizeof(mem_fx));
+    s->cv_n = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_HID * BPCV_N * sizeof(mem_fx));
+    s->cv_c = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_HID * BPCV_N * sizeof(mem_fx));
+    s->cs_n = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_HID * sizeof(mem_fx));
+    s->a1n  = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_L1 * sizeof(mem_fx));
+    s->a1   = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_L1 * sizeof(mem_fx));
+    s->da1  = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_L1 * sizeof(mem_fx));
+    s->dz   = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_EMB * sizeof(mem_fx));
+    s->din  = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_IN * sizeof(mem_fx));
+    s->de   = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_IN * sizeof(mem_fx));
+    s->sat1 = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_L1 * sizeof(mem_i64));
+    s->satv = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_HID * BPCV_N * sizeof(mem_i64));
+    s->lagp = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_LAGD * sizeof(mem_fx));
+    s->lagv = (mem_fx *)(void *)(base + o); o += AE_B16((size_t)BP_LAGD * sizeof(mem_fx));
+    s->sp   = (double *)(void *)(base + o); o += AE_B16((size_t)BP_OUT * sizeof(double));
+    s->lmx  = 0;
+}
+
+/* 一本账要多少字节。 */
+__host__ __device__ static inline size_t bp_dev_gr_bytes(void)
+{
+    return AE_B16((size_t)BP_OUT * BP_EMB * sizeof(mem_i64))
+         + AE_B16((size_t)BP_HID * BP_IN * sizeof(mem_i64))
+         + AE_B16((size_t)BP_HID * BP_L2W * sizeof(mem_i64))
+         + AE_B16((size_t)BP_HID * BP_EMB * sizeof(mem_i64))
+         + AE_B16((size_t)BP_HID * sizeof(mem_i64))
+         + AE_B16((size_t)BP_OUT * sizeof(mem_i64))
+         + AE_B16((size_t)BP_CTX * BP_EMB * sizeof(mem_i64))
+         + AE_B16((size_t)BP_HID * BP_IN * sizeof(mem_i64))
+         + AE_B16((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB * sizeof(mem_i64))
+         + AE_B16((size_t)BP_HID * BPCV_N * sizeof(mem_i64))
+         + AE_B16((size_t)BP_HID * sizeof(mem_i64))
+         + AE_B16((size_t)BP_LAGD * BP_LAGN * sizeof(mem_i64));
+}
+
+__host__ __device__ static inline void bp_dev_gr_bind(struct bp_dev_gr *s, unsigned char *base)
+{
+    size_t o = 0;
+    s->ge   = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_OUT * BP_EMB * sizeof(mem_i64));
+    s->g1   = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_HID * BP_IN * sizeof(mem_i64));
+    s->g2w  = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_HID * BP_L2W * sizeof(mem_i64));
+    s->gs   = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_HID * BP_EMB * sizeof(mem_i64));
+    s->ga1  = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_HID * sizeof(mem_i64));
+    s->ga2  = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_OUT * sizeof(mem_i64));
+    s->gpos = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_CTX * BP_EMB * sizeof(mem_i64));
+    s->gcf  = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_HID * BP_IN * sizeof(mem_i64));
+    s->gck  = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB * sizeof(mem_i64));
+    s->gcn  = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_HID * BPCV_N * sizeof(mem_i64));
+    s->gcs  = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_HID * sizeof(mem_i64));
+    s->glag = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_LAGD * BP_LAGN * sizeof(mem_i64));
+}
 
 /*
  * 单 TU 编译时 nvcc 会把 extern __device__ 当成本 TU 的 static 定义

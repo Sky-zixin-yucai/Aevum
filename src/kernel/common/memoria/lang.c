@@ -126,6 +126,45 @@ __device__ unsigned long long bp_a_mid = 0ULL;  /* 5% ~ 50% */
 __device__ unsigned long long bp_a_hi = 0ULL;   /* > 50% */
 #endif
 
+#ifdef BP_DEVICE
+/*
+ * GPU 侧的形状表。七个数字从 .state 头里读，不从头里来才退回编译档名定的缺省值。
+ *
+ * 主机侧没有这两本表：那边的形状是编译期常量，核里的数组按常量开。两条路
+ * 编的不是同一份东西，共用的是同一份源码——这是 shape.h 末尾那两个分支的意思。
+ *
+ * 两本表同步写：device 侧读常量内存那份（循环边界每处都在读，常量内存最省），
+ * host 侧读普通全局那份（算显存预算、打印，常量内存 host 读不到）。
+ */
+/* ae_shape_d 的定义在 shape.h（单 TU 下那边就是定义）；这里只给 host 那本。 */
+mem_u32 ae_shape_h[7];
+
+void ae_shape_rt_init(void)
+{
+    ae_shape_h[AE_SR_DIM]   = (mem_u32)AE_DEF_DIM;
+    ae_shape_h[AE_SR_CTX]   = (mem_u32)AE_DEF_CTX;
+    ae_shape_h[AE_SR_HID]   = (mem_u32)AE_DEF_HID;
+    ae_shape_h[AE_SR_VOCAB] = (mem_u32)AE_DEF_VOCAB;
+    ae_shape_h[AE_SR_LAYER] = (mem_u32)AE_DEF_LAYER;
+    ae_shape_h[AE_SR_HEAD]  = (mem_u32)AE_DEF_HEAD;
+    ae_shape_h[AE_SR_FF]    = (mem_u32)AE_DEF_FF;
+    cudaMemcpyToSymbol(ae_shape_d, ae_shape_h, sizeof(ae_shape_h), 0,
+                       cudaMemcpyHostToDevice);
+}
+
+void ae_shape_rt_set(const mem_u32 *seven)
+{
+    int i;
+
+    if (seven == 0)
+        return;
+    for (i = 0; i < 7; i++)
+        ae_shape_h[i] = seven[i];
+    cudaMemcpyToSymbol(ae_shape_d, ae_shape_h, sizeof(ae_shape_h), 0,
+                       cudaMemcpyHostToDevice);
+}
+#endif
+
 /* 一步 Adam：返回 Q20 位移（未乘成熟度）。结算和反向两边都要用。
  * 学习率走 double：没有整数截断，也没有任何夹子的位置。 */
 BP_PPF mem_i64 bp_adam(double *m, double *v, mem_i64 grad, double lr)
@@ -6371,6 +6410,29 @@ int bp_set(const void *in, mem_u32 n)
 
     if (magic == BP_MAGIC7) {
         const mem_u32 *h = (const mem_u32 *)z;
+
+#ifdef BP_DEVICE
+        /*
+         * GPU 侧形状通用：档名只铺缺省，真形状以头里这七个数为准。
+         * 先把表按头写下去，下面那些 BP_* 比对读的就是表，自然一致。
+         * 已按旧表分配过的 bs_* 主块要作废，逼 bp_take_w 里的 bs_alloc 重来
+         * （旧块不 free：一次进程只换一次档，这份泄漏可忽略）。
+         */
+        {
+            mem_u32 seven[7];
+
+            seven[AE_SR_DIM]   = h[BPOH_EMB];
+            seven[AE_SR_CTX]   = h[BPOH_CTX];
+            seven[AE_SR_HID]   = h[BPOH_HID];
+            seven[AE_SR_VOCAB] = h[BPOH_VOCAB];
+            seven[AE_SR_LAYER] = h[BPOH_LAYER];
+            seven[AE_SR_HEAD]  = h[BPOH_HEAD];
+            seven[AE_SR_FF]    = h[BPOH_FF];
+            ae_shape_rt_set(seven);
+            bs_ln1w = 0;
+            bs_mat = 0;
+        }
+#endif
 
         if (n < BP_CHEAD + 4u || h[BPOH_VER] != BP_CVER) {
             fprintf(stderr, "bp_set: 头不完整，或版本不是 %u\n", (unsigned)BP_CVER);

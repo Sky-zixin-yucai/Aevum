@@ -141,8 +141,8 @@ __global__ void k_confold(int fold, int absorb)
             g_ce[i] = (mem_i32)(((mem_i64)a * (mem_i64)g_ckeep) >> 8);
     }
 }
-__device__ int g_clast[BP_OUT];
-__device__ unsigned char g_ccnt[BP_OUT];
+__device__ int g_clast[AE_VOCAB_MAX];
+__device__ unsigned char g_ccnt[AE_VOCAB_MAX];
 __device__ unsigned long long g_cform = 0ULL;   /* 累积的"新长成接触面"次数 */
 __device__ unsigned long long g_cpush = 0ULL;   /* 真正推出去的方向条数 */
 __global__ void k_setcth(int t, int gap) { g_cth = t; g_cgap = gap; }
@@ -206,17 +206,22 @@ static __device__ void trim_dlog(const unsigned int *tgts, int nt, int off)
     __syncthreads();
 }
 
-/* 把批版算好的某窗状态搬进本块的常驻那份，交给 pp_grad/pp_back 用。 */
+/* 把批版算好的某窗状态搬进本块的常驻那份，交给 pp_grad/pp_back 用。
+ *
+ * 结构体字段现在全是指针，所以不能再按 int 逐个抄——那样抄过去的是指针值，
+ * 两块共用同一份数据，看起来搬了、其实没搬。各自的数据 base 由首字段 pxw
+ * 反推（它在 bind 时就是 base 本身、偏移 0），然后按运行时宽度逐字节拷。 */
 static __device__ void st_move(struct bp_dev_st *d, const struct bp_dev_st *s)
 {
-    int *dp = (int *)d;
-    const int *sp = (const int *)s;
-    size_t cnt = sizeof(struct bp_dev_st) / sizeof(int);
+    unsigned char *dp = (unsigned char *)d->pxw;
+    const unsigned char *sp = (const unsigned char *)s->pxw;
+    size_t cnt = bp_dev_st_bytes();
     size_t i;
 
     for (i = threadIdx.x; i < cnt; i += blockDim.x)
         dp[i] = sp[i];
     __syncthreads();
+    d->lmx = s->lmx;
 }
 
 /*
@@ -388,7 +393,7 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
  * 规则：只在猜错时动，只把该字那行往上推、把猜出来的那行往下压，
  * 步长固定（不随梯度大小炸），并按该字见闻次数习惯化衰减——越常见的字学得越轻。
  */
-__device__ unsigned int g_cnt[BP_OUT];
+__device__ unsigned int g_cnt[AE_VOCAB_MAX];
 
 __global__ void __launch_bounds__(256, 2)
 k_hebb(const unsigned short *ctxs, const unsigned int *tgts, int n,
@@ -1036,15 +1041,34 @@ __global__ void k_getlag(int *out){
     out[2] = g_lag_dbg3;
 }
 
+/*
+ * 把几块显存挂上全局指针，并把每块按运行时形状切开、填好字段指针。
+ *
+ * 以前这里只赋值：结构体是静态数组，大小由编译期常量决定，一块就是
+ * sizeof(struct)。现在结构体里全是指针，一块有多宽由 ae_shape_rt 算出来，
+ * 所以必须在这里 bind —— 只在主机侧算偏移、不 bind，device 上全是野指针。
+ */
 __global__ void k_set(struct bp_dev_net n, struct bp_dev_st *s,
                       struct bp_dev_gr *g, struct bp_dev_gr *l,
-                      struct bp_dev_st *gb)
+                      struct bp_dev_st *gb,
+                      int nst, int ngr, int nbst)
 {
+    size_t sb = bp_dev_st_bytes();
+    size_t gb_bytes = bp_dev_gr_bytes();
+    int b;
+
     g_net = n;
     g_st = s;
     g_gr = g;
     g_led = l;
     g_bst = gb;
+    for (b = 0; b < nst; b++)
+        bp_dev_st_bind(&s[b], (unsigned char *)s + (size_t)b * sb);
+    for (b = 0; b < ngr; b++)
+        bp_dev_gr_bind(&g[b], (unsigned char *)g + (size_t)b * gb_bytes);
+    for (b = 0; b < nbst; b++)
+        bp_dev_st_bind(&gb[b], (unsigned char *)gb + (size_t)b * sb);
+    bp_dev_gr_bind(l, (unsigned char *)l);
 }
 
 /* 稀疏度也得靠 kernel 设：extern __device__ 在单 TU 下是 static，按名字拷不到。 */
@@ -1386,7 +1410,7 @@ static int ce_read(const char *mp, void *dev)
  * "一直落在窗口内"。所以 g_clast 一律回哨兵，够格的信用靠 k_conn 那行保住。 */
 static int cc_write(const char *mp)
 {
-    static unsigned char h[BP_OUT];
+    static unsigned char h[AE_VOCAB_MAX];
 
     if (cudaMemcpyFromSymbol(h, g_ccnt, BP_OUT, 0, cudaMemcpyDeviceToHost) != cudaSuccess)
         return 0;
@@ -1395,7 +1419,7 @@ static int cc_write(const char *mp)
 
 static int cc_read(const char *mp)
 {
-    static unsigned char h[BP_OUT];
+    static unsigned char h[AE_VOCAB_MAX];
 
     if (!side_read_raw(mp, "conn.bin", h, BP_OUT))
         return 0;
@@ -2145,11 +2169,21 @@ int main(int argc, char **argv)
     int is_flow;
     int is_train;
     int is_learn;
-    int shb = (BP_TILE * BP_IN + (BP_HID / 32 + 1) + BP_TILE * BP_SK) * (int)sizeof(int);   /* 每窗 BP_IN 份 px/din + 位图与并集表 */
+    int shb;                /* 每窗 BP_IN 份 px/din + 位图与并集表；BP_* 是运行时量，下面才够算 */
     int is_eval;
     side_mom sm;            /* 主件八张动量表的地址清单（旁路 mom.bin 用） */
     void *ce_ptr = NULL;    /* 连接账设备地址（旁路 connce.bin 用） */
 
+    /* 形状表先铺档名缺省值：下面每一处 BP_* 都指着它。读到 .state 头之后再覆盖。 */
+    ae_shape_rt_init();
+    if (getenv("BP_SHAPE"))
+        fprintf(stderr,
+                "shape: dim=%u ctx=%u hid=%u vocab=%u layer=%u head=%u ff=%u"
+                " | st=%zu B gr=%zu B\n",
+                (unsigned)ATT_DIM, (unsigned)ATT_CTX, (unsigned)BP_HID,
+                (unsigned)BP_VOCAB, (unsigned)BP_LAYER, (unsigned)BP_HEAD,
+                (unsigned)BP_FF, bp_dev_st_bytes(), bp_dev_gr_bytes());
+    shb = (BP_TILE * BP_IN + (BP_HID / 32 + 1) + BP_TILE * BP_SK) * (int)sizeof(int);
     if (shb > 48 * 1024) {
         /* BP_TILE 16 时每块要 64 KB 动态共享，超过静态 48 KB 上限，得显式放开。 */
         cudaFuncSetAttribute(k_run, cudaFuncAttributeMaxDynamicSharedMemorySize, shb);
@@ -2237,8 +2271,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "model: %s 训练落在段 %u\n", mp, g_seg);
     split(blob, &net);
     fprintf(stderr, "st=%zu B, gr=%zu B, per block %zu B\n",
-            sizeof(struct bp_dev_st), sizeof(struct bp_dev_gr),
-            sizeof(struct bp_dev_st) + sizeof(struct bp_dev_gr));
+            bp_dev_st_bytes(), bp_dev_gr_bytes(),
+            bp_dev_st_bytes() + bp_dev_gr_bytes());
 
     hctx = (unsigned short *)calloc((size_t)batch * BP_CTX, sizeof(unsigned short));
     htgt = (unsigned int *)calloc((size_t)batch, sizeof(unsigned int));
@@ -2249,7 +2283,7 @@ int main(int argc, char **argv)
             return 1;
         }
         for (int w = 0; w < nwin; w++) {
-            unsigned short buf[BP_CTX + 1];
+            unsigned short buf[AE_CTX_MAX + 1];
 
             if (cs_read(off + (long)w * 8, buf, BP_CTX + 1) != 0) {
                 fprintf(stderr, "short read at window %d\n", w);
@@ -2308,8 +2342,8 @@ int main(int argc, char **argv)
                     "许诺层：SM=%d 每SM驻留=%d 驻留块=%d 波=%d 额度块=%d | 每块窗=%d 额度窗=%d"
                     " | 空闲显存=%zu MB 每窗=%zu B 显存容得下=%zu 窗\n",
                     prop.multiProcessorCount, occ, res, wv, res * wv, BP_TILE,
-                    res * wv * BP_TILE, fret / 1048576, sizeof(struct bp_dev_st),
-                    fret / sizeof(struct bp_dev_st));
+                    res * wv * BP_TILE, fret / 1048576, bp_dev_st_bytes(),
+                    fret / bp_dev_st_bytes());
             if (ag > 0)
                 nblk = res * (wv > 0 ? wv : 1);
             if (vm > 0 && nblk > res) {
@@ -2320,7 +2354,7 @@ int main(int argc, char **argv)
                 fprintf(stderr,
                         "许诺层：状态槽按 %d 块取模（块共 %d 块，约 %d 波；槽 %d 窗，状态表 %.1f MB）\n",
                         res, nblk, (nblk + res - 1) / res, res * BP_TILE,
-                        (double)res * BP_TILE * sizeof(struct bp_dev_st) / 1048576.0);
+                        (double)res * BP_TILE * bp_dev_st_bytes() / 1048576.0);
             } else if (vm > 0) {
                 fprintf(stderr, "许诺层：块数 %d 不超过驻留 %d，槽不用取模\n", nblk, res);
             }
@@ -2510,41 +2544,46 @@ int main(int argc, char **argv)
         }
     }
 
-    cudaMalloc((void **)&dst, (size_t)slot_cnt * sizeof(struct bp_dev_st));
+    /* 一块状态与一本账各要多宽：按 ae_shape_rt 算，不在编译期定。 */
+    const size_t sst_bytes = bp_dev_st_bytes();
+    const size_t sgr_bytes = bp_dev_gr_bytes();
+
+    cudaMalloc((void **)&dst, (size_t)slot_cnt * sst_bytes);
     if (dst == NULL) {
         fprintf(stderr, "状态表分配失败：%d 块 × %zu B（%s）\n", slot_cnt,
-                sizeof(struct bp_dev_st), cudaGetErrorString(cudaGetLastError()));
+                sst_bytes, cudaGetErrorString(cudaGetLastError()));
         return 1;
     }
-    cudaMalloc((void **)&dled, sizeof(struct bp_dev_gr));
+    cudaMalloc((void **)&dled, sgr_bytes);
     if (dled == NULL) {
         fprintf(stderr, "总账分配失败：%.1f MB（%s）\n",
-                (double)sizeof(struct bp_dev_gr) / 1048576.0,
+                (double)sgr_bytes / 1048576.0,
                 cudaGetErrorString(cudaGetLastError()));
         return 1;
     }
-    cudaMemset(dled, 0, sizeof(struct bp_dev_gr));
+    cudaMemset(dled, 0, sgr_bytes);
 #ifdef BP_SHARE_LED
     /* 不复制：块直接原子加进这一本总账，g_gr 也指到这里，多块共用一份。 */
     dgr = dled;
 #else
-    cudaMalloc((void **)&dgr, (size_t)nblk * sizeof(struct bp_dev_gr));
+    cudaMalloc((void **)&dgr, (size_t)nblk * sgr_bytes);
     if (dgr == NULL) {
         fprintf(stderr, "梯度账分配失败：%d 块 × %.1f MB（%s）\n", nblk,
-                (double)sizeof(struct bp_dev_gr) / 1048576.0,
+                (double)sgr_bytes / 1048576.0,
                 cudaGetErrorString(cudaGetLastError()));
         return 1;
     }
 #endif
     cudaMalloc((void **)&dbst,
-               (size_t)slot_cnt * BP_TILE * sizeof(struct bp_dev_st));
+               (size_t)slot_cnt * BP_TILE * sst_bytes);
     if (dbst == NULL) {
         fprintf(stderr, "批前向状态分配失败：%d 块 × %d 窗 × %zu B（%s）\n",
-                slot_cnt, BP_TILE, sizeof(struct bp_dev_st),
+                slot_cnt, BP_TILE, sst_bytes,
                 cudaGetErrorString(cudaGetLastError()));
         return 1;
     }
-    k_set<<<1, 1>>>(net, dst, dgr, dled, dbst);
+    k_set<<<1, 1>>>(net, dst, dgr, dled, dbst,
+                    slot_cnt, nblk, slot_cnt * BP_TILE);
 
     cudaMalloc((void **)&dctx, (size_t)batch * BP_CTX * 2);
     cudaMalloc((void **)&dtgt, (size_t)batch * 4);
@@ -2560,7 +2599,7 @@ int main(int argc, char **argv)
     dim3 block(bsz);
 
 #ifndef BP_SHARE_LED
-    cudaMemset(dgr, 0, (size_t)nblk * sizeof(struct bp_dev_gr));
+    cudaMemset(dgr, 0, (size_t)nblk * bp_dev_gr_bytes());
 #endif
     cudaMalloc((void **)&dchk, 11 * sizeof(mem_i64));
     cudaMemset(dchk, 0, 11 * sizeof(mem_i64));
@@ -2667,7 +2706,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "分片机：绑 %d 片 / 语料共 %d 片，词元 %lld，单片均 %lld 词\n",
                     shard_n, cs_n, tot, cs_n > 0 ? tot / cs_n : 0);
         }
-        unsigned short buf[BP_CTX + 1];
+        unsigned short buf[AE_CTX_MAX + 1];
         /* 分片机：每片自己的窗位置。绑片时批次按片分段排，第 i 段全取自第 i 片，
          * 各片光标各走各的——这样块（绑在片上）读到的窗全在同一片里，读是连续的。 */
         long long sh_cur[CS_MAX] = {0};
@@ -3145,12 +3184,14 @@ int main(int argc, char **argv)
                        cudaMemcpyDeviceToHost);
             if (getenv("BP_LD")) {
                 struct bp_dev_gr *hg2 = (struct bp_dev_gr *)malloc(sizeof(struct bp_dev_gr));
+                unsigned char *hg2raw = (unsigned char *)malloc(bp_dev_gr_bytes());
                 unsigned int q;
                 int w;
                 mem_i64 s2[11];
 
-                cudaMemcpy(hg2, dled, sizeof(struct bp_dev_gr),
+                cudaMemcpy(hg2raw, dled, bp_dev_gr_bytes(),
                            cudaMemcpyDeviceToHost);
+                bp_dev_gr_bind(hg2, hg2raw);
                 for (w = 0; w < 11; w++)
                     s2[w] = 0;
                 for (q = 0; q < (unsigned int)(BP_OUT * BP_EMB); q++)
@@ -3241,12 +3282,14 @@ int main(int argc, char **argv)
             lr_last = (mem_i32)lr;
             if (dbg && done == 0) {
                 struct bp_dev_gr *hg = (struct bp_dev_gr *)malloc(sizeof(struct bp_dev_gr));
+                unsigned char *hraw = (unsigned char *)malloc(bp_dev_gr_bytes());
                 mem_i64 s[11];
                 unsigned int q;
                 int w;
 
-                cudaMemcpy(hg, dled, sizeof(struct bp_dev_gr),
+                cudaMemcpy(hraw, dled, bp_dev_gr_bytes(),
                            cudaMemcpyDeviceToHost);
+                bp_dev_gr_bind(hg, hraw);
                 for (w = 0; w < 11; w++)
                     s[w] = 0;
                 for (q = 0; q < (unsigned int)(BP_OUT * BP_EMB); q++)
@@ -3351,7 +3394,7 @@ int main(int argc, char **argv)
                  * 位置必须在这里：k_led 合完账、k_settle 还没把账本清掉。 */
                 {
                     static int stab_mode = -1;
-                    static struct bp_dev_gr *scur = NULL;
+                    static mem_i64 *scur = NULL;   /* 一本账的裸字节，按 mem_i64 数下标 */
                     static mem_i64 *sprev = NULL;
                     static double sg2p = 0.0, sgmed = 0.0, setap = 0.0;
                     static double srraw = 0.0; /* 未归一化的 实测降幅/预测降幅：曲率增益原值 */
@@ -3374,19 +3417,19 @@ int main(int argc, char **argv)
                             graw = g ? atoi(g) : 0;
                         }
                         if (stab_mode) {
-                            scur = (struct bp_dev_gr *)malloc(sizeof(struct bp_dev_gr));
-                            sprev = (mem_i64 *)malloc(sizeof(struct bp_dev_gr));
+                            scur = (mem_i64 *)malloc(bp_dev_gr_bytes());
+                            sprev = (mem_i64 *)malloc(bp_dev_gr_bytes());
                         }
                     }
                     if (stab_mode && !hp_replay) {
-                        unsigned long long nq = sizeof(struct bp_dev_gr) / sizeof(mem_i64);
+                        unsigned long long nq = bp_dev_gr_bytes() / sizeof(mem_i64);
                         /* 嵌入账 ge 是"哪几个词被碰到"的稀疏行账，两批碰到的行根本不同，
                          * 拿它的 cos 只会看到噪声。方向一致度只读后面那几张稠密表。 */
                         unsigned long long q0 = (unsigned long long)(BP_OUT * BP_EMB);
                         unsigned long long q;
                         double dot = 0.0;
 
-                        cudaMemcpy(scur, dled, sizeof(struct bp_dev_gr),
+                        cudaMemcpy(scur, dled, bp_dev_gr_bytes(),
                                    cudaMemcpyDeviceToHost);
                         for (q = 0; q < nq; q++) {
                             double v = (double)((mem_i64 *)scur)[q];
@@ -3457,7 +3500,7 @@ int main(int argc, char **argv)
                              * 走，一撞就飞——v11（带宽 289..866）从不这样。 */
                             lrb = eta * BP_WSCALE;
                         }
-                        memcpy(sprev, scur, sizeof(struct bp_dev_gr));
+                        memcpy(sprev, scur, bp_dev_gr_bytes());
                         sg2p = g2;
                         setap = eta;
                         shave = 1;
@@ -3562,7 +3605,7 @@ int main(int argc, char **argv)
                     cudaMemset(dckv, 0, (size_t)SZ_CVK * sizeof(bp_opt));
                     cudaMemset(daml, 0, (size_t)BPSZ_LAG * sizeof(bp_opt));
                     cudaMemset(davl, 0, (size_t)BPSZ_LAG * sizeof(bp_opt));
-                    cudaMemset(dled, 0, sizeof(struct bp_dev_gr));
+                    cudaMemset(dled, 0, bp_dev_gr_bytes());
                     qNext = (done / qRst + 1) * qRst;
                     printf("QRST done=%lld 成熟度与矩清零（AEQRESET=%lld）\n",
                            (long long)done, qRst);
@@ -4128,7 +4171,7 @@ int main(int argc, char **argv)
                 int crow = 0;
 
                 if (cth > 0) {
-                    static unsigned char hcnt[BP_OUT];
+                    static unsigned char hcnt[AE_VOCAB_MAX];
                     int ci;
 
                     cudaMemcpyFromSymbol(&cfm, g_cform, sizeof(cfm));
@@ -4281,7 +4324,7 @@ int main(int argc, char **argv)
         long long done = 0;
         long long lsum = 0;
         FILE *cf = fopen(ip, "rb");
-        unsigned short buf[BP_CTX + 1];
+        unsigned short buf[AE_CTX_MAX + 1];
         cudaEvent_t e0;
         cudaEvent_t e1;
         float ms = 0.0f;
@@ -4387,7 +4430,7 @@ int main(int argc, char **argv)
                                cudaMemcpyHostToDevice);
                     cudaMemcpy(dtgt, htgt, (size_t)cnt * 4,
                                cudaMemcpyHostToDevice);
-                    cudaMemset(dgr, 0, (size_t)nblk * sizeof(struct bp_dev_gr));
+                    cudaMemset(dgr, 0, (size_t)nblk * bp_dev_gr_bytes());
                     k_run<<<grid, block, shb>>>( dctx, dtgt, cnt, dloss, dchk, 0, NULL);
                     if (cudaDeviceSynchronize() != cudaSuccess) {
                         fprintf(stderr, "kernel: %s\n",
@@ -4426,7 +4469,7 @@ int main(int argc, char **argv)
                 cudaMemcpy(dtgt, htgt, (size_t)cnt * 4,
                            cudaMemcpyHostToDevice);
                 ae_flow_ack(&fl, cnt);
-                cudaMemset(dgr, 0, (size_t)nblk * sizeof(struct bp_dev_gr));
+                cudaMemset(dgr, 0, (size_t)nblk * bp_dev_gr_bytes());
                 k_run<<<grid, block, shb>>>( dctx, dtgt, cnt, dloss, dchk, 0, NULL);
                 if (cudaDeviceSynchronize() != cudaSuccess) {
                     fprintf(stderr, "kernel: %s\n",

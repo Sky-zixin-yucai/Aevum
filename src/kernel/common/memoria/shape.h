@@ -1,6 +1,8 @@
 #ifndef AEVUM_COMMON_SHAPE_H
 #define AEVUM_COMMON_SHAPE_H
 
+#include "base_types.h"   /* mem_u32：GPU 侧那张可写的形状表要用 */
+
 /*
  * 形状的唯一来源。
  *
@@ -115,5 +117,95 @@
 #error "必须选一个形状档：-DAEVUM_SHAPE_GPT2 / -DAEVUM_SHAPE_STD / -DAEVUM_SHAPE_TINY（见 shape.h）"
 
 #endif
+
+/*
+ * 两条路，各管各的。这是同一件事的两半，不是一件事的两种做法。
+ *
+ *   主机侧（driver / langd / selftest / 内核）：上面档名定下的就是最终形状，
+ *   编译期常量。核里的器官数组、栈上临时量都按常量开。这里必须固定——它防的
+ *   是"漏传档名就静默退回老形状、然后按错的宽度切权重"那种漂移。
+ *
+ *   GPU 侧（train.cu 的 BP_DEVICE 分支）：档名只决定"缺省值"，真形状从
+ *   .state 头里读。七个宏在这里改指向一张可写的表，权重段、每块状态、显存
+ *   预算全按表里的数算。这样换任何形状的权重都不重编——它要的是"通用"。
+ *
+ * 同一份源码编两次，两条路各有各的常量与变量，互不干扰。
+ */
+/*
+ * 两张计数表和读窗缓冲的上限。
+ *
+ * 它们不进权重段：连接信用、习惯化计数按词表行开，读一窗的缓冲按窗口开。
+ * 五档里词表最大 50257、窗口最大 64，所以按这两个数开就够——换权重形状
+ * 不需要它们跟着变，它们跟的是"词表多大"和"窗多长"这两个上限。
+ */
+#define AE_VOCAB_MAX 50257u
+#define AE_CTX_MAX   64u
+
+#ifdef BP_DEVICE
+
+/* 先把档值固化成常量：下面一 #undef 就再也读不到那些宏了。 */
+enum {
+    AE_DEF_DIM   = ATT_DIM,
+    AE_DEF_CTX   = ATT_CTX,
+    AE_DEF_HID   = BP_HID,
+    AE_DEF_VOCAB = BP_VOCAB,
+    AE_DEF_LAYER = BP_LAYER,
+    AE_DEF_HEAD  = BP_HEAD,
+    AE_DEF_FF    = BP_FF
+};
+
+#undef  ATT_DIM
+#undef  ATT_CTX
+#undef  BP_HID
+#undef  BP_VOCAB
+#undef  BP_LAYER
+#undef  BP_HEAD
+#undef  BP_FF
+
+/* 表里的位次：设备侧所有循环与长度计算共用一个口径。 */
+#define AE_SR_DIM   0
+#define AE_SR_CTX   1
+#define AE_SR_HID   2
+#define AE_SR_VOCAB 3
+#define AE_SR_LAYER 4
+#define AE_SR_HEAD  5
+#define AE_SR_FF    6
+
+/*
+ * 两本表，同一组数：
+ *   ae_shape_d  放常量内存，device 侧每个循环边界都读它；
+ *   ae_shape_h  主机侧一份普通全局，host 侧（算显存预算、打印）读它。
+ *
+ * 分两本是因为 __constant__ 变量 host 不能直接读，而 BP_* 两边都要用。
+ * __CUDA_ARCH__ 只在 device 编译阶段定义，用它选表，两边各读各的。
+ * 两个入口（init / set）把两本同步写一遍，设备侧读到的一定是最新的。
+ */
+/* 单 TU 下 nvcc 把 __constant__ 直接当定义（和 lang_dev.h 里 g_st 那套同一回事），
+ * 所以这里写定义、不再另留一份 extern + 定义，否则报"重定义"。 */
+__constant__ mem_u32 ae_shape_d[7];
+extern mem_u32 ae_shape_h[7];
+
+#ifdef __CUDA_ARCH__
+#define AE_SHAPE_AT(i) (ae_shape_d[i])
+#else
+#define AE_SHAPE_AT(i) (ae_shape_h[i])
+#endif
+
+#define ATT_DIM    (AE_SHAPE_AT(AE_SR_DIM))
+#define ATT_CTX    (AE_SHAPE_AT(AE_SR_CTX))
+#define BP_HID     (AE_SHAPE_AT(AE_SR_HID))
+#define BP_VOCAB   (AE_SHAPE_AT(AE_SR_VOCAB))
+#define BP_LAYER   (AE_SHAPE_AT(AE_SR_LAYER))
+#define BP_HEAD    (AE_SHAPE_AT(AE_SR_HEAD))
+#define BP_FF      (AE_SHAPE_AT(AE_SR_FF))
+
+/*
+ * 按编译档名铺缺省值（fresh 造新件、手编自检用）；bp_set 读到 .state 头之后
+ * 用头里的七个数字覆盖它。两个入口都不去动上面的档名枚举。
+ */
+void ae_shape_rt_init(void);
+void ae_shape_rt_set(const mem_u32 *seven);
+
+#endif /* BP_DEVICE */
 
 #endif /* AEVUM_COMMON_SHAPE_H */

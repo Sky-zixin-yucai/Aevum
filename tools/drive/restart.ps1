@@ -5,12 +5,14 @@
 #   .\restart.ps1 -NoBracket 摘掉矫正夹子（倒车恢复满量程），默认是戴着的
 #   .\restart.ps1 -Act 0.5   动作头接管一半（0 全听 skill，1 全听动作头）
 #
-# 权重固定指 dist\weights\forest.state，换二进制也指同一个文件，行为接着走。
+# 训练对象由 -State 指，默认 dist\weights\model.state。不再写死任何一件旧权重：
+# 模型换了，训练对象跟着换，路径只是入口。
 param(
     [switch]$Build,
     [switch]$NoBracket,
     [double]$Act = 0,
-    [int]$Port = 8091
+    [int]$Port = 8091,
+    [string]$State = "dist\weights\model.state"
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,8 +33,8 @@ Start-Sleep -Milliseconds 800
 
 # build.ps1 直接写 build\driver.exe，这里不再拷第二份名字。
 
-$state = "dist\weights\forest.state"
-if (-not (Test-Path $state)) { New-Item -ItemType Directory -Force -Path "dist\weights" | Out-Null }
+$state = $State
+if (-not (Test-Path (Split-Path $state -Parent))) { New-Item -ItemType Directory -Force -Path (Split-Path $state -Parent) | Out-Null }
 $serverArgs = @("tools\drive\server.js", "$Port", "--driver", "--state", $state)
 if ($NoBracket) { $serverArgs += "--no-bracket" }
 if ($Act -gt 0) { $serverArgs += @("--act", "$Act") }

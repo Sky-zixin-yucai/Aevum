@@ -68,7 +68,8 @@ $langSources = @(
     'src/kernel/common/memoria/project_math.c'
 )
 
-# 12M 小车那套（initbig / train.cu / 核的 -Wide）固定是 tiny 档。
+# 12M 小车那套（initbig / 核的 -Wide）固定是 tiny 档。train.cu 不在这里钉：
+# GPU 侧形状是运行时通用的，档名只决定缺省值，所以它跟 driver 一样听 -Shape。
 $shapeDefs = @("-DAEVUM_SHAPE_TINY")
 
 # 标准层那一路的口径，跟上面 12M 那套不是一回事。
@@ -134,7 +135,7 @@ function Build-Fresh {
 function Build-Train {
     New-Item -ItemType Directory -Force -Path build | Out-Null
     if (-not (Test-Path $Vcvars)) { throw "找不到 vcvars64.bat：$Vcvars" }
-    $defs = $shapeDefs -join ' '
+    $defs = $stdDefs -join ' '
     # nvcc 在 Windows 上要 MSVC 作宿主编译器，vcvars 只影响这一层 cmd，退出即散。
     # _Static_assert：base_types.h 用 C11 的写法，.cu 走 C++ 编，桥到 static_assert。
     # /utf-8：不指定的话 cl 按 936 代码页读中文注释，一片 C4819。
