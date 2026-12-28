@@ -149,6 +149,24 @@ python <repo>/tools/gpt2_to_state.py <架构> <srcdir> <out.state>
 
 这条路的好处是每一步都能对着第二节的表核，而且改映射不用重编译。
 
+**C. 散件往返**（要单独重做某一段时用）
+
+```
+python <repo>/tools/state_parts.py split <state> <dir>
+python <repo>/tools/state_parts.py merge <dir> <out.state>
+```
+
+按容器段拆成 `layer + 4` 个文件：`wte.bin`、`l00.bin … l11.bin`、`lnfw.bin`、
+`lnfb.bin`、`wpe.bin`，外加 `manifest.json` 记形状、段序、各段字节数、`tag` 与 `step`。
+层内不再拆——十二段拼起来才是"一层"，单拿一个 `wqkv` 没有可读的意义，要改就整层替换。
+
+存在的理由：一步拼出来的容器是黑盒。`wte` 后 50000 行与 gpt2 原权重语义不对应，
+要重新初始化时，只需替换 `wte.bin` 里 `257*768*4` 之后的那段，再 `merge` 回去，
+头和 crc 由工具重算，其余 15 段一个字节都不动。
+
+实测：`split` 后 `merge` 回来与原文件逐字节相同（SHA256 一致），`bp_set` 仍返回 1。
+manifest 里的段合计与头里的 `wbytes - 8` 不符时，`split` 与 `merge` 两端都直接拒。
+
 ## 七、验收
 
 ```
