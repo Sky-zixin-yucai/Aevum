@@ -40,6 +40,7 @@
 | --- | --- |
 | [train.md](train.md) | 训练：一个行为模型加能力参数、统一入口 `train.ps1`、参数位，以及“通用权重带强语言能力”尚未接通的通路 |
 | [weights-family.md](weights-family.md) | 权重族：主件与旁注的命名、器官主件、原位落盘与归档 |
+| [lang-import.md](lang-import.md) | 把外部模型落成 BPRT 容器：形状门、权重段布局、键名映射与转置判据、验收 |
 
 ## 机器人控制
 

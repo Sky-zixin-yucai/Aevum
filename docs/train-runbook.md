@@ -288,7 +288,7 @@ argmax 两侧同为 18762；分词 `encode/decode` 与源分词器逐 id 一致�
 | 0 | `magic` | `0x42505254`（"BPRT"） |
 | 4 | `ver` | 1 |
 | 8 | `bytes` | 整个文件长度，含头与末尾 crc |
-| 12 | `crc` | 权重段的 crc32 |
+| 12 | `crc` | 权重段与成熟度段合起来的 crc32（两段都算，不含末尾这 4 字节自身） |
 | 16 | `step` | 已训步数 |
 | 20 | `flags` | bit0 有成熟度段，bit1 稀疏口径 |
 | 24–52 | `vocab` `emb` `hid` `layer` `head` `ctx` `ff` | 形状自述 |
@@ -380,6 +380,9 @@ std_import <放 model.safetensors 的目录> <out.state>
 ```
 
 `bp_std_load` 必须报 `148/148 tensors` 才算全（gpt2 是 `12*12+4`）。
+
+换别的模型时，权重段布局、键名映射、转不转置、位置编码怎么截，全在
+[lang-import.md](lang-import.md) 一份里；这一节只是 gpt2 这一个实例的操作记录。
 
 4. **对拍（三方）**
 
