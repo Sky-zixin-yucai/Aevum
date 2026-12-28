@@ -55,3 +55,32 @@ Windows 上重编前先确认没有同名 exe 在跑（`std_chat` 这类常驻�
 流水线文件两份，内容同一个口径：`.github/workflows/ci.yml`（GitHub）、`.gitcode/workflows/ci.yml`（AtomGit / GitCode）。
 后者需要平台给仓库开流水线内测资格，没开时不会触发，但文件本身要保持在位。
 
+## 提交前闸门
+
+推送前在本地先过一遍，比等流水线报红快：
+
+```bash
+python -m pip install pre-commit
+pre-commit install          # 装进 .git/hooks，之后每次 commit 自动跑
+pre-commit run --all-files  # 全仓过一遍
+```
+
+`.pre-commit-config.yaml` 只放**检查型**钩子，不放会自动改写文件的（`trailing-whitespace`、
+`end-of-file-fixer` 那类）。理由：一次 `--all-files` 就能改掉几百个文件，真改动会被埋在噪音里。
+
+| 钩子 | 拦什么 |
+| --- | --- |
+| `check-yaml` | 流水线、模板、依赖清单的 YAML 语法 |
+| `check-merge-conflict` | 漏删的 `<<<<<<<` |
+| `check-added-large-files` | 超过 4 MB 的文件（权重本就不该入库） |
+| `detect-private-key` | 私钥块 |
+| `no-host-paths` | 盘符路径（字母 + 冒号 + 反斜杠），`TESTING.md` 与 `development.md` 已排除：那里是有意保留的第三方路径与反例 |
+| `workflows-lf` | `.github/` `.gitcode/` 与 `*.sh` 里的 CRLF |
+
+## 配置样例
+
+`config.example.yaml` 是本地网关配置的脱敏版：真地址、跳板机、密钥、盘符路径全部换成占位符。
+克隆仓库后复制成 `config.yaml` 再填本机值。`config.yaml` 被 `.gitignore` 排除，永不入库。
+
+密钥一律走环境变量注入，不要写回配置文件。
+

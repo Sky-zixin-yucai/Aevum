@@ -1,0 +1,785 @@
+# Aevum 本地网关样例配置。
+#
+# 用法：复制成 config.yaml 再按本机情况填。config.yaml 已被 .gitignore 排除，
+# 不会进版本库；这份样例是给克隆仓库的人看的，里面不含任何真实地址与密钥。
+#
+# 密钥一律走环境变量，不要写回文件。
+
+# Libertas 运行配置
+# 由 MrHua 配置迁移。这里统一写不带盘符的 LibertasData/...，由
+# foundation/config 解析到当前机器的数据目录（Windows 是 <数据目录>，
+# macOS/Linux 是 ~/LibertasData），换机器不用改配置。
+# 保留外部工具可执行路径、工具发现目录与外部工具清单；不写入带目标占位符的扫描参数模板。
+# 密钥通过环境变量 LIBERTAS_CLOUD_API_KEY 注入，配置文件不保存真实密钥。
+
+app:
+  name: Libertas
+  version: 1.0.0
+  debug: false
+  log_level: INFO
+server:
+  host: 0.0.0.0
+  port: 33652
+  workers: 4
+database:
+  path: LibertasData/libertas.db
+cache:
+  enabled: true
+  ttl: 3600
+security:
+  encryption_enabled: true
+  session_timeout: 86400
+performance:
+  max_workers: 8
+  request_timeout: 30
+data_dir: LibertasData
+vectorization:
+  engine: semantic
+  dimension: 128
+  normalize: true
+  semantic:
+    model_name: paraphrase-multilingual-MiniLM-L12-v2
+    device: auto
+    cache_size: 1000
+    enabled: true
+  cloud_api:
+    api_key: ''
+    endpoint: https://api.openai.com/v1/embeddings
+    model: text-embedding-3-small
+    timeout: 30
+    cache_size: 500
+memory_global_dir: LibertasData/MemorySystem_Global
+memory_private_dir: LibertasData/MemorySystem
+experiment_config_path: LibertasData/ExperimentConfig.json
+affinity_persist_path: LibertasData/AffinityState.json
+feedback_storage_dir: LibertasData/feedback_data
+community_storage_dir: LibertasData/user_data
+user_db_path: LibertasData/users.db
+user_base_dir: LibertasData/users
+log_dir: LibertasData/logs
+rag_dir: LibertasData/RAG
+model_runtime_mode: cloud
+model_path: ''
+enable_model: true
+cloud_endpoint: https://api.deepseek.com/v1/chat/completions
+cloud_api_key: ''
+cloud_model_name: deepseek-chat
+cloud_timeout: 30
+# 视频/图片生成的配置统一放在文件末尾的 video_generation 段（此处原来还有
+# 一份 enabled:false 的空定义，重复键会让人分不清哪段生效，已合并）。
+local_model_device: auto
+local_model_quantization: auto
+ssh_tunnel:
+  enabled: false
+  ssh_host: <跳板机地址>
+  ssh_port: 22
+  ssh_user: <用户名>
+  ssh_key_path: ~/.ssh/id_ed25519
+  mode: socks
+  local_port: 0
+  target_host: ''
+privacy_sanitizer:
+  enabled: true
+  rules:
+    ipv4: true
+    domain: true
+    email: true
+    url: true
+    phone: true
+    mac: true
+    api_key: true
+    file_path: true
+    port_scan: true
+max_length: 8192
+temperature: 0.7
+enable_security: true
+nmap_path: null
+xray_path: xray
+nuclei_path: nuclei
+msf_path: null
+masscan_path: masscan
+nuclei_js_path: nuclei
+vuln_update_path: nuclei
+tool_discovery_paths:
+- <本机路径>
+- <本机路径>
+- <本机路径>
+- <本机路径>
+- <本机路径>
+- <本机路径>
+- <本机路径>
+- <本机路径>
+- <本机路径>
+- <本机路径>
+- <本机路径>
+- <本机路径>
+- <本机路径>
+- <本机路径>
+- <本机路径>
+- <本机路径>
+scan_threads: 38
+external_tools:
+  nmap:
+    category: 信息收集
+    path: nmap
+    parser: nmap_parser
+    description: 端口扫描
+  masscan:
+    category: 信息收集
+    path: masscan
+    parser: masscan_parser
+    description: 快速端口扫描
+  rustscan:
+    category: 信息收集
+    path: rustscan
+    parser: rustscan_parser
+    description: 快速端口扫描 (Rust实现)
+  naabu:
+    category: 信息收集
+    path: naabu
+    parser: naabu_parser
+    description: 快速端口扫描
+  subfinder:
+    category: 信息收集
+    path: subfinder
+    parser: subfinder_parser
+    description: 子域名枚举
+  amass:
+    category: 信息收集
+    path: amass
+    parser: amass_parser
+    description: 深度子域名枚举
+  assetfinder:
+    category: 信息收集
+    path: assetfinder
+    parser: assetfinder_parser
+    description: 域名和子域名发现
+  sublist3r:
+    category: 信息收集
+    path: sublist3r
+    parser: sublist3r_parser
+    description: 子域名枚举 (sublist3r)
+  dnsenum:
+    category: 信息收集
+    path: dnsenum
+    parser: dnsenum_parser
+    description: DNS 枚举 (dnsenum)
+  dnsmap:
+    category: 信息收集
+    path: dnsmap
+    parser: dnsmap_parser
+    description: DNS 映射
+  dnsx:
+    category: DNS工具
+    path: dnsx
+    parser: dnsx_parser
+    description: DNS查询工具包
+  shuffledns:
+    category: 信息收集
+    path: shuffledns
+    parser: shuffledns_parser
+    description: DNS 枚举 (shuffledns)
+  massdns:
+    category: 信息收集
+    path: massdns
+    parser: massdns_parser
+    description: DNS 解析 (massdns)
+  chaos:
+    category: 信息收集
+    path: chaos
+    parser: chaos_parser
+    description: ProjectDiscovery子域名发现
+  waybackurls:
+    category: 信息收集
+    path: waybackurls
+    parser: waybackurls_parser
+    description: Wayback Machine URL获取
+  gau:
+    category: 信息收集
+    path: gau
+    parser: gau_parser
+    description: GetAllUrls从Wayback等获取URL
+  whatweb:
+    category: 信息收集
+    path: whatweb
+    parser: whatweb_parser
+    description: Web指纹识别
+  wappalyzer:
+    category: 信息收集
+    path: wappalyzer
+    parser: wappalyzer_parser
+    description: Web技术栈识别 (Wappalyzer)
+  httpx:
+    category: 信息收集
+    path: httpx
+    parser: httpx_parser
+    description: HTTP探测工具包
+  httprobe:
+    category: 信息收集
+    path: httprobe
+    parser: httprobe_parser
+    description: HTTP服务探针 (httprobe)
+  whois:
+    category: 信息收集
+    path: whois
+    parser: whois_parser
+    description: 域名 Whois 查询
+  ffuf:
+    category: Web安全
+    path: ffuf
+    parser: ffuf_parser
+    description: Web目录爆破 (URL需含FUZZ占位符)
+  gobuster:
+    category: Web安全
+    path: gobuster
+    parser: gobuster_parser
+    description: Web目录爆破 (Go实现)
+  dirsearch:
+    category: Web安全
+    path: dirsearch
+    parser: dirsearch_parser
+    description: Web目录枚举 (dirsearch)
+  feroxbuster:
+    category: Web安全
+    path: feroxbuster
+    parser: feroxbuster_parser
+    description: 递归内容发现
+  arjun:
+    category: Web安全
+    path: arjun
+    parser: arjun_parser
+    description: HTTP参数发现
+  dalfox:
+    category: Web安全
+    path: dalfox
+    parser: dalfox_parser
+    description: XSS参数分析和扫描
+  katana:
+    category: Web安全
+    path: katana
+    parser: katana_parser
+    description: 下一代爬虫和端点发现
+  hakrawler:
+    category: Web安全
+    path: hakrawler
+    parser: hakrawler_parser
+    description: Web爬虫和端点发现
+  nuclei:
+    category: 漏洞检测
+    path: nuclei
+    parser: nuclei_parser
+    description: 通用漏洞扫描
+  nuclei-js:
+    category: 漏洞检测
+    path: nuclei
+    parser: nuclei_js_parser
+    description: Nuclei JavaScript 漏洞扫描
+  xray:
+    category: 漏洞检测
+    path: xray
+    parser: xray_parser
+    description: Web漏洞扫描
+  nikto:
+    category: 漏洞检测
+    path: nikto
+    parser: nikto_parser
+    description: Web服务器扫描
+  wpscan:
+    category: 漏洞检测
+    path: wpscan
+    parser: wpscan_parser
+    description: WordPress漏洞扫描
+  joomscan:
+    category: 漏洞检测
+    path: joomscan
+    parser: joomscan_parser
+    description: Joomla 漏洞扫描
+  droopescan:
+    category: 漏洞检测
+    path: droopescan
+    parser: droopescan_parser
+    description: Drupal 漏洞扫描
+  wapiti3:
+    category: 漏洞检测
+    path: wapiti3
+    parser: wapiti3_parser
+    description: Web漏洞扫描 (Wapiti)
+  sqlmap:
+    category: 漏洞检测
+    path: sqlmap
+    parser: sqlmap_parser
+    description: SQL注入自动检测
+  zap-cli:
+    category: 漏洞检测
+    path: zap-cli
+    parser: zap_cli_parser
+    description: OWASP ZAP 快速扫描
+  shodan:
+    category: 信息收集
+    path: shodan
+    parser: shodan_parser
+    description: Shodan网络资产搜索引擎
+  mitmproxy:
+    category: 流量分析
+    path: mitmdump
+    parser: mitmproxy_parser
+    description: 交互式HTTPS代理抓包
+  pwn:
+    category: 逆向分析
+    path: pwn
+    parser: pwn_parser
+    description: Pwntools CTF利用框架
+  ROPgadget:
+    category: 逆向分析
+    path: ROPgadget
+    parser: ropgadget_parser
+    description: ROP链gadget搜索工具
+  scapy:
+    category: 网络诊断
+    path: scapy
+    parser: scapy_parser
+    description: 交互式数据包操作程序
+  ldapdomaindump:
+    category: 信息收集
+    path: ldapdomaindump
+    parser: ldapdomaindump_parser
+    description: LDAP域信息转储
+  impacket-secretsdump:
+    category: 密码破解
+    path: impacket-secretsdump
+    parser: secretsdump_parser
+    description: Impacket凭证转储
+  medusa:
+    category: 密码破解
+    path: medusa
+    parser: medusa_parser
+    description: 暴力破解 (medusa)
+  socat:
+    category: 网络诊断
+    path: socat
+    parser: socat_parser
+    description: 网络工具 (socat)
+  mtr:
+    category: 网络诊断
+    path: mtr
+    parser: mtr_parser
+    description: MyTraceRoute 网络诊断
+  ngrep:
+    category: 流量分析
+    path: ngrep
+    parser: ngrep_parser
+    description: 网络grep
+  bettercap:
+    category: 流量分析
+    path: bettercap
+    parser: bettercap_parser
+    description: 网络中间人/流量嗅探
+  reaver:
+    category: 无线安全
+    path: reaver
+    parser: reaver_parser
+    description: WPS 暴力破解
+  subjack:
+    category: 信息收集
+    path: subjack
+    parser: subjack_parser
+    description: 子域名接管检测 (Go)
+  subzy:
+    category: 信息收集
+    path: subzy
+    parser: subzy_parser
+    description: 子域名接管检测
+  gitleaks:
+    category: 代码安全
+    path: gitleaks
+    parser: gitleaks_parser
+    description: Git 密钥泄露检测
+  trufflehog:
+    category: 代码安全
+    path: trufflehog
+    parser: trufflehog_parser
+    description: Git 密钥泄露检测 (trufflehog)
+  semgrep:
+    category: 代码安全
+    path: semgrep
+    parser: semgrep_parser
+    description: 多语言代码安全扫描
+  bandit:
+    category: 代码安全
+    path: bandit
+    parser: bandit_parser
+    description: Python代码安全审计
+  prowler:
+    category: 云安全
+    path: prowler
+    parser: prowler_parser
+    description: AWS 安全审计
+  cloudfox:
+    category: 云安全
+    path: cloudfox
+    parser: cloudfox_parser
+    description: AWS/Azure/GCP 云安全枚举
+  ssh-audit:
+    category: 系统审计
+    path: ssh-audit
+    parser: ssh_audit_parser
+    description: SSH 服务审计
+  snort:
+    category: 流量分析
+    path: snort
+    parser: snort_parser
+    description: Snort IDS/IPS
+  lnav:
+    category: 日志分析
+    path: lnav
+    parser: lnav_parser
+    description: 日志查看与SQL查询
+  goaccess:
+    category: 日志分析
+    path: goaccess
+    parser: goaccess_parser
+    description: 日志分析 (GoAccess)
+  osquery:
+    category: 系统审计
+    path: osqueryi
+    parser: osquery_parser
+    description: OSQuery查询
+  docker-bench:
+    category: 容器安全
+    path: docker-bench-security
+    parser: docker_bench_parser
+    description: Docker 安全审计
+  trivy-k8s:
+    category: 容器安全
+    path: trivy
+    parser: trivy_k8s_parser
+    description: Kubernetes 集群漏洞扫描 (trivy)
+  kube-score:
+    category: 容器安全
+    path: kube-score
+    parser: kube_score_parser
+    description: Kubernetes YAML 安全评分
+  wafw00f:
+    category: 漏洞检测
+    path: wafw00f
+    parser: wafw00f_parser
+    description: WAF指纹识别
+  cve-bin-tool:
+    category: 漏洞检测
+    path: cve-bin-tool
+    parser: cve_bin_tool_parser
+    description: CVE漏洞检测
+  cve-search:
+    category: 漏洞检测
+    path: cve-search
+    parser: cve_search_parser
+    description: CVE漏洞数据库搜索
+  vulners:
+    category: 漏洞检测
+    path: vulners
+    parser: vulners_parser
+    description: Vulners漏洞库搜索
+  hydra:
+    category: 密码破解
+    path: hydra
+    parser: hydra_parser
+    description: 弱口令爆破 (默认SSH)
+  ncrack:
+    category: 密码破解
+    path: ncrack
+    parser: ncrack_parser
+    description: 暴力破解 (ncrack)
+  hashcat:
+    category: 密码破解
+    path: hashcat
+    parser: hashcat_parser
+    description: GPU密码破解
+  hashcat-rules:
+    category: 密码破解
+    path: hashcat
+    parser: hashcat_rules_parser
+    description: Hashcat规则破解
+  john:
+    category: 密码破解
+    path: john
+    parser: john_parser
+    description: John the Ripper
+  john-rules:
+    category: 密码破解
+    path: john
+    parser: john_rules_parser
+    description: John规则破解
+  tshark:
+    category: 流量分析
+    path: tshark
+    parser: tshark_parser
+    description: Wireshark 命令行流量分析
+  zeek:
+    category: 流量分析
+    path: zeek
+    parser: zeek_parser
+    description: Zeek 网络流量分析
+  tcpdump:
+    category: 流量分析
+    path: tcpdump
+    parser: tcpdump_parser
+    description: 流量捕获 (tcpdump)
+  volatility3:
+    category: 取证分析
+    path: vol
+    parser: volatility3_parser
+    description: 内存取证
+  sleuthkit:
+    category: 取证分析
+    path: fls
+    parser: sleuthkit_parser
+    description: 磁盘取证 (fls)
+  binwalk:
+    category: 取证分析
+    path: binwalk
+    parser: binwalk_parser
+    description: 固件分析与提取
+  lynis:
+    category: 系统审计
+    path: lynis
+    parser: lynis_parser
+    description: 系统安全审计
+  lynis-system:
+    category: 系统审计
+    path: lynis
+    parser: lynis_system_parser
+    description: 系统安全审计 (Lynis)
+  trivy:
+    category: 容器安全
+    path: trivy
+    parser: trivy_parser
+    description: 容器镜像漏洞扫描
+  kube-bench:
+    category: 容器安全
+    path: kube-bench
+    parser: kube_bench_parser
+    description: Kubernetes安全审计
+  kube-hunter:
+    category: 容器安全
+    path: kube-hunter
+    parser: kube_hunter_parser
+    description: Kubernetes渗透测试 (默认扫描本地集群)
+  openssl:
+    category: SSL/TLS
+    path: openssl
+    parser: openssl_parser
+    description: SSL/TLS 连接测试
+  testssl:
+    category: SSL/TLS
+    path: testssl
+    parser: testssl_parser
+    description: SSL/TLS 安全扫描
+  sslyze:
+    category: SSL/TLS
+    path: sslyze
+    parser: sslyze_parser
+    description: SSL/TLS 安全扫描
+  ping:
+    category: 网络诊断
+    path: ping
+    parser: ping_parser
+    description: ICMP Ping 测试
+  traceroute:
+    category: 网络诊断
+    path: traceroute
+    parser: traceroute_parser
+    description: 路由追踪
+  nc:
+    category: 网络诊断
+    path: nc
+    parser: nc_parser
+    description: 端口连通性检测
+  telnet:
+    category: 网络诊断
+    path: telnet
+    parser: telnet_parser
+    description: Telnet 端口检测
+  dig:
+    category: DNS工具
+    path: dig
+    parser: dig_parser
+    description: DNS 查询
+  nslookup:
+    category: DNS工具
+    path: nslookup
+    parser: nslookup_parser
+    description: DNS 查询 (nslookup)
+  dnsrecon:
+    category: DNS工具
+    path: dnsrecon
+    parser: dnsrecon_parser
+    description: DNS枚举
+  fierce:
+    category: DNS工具
+    path: fierce
+    parser: fierce_parser
+    description: DNS域名枚举
+  aircrack-ng:
+    category: 无线安全
+    path: aircrack-ng
+    parser: aircrack_parser
+    description: WiFi 密码破解
+  radare2:
+    category: 逆向分析
+    path: r2
+    parser: radare2_parser
+    description: Radare2 逆向分析
+  rizin:
+    category: 逆向分析
+    path: rizin
+    parser: rizin_parser
+    description: Rizin 逆向分析
+  yara:
+    category: 代码安全
+    path: yara
+    parser: yara_parser
+    description: YARA 规则匹配
+  enum4linux:
+    category: 信息收集
+    path: enum4linux
+    parser: enum4linux_parser
+    description: SMB 枚举 (enum4linux)
+  smbmap:
+    category: 信息收集
+    path: smbmap
+    parser: smbmap_parser
+    description: SMB 共享枚举
+  metasploit:
+    category: 漏洞检测
+    path: msfconsole
+    parser: metasploit_parser
+    description: Metasploit 漏洞利用框架
+  searchsploit:
+    category: 漏洞检测
+    path: searchsploit
+    parser: searchsploit_parser
+    description: 漏洞利用数据库搜索
+  exploitdb:
+    category: 漏洞检测
+    path: exploitdb
+    parser: exploitdb_parser
+    description: Exploit Database 搜索
+  ettercap:
+    category: 流量分析
+    path: ettercap
+    parser: ettercap_parser
+    description: 网络中间人攻击
+  impacket:
+    category: 流量分析
+    path: python3
+    parser: impacket_parser
+    description: 网络协议工具包 (Python实现)
+  jwt_tool:
+    category: Web安全
+    path: jwt_tool
+    parser: jwt_tool_parser
+    description: JWT 令牌分析
+  postman:
+    category: Web安全
+    path: postman
+    parser: postman_parser
+    description: Postman API 测试
+  newman:
+    category: Web安全
+    path: newman
+    parser: newman_parser
+    description: Newman API 测试 (命令行)
+  burp:
+    category: Web安全
+    path: curl
+    parser: burp_parser
+    description: Burp Suite API 集成
+  clamav:
+    category: 系统审计
+    path: clamscan
+    parser: clamav_parser
+    description: 病毒扫描
+  find-rshell:
+    category: 系统审计
+    path: find
+    parser: find_rshell_parser
+    description: 反向Shell脚本检测
+  vuln-update:
+    category: 漏洞检测
+    path: nuclei
+    parser: vuln_update_parser
+    description: 更新漏洞模板数据库
+tool_governance:
+  auto_approve_max_risk: low_risk
+  model_visible_max_risk: low_risk
+  require_approval_risks:
+  - high_risk
+  - dangerous
+  blocked_risks:
+  - dangerous
+  approval_wait_seconds: 8
+decay_factor: 0.92
+phase_threshold: 0.43
+density_threshold: 0.3
+max_memory_cache: 1000
+maintenance_interval: 1200
+max_conversation_history: 100
+auto_save_interval: 60
+thinking:
+  deep_thinking: true
+  cloud_privacy: true
+  static_template: '在回答之前，我心里先想一想。
+
+    想什么？就三件事：
+
+    第一，对方真正在问的是什么。
+
+    第二，我记不记得相关的经历或感觉。
+
+    第三，怎样说，才能让对方觉得我是真的听懂了。
+
+    '
+  dynamic:
+    enabled: true
+    min_memories: 2
+    max_references: 3
+    low_energy_threshold: 0.1
+  send_memory: true
+  send_scan_memory: true
+  send_knowledge: true
+  send_feedback: false
+  send_history: true
+  send_tool_results: true
+  send_user_context: true
+  send_system_prompt: false
+share_nickname: CHINAMI-TKRNRKF
+video_generation:
+  enabled: true
+  chat_tool: true
+  chat_tool_confirm: true
+  mode: async_submit_poll
+  endpoint: https://<你的网关实例>.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis
+  query_endpoint: https://<你的网关实例>.cn-beijing.maas.aliyuncs.com/api/v1/tasks/{task_id}
+  api_key: ''
+  # 国内（北京）地域的 2.1 代模型名带 x；不带 x 的是国际版，调国内端点会报 Model not exist
+  model: wanx2.1-t2v-turbo
+  timeout: 60
+  poll_interval: 5
+  poll_max_seconds: 600
+  submit_body_template:
+    parameters:
+      # 百炼只认具体尺寸（宽*高），不认 480P / adaptive；
+      # 832*480 就是 480P 16:9，要竖版写 480*832，要方版写 624*624
+      size: '832*480'
+      duration: 5
+  task_id_path: output.task_id
+  status_path: output.task_status
+  result_url_path: output.video_url
+  error_path: output.message
+  extra_headers: {}
+  proxy: ''
+  prompt_enhance: true
+  privacy:
+    sanitize_prompt: true
+    allow_categories: []
+    block_on_denied: true

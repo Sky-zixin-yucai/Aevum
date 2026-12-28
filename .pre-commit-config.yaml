@@ -1,0 +1,36 @@
+# 提交前的本地闸门：只检查，不自动改文件。
+#
+#   python -m pip install pre-commit
+#   pre-commit install          # 装进 .git/hooks，之后每次 commit 自动跑
+#   pre-commit run --all-files  # 全仓过一遍（第一次用这个看现状）
+#
+# 这里故意不放 end-of-file-fixer / trailing-whitespace 这类会改写文件的钩子：
+# 一次 --all-files 就能改掉几百个文件，把真改动埋进噪音里。
+default_install_hook_types: [pre-commit]
+fail_fast: false
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: check-yaml
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: check-added-large-files
+        args: [--maxkb=4096]      # 权重与 .state 本就该在 .gitignore 里
+      - id: detect-private-key
+
+  - repo: local
+    hooks:
+      - id: no-host-paths
+        name: 文档与配置里不许出现本机盘符路径
+        entry: python tools/hooks/check_host_paths.py
+        language: system
+        files: \.(md|ya?ml)$
+        exclude: ^(docs/guides/development\.md|TESTING\.md)$
+
+      - id: workflows-lf
+        name: 流水线与 shell 脚本必须是 LF
+        entry: python tools/hooks/check_lf.py
+        language: system
+        files: ^(\.github/|\.gitcode/).*\.ya?ml$|\.sh$
