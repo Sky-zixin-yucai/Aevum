@@ -127,7 +127,7 @@ gpt2.state.vocab
 std_import <srcdir> <state>
 ```
 
-它走 `bp_std_load` → `bp_get`（`tools/std_import.c`），成功时打印
+它走 `bp_std_load` → `bp_get`（`tools/std/std_import.c`），成功时打印
 `bp_std load: N/N tensors`。N 必须等于"`layer*12 + 4`"，gpt2 是 148。
 
 **必须用当前源码重编这个 exe。** 旧版 `bp_get` 不写 96 字节头，产物是
@@ -137,8 +137,8 @@ std_import <srcdir> <state>
 **B. 脚本路径**（换模型时用）
 
 ```
-python <repo>/tools/gpt2_to_state.py                    # 默认 gpt2 与默认路径
-python <repo>/tools/gpt2_to_state.py <架构> <srcdir> <out.state>
+python <repo>/tools/state/gpt2_to_state.py                    # 默认 gpt2 与默认路径
+python <repo>/tools/state/gpt2_to_state.py <架构> <srcdir> <out.state>
 ```
 
 在仓库根跑。拼装逻辑与架构无关，架构知识全在文件头的 `SPEC` 表里，一张表四项：
@@ -159,8 +159,8 @@ python <repo>/tools/gpt2_to_state.py <架构> <srcdir> <out.state>
 **C. 散件往返**（要单独重做某一段时用）
 
 ```
-python <repo>/tools/state_parts.py split <state> <dir>
-python <repo>/tools/state_parts.py merge <dir> <out.state>
+python <repo>/tools/state/state_parts.py split <state> <dir>
+python <repo>/tools/state/state_parts.py merge <dir> <out.state>
 ```
 
 按容器段拆成 `layer + 4` 个文件：`wte.bin`、`l00.bin … l11.bin`、`lnfw.bin`、

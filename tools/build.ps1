@@ -91,8 +91,9 @@ function Build-Driver {
     New-Item -ItemType Directory -Force -Path build | Out-Null
     # -Wide：跟 12M 训练那套对齐，段 4 的训练成果才装得进核；默认是 legacy 档。
     $defs = @()
-    if ($Wide) { $defs += $shapeDefs } else { $defs += "-DAEVUM_SHAPE_LEGACY" }
-    $tag = if ($Wide) { 'wide' } else { 'default' }
+    if ($Shape -eq 'gpt2') { $defs += "-DAEVUM_SHAPE_GPT2"; $tag = 'gpt2' }
+    elseif ($Wide) { $defs += $shapeDefs; $tag = 'wide' }
+    else { $defs += "-DAEVUM_SHAPE_LEGACY"; $tag = 'default' }
     & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria -Isrc/kernel/common/skill `
         -Itools/probe `
         @defs @kernelSources -lm -lws2_32 -o build\driver.exe
@@ -169,7 +170,7 @@ function Build-LangPut {
 function Build-Bpe {
     New-Item -ItemType Directory -Force -Path build | Out-Null
     & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria `
-        tools\bpe_test.c src/kernel/common/memoria/bpe.c -o build\bpe_test.exe
+        tools\std\bpe_test.c src/kernel/common/memoria/bpe.c -o build\bpe_test.exe
     if ($LASTEXITCODE -ne 0) { throw "编 bpe_test 失败，退出码 $LASTEXITCODE" }
     "编好 build\bpe_test.exe  {0} 字节  （bpe_test <tokenizer.json>）" -f (Get-Item build\bpe_test.exe).Length
 }
@@ -179,11 +180,16 @@ function Build-Bpe {
 function Build-Standard {
     New-Item -ItemType Directory -Force -Path build | Out-Null
     $defs = @("-fopenmp") + $stdDefs
-    foreach ($t in @('std_train', 'std_say', 'std_export', 'std_check', 'std_chat', 'state_peek')) {
-        & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria @defs `
-            "tools\$t.c" @stdSources -lm -o "build\$t.exe"
-        if ($LASTEXITCODE -ne 0) { throw "编 $t 失败，退出码 $LASTEXITCODE" }
-        "编好 build\{0}.exe  {1} 字节  形状 {2}" -f $t, (Get-Item "build\$t.exe").Length, $Shape
+    # 源码分两处：语言侧在 tools\std、容器侧在 tools\state；同一份 lang.c，编法一样。
+    foreach ($grp in @(@('std', @('std_train', 'std_say', 'std_export', 'std_check', 'std_chat')),
+                       @('state', @('state_peek')))) {
+        $dir = $grp[0]
+        foreach ($t in $grp[1]) {
+            & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria @defs `
+                "tools\$dir\$t.c" @stdSources -lm -o "build\$t.exe"
+            if ($LASTEXITCODE -ne 0) { throw "编 $t 失败，退出码 $LASTEXITCODE" }
+            "编好 build\{0}.exe  {1} 字节  形状 {2}" -f $t, (Get-Item "build\$t.exe").Length, $Shape
+        }
     }
 }
 
@@ -193,7 +199,7 @@ function Build-Selftest {
     New-Item -ItemType Directory -Force -Path build | Out-Null
     & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria `
         -DAEVUM_SHAPE_SELFTEST `
-        tools\state_selftest.c src\kernel\common\memoria\lang.c `
+        tools\state\state_selftest.c src\kernel\common\memoria\lang.c `
         src\kernel\common\memoria\lang_att.c src\kernel\common\memoria\project_math.c `
         -lm -o build\state_selftest.exe
     if ($LASTEXITCODE -ne 0) { throw "编 state_selftest 失败，退出码 $LASTEXITCODE" }
@@ -205,7 +211,7 @@ function Build-Grad {
     New-Item -ItemType Directory -Force -Path build | Out-Null
     & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria `
         -DAEVUM_SHAPE_SELFTEST `
-        tools\std_grad.c src\kernel\common\memoria\lang.c `
+        tools\std\std_grad.c src\kernel\common\memoria\lang.c `
         src\kernel\common\memoria\lang_att.c src\kernel\common\memoria\project_math.c `
         -lm -o build\std_grad.exe
     if ($LASTEXITCODE -ne 0) { throw "编 std_grad 失败，退出码 $LASTEXITCODE" }
@@ -217,11 +223,37 @@ function Build-Grad {
 function Build-Gram {
     New-Item -ItemType Directory -Force -Path grammar | Out-Null
     Copy-Item tools\gram\src\zh.bnf, tools\gram\src\zh.lex, tools\gram\src\zh.force grammar\ -Force
-    $py = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $py) { throw "找不到 python；zh.auto 要由 tools\gram\gen_auto.py 统计出来" }
-    & python tools\gram\gen_auto.py --bnf tools\gram\src\zh.bnf `
+    <#
+     * 解释器不按“PATH 上第一个 python”抓：换了机器、PATH 上先撞见一个没装 jieba
+     * 的，gen_auto 就在 import 这一步死，报出来只是“退出码 2”，看不出是解释器
+     * 选错。这里按 AEVUM_PY → 仓库旁的两处 venv → PATH 依次试，只认第一个真能
+     * import jieba 的；一个都没有就把试过的路径全列出来，不猜。
+     #>
+    $tried = @()
+    $py = $null
+    foreach ($c in @($env:AEVUM_PY,
+                     (Join-Path $PSScriptRoot '..\venv\Scripts\python.exe'),
+                     (Join-Path $PSScriptRoot '..\..\venv\Scripts\python.exe'),
+                     'python')) {
+        if (-not $c) { continue }
+        $exe = $null
+        if (Test-Path -LiteralPath $c) { $exe = (Resolve-Path -LiteralPath $c).Path }
+        else {
+            $cmd = Get-Command $c -ErrorAction SilentlyContinue
+            if ($cmd) { $exe = $cmd.Source }
+        }
+        if (-not $exe) { continue }
+        & $exe -c "import jieba" 2>$null
+        if ($LASTEXITCODE -eq 0) { $py = $exe; break }
+        $tried += $exe
+    }
+    if (-not $py) {
+        throw ("找不到能 import jieba 的解释器；试过：" + ($tried -join ', ') +
+               "。用 `$env:AEVUM_PY 指一个装了 jieba 的，zh.auto 要由 tools\gram\gen_auto.py 统计出来")
+    }
+    & $py tools\gram\gen_auto.py --bnf tools\gram\src\zh.bnf `
         --lex tools\gram\src\zh.lex --force tools\gram\src\zh.force --out grammar\zh.auto
-    if ($LASTEXITCODE -ne 0) { throw "生成 zh.auto 失败，退出码 $LASTEXITCODE" }
+    if ($LASTEXITCODE -ne 0) { throw "生成 zh.auto 失败（解释器 $py，退出码 $LASTEXITCODE）" }
     Get-ChildItem grammar | ForEach-Object { "  grammar\{0}  {1} 字节" -f $_.Name, $_.Length }
 }
 

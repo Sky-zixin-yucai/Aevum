@@ -1,4 +1,4 @@
-/* 由 tools/gen_uni_table.py 生成，不要手改。 */
+/* 由 tools/gen/gen_uni_table.py 生成，不要手改。 */
 /* Unicode 15.1.0，字母 660 段、数字 137 段、空白 10 段。 */
 #ifndef BPE_UNI_H
 #define BPE_UNI_H

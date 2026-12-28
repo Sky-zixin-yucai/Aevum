@@ -2,8 +2,8 @@
 
 用法（在仓库根跑）：
 
-    python tools/gpt2_to_state.py                  # 默认架构 gpt2，默认路径
-    python tools/gpt2_to_state.py gpt2 <srcdir> <out.state>
+    python tools/state/gpt2_to_state.py                  # 默认架构 gpt2，默认路径
+    python tools/state/gpt2_to_state.py gpt2 <srcdir> <out.state>
 
 容器布局（BP_CHEAD=96：20 个 u32 加 16 字节谱系名）：
 

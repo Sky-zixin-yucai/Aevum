@@ -31,12 +31,13 @@ SMALL="-DAEVUM_SHAPE_SELFTEST"
 
 mkdir -p build
 
-# 编一个标准层工具：$1 目标名，$2 形状宏串
+# 编一个标准层工具：$1 目标名，$2 形状宏串，$3 源码所在子目录（默认 std）
 one() {
     name=$1
     defs=$2
+    dir=${3:-std}
     # shellcheck disable=SC2086
-    $CC $BASE $OPENMP $defs "tools/$name.c" $COMMON -lm -o "build/$name"
+    $CC $BASE $OPENMP $defs "tools/$dir/$name.c" $COMMON -lm -o "build/$name"
     echo "编好 build/$name"
 }
 
@@ -45,13 +46,13 @@ gpt2()     { for t in std_train std_say std_export std_check std_chat; do one "$
 
 bpe() {
     # shellcheck disable=SC2086
-    $CC $BASE "tools/bpe_test.c" "$MEM/bpe.c" -lm -o build/bpe_test
+    $CC $BASE "tools/std/bpe_test.c" "$MEM/bpe.c" -lm -o build/bpe_test
     echo "编好 build/bpe_test"
 }
 
 grad() {
     # shellcheck disable=SC2086
-    $CC $BASE $SMALL "tools/std_grad.c" "$MEM/lang.c" "$MEM/lang_att.c" "$MEM/project_math.c" \
+    $CC $BASE $SMALL "tools/std/std_grad.c" "$MEM/lang.c" "$MEM/lang_att.c" "$MEM/project_math.c" \
         -lm -o build/std_grad
     echo "编好 build/std_grad"
 }
@@ -59,7 +60,7 @@ grad() {
 # 落盘容器的自检：写读往返、篡改必拒、老档仍认。不过就返回非零。
 selftest() {
     # shellcheck disable=SC2086
-    $CC $BASE $SMALL "tools/state_selftest.c" "$MEM/lang.c" "$MEM/lang_att.c" "$MEM/project_math.c" \
+    $CC $BASE $SMALL "tools/state/state_selftest.c" "$MEM/lang.c" "$MEM/lang_att.c" "$MEM/project_math.c" \
         -lm -o build/state_selftest || return 1
     build/state_selftest
 }

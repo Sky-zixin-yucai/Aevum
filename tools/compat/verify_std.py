@@ -2,7 +2,7 @@
 
 用法：python verify_std.py <导出目录>
 导出目录里需要有 model.safetensors、config.json、logits_c.bin（C 侧前向结果）。
-logits_c.bin 由 <repo>/build/std_check.c 那一类小工具写出：固定上下文
+logits_c.bin 由 tools/std/std_check.c 那一类小工具写出：固定上下文
 ctx[i] = (i*37+11) % 50000、ctx[63] = 15496，取末位 50257 个 float。
 """
 import os

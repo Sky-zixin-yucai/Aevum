@@ -1,8 +1,8 @@
 """BPRT 容器的器官级散件：主件 + 外放器官，双向且逐件校验。
 
-    python tools/state_organ.py check    <state>
-    python tools/state_organ.py split    <state> <dir>
-    python tools/state_organ.py assemble <dir> <out.state>
+    python tools/state/state_organ.py check    <state>
+    python tools/state/state_organ.py split    <state> <dir>
+    python tools/state/state_organ.py assemble <dir> <out.state>
 
 器官是"能力"的落盘单位，比容器内部段粗一层：一份主件就是一份权重，词表
 这类能力外放成 <主件>.vocab，名字由 base_family.h 的 mem_vocab() 派生。

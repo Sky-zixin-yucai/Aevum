@@ -1,7 +1,7 @@
 """BPRT 容器与散件之间的双向转换。
 
-    python tools/state_parts.py split <state> <dir>
-    python tools/state_parts.py merge <dir> <out.state>
+    python tools/state/state_parts.py split <state> <dir>
+    python tools/state/state_parts.py merge <dir> <out.state>
 
 散件粒度按容器段：wte / layerNN / lnfw / lnfb / wpe，共 layer + 4 个文件，
 外加 manifest.json 记形状、段序、各段字节数与来源。

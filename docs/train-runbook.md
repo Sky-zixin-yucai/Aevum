@@ -11,7 +11,7 @@
 | 路径 | 入口 | 权重形状 | `.state` 魔数 | 状态 |
 | --- | --- | --- | --- | --- |
 | 老 GPU 训练器 | `train12m.exe` + `tools/drive/train_long.ps1` | 3328 宽切片/子核 | `BP_MAGIC5` | 能训老权重，**读不了新档** |
-| 标准层 CPU 训练 | `tools/std_train.c` | 256 宽、9 层、gpt2 结构 | `BP_MAGIC6` | 能训、能导出，**读不了老档** |
+| 标准层 CPU 训练 | `tools/std/std_train.c` | 256 宽、9 层、gpt2 结构 | `BP_MAGIC6` | 能训、能导出，**读不了老档** |
 
 两者互不认对方的权重，也不共用同一个可执行文件。第一至八节是第一条路径；标准层在第九节。
 
@@ -207,7 +207,7 @@ pwsh -NoProfile -File tools\drive\train_long.ps1 `
 
 | 参数 | 位置 | 默认 | 含义 |
 | --- | --- | --- | --- |
-| `state` | `tools/std_train.c:113` | `-` | 起点权重；`-` 表示从随机初值起步 |
+| `state` | `tools/std/std_train.c:113` | `-` | 起点权重；`-` 表示从随机初值起步 |
 | `corpus` | `:114` | 必填 | `.u16` 词元流，或任意 `.txt`（走内核侧 BPE 现切） |
 | `steps` | `:115` | 200 | 训练步数，一步一窗（64 词元） |
 | `lr` | `:116` | 0.01 | 学习率，全局一个值 |
@@ -217,7 +217,7 @@ pwsh -NoProfile -File tools\drive\train_long.ps1 `
 | `tok` | `:120` | `dist\corpus\bpe50257\tokenizer.json` | 文本语料用的分词器 |
 
 语料判据只看扩展名：`.u16` 走原来的字节流；别的名字一律当 UTF-8 文本，读全文、用 BPE
-切一遍、整篇留在内存里随机取窗（`tools/std_train.c:53` 判名、`:61` 切词）。
+切一遍、整篇留在内存里随机取窗（`tools/std/std_train.c:53` 判名、`:61` 切词）。
 所以外部给什么格式都行：别人丢一段纯文本进来就能训，不用先自己转 `.u16`。
 
 一步的损失是整窗交叉熵：窗里每个位置都出一题（第 i 位预测第 i+1 个词元，末位预测下一个），
@@ -235,7 +235,7 @@ pwsh -NoProfile -File tools\drive\train_long.ps1 `
 .\build\std_export.exe <权重.state> <导出目录> <分词器源目录>
 ```
 
-`tools/std_export.c` 读 `.state`、导出 `model.safetensors` + `config.json`，再把 `tokenizer.json`
+`tools/std/std_export.c` 读 `.state`、导出 `model.safetensors` + `config.json`，再把 `tokenizer.json`
 与 `vocab.txt` 一并复制进目录，并**按分词器里 `<|endoftext|>` 的实际编号改写 config 的 eos/bos**
 （这套 BPE 的结束符是 0 号，不是词表末位的 50256；写错会让别人的生成停不下来）。
 
@@ -262,7 +262,7 @@ argmax 两侧同为 18762；分词 `encode/decode` 与源分词器逐 id 一致�
 
 | 参数 | 位置 | 默认 | 含义 |
 | --- | --- | --- | --- |
-| `state` | `tools/std_say.c:47` | `-` | 起点权重；`-` 只用来验链路，输出是噪声 |
+| `state` | `tools/std/std_say.c:47` | `-` | 起点权重；`-` 只用来验链路，输出是噪声 |
 | `tok` | `:48` | `dist\corpus\bpe50257\tokenizer.json` | 分词器 |
 | `text` | `:49` | `Hello` | 文件存在就按文件读，否则当字面句子 |
 | `gen` | `:50` | 24 | 生成多少个 token |
@@ -412,7 +412,7 @@ std_train <state> <语料.txt> <步数> 0.0005 20 0 <out>
 `lr 5e-4` + 裁剪阈值 `20` 是 124M 参数下能动的区间：60 步 loss
 4.495833 → 3.793933 → 2.940049 → 2.643077。
 `lr 1e-3` 会把已经训好的权重打坏（生成退化成几个词），`lr 1e-4` 基本不动。
-`bps_back_step` 第 4 个参数是整窗标志（见 `tools/std_train.c:181` 一带），`win=1` 才是整窗交叉熵。
+`bps_back_step` 第 4 个参数是整窗标志（见 `tools/std/std_train.c:181` 一带），`win=1` 才是整窗交叉熵。
 
 7. **这一节的边界**
 - CPU 上 124M 参数约 3.5 秒/步；仍是 SGD + 全局范数裁剪，没有动量与 Adam。
@@ -431,7 +431,7 @@ std_train <state> <语料.txt> <步数> 0.0005 20 0 <out>
 | `<memoria>/bpe.c` | 解析、预切分、合并、编码、解码 |
 | `<memoria>/bpe.h` | 对外 API |
 | `<memoria>/bpe_uni.h` | Unicode 15.1 字母/数字/空白区间表，脚本生成 |
-| `<tools>/gen_uni_table.py` | 重新生成 `bpe_uni.h`（换 Unicode 版本时用） |
+| `tools/gen/gen_uni_table.py` | 重新生成 `bpe_uni.h`（换 Unicode 版本时用） |
 | `<tools>/compat/check_bpe.py` | 与 HF 分词器逐 id 对拍 |
 
 ### 10.2 接口

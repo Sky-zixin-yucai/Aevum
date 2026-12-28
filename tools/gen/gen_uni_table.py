@@ -3,7 +3,7 @@
 GPT-2 的预分割正则要区分 \\p{L}、\\p{N}、\\s。C 里没有现成实现，
 就按 unicodedata 把这三类压成区间表，二分查。
 
-用法：python tools/gen_uni_table.py > src/kernel/common/memoria/bpe_uni.h
+用法：python tools/gen/gen_uni_table.py > src/kernel/common/memoria/bpe_uni.h
 """
 import sys
 import unicodedata
@@ -47,7 +47,7 @@ def emit(name, tab):
 
 
 w = sys.stdout.write
-w("/* 由 tools/gen_uni_table.py 生成，不要手改。 */\n")
+w("/* 由 tools/gen/gen_uni_table.py 生成，不要手改。 */\n")
 w("/* Unicode %s，字母 %d 段、数字 %d 段、空白 %d 段。 */\n"
   % (unicodedata.unidata_version, len(L), len(N), len(S)))
 w("#ifndef BPE_UNI_H\n#define BPE_UNI_H\n\n")
