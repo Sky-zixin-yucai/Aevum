@@ -1,0 +1,34 @@
+name: 功能建议
+description: 想加一条能力，或改现有的行为
+title: "[feat] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: case
+    attributes:
+      label: 你要解决的事
+      description: 先说场景，再说功能。没有场景的功能建议会被挂着。
+    validations:
+      required: true
+
+  - type: dropdown
+    id: part
+    attributes:
+      label: 落在哪一层
+      options:
+        - 渲染引擎 engine/
+        - 内核（x86 / Fortuna）
+        - 认知内核 memoria/
+        - 语言层与训练 tools/
+        - 生态兼容（加载 / 分词 / 导出 / 接口）
+        - 文档与仓库规范
+    validations:
+      required: true
+
+  - type: textarea
+    id: boundary
+    attributes:
+      label: 边界
+      description: 明确不做什么，比做什么更重要。哪些情况你不需要它管。
+    validations:
+      required: false

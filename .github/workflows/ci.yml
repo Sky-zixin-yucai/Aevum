@@ -1,0 +1,82 @@
+name: 构建与检查
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: 编译 · gcc / linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 工具链
+        run: |
+          gcc --version | head -1
+          nproc
+
+      - name: 标准层 256/9
+        run: sh tools/build.sh standard
+
+      - name: gpt2 档 768/12/12
+        run: sh tools/build.sh gpt2
+
+      - name: 分词器自测件
+        run: sh tools/build.sh bpe
+
+      - name: 梯度检查件
+        run: sh tools/build.sh grad
+
+      - name: 产物
+        run: ls -lh build/
+
+  grad:
+    name: 梯度检查 · 小配置
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh tools/build.sh grad
+      - name: 中心差分对反向
+        run: ./build/std_grad 4 1e-3
+
+  bpe:
+    name: 分词器对拍 · 官方 gpt2
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh tools/build.sh bpe
+
+      - name: 取官方 tokenizer.json
+        run: |
+          curl -sSL --retry 3 --retry-delay 2 -o tokenizer.json \
+            https://huggingface.co/gpt2/resolve/main/tokenizer.json
+          ls -l tokenizer.json
+
+      - name: 词表规模与内置用例
+        run: |
+          ./build/bpe_test tokenizer.json | tee out.txt
+          grep -q '^vocab 50257  merges 50000' out.txt
+          grep -qP '^4\t15496 11 995 13' out.txt
+          grep -qP '^5\t40 836 470 760 13' out.txt
+          ! grep -q 'DIFF'    out.txt
+          ! grep -q 'ENCFAIL' out.txt
+
+  python:
+    name: Python 语法
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m compileall -q src/kernel/common/skill/lang tools/compat

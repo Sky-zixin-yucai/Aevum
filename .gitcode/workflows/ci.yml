@@ -1,0 +1,45 @@
+name: 构建与检查
+
+# GitCode / AtomGit 的流水线目录是 .gitcode/workflows/，不是 .github/workflows/。
+# 语法与 GitHub Actions 同源，但不保证支持 actions 市场里的 uses，
+# 所以这里全部走 run，代码由 runner 直接检出到工作目录。
+# 开启前需要平台给仓库开流水线内测资格。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: 编译 · gcc / linux
+    runs-on: ubuntu-latest
+    steps:
+      - name: 工具链
+        run: |
+          gcc --version | head -1
+          nproc
+
+      - name: 标准层 256/9
+        run: sh tools/build.sh standard
+
+      - name: gpt2 档 768/12/12
+        run: sh tools/build.sh gpt2
+
+      - name: 分词器自测件
+        run: sh tools/build.sh bpe
+
+      - name: 梯度检查件
+        run: sh tools/build.sh grad
+
+      - name: 产物
+        run: ls -lh build/
+
+  grad:
+    name: 梯度检查 · 小配置
+    runs-on: ubuntu-latest
+    steps:
+      - run: sh tools/build.sh grad
+      - name: 中心差分对反向
+        run: ./build/std_grad 4 1e-3

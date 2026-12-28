@@ -3,3 +3,32 @@
 *.sh text eol=lf
 apps/console/deploy/*.service text eol=lf
 apps/console/deploy/*.conf text eol=lf
+
+# 流水线文件：Windows 上编辑过也要按 LF 进 runner
+.github/** text eol=lf
+.gitcode/** text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# 二进制：合并与差分都没意义，别让 git 当文本处理
+*.obj binary
+*.exe binary
+*.dll binary
+*.lib binary
+*.pdb binary
+*.state binary
+*.safetensors binary
+*.pt binary
+*.ckpt binary
+*.vrm binary
+*.pmx binary
+*.glb binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.wav binary
+*.mp3 binary
+*.m4a binary
+*.pdf binary

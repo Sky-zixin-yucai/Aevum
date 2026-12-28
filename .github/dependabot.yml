@@ -1,0 +1,25 @@
+version: 2
+
+updates:
+  # Python 依赖：按 requirements*.txt 分组，一周一次，不打扰
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "08:00"
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      python:
+        patterns: ["*"]
+
+  # GitHub Actions 自身
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: "build(ci)"

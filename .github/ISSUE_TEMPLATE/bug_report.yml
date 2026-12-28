@@ -1,0 +1,59 @@
+name: 缺陷报告
+description: 有东西没按文档说的跑
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这是**缺陷**通道：文档说能跑的，实际没跑起来。
+        路线图里还没做的事属于功能建议，别开在这里。
+
+  - type: input
+    id: commit
+    attributes:
+      label: 提交号
+      description: "`git rev-parse --short HEAD` 的输出"
+      placeholder: f96dafd
+    validations:
+      required: true
+
+  - type: dropdown
+    id: part
+    attributes:
+      label: 涉及部分
+      options:
+        - 渲染引擎 engine/
+        - x86 内核 machine/x86/
+        - Fortuna 内核 src/kernel/fortuna/
+        - 认知内核 memoria/
+        - 语言层与训练 tools/
+        - 桌面网关 mrhua.py
+        - 文档
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: 现象
+      description: 实际看到什么，期望看到什么。贴关键输出，别只说"报错了"。
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 命令、输入文件、环境（系统、编译器、Python 版本）
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: tried
+    attributes:
+      label: 已经试过什么
+      description: 换过编译器？换过模型档？回退到哪个提交是好的？
+    validations:
+      required: false

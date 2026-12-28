@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞
+    url: https://github.com/Sky-zixin-yucai/Aevum/security/advisories/new
+    about: 漏洞不要开公开 issue，走 Security 私密报告（见 SECURITY.md）
+  - name: 使用与构建问题
+    url: https://github.com/Sky-zixin-yucai/Aevum/blob/main/docs/index.md
+    about: 先看文档地图；构建口径只认 tools/build.ps1 与 tools/build.sh

@@ -1,0 +1,18 @@
+# 责任人：改动这些路径时自动请求评审。
+# 语法：路径模式 + 负责人。多个负责人写在一行，空格分开。
+
+*                                   @Sky-zixin-yucai
+
+# 认知内核与语言层：形状宏一改，所有 .state 都作废，必须人工过目
+/src/kernel/common/memoria/         @Sky-zixin-yucai
+/src/kernel/common/skill/lang/      @Sky-zixin-yucai
+
+# 编译口径与 CI：这里只放一份，别处不许再写编译命令
+/tools/build.ps1                    @Sky-zixin-yucai
+/tools/build.sh                     @Sky-zixin-yucai
+/.github/workflows/                 @Sky-zixin-yucai
+/.gitcode/workflows/                @Sky-zixin-yucai
+
+# 许可证与法务文本
+/LICENSE                            @Sky-zixin-yucai
+/SECURITY.md                        @Sky-zixin-yucai
