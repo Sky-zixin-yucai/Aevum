@@ -1857,6 +1857,7 @@ double bps_apply(double lr, double clip)
 
     /* 落盘用的是 Q20 那一份，训练完立刻同步过去，免得存档比自己晚一步。 */
     bps_to_q20();
+    bpstep++;           /* 一步 = 权重重写一次；落盘头里的 step 靠这个计数 */
     return ss;
 }
 
