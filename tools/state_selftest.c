@@ -42,7 +42,7 @@ static unsigned get32(const unsigned char *p) { unsigned v; memcpy(&v, p, 4); re
 
 int main(void)
 {
-    unsigned n, w, off;
+    unsigned n, w, mb, off;
     unsigned char *a, *b, *t;
 
     bp_init();
@@ -50,7 +50,6 @@ int main(void)
 
     n = bp_size();
     if (n <= CHEAD + 4u) { printf("bp_size 太短：%u\n", n); return 2; }
-    w = n - CHEAD - 4u;          /* 权重段的字节数 = 总长 - 头 - crc */
 
     a = (unsigned char *)calloc(1, n);
     b = (unsigned char *)calloc(1, n);
@@ -61,7 +60,14 @@ int main(void)
     ok("写出来就是 bp_size() 那么长", off == n, "got %u, want %u", off, n);
     ok("头 magic 是 BPRT", get32(a) == MAGIC7, "%08x", get32(a));
     ok("头 bytes 与总长一致", get32(a + 2 * 4) == n, "%u", get32(a + 2 * 4));
-    ok("头 wbytes 与权重段一致", get32(a + 15 * 4) == w, "%u vs %u", get32(a + 15 * 4), w);
+    /* 两段各自报长度：权重段 + 成熟度段 + 头 + crc 才等于总长。 */
+    w = get32(a + 15 * 4);                 /* wbytes：权重段 */
+    mb = get32(a + 18 * 4);                /* matbytes：成熟度段 */
+    ok("头 wbytes + matbytes + 头 + crc == 总长",
+       w + mb + CHEAD + 4u == n, "%u+%u+%u+4 = %u，总长 %u",
+       w, mb, (unsigned)CHEAD, w + mb + CHEAD + 4u, n);
+    ok("flags 置了成熟度位", mb > 0u && (get32(a + 5 * 4) & 1u) == 1u,
+       "flags %08x，matbytes %u", get32(a + 5 * 4), mb);
     ok("头自述的形状与本版一致",
        get32(a + 6 * 4) == (unsigned)BP_VOCAB && get32(a + 7 * 4) == (unsigned)BP_EMB &&
        get32(a + 8 * 4) == (unsigned)BP_HID && get32(a + 9 * 4) == (unsigned)BP_LAYER &&
@@ -75,6 +81,8 @@ int main(void)
     ok("自己写出来的自己认得", bp_set(a, n) == 1, "");
     ok("读完再写，权重段逐字节相同",
        bp_get(b, n) == n && memcmp(a + CHEAD, b + CHEAD, w) == 0, "");
+    ok("读完再写，成熟度段逐字节相同",
+       bp_get(b, n) == n && memcmp(a + CHEAD + w, b + CHEAD + w, mb) == 0, "");
 
     memcpy(t, a, n);
     put32(t + 7 * 4, 4u);                  /* 嵌入宽 8 → 4 */
@@ -89,6 +97,14 @@ int main(void)
     ok("权重段被动过 → crc 拒", bp_set(t, n) == 0, "");
 
     memcpy(t, a, n);
+    t[CHEAD + w] ^= 0xFF;                  /* 成熟度段被动过一个字节 */
+    ok("成熟度段被动过 → crc 拒", bp_set(t, n) == 0, "");
+
+    memcpy(t, a, n);
+    put32(t + 18 * 4, 7u);                 /* matbytes 报个花的 */
+    ok("成熟度段长度对不上 → 拒", bp_set(t, n) == 0, "");
+
+    memcpy(t, a, n);
     put32(t, 0x11111111u);
     ok("魔数不认识 → 拒", bp_set(t, n) == 0, "");
 
@@ -98,6 +114,61 @@ int main(void)
 
     ok("把内胆单独当老档读，仍认", bp_set(a + CHEAD, w) == 1, "%u B", w);
     ok("老档长度差一字节 → 拒", bp_set(a + CHEAD, w - 1) == 0, "");
+
+    /* ---- 成熟度：定型的那一步真的不动 ---- */
+    {
+        unsigned short ctx[4] = {0, 1, 2, 3};
+
+        /*
+         * 比的是权重段第 8 字节往后：前 8 字节是"魔数 + 步数"，
+         * bps_apply 每调一次 bpstep++，那 4 个字节必然变，别把它算成"权重动了"。
+         */
+        bp_get(a, n);
+        bps_grad_zero();
+        (void)bps_back_step(ctx, 3, 0, 1);      /* 造一份真梯度 */
+        bps_mat_fill(255);                      /* 全部定型 */
+        (void)bps_apply(0.05, 0.0, 0);
+        bp_get(b, n);
+        ok("m=255 全部定型 → 权重一步不动",
+           memcmp(a + CHEAD + 8, b + CHEAD + 8, w - 8) == 0, "");
+
+        bp_get(a, n);
+        bps_grad_zero();
+        (void)bps_back_step(ctx, 3, 0, 1);
+        bps_mat_fill(0);                        /* 全部最软 */
+        (void)bps_apply(0.05, 0.0, 0);
+        bp_get(b, n);
+        ok("m=0 全部最软 → 权重确实变了",
+           memcmp(a + CHEAD + 8, b + CHEAD + 8, w - 8) != 0, "");
+
+        /* adv 记账：好一批就涨一分，差一批就退一半。 */
+        {
+            unsigned k2, nz = 0, first = 0;
+
+            bp_get(a, n);
+            bps_grad_zero();
+            (void)bps_back_step(ctx, 3, 0, 1);
+            bps_mat_fill(0);
+            (void)bps_apply(0.05, 0.0, 1);      /* adv>0：这一批有改进 */
+            bp_get(b, n);
+            for (k2 = 0; k2 < mb; k2++)
+                if (b[CHEAD + w + k2]) { nz++; if (!first) first = b[CHEAD + w + k2]; }
+            ok("adv>0 → 被推过的格成熟度涨一分",
+               nz > 0u && first == 1u, "非零格 %u，首格 m=%u", nz, first);
+
+            bp_get(a, n);
+            bps_grad_zero();
+            (void)bps_back_step(ctx, 3, 0, 1);
+            bps_mat_fill(200);
+            (void)bps_apply(0.05, 0.0, -1);     /* adv<0：这一批退步 */
+            bp_get(b, n);
+            nz = 0; first = 0;
+            for (k2 = 0; k2 < mb; k2++)
+                if (b[CHEAD + w + k2]) { nz++; if (!first) first = b[CHEAD + w + k2]; }
+            ok("adv<0 → 成熟的格退一半（200 → 100）",
+               nz > 0u && first == 100u, "非零格 %u，首格 m=%u", nz, first);
+        }
+    }
 
     printf("\n%s（%d 项不过）\n", fails ? "FAIL" : "PASS", fails);
     free(a); free(b); free(t);

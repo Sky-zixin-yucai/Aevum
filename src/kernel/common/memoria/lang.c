@@ -913,6 +913,15 @@ static float *bs_lnfw, *bs_lnfb;
  * 所以训练与前向都读这两张 float 表，bpe/bppos 只作落盘与导出的 Q20 表示。
  */
 static float *bs_wte, *bs_wpe;
+/*
+ * 成熟度：每个权重一格字节，与梯度块 bs_groot 同序同长。
+ * 0 最软（全量更新），255 完全定型（这一批不动它）。
+ * 式子与 apply_act.c:201 的 (255-m)/255 是同一个 —— 两边同一套账，
+ * 不是"语言侧另立一杆秤"。它记的是定型度，不是冻结开关：
+ * 尝到甜头才涨，吃了亏退一半，所以错的东西还改得动。
+ */
+static unsigned char *bs_mat;
+#define BS_MCAP 255
 static double *bs_act;
 
 /*
@@ -1025,7 +1034,14 @@ static void bs_set1(float *p, size_t n)
 
 static void bs_alloc(void)
 {
-    if (bs_ln1w) return;
+    if (bs_ln1w) {
+        /* 权重已经就位，只缺成熟度表（老档读进来后补它）：单独补，别整块重建。 */
+        if (!bs_mat) {
+            bs_mat = (unsigned char *)calloc((size_t)BS_GTOT, 1);
+            if (!bs_mat) { fprintf(stderr, "bp_std: oom mat\n"); exit(1); }
+        }
+        return;
+    }
     bs_ln1w = bs_new(BS_SZ_L * BS_SZ_D); bs_ln1b = bs_new(BS_SZ_L * BS_SZ_D);
     bs_aw   = bs_new(BS_SZ_L * BS_SZ_D * BS_SZ_Q);
     bs_wo   = bs_new(BS_SZ_L * BS_SZ_D * BS_SZ_D);
@@ -1039,6 +1055,9 @@ static void bs_alloc(void)
     bs_lnfw = bs_new(BS_SZ_D); bs_lnfb = bs_new(BS_SZ_D);
     bs_wte  = bs_new((size_t)BP_OUT * BP_EMB);
     bs_wpe  = bs_new((size_t)BP_CTX * BP_EMB);
+    /* 成熟度与梯度同序同长：一格一字节，全零起步 = 每一格都最软。 */
+    bs_mat = (unsigned char *)calloc((size_t)BS_GTOT, 1);
+    if (!bs_mat) { fprintf(stderr, "bp_std: oom mat\n"); exit(1); }
     /*
      * 工作区：x / a / qkv(3D) / att(H 张 n·n) / o / h(FF) / t(FF)。
      * 列数是 7D + 2FF —— t 和 h 各占一段 FF，少算一段就会越界写后面的梯度块。
@@ -1819,23 +1838,52 @@ int bps_forward(const unsigned short *ctx, int base, float *out, int cap)
  * 而标准层每次前向本来就慢，先要的是"能降"，不是"降得快"。
  * bpe/bppos 是 Q20 定点，梯度是 double，折算回去要乘 q20 再取整。
  */
-double bps_apply(double lr, double clip)
+double bps_apply(double lr, double clip, int adv)
 {
     const double q20 = 1048576.0;
     double ss = 0.0, sc;
     size_t k;
 
+    (void)q20;
     if (!bs_ln1w) bs_alloc();
+    if (!bs_mat) bs_alloc();
+    if (!bs_mat) {
+        fprintf(stderr, "bp_std: 成熟度表没建起来，拒绝更新\n");
+        return 0.0;
+    }
     for (k = 0; k < BS_GTOT; k++) ss += bs_groot[k] * bs_groot[k];
     ss = sqrt(ss);
     sc = (clip > 0.0 && ss > clip) ? clip / ss : 1.0;
 
-    /* 每张表各自一块内存，必须逐表更新，不能当成一整块连续写。 */
+    /*
+     * 每张表各自一块内存，必须逐表更新，不能当成一整块连续写。
+     *
+     * 更新量与成熟度同一条式子：(255-m)/255 —— m=255 那一格这一批一步不动。
+     * 记账跟更新在同一遍里做完，adv 是"这一批比基线好还是差"：
+     *   adv > 0  有改进 → 被推过的格 m 涨一分（尝到甜头，变硬）
+     *   adv < 0  退步了 → m 退一半（吃了亏，退回可塑；只硬不软就成了化石）
+     *   adv = 0  不动账
+     * "被推过"按这一批梯度非零判，与 apply_act.c 的 ACT_META_TRACE 同口径：
+     * 只有真被推过的参数才记账，没沾过的不动它的成熟度。
+     */
 #define BS_APPLY(p, gp, n)                                              \
     do {                                                                \
         size_t _k;                                                      \
-        for (_k = 0; _k < (size_t)(n); _k++)                            \
-            (p)[_k] -= (float)(lr * sc * (gp)[_k]);                     \
+        unsigned char *_mp = bs_mat + (size_t)((gp) - bs_groot);        \
+        for (_k = 0; _k < (size_t)(n); _k++) {                          \
+            double _g = (gp)[_k];                                       \
+            unsigned _m = (unsigned)_mp[_k];                            \
+            if (_g != 0.0 && _m < BS_MCAP)                              \
+                (p)[_k] -= (float)(lr * sc * _g *                        \
+                                  (double)(BS_MCAP - _m) / BS_MCAP);    \
+            if (_g != 0.0) {                                            \
+                if (adv > 0) {                                          \
+                    if (_mp[_k] < BS_MCAP) _mp[_k]++;                   \
+                } else if (adv < 0) {                                   \
+                    _mp[_k] = (unsigned char)(_mp[_k] >> 1);            \
+                }                                                       \
+            }                                                           \
+        }                                                               \
     } while (0)
     BS_APPLY(bs_ln1w, g_ln1w, BS_SZ_L * BS_SZ_D);
     BS_APPLY(bs_ln1b, g_ln1b, BS_SZ_L * BS_SZ_D);
@@ -6061,24 +6109,55 @@ static mem_u32 bp_wsize(void)
                      4 * (size_t)(BP_CTX * BP_EMB));
 }
 
+/* 把整张成熟度表填一个值：全 0 = 每一格都最软，全 255 = 全部定型。
+ * 自检用它验"定型后这一步不动"；将来要人显式定型，也走这一个口。 */
+void bps_mat_fill(unsigned char v)
+{
+    if (!bs_mat)
+        bs_alloc();
+    if (!bs_mat)
+        return;
+    memset(bs_mat, v, (size_t)BS_GTOT);
+}
+
+/* 成熟度段的字节数：一格一字节，与权重段同序；没建表就是 0（老档形态）。 */
+static mem_u32 bp_matbytes(void)
+{
+    return bs_mat ? (mem_u32)((size_t)BS_GTOT) : 0u;
+}
+
 mem_u32 bp_size(void)
 {
-    return (mem_u32)((size_t)BP_CHEAD + (size_t)bp_wsize() + 4u);
+    /* 长度必须反映真实段长：成熟度表还没建就先建，否则算出来的少一段，
+     * 调用方按短长度分缓冲、写的时候就越界（堆损坏就是这么来的）。 */
+    if (!bs_mat)
+        bs_alloc();
+    return (mem_u32)((size_t)BP_CHEAD + (size_t)bp_wsize() +
+                     (size_t)bp_matbytes() + 4u);
 }
 
 mem_u32 bp_get(void *out, mem_u32 cap)
 {
     unsigned char *z = (unsigned char *)out;
     mem_u32 *h = (mem_u32 *)out;
-    mem_u32 need = bp_size();
+    mem_u32 need;
     size_t off;
 
-    if (!out || cap < need || !bpe)
+    if (!out || !bpe)
         return 0;
     if (!bs_ln1w)
         bs_alloc();
     if (!bs_ln1w)
         return 0;
+    /* 成熟度表也是这一段的一部分：它没建起来之前算出来的长度是不含它的。 */
+    if (!bs_mat)
+        bs_alloc();
+    need = bp_size();
+    if (cap < need) {
+        fprintf(stderr, "bp_get: 缓冲 %u B，这一版要 %u B（含成熟度段 %u B）\n",
+                (unsigned)cap, (unsigned)need, (unsigned)bp_matbytes());
+        return 0;
+    }
 
     memset(z, 0, (size_t)BP_CHEAD);
     off = (size_t)BP_CHEAD;
@@ -6112,6 +6191,15 @@ mem_u32 bp_get(void *out, mem_u32 cap)
     BS_PUT(bs_lnfb, BS_SZ_D);
     BS_PUT(bs_wpe, (size_t)(BP_CTX * BP_EMB));
 #undef BS_PUT
+    /* 成熟度段紧跟在权重段后面：与权重段同序同长，一格一字节。 */
+    {
+        mem_u32 mb = bp_matbytes();
+
+        if (mb > 0u) {
+            memcpy(z + off, bs_mat, (size_t)mb);
+            off += (size_t)mb;
+        }
+    }
     {
         mem_u32 c = bp_crc32(z + (size_t)BP_CHEAD, off - (size_t)BP_CHEAD);
 
@@ -6120,7 +6208,7 @@ mem_u32 bp_get(void *out, mem_u32 cap)
         h[BPOH_BYTES]    = need;
         h[BPOH_CRC]      = c;
         h[BPOH_STEP]     = bpstep;
-        h[BPOH_FLAGS]    = 0;
+        h[BPOH_FLAGS]    = (bp_matbytes() > 0u) ? BP_CFLAG_MAT : 0u;
         h[BPOH_VOCAB]    = (mem_u32)BP_OUT;
         h[BPOH_EMB]      = (mem_u32)BP_EMB;
         h[BPOH_HID]      = (mem_u32)BP_HID;
@@ -6133,7 +6221,7 @@ mem_u32 bp_get(void *out, mem_u32 cap)
         h[BPOH_WBYTES]   = bp_wsize();
         h[BPOH_SPK]      = 0;   /* 标准层这一路没有稀疏档位，0 = 稠密 */
         h[BPOH_LRBASE]   = 0;
-        h[BPOH_MATBYTES] = 0;   /* 成熟度段还没进档 */
+        h[BPOH_MATBYTES] = bp_matbytes();
         h[BPOH_SEGN]     = 1;
         memcpy(z + 80, "aevum-std", 9);
         memcpy(z + off, &c, 4);
@@ -6184,6 +6272,20 @@ static int bp_take_w(const unsigned char *z, mem_u32 n)
     return 1;
 }
 
+/* 只吃成熟度段：与权重段同序同长，一格一字节。长度不对就是形状不对，整份拒。 */
+static int bp_take_m(const unsigned char *z, mem_u32 n)
+{
+    if (!z || !bs_mat)
+        return 0;
+    if (n != (mem_u32)((size_t)BS_GTOT)) {
+        fprintf(stderr, "bp_take_m: 成熟度段 %u B，这一版要 %u B\n",
+                (unsigned)n, (unsigned)((size_t)BS_GTOT));
+        return 0;
+    }
+    memcpy(bs_mat, z, (size_t)n);
+    return 1;
+}
+
 int bp_set(const void *in, mem_u32 n)
 {
     const unsigned char *z = (const unsigned char *)in;
@@ -6225,18 +6327,38 @@ int bp_set(const void *in, mem_u32 n)
                     (unsigned)h[BPOH_WBYTES], (unsigned)bp_wsize());
             return 0;
         }
+        if (h[BPOH_MATBYTES] != 0u &&
+            h[BPOH_MATBYTES] != (mem_u32)((size_t)BS_GTOT)) {
+            fprintf(stderr, "bp_set: 成熟度段 %u B，这一版要么 0 要么 %u B\n",
+                    (unsigned)h[BPOH_MATBYTES], (unsigned)((size_t)BS_GTOT));
+            return 0;
+        }
         {
-            mem_u32 c, want;
+            mem_u32 c, want, covered = bp_wsize() + h[BPOH_MATBYTES];
 
-            memcpy(&want, z + (size_t)BP_CHEAD + (size_t)bp_wsize(), 4);
-            c = bp_crc32(z + (size_t)BP_CHEAD, (size_t)bp_wsize());
+            memcpy(&want, z + (size_t)BP_CHEAD + (size_t)covered, 4);
+            c = bp_crc32(z + (size_t)BP_CHEAD, (size_t)covered);
             if (c != want) {
                 fprintf(stderr, "bp_set: crc 不符（档里 %08x，算出来 %08x）\n",
                         (unsigned)want, (unsigned)c);
                 return 0;
             }
         }
-        return bp_take_w(z + (size_t)BP_CHEAD, bp_wsize());
+        if (!bp_take_w(z + (size_t)BP_CHEAD, bp_wsize()))
+            return 0;
+        if (h[BPOH_MATBYTES] > 0u) {
+            if (!(h[BPOH_FLAGS] & BP_CFLAG_MAT)) {
+                fprintf(stderr, "bp_set: 头里有成熟度段，flags 却没置位\n");
+                return 0;
+            }
+            if (!bp_take_m(z + (size_t)BP_CHEAD + (size_t)bp_wsize(),
+                           h[BPOH_MATBYTES]))
+                return 0;
+        } else if (bs_mat) {
+            /* 档里没有成熟度段：从零算，全零 = 每一格最软。 */
+            memset(bs_mat, 0, (size_t)BS_GTOT);
+        }
+        return 1;
     }
 
     if (magic == BP_MAGIC6) {
@@ -6249,7 +6371,12 @@ int bp_set(const void *in, mem_u32 n)
                     (unsigned)n, (unsigned)bp_wsize());
             return 0;
         }
-        return bp_take_w(z, n);
+        if (!bp_take_w(z, n))
+            return 0;
+        /* 老档没有成熟度段：全零起步，等于"每一格都还没定型"。 */
+        if (bs_mat)
+            memset(bs_mat, 0, (size_t)BS_GTOT);
+        return 1;
     }
 
     fprintf(stderr, "bp_set: 认不得的魔数 %08x（认 %08x 容器 / %08x 老档）\n",

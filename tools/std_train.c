@@ -164,9 +164,13 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    double base_loss = 0.0;     /* 基线：跟得慢，千分之二（与 lang.c 成熟度那段的基线同口径） */
+    int base_set = 0;
+
     for (i = 0; i < steps; i++) {
         long off;
         double loss;
+        int adv = 0;
 
         if (g_ids) {
             off = (long)(rnd() % (unsigned)(g_nids - BP_CTX));
@@ -184,7 +188,21 @@ int main(int argc, char **argv)
          * 但这一层还拿 ctx[base] 当输入末位，等于错开一位，loss 直接回到 10.9。
          */
         loss = bps_back_step(ctx, BP_CTX - 1, ctx[BP_CTX - 1], 1);
-        (void)bps_apply(lr, clip);
+        /*
+         * adv = 这一批比基线好还是差。基线跟得慢（千分之二）：
+         * 好一批就让被推过的格长一分成熟度，差一批就退一半 ——
+         * 用得久、吃过甜头的那几格自己变硬，之后专家/路由再推也推不动它。
+         */
+        if (base_set) {
+            adv = (loss < base_loss) ? 1 : ((loss > base_loss) ? -1 : 0);
+        }
+        (void)bps_apply(lr, clip, adv);
+        if (!base_set) {
+            base_loss = loss;
+            base_set = 1;
+        } else {
+            base_loss = base_loss * 0.998 + loss * 0.002;
+        }
 
         acc += loss;
         seen++;

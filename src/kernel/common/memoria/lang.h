@@ -190,7 +190,15 @@ double bps_back_step(const unsigned short *ctx, int base, unsigned int target,
 
 /* 只前向：第 base 位的 logits（float，未量化）。返回写入个数，失败 0。 */
 int    bps_forward(const unsigned short *ctx, int base, float *out, int cap);
-double bps_apply(double lr, double clip);
+/*
+ * adv = 这一批比基线好还是差，喂给成熟度记账：
+ *   >0 有改进（被推过的格变硬），<0 退步（退一半，错的还改得动），0 不动账。
+ * 传 0 与改造前逐位相同（更新量仍按当时读到的成熟度缩放，全零起步时就是原式）。
+ */
+double bps_apply(double lr, double clip, int adv);
+
+/* 成熟度整表填一个值：0 最软（全量更新），255 全部定型（这一步不动）。 */
+void bps_mat_fill(unsigned char v);
 void   bpstd_print_grad(const unsigned short *ctx);
 
 /* 数值梯度校验，只在小配置下用；返回最大相对误差。 */
