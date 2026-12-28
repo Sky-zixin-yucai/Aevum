@@ -287,10 +287,10 @@ struct bp_dev_tf {
     float *wte;       /* BP_OUT × BP_EMB，词嵌入 */
     float *wpe;       /* BP_CTX × BP_EMB，位置表 */
     float *lay;       /* BP_LAYER 层，每层 bp_dev_tf_lflt() 个 float */
-    mem_i64 *glay;    /* 与 lay 同长同序，梯度账 */
+    float *glay;      /* 与 lay 同长同序，梯度账（float32，与权重同精度） */
     mem_m32 *mlay;    /* 与 lay 同长，一格一字节成熟度 */
     float *lnfw, *lnfb;    /* 末层 LN */
-    mem_i64 *glnf;         /* 2 * BP_EMB，末层 LN 的梯度 */
+    float *glnf;           /* 2 * BP_EMB，末层 LN 的梯度 */
     int L;
 };
 
@@ -329,10 +329,10 @@ __host__ __device__ static inline size_t bp_dev_tf_bytes(void)
     return AE_B16((size_t)BP_OUT * BP_EMB * sizeof(float))
          + AE_B16((size_t)BP_CTX * BP_EMB * sizeof(float))
          + AE_B16((size_t)BP_LAYER * lf * sizeof(float))
-         + AE_B16((size_t)BP_LAYER * lf * sizeof(mem_i64))
+         + AE_B16((size_t)BP_LAYER * lf * sizeof(float))
          + AE_B16((size_t)BP_LAYER * lf)
          + AE_B16((size_t)BP_EMB * 2 * sizeof(float))
-         + AE_B16((size_t)BP_EMB * 2 * sizeof(mem_i64));
+         + AE_B16((size_t)BP_EMB * 2 * sizeof(float));
 }
 
 __host__ __device__ static inline void bp_dev_tf_bind(struct bp_dev_tf *s, unsigned char *base)
@@ -342,11 +342,11 @@ __host__ __device__ static inline void bp_dev_tf_bind(struct bp_dev_tf *s, unsig
     s->wte  = (float *)(void *)(base + o); o += AE_B16((size_t)BP_OUT * BP_EMB * sizeof(float));
     s->wpe  = (float *)(void *)(base + o); o += AE_B16((size_t)BP_CTX * BP_EMB * sizeof(float));
     s->lay  = (float *)(void *)(base + o); o += AE_B16((size_t)BP_LAYER * lf * sizeof(float));
-    s->glay = (mem_i64 *)(void *)(base + o); o += AE_B16((size_t)BP_LAYER * lf * sizeof(mem_i64));
+    s->glay = (float *)(void *)(base + o); o += AE_B16((size_t)BP_LAYER * lf * sizeof(float));
     s->mlay = (mem_m32 *)(void *)(base + o); o += AE_B16((size_t)BP_LAYER * lf);
     s->lnfw = (float *)(void *)(base + o); o += AE_B16((size_t)BP_EMB * 2 * sizeof(float));
     s->lnfb = s->lnfw + (size_t)BP_EMB;
-    s->glnf = (mem_i64 *)(void *)(base + o);
+    s->glnf = (float *)(void *)(base + o);
     s->L    = (int)BP_LAYER;
 }
 

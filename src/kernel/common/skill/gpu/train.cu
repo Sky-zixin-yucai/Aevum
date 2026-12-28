@@ -2231,11 +2231,12 @@ __global__ void k_tf_gelu(float *x, int cnt)
 
 /*
  * 因果自注意力。qkv 是融合的 [n, 3D]（Q|K|V 各 D 列，与 c_attn 的拼法一致），
- * 输出 o 是 [n, D]。按头 nh 切，dh = D/nh。
- * 一个 block 管 (行 i, 头 h)，blockDim 取 dh（须为 2 的幂且 =< 1024）。
- * 缩放 1/sqrt(dh)，softmax 只对 j =< i。
+ * 输出 o 是 [n, D]，att 存 softmax 概率 [n, nh, n]（反向要用）。
+ * 按头 nh 切，dh = D/nh。一个 block 管 (行 i, 头 h)，blockDim 取 dh
+ * （须为 2 的幂且 =< 1024）。缩放 1/sqrt(dh)，softmax 只对 j =< i。
  */
-__global__ void k_tf_attn(const float *qkv, float *o, int n, int D, int nh)
+__global__ void k_tf_attn(const float *qkv, float *o, float *att,
+                          int n, int D, int nh)
 {
     __shared__ float red[1024];
     __shared__ float lg[AE_CTX_MAX];
@@ -2268,6 +2269,9 @@ __global__ void k_tf_attn(const float *qkv, float *o, int n, int D, int nh)
         for (j = 0; j <= i; j++) { lg[j] = expf(lg[j] - mxv); sum += lg[j]; }
         for (j = 0; j <= i; j++) lg[j] /= sum;
     }
+    if (t == 0)
+        for (j = 0; j <= i; j++)
+            att[(size_t)i * nh * n + (size_t)h * n + j] = lg[j];
     {
         float acc = 0.0f;
 
@@ -2294,26 +2298,306 @@ static void tf_mm(const float *a, const float *w, const float *b, float *o,
     k_tf_mm<<<(unsigned)((tot + 255) / 256), 256>>>(a, w, b, o, rows, kw, ow, 1);
 }
 
+/* 一层前向/反向要用的中间量。按 batch 量，n 小则很便宜。 */
+struct tf_cach {
+    float *x0;   /* n*D：进层时的 x（LN1 的输入） */
+    float *x1;   /* n*D：第一段残差之后（LN2 的输入） */
+    float *h1;   /* n*D：LN1 输出 */
+    float *h2;   /* n*D：LN2 输出 */
+    float *qkv;  /* n*3D：融合 QKV */
+    float *ao;   /* n*D：注意力输出 */
+    float *mo;   /* n*D：注意力投影后（残差前） */
+    float *ff;   /* n*FF：GELU 之前 */
+    float *ga;   /* n*FF：GELU 之后 */
+    float *m2;   /* n*D：前馈输出（残差前） */
+    float *att;  /* n*nh*n：softmax 概率 */
+};
+
 /*
- * 一层前向，pre-LN 残差，x 原地更新。scratch 由调用方给：
- * h1 是 n*D，qkv 是 n*3D，ao 是 n*D，ff 是 n*max(FF, D)。
- * 层内的次序只认 transformer 定义，不认识任何模型的 c_attn/c_proj 拼法——
+ * 一层前向，pre-LN 残差，x 原地更新。
+ * 层内次序只认 transformer 定义，不认识任何模型的 c_attn/c_proj 拼法——
  * 那些已经在装载时消化掉了。
  */
 static void tf_layer_fwd(const struct bp_dev_tf_lay *ly, float *x, int n,
-                         int D, int FF, int nh,
-                         float *h1, float *qkv, float *ao, float *ff)
+                         int D, int FF, int nh, struct tf_cach *c)
 {
-    k_tf_ln<<<n, 256>>>(x, ly->ln1w, ly->ln1b, h1, D);
-    tf_mm(h1, ly->wqkv, ly->bqkv, qkv, n, D, 3 * D);
-    k_tf_attn<<<n * nh, D / nh>>>(qkv, ao, n, D, nh);
-    tf_mm(ao, ly->wo, ly->bo, ff, n, D, D);
-    k_tf_add<<<(unsigned)((n * D + 255) / 256), 256>>>(x, ff, n * D);
-    k_tf_ln<<<n, 256>>>(x, ly->ln2w, ly->ln2b, h1, D);
-    tf_mm(h1, ly->wf1, ly->bf1, ff, n, D, FF);
-    k_tf_gelu<<<(unsigned)((n * FF + 255) / 256), 256>>>(ff, n * FF);
-    tf_mm(ff, ly->wf2, ly->bf2, ao, n, FF, D);
-    k_tf_add<<<(unsigned)((n * D + 255) / 256), 256>>>(x, ao, n * D);
+    size_t nb = (size_t)n * D * sizeof(float);
+
+    cudaMemcpy(c->x0, x, nb, cudaMemcpyDeviceToDevice);
+    k_tf_ln<<<n, 256>>>(x, ly->ln1w, ly->ln1b, c->h1, D);
+    tf_mm(c->h1, ly->wqkv, ly->bqkv, c->qkv, n, D, 3 * D);
+    k_tf_attn<<<n * nh, D / nh>>>(c->qkv, c->ao, c->att, n, D, nh);
+    tf_mm(c->ao, ly->wo, ly->bo, c->mo, n, D, D);
+    k_tf_add<<<(unsigned)((n * D + 255) / 256), 256>>>(x, c->mo, n * D);
+    cudaMemcpy(c->x1, x, nb, cudaMemcpyDeviceToDevice);
+    k_tf_ln<<<n, 256>>>(x, ly->ln2w, ly->ln2b, c->h2, D);
+    tf_mm(c->h2, ly->wf1, ly->bf1, c->ff, n, D, FF);
+    cudaMemcpy(c->ga, c->ff, (size_t)n * FF * sizeof(float), cudaMemcpyDeviceToDevice);
+    k_tf_gelu<<<(unsigned)((n * FF + 255) / 256), 256>>>(c->ga, n * FF);
+    tf_mm(c->ga, ly->wf2, ly->bf2, c->m2, n, FF, D);
+    k_tf_add<<<(unsigned)((n * D + 255) / 256), 256>>>(x, c->m2, n * D);
+}
+
+/* ================= 反向 ================= */
+
+/* da[i][k] = sum_o dy[i][o] * W[k][o]，W 仍按 [kw,ow] 行主序。 */
+__global__ void k_tf_mm_da(const float *dy, const float *w, float *da,
+                           int rows, int kw, int ow)
+{
+    long idx = (long)blockIdx.x * (long)blockDim.x + (long)threadIdx.x;
+    int i, k, o;
+    float s;
+
+    if (idx >= (long)rows * kw)
+        return;
+    i = (int)(idx / kw);
+    k = (int)(idx % kw);
+    s = 0.0f;
+    for (o = 0; o < ow; o++)
+        s += dy[(size_t)i * ow + o] * w[(size_t)k * ow + o];
+    da[idx] = s;
+}
+
+/* dw[k][o] += sum_i a[i][k] * dy[i][o]。一格一线程，不跨块冲突。 */
+__global__ void k_tf_mm_dw(const float *a, const float *dy, float *dw,
+                           int rows, int kw, int ow)
+{
+    long idx = (long)blockIdx.x * (long)blockDim.x + (long)threadIdx.x;
+    int k, o, i;
+    float s;
+
+    if (idx >= (long)kw * ow)
+        return;
+    k = (int)(idx / ow);
+    o = (int)(idx % ow);
+    s = 0.0f;
+    for (i = 0; i < rows; i++)
+        s += a[(size_t)i * kw + k] * dy[(size_t)i * ow + o];
+    dw[idx] += s;
+}
+
+/* db[o] += sum_i dy[i][o]。 */
+__global__ void k_tf_mm_db(const float *dy, float *db, int rows, int ow)
+{
+    long o = (long)blockIdx.x * (long)blockDim.x + (long)threadIdx.x;
+    int i;
+    float s;
+
+    if (o >= ow)
+        return;
+    s = 0.0f;
+    for (i = 0; i < rows; i++)
+        s += dy[(size_t)i * ow + o];
+    db[o] += s;
+}
+
+/* GELU 反向：v 是 GELU 的输入，dy 是对输出的梯度，与 bs_gelu_d 同式。 */
+__global__ void k_tf_gelu_bwd(const float *v, const float *dy, float *dx, int cnt)
+{
+    long i = (long)blockIdx.x * (long)blockDim.x + (long)threadIdx.x;
+
+    if (i >= cnt)
+        return;
+    {
+        const float c = 0.7978845608f;
+        float x = v[i];
+        float t = tanhf(c * (x + 0.044715f * x * x * x));
+        float g = 0.5f * (1.0f + t)
+                + 0.5f * x * (1.0f - t * t) * c * (1.0f + 3.0f * 0.044715f * x * x);
+
+        dx[i] = dy[i] * g;
+    }
+}
+
+/*
+ * LayerNorm 反向。一行一个 block，dw/db 跨行 atomicAdd（进来前须清零）。
+ * xhat = (x-mu)*rs，dx = rs*(dy*w - mean(dy*w) - xhat*mean(dy*w*xhat))。
+ */
+__global__ void k_tf_ln_bwd(const float *dy, const float *x, const float *w,
+                            float *dx, float *dw, float *db, int D)
+{
+    __shared__ float red[256];
+    int i = blockIdx.x;
+    int t = threadIdx.x;
+    int nt = blockDim.x;
+    const float *xr = x + (size_t)i * D;
+    const float *dyr = dy + (size_t)i * D;
+    float *dxr = dx + (size_t)i * D;
+    float s1, s2, mu, var, rs;
+    int d, st;
+
+    s1 = 0.0f;
+    for (d = t; d < D; d += nt) s1 += xr[d];
+    red[t] = s1;
+    __syncthreads();
+    for (st = nt / 2; st > 0; st >>= 1) {
+        if (t < st) red[t] += red[t + st];
+        __syncthreads();
+    }
+    mu = red[0] / (float)D;
+    s2 = 0.0f;
+    for (d = t; d < D; d += nt) { float u = xr[d] - mu; s2 += u * u; }
+    red[t] = s2;
+    __syncthreads();
+    for (st = nt / 2; st > 0; st >>= 1) {
+        if (t < st) red[t] += red[t + st];
+        __syncthreads();
+    }
+    var = red[0] / (float)D;
+    rs = rsqrtf(var + 1e-5f);
+    s1 = 0.0f;
+    s2 = 0.0f;
+    for (d = t; d < D; d += nt) {
+        float dyh = dyr[d] * w[d];
+        float xh = (xr[d] - mu) * rs;
+
+        s1 += dyh;
+        s2 += dyh * xh;
+    }
+    red[t] = s1;
+    __syncthreads();
+    for (st = nt / 2; st > 0; st >>= 1) {
+        if (t < st) red[t] += red[t + st];
+        __syncthreads();
+    }
+    s1 = red[0];
+    __syncthreads();
+    red[t] = s2;
+    __syncthreads();
+    for (st = nt / 2; st > 0; st >>= 1) {
+        if (t < st) red[t] += red[t + st];
+        __syncthreads();
+    }
+    s2 = red[0];
+    for (d = t; d < D; d += nt) {
+        float dyh = dyr[d] * w[d];
+        float xh = (xr[d] - mu) * rs;
+
+        dxr[d] = (dyh - (s1 + xh * s2) / (float)D) * rs;
+        atomicAdd(&dw[d], dyr[d] * xh);
+        atomicAdd(&db[d], dyr[d]);
+    }
+}
+
+/*
+ * 注意力反向。att 是前向存的 softmax 概率 [n, nh, n]。
+ * dqkv 是融合 [n,3D]，进来前须清零；dq 只有本行写，dk/dv 跨行累加。
+ */
+__global__ void k_tf_attn_bwd(const float *qkv, const float *att, const float *dy,
+                              float *dqkv, int n, int D, int nh)
+{
+    __shared__ float red[1024];
+    __shared__ float lg[AE_CTX_MAX];
+    int h = blockIdx.x % nh;
+    int i = blockIdx.x / nh;
+    int dh = D / nh;
+    int qs = 3 * D;
+    int off = h * dh;
+    int t = threadIdx.x;
+    int j, st;
+    float scale = rsqrtf((float)dh);
+    float sum = 0.0f;
+    const float *p = att + (size_t)i * nh * n + (size_t)h * n;
+
+    for (j = 0; j <= i; j++) {
+        red[t] = dy[(size_t)i * D + off + t] * qkv[(size_t)j * qs + 2 * D + off + t];
+        __syncthreads();
+        for (st = dh / 2; st > 0; st >>= 1) {
+            if (t < st) red[t] += red[t + st];
+            __syncthreads();
+        }
+        lg[j] = red[0];
+        __syncthreads();
+    }
+    for (j = 0; j <= i; j++) sum += p[j] * lg[j];
+    for (j = 0; j <= i; j++) {
+        float dl = p[j] * (lg[j] - sum) * scale;
+        float pj = p[j];
+        float qv = qkv[(size_t)i * qs + off + t];
+        float kv = qkv[(size_t)j * qs + D + off + t];
+        float dvv = dy[(size_t)i * D + off + t];
+
+        atomicAdd(&dqkv[(size_t)i * qs + off + t], dl * kv);
+        atomicAdd(&dqkv[(size_t)j * qs + D + off + t], dl * qv);
+        atomicAdd(&dqkv[(size_t)j * qs + 2 * D + off + t], pj * dvv);
+    }
+}
+
+static void tf_mm_da(const float *dy, const float *w, float *da, int rows, int kw, int ow)
+{
+    long tot = (long)rows * kw;
+
+    k_tf_mm_da<<<(unsigned)((tot + 255) / 256), 256>>>(dy, w, da, rows, kw, ow);
+}
+
+static void tf_mm_dw(const float *a, const float *dy, float *dw, int rows, int kw, int ow)
+{
+    long tot = (long)kw * ow;
+
+    k_tf_mm_dw<<<(unsigned)((tot + 255) / 256), 256>>>(a, dy, dw, rows, kw, ow);
+}
+
+static void tf_mm_db(const float *dy, float *db, int rows, int ow)
+{
+    k_tf_mm_db<<<(unsigned)((ow + 255) / 256), 256>>>(dy, db, rows, ow);
+}
+
+/*
+ * 一层反向。dy 是自上层来的梯度，dx 是本层对输入的梯度。
+ * g 是本层梯度账的视图（与 ly 同一套 lbind 切法），进来前必须已清零。
+ * 缓冲：dffn/dff 各 n*FF，dh2/dxa/dao/dh1 各 n*D，dqkv 是 n*3D。
+ */
+static void tf_layer_bwd(const struct bp_dev_tf_lay *ly, const struct bp_dev_tf_lay *g,
+                         int n, int D, int FF, int nh, const struct tf_cach *c,
+                         float *dy, float *dx,
+                         float *dffn, float *dff, float *dh2, float *dxa,
+                         float *dao, float *dqkv, float *dh1)
+{
+    size_t nb = (size_t)n * D * sizeof(float);
+    int blk = (n * D + 255) / 256;
+
+    /* x2 = x1 + m2：dm2 = dy，dx1 = dy */
+    cudaMemcpy(dx, dy, nb, cudaMemcpyDeviceToDevice);
+    tf_mm_dw(c->ga, dy, g->wf2, n, FF, D);
+    tf_mm_db(dy, g->bf2, n, D);
+    tf_mm_da(dy, ly->wf2, dffn, n, FF, D);
+    k_tf_gelu_bwd<<<(unsigned)((n * FF + 255) / 256), 256>>>(c->ff, dffn, dff, n * FF);
+    tf_mm_dw(c->h2, dff, g->wf1, n, D, FF);
+    tf_mm_db(dff, g->bf1, n, FF);
+    tf_mm_da(dff, ly->wf1, dh2, n, D, FF);
+    k_tf_ln_bwd<<<n, 256>>>(dh2, c->x1, ly->ln2w, dxa, g->ln2w, g->ln2b, D);
+    k_tf_add<<<blk, 256>>>(dx, dxa, n * D);
+    /* x1 = x0 + mo：dmo = dx */
+    tf_mm_dw(c->ao, dx, g->wo, n, D, D);
+    tf_mm_db(dx, g->bo, n, D);
+    tf_mm_da(dx, ly->wo, dao, n, D, D);
+    cudaMemset(dqkv, 0, (size_t)n * 3 * D * sizeof(float));
+    k_tf_attn_bwd<<<n * nh, D / nh>>>(c->qkv, c->att, dao, dqkv, n, D, nh);
+    tf_mm_dw(c->h1, dqkv, g->wqkv, n, D, 3 * D);
+    tf_mm_db(dqkv, g->bqkv, n, 3 * D);
+    tf_mm_da(dqkv, ly->wqkv, dh1, n, D, 3 * D);
+    k_tf_ln_bwd<<<n, 256>>>(dh1, c->x0, ly->ln1w, dxa, g->ln1w, g->ln1b, D);
+    k_tf_add<<<blk, 256>>>(dx, dxa, n * D);
+}
+
+/* 一层 cache 的显存分配，返回 0 表示成功。 */
+static int tf_cach_alloc(struct tf_cach *c, int n, int D, int FF, int nh)
+{
+    size_t nd = (size_t)n * D, q3 = (size_t)n * 3 * D, nf = (size_t)n * FF;
+
+    memset(c, 0, sizeof(*c));
+    if (cudaMalloc(&c->x0, nd * sizeof(float)) != cudaSuccess) return 1;
+    if (cudaMalloc(&c->x1, nd * sizeof(float)) != cudaSuccess) return 1;
+    if (cudaMalloc(&c->h1, nd * sizeof(float)) != cudaSuccess) return 1;
+    if (cudaMalloc(&c->h2, nd * sizeof(float)) != cudaSuccess) return 1;
+    if (cudaMalloc(&c->qkv, q3 * sizeof(float)) != cudaSuccess) return 1;
+    if (cudaMalloc(&c->ao, nd * sizeof(float)) != cudaSuccess) return 1;
+    if (cudaMalloc(&c->mo, nd * sizeof(float)) != cudaSuccess) return 1;
+    if (cudaMalloc(&c->ff, nf * sizeof(float)) != cudaSuccess) return 1;
+    if (cudaMalloc(&c->ga, nf * sizeof(float)) != cudaSuccess) return 1;
+    if (cudaMalloc(&c->m2, nd * sizeof(float)) != cudaSuccess) return 1;
+    if (cudaMalloc(&c->att, (size_t)n * nh * n * sizeof(float)) != cudaSuccess) return 1;
+    return 0;
 }
 
 /*
@@ -2323,6 +2607,8 @@ static void tf_layer_fwd(const struct bp_dev_tf_lay *ly, float *x, int n,
 static int tf_selftest(void)
 {
     int n, D, O, i, d, k, bad = 0;
+
+    setvbuf(stdout, NULL, _IONBF, 0);   /* 逐行出，崩了也能看到停在哪 */
     float *hx, *hh, *hy, *hw, *hb, *hq;
     float *dx, *dy, *dw, *db, *dq;
     double mx = 0.0;
@@ -2464,7 +2750,7 @@ static int tf_selftest(void)
             }
         {
             float *hqkv = (float *)malloc((size_t)n * 3 * D * sizeof(float));
-            float *dqkv = 0;
+            float *dqkv = 0, *dat = 0;
 
             if (!hqkv) return 1;
             for (i2 = 0; i2 < n; i2++) {
@@ -2474,8 +2760,9 @@ static int tf_selftest(void)
             }
             cudaMalloc(&dqkv, (size_t)n * 3 * D * sizeof(float));
             cudaMalloc(&da, (size_t)n * D * sizeof(float));
+            cudaMalloc(&dat, (size_t)n * nh * n * sizeof(float));
             cudaMemcpy(dqkv, hqkv, (size_t)n * 3 * D * sizeof(float), cudaMemcpyHostToDevice);
-            k_tf_attn<<<n * nh, dh>>>(dqkv, da, n, D, nh);
+            k_tf_attn<<<n * nh, dh>>>(dqkv, da, dat, n, D, nh);
             cudaDeviceSynchronize();
             cudaMemcpy(ra, da, (size_t)n * D * sizeof(float), cudaMemcpyDeviceToHost);
         }
@@ -2517,16 +2804,311 @@ static int tf_selftest(void)
                n, D, mx3, bad3);
     }
 
+    /* ---- 反向：GEMM 的三个梯度 ---- */
+    {
+        int KW = D, OW = 3 * D, i4, k4, o4, i5, b1 = 0, b2 = 0, b3 = 0;
+        size_t na = (size_t)n * KW, nw = (size_t)KW * OW;
+        float *hA, *hD, *hW, *hda, *hdw, *hdb, *rda, *rdw, *rdb;
+        float *dA = 0, *dD = 0, *dW = 0, *gda = 0, *gdw = 0, *gdb = 0;
+        double mA = 0.0, mW = 0.0, mB = 0.0;
+
+        hA = (float *)malloc(na * sizeof(float));
+        hD = (float *)malloc((size_t)n * OW * sizeof(float));
+        hW = (float *)malloc(nw * sizeof(float));
+        hda = (float *)malloc(na * sizeof(float));
+        hdw = (float *)malloc(nw * sizeof(float));
+        hdb = (float *)malloc((size_t)OW * sizeof(float));
+        rda = (float *)malloc(na * sizeof(float));
+        rdw = (float *)malloc(nw * sizeof(float));
+        rdb = (float *)malloc((size_t)OW * sizeof(float));
+        if (!hA || !hD || !hW || !hda || !hdw || !hdb || !rda || !rdw || !rdb) return 1;
+        for (i4 = 0; i4 < (int)na; i4++) hA[i4] = ((float)rand() / (float)RAND_MAX - 0.5f);
+        for (i4 = 0; i4 < n * OW; i4++) hD[i4] = ((float)rand() / (float)RAND_MAX - 0.5f);
+        for (i4 = 0; i4 < (int)nw; i4++) hW[i4] = ((float)rand() / (float)RAND_MAX - 0.5f);
+        for (i4 = 0; i4 < n; i4++)
+            for (k4 = 0; k4 < KW; k4++) {
+                double s = 0.0;
+
+                for (o4 = 0; o4 < OW; o4++)
+                    s += (double)hD[(size_t)i4 * OW + o4] * (double)hW[(size_t)k4 * OW + o4];
+                hda[(size_t)i4 * KW + k4] = (float)s;
+            }
+        for (k4 = 0; k4 < KW; k4++)
+            for (o4 = 0; o4 < OW; o4++) {
+                double s = 0.0;
+
+                for (i5 = 0; i5 < n; i5++)
+                    s += (double)hA[(size_t)i5 * KW + k4] * (double)hD[(size_t)i5 * OW + o4];
+                hdw[(size_t)k4 * OW + o4] = (float)s;
+            }
+        for (o4 = 0; o4 < OW; o4++) {
+            double s = 0.0;
+
+            for (i4 = 0; i4 < n; i4++) s += (double)hD[(size_t)i4 * OW + o4];
+            hdb[o4] = (float)s;
+        }
+        cudaMalloc(&dA, na * sizeof(float));
+        cudaMalloc(&dD, (size_t)n * OW * sizeof(float));
+        cudaMalloc(&dW, nw * sizeof(float));
+        cudaMalloc(&gda, na * sizeof(float));
+        cudaMalloc(&gdw, nw * sizeof(float));
+        cudaMalloc(&gdb, (size_t)OW * sizeof(float));
+        cudaMemcpy(dA, hA, na * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(dD, hD, (size_t)n * OW * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(dW, hW, nw * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemset(gdw, 0, nw * sizeof(float));
+        cudaMemset(gdb, 0, (size_t)OW * sizeof(float));
+        tf_mm_da(dD, dW, gda, n, KW, OW);
+        tf_mm_dw(dA, dD, gdw, n, KW, OW);
+        tf_mm_db(dD, gdb, n, OW);
+        cudaDeviceSynchronize();
+        cudaMemcpy(rda, gda, na * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(rdw, gdw, nw * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(rdb, gdb, (size_t)OW * sizeof(float), cudaMemcpyDeviceToHost);
+        for (i4 = 0; i4 < (int)na; i4++) {
+            double v = fabs((double)rda[i4] - (double)hda[i4]);
+
+            if (v > 2e-4) b1++;
+            if (v > mA) mA = v;
+        }
+        for (i4 = 0; i4 < (int)nw; i4++) {
+            double v = fabs((double)rdw[i4] - (double)hdw[i4]);
+
+            if (v > 2e-4) b2++;
+            if (v > mW) mW = v;
+        }
+        for (i4 = 0; i4 < OW; i4++) {
+            double v = fabs((double)rdb[i4] - (double)hdb[i4]);
+
+            if (v > 2e-4) b3++;
+            if (v > mB) mB = v;
+        }
+        printf("bwd-gemm:    n=%d kw=%d ow=%d  da=%.3e(%d) dw=%.3e(%d) db=%.3e(%d)\n",
+               n, KW, OW, mA, b1, mW, b2, mB, b3);
+    }
+
+    /* ---- 反向：GELU ---- */
+    {
+        int i4, b4 = 0, cnt = n * D;
+        float *hv, *hdy, *hg, *rg, *dv = 0, *ddy = 0, *dg = 0;
+        double m4 = 0.0;
+
+        hv = (float *)malloc((size_t)cnt * sizeof(float));
+        hdy = (float *)malloc((size_t)cnt * sizeof(float));
+        hg = (float *)malloc((size_t)cnt * sizeof(float));
+        rg = (float *)malloc((size_t)cnt * sizeof(float));
+        if (!hv || !hdy || !hg || !rg) return 1;
+        for (i4 = 0; i4 < cnt; i4++) {
+            hv[i4] = ((float)rand() / (float)RAND_MAX - 0.5f) * 6.0f;
+            hdy[i4] = ((float)rand() / (float)RAND_MAX - 0.5f);
+        }
+        cudaMalloc(&dv, (size_t)cnt * sizeof(float));
+        cudaMalloc(&ddy, (size_t)cnt * sizeof(float));
+        cudaMalloc(&dg, (size_t)cnt * sizeof(float));
+        cudaMemcpy(dv, hv, (size_t)cnt * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(ddy, hdy, (size_t)cnt * sizeof(float), cudaMemcpyHostToDevice);
+        k_tf_gelu_bwd<<<(unsigned)((cnt + 255) / 256), 256>>>(dv, ddy, dg, cnt);
+        cudaDeviceSynchronize();
+        cudaMemcpy(rg, dg, (size_t)cnt * sizeof(float), cudaMemcpyDeviceToHost);
+        for (i4 = 0; i4 < cnt; i4++) {
+            const double c = 0.7978845608028654;
+            double x = (double)hv[i4];
+            double t = tanh(c * (x + 0.044715 * x * x * x));
+            double g = 0.5 * (1.0 + t) +
+                       0.5 * x * (1.0 - t * t) * c * (1.0 + 3.0 * 0.044715 * x * x);
+            double ex = (double)hdy[i4] * g;
+            double v = fabs((double)rg[i4] - ex);
+
+            if (v > 2e-4) b4++;
+            if (v > m4) m4 = v;
+        }
+        printf("bwd-gelu:    cnt=%d  maxdiff=%.3e  over-2e-4=%d\n", cnt, m4, b4);
+        (void)hg;
+    }
+
+    /* ---- 反向：LayerNorm ---- */
+    {
+        int i4, d4, b5 = 0;
+        float *lx, *ldy, *lw, *ldx, *ldw, *ldb, *r5x, *r5w, *r5b;
+        float *d5x = 0, *d5y = 0, *d5w = 0, *d5b = 0, *d5W = 0, *d5dx = 0;
+        double m5x = 0.0, m5w = 0.0, m5b = 0.0;
+        const double eps = 1e-5;
+
+        lx = (float *)malloc((size_t)n * D * sizeof(float));
+        ldy = (float *)malloc((size_t)n * D * sizeof(float));
+        lw = (float *)malloc((size_t)D * sizeof(float));
+        ldx = (float *)malloc((size_t)n * D * sizeof(float));
+        ldw = (float *)malloc((size_t)D * sizeof(float));
+        ldb = (float *)malloc((size_t)D * sizeof(float));
+        r5x = (float *)malloc((size_t)n * D * sizeof(float));
+        r5w = (float *)malloc((size_t)D * sizeof(float));
+        r5b = (float *)malloc((size_t)D * sizeof(float));
+        if (!lx || !ldy || !lw || !ldx || !ldw || !ldb || !r5x || !r5w || !r5b) return 1;
+        for (i4 = 0; i4 < n * D; i4++) {
+            lx[i4] = ((float)rand() / (float)RAND_MAX - 0.5f) * 4.0f;
+            ldy[i4] = ((float)rand() / (float)RAND_MAX - 0.5f);
+        }
+        for (d4 = 0; d4 < D; d4++) lw[d4] = 0.5f + (float)rand() / (float)RAND_MAX;
+        for (d4 = 0; d4 < D; d4++) { ldw[d4] = 0.0f; ldb[d4] = 0.0f; }
+        for (i4 = 0; i4 < n; i4++) {
+            double mu = 0.0, var = 0.0, rs, s1 = 0.0, s2 = 0.0;
+            int d5;
+
+            for (d5 = 0; d5 < D; d5++) mu += (double)lx[(size_t)i4 * D + d5];
+            mu /= (double)D;
+            for (d5 = 0; d5 < D; d5++) {
+                double u = (double)lx[(size_t)i4 * D + d5] - mu;
+
+                var += u * u;
+            }
+            var /= (double)D;
+            rs = 1.0 / sqrt(var + eps);
+            for (d5 = 0; d5 < D; d5++) {
+                double xh = ((double)lx[(size_t)i4 * D + d5] - mu) * rs;
+                double dyh = (double)ldy[(size_t)i4 * D + d5] * (double)lw[d5];
+
+                s1 += dyh;
+                s2 += dyh * xh;
+            }
+            s1 /= (double)D;
+            s2 /= (double)D;
+            for (d5 = 0; d5 < D; d5++) {
+                double xh = ((double)lx[(size_t)i4 * D + d5] - mu) * rs;
+                double dyh = (double)ldy[(size_t)i4 * D + d5] * (double)lw[d5];
+
+                ldx[(size_t)i4 * D + d5] = (float)((dyh - s1 - xh * s2) * rs);
+                ldw[d5] += (float)((double)ldy[(size_t)i4 * D + d5] * xh);
+                ldb[d5] += ldy[(size_t)i4 * D + d5];
+            }
+        }
+        cudaMalloc(&d5x, (size_t)n * D * sizeof(float));
+        cudaMalloc(&d5y, (size_t)n * D * sizeof(float));
+        cudaMalloc(&d5dx, (size_t)n * D * sizeof(float));
+        cudaMalloc(&d5W, (size_t)D * sizeof(float));
+        cudaMalloc(&d5w, (size_t)D * sizeof(float));
+        cudaMalloc(&d5b, (size_t)D * sizeof(float));
+        cudaMemcpy(d5x, lx, (size_t)n * D * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d5y, ldy, (size_t)n * D * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d5W, lw, (size_t)D * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemset(d5w, 0, (size_t)D * sizeof(float));
+        cudaMemset(d5b, 0, (size_t)D * sizeof(float));
+        k_tf_ln_bwd<<<n, 256>>>(d5y, d5x, d5W, d5dx, d5w, d5b, D);
+        cudaDeviceSynchronize();
+        cudaMemcpy(r5x, d5dx, (size_t)n * D * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(r5w, d5w, (size_t)D * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(r5b, d5b, (size_t)D * sizeof(float), cudaMemcpyDeviceToHost);
+        for (i4 = 0; i4 < n * D; i4++) {
+            double v = fabs((double)r5x[i4] - (double)ldx[i4]);
+
+            if (v > 2e-4) b5++;
+            if (v > m5x) m5x = v;
+        }
+        for (d4 = 0; d4 < D; d4++) {
+            double v = fabs((double)r5w[d4] - (double)ldw[d4]);
+
+            if (v > 2e-4) b5++;
+            if (v > m5w) m5w = v;
+        }
+        for (d4 = 0; d4 < D; d4++) {
+            double v = fabs((double)r5b[d4] - (double)ldb[d4]);
+
+            if (v > 2e-4) b5++;
+            if (v > m5b) m5b = v;
+        }
+        printf("bwd-ln:      n=%d D=%d  dx=%.3e dw=%.3e db=%.3e  over-2e-4=%d\n",
+               n, D, m5x, m5w, m5b, b5);
+    }
+
+    /* ---- 反向：因果注意力 ---- */
+    {
+        int nh = (int)BP_HEAD, dh = D / nh, i4, h4, b6 = 0;
+        float *hq, *hdya, *ha6, *rh6;
+        float *dq6 = 0, *dqkv6 = 0, *da6 = 0, *dat6 = 0, *o6 = 0;
+        double p6[AE_CTX_MAX], lg6[AE_CTX_MAX];
+        double m6 = 0.0;
+
+        hq = (float *)malloc((size_t)n * 3 * D * sizeof(float));
+        hdya = (float *)malloc((size_t)n * D * sizeof(float));
+        ha6 = (float *)malloc((size_t)n * 3 * D * sizeof(float));
+        rh6 = (float *)malloc((size_t)n * 3 * D * sizeof(float));
+        if (!hq || !hdya || !ha6 || !rh6) return 1;
+        for (i4 = 0; i4 < n * 3 * D; i4++) hq[i4] = ((float)rand() / (float)RAND_MAX - 0.5f);
+        for (i4 = 0; i4 < n * D; i4++) hdya[i4] = ((float)rand() / (float)RAND_MAX - 0.5f);
+        memset(ha6, 0, (size_t)n * 3 * D * sizeof(float));
+        for (i4 = 0; i4 < n; i4++)
+            for (h4 = 0; h4 < nh; h4++) {
+                int off = h4 * dh, j5, d5;
+                double sdp = 0.0;
+
+                for (j5 = 0; j5 <= i4; j5++) {
+                    double s = 0.0;
+
+                    for (d5 = 0; d5 < dh; d5++)
+                        s += (double)hq[(size_t)i4 * 3 * D + off + d5] *
+                             (double)hq[(size_t)j5 * 3 * D + D + off + d5];
+                    lg6[j5] = s / sqrt((double)dh);
+                }
+                {
+                    double mx = -1e30, sm = 0.0;
+
+                    for (j5 = 0; j5 <= i4; j5++) if (lg6[j5] > mx) mx = lg6[j5];
+                    for (j5 = 0; j5 <= i4; j5++) { lg6[j5] = exp(lg6[j5] - mx); sm += lg6[j5]; }
+                    for (j5 = 0; j5 <= i4; j5++) p6[j5] = lg6[j5] / sm;
+                }
+                for (j5 = 0; j5 <= i4; j5++) {
+                    double s = 0.0;
+
+                    for (d5 = 0; d5 < dh; d5++)
+                        s += (double)hdya[(size_t)i4 * D + off + d5] *
+                             (double)hq[(size_t)j5 * 3 * D + 2 * D + off + d5];
+                    lg6[j5] = s;
+                }
+                for (j5 = 0; j5 <= i4; j5++) sdp += p6[j5] * lg6[j5];
+                for (j5 = 0; j5 <= i4; j5++) {
+                    double dl = p6[j5] * (lg6[j5] - sdp) / sqrt((double)dh);
+
+                    for (d5 = 0; d5 < dh; d5++) {
+                        double qv = (double)hq[(size_t)i4 * 3 * D + off + d5];
+                        double kv = (double)hq[(size_t)j5 * 3 * D + D + off + d5];
+                        double vv = (double)hdya[(size_t)i4 * D + off + d5];
+
+                        ha6[(size_t)i4 * 3 * D + off + d5] += dl * kv;
+                        ha6[(size_t)j5 * 3 * D + D + off + d5] += dl * qv;
+                        ha6[(size_t)j5 * 3 * D + 2 * D + off + d5] += p6[j5] * vv;
+                    }
+                }
+            }
+        cudaMalloc(&dq6, (size_t)n * 3 * D * sizeof(float));
+        cudaMalloc(&dqkv6, (size_t)n * 3 * D * sizeof(float));
+        cudaMalloc(&da6, (size_t)n * D * sizeof(float));
+        cudaMalloc(&dat6, (size_t)n * nh * n * sizeof(float));
+        cudaMalloc(&o6, (size_t)n * D * sizeof(float));
+        cudaMemcpy(dq6, hq, (size_t)n * 3 * D * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(da6, hdya, (size_t)n * D * sizeof(float), cudaMemcpyHostToDevice);
+        k_tf_attn<<<n * nh, dh>>>(dq6, o6, dat6, n, D, nh);
+        cudaMemset(dqkv6, 0, (size_t)n * 3 * D * sizeof(float));
+        k_tf_attn_bwd<<<n * nh, dh>>>(dq6, dat6, da6, dqkv6, n, D, nh);
+        cudaDeviceSynchronize();
+        cudaMemcpy(rh6, dqkv6, (size_t)n * 3 * D * sizeof(float), cudaMemcpyDeviceToHost);
+        for (i4 = 0; i4 < n * 3 * D; i4++) {
+            double v = fabs((double)rh6[i4] - (double)ha6[i4]);
+
+            if (v > 2e-4) b6++;
+            if (v > m6) m6 = v;
+        }
+        printf("bwd-attn:    n=%d D=%d head=%d  maxdiff=%.3e  over-2e-4=%d\n", n, D, nh, m6, b6);
+    }
+
     /* ---- 整条层循环：随机权重跑 L 层，验不炸、看耗时 ---- */
     {
         struct bp_dev_tf tf;
-        struct bp_dev_tf_lay one;
+        struct bp_dev_tf_lay one, gv;
         unsigned char *dmem = 0;
         size_t nb = bp_dev_tf_bytes();
         size_t lf = bp_dev_tf_lflt(), lfw = lf * (size_t)BP_LAYER;
-        float *hb, *dx2 = 0, *dh1 = 0, *dqkv = 0, *dao = 0, *dff = 0, *ro;
+        struct tf_cach cach;
+        float *hb, *dx2 = 0, *ro;
         int l2, bad4 = 0, i3;
-        size_t ffcap = (size_t)BP_FF > (size_t)BP_EMB ? (size_t)BP_FF : (size_t)BP_EMB;
         clock_t c0, c1;
         cudaError_t e;
 
@@ -2535,6 +3117,18 @@ static int tf_selftest(void)
         if (!hb || !ro) return 1;
         for (i3 = 0; i3 < (int)lfw; i3++)
             hb[i3] = ((float)rand() / (float)RAND_MAX - 0.5f) * 0.02f;
+        /* 两个 LN 的 weight 设 1、bias 设 0，否则 0.02 的权重层层衰减，12 层后就归零了。 */
+        for (l2 = 0; l2 < (int)BP_LAYER; l2++) {
+            float *b2 = hb + (size_t)l2 * lf;
+            size_t o2 = (size_t)2 * D + (size_t)3 * D * D + (size_t)3 * D + (size_t)D + (size_t)D * D;
+
+            for (i3 = 0; i3 < D; i3++) {
+                b2[i3] = 1.0f;
+                b2[D + i3] = 0.0f;
+                b2[o2 + i3] = 1.0f;
+                b2[o2 + D + i3] = 0.0f;
+            }
+        }
         e = cudaMalloc(&dmem, nb);
         if (e != cudaSuccess) {
             fprintf(stderr, "tfsel: layer loop malloc %zu B: %s\n", nb, cudaGetErrorString(e));
@@ -2547,19 +3141,20 @@ static int tf_selftest(void)
             fprintf(stderr, "tfsel: loop block %.1f MB, free after malloc %.1f MB of %.1f MB\n",
                     (double)nb / 1048576.0, (double)fr / 1048576.0, (double)tt / 1048576.0);
         }
-        cudaMemcpy(dmem, hb, lfw * sizeof(float), cudaMemcpyHostToDevice);
         bp_dev_tf_bind(&tf, dmem);
+        /* 权重段不是从 dmem 开头开始的（前面还有 wte/wpe），必须按 tf.lay 落进去。 */
+        cudaMemcpy(tf.lay, hb, lfw * sizeof(float), cudaMemcpyHostToDevice);
         cudaMalloc(&dx2, (size_t)n * D * sizeof(float));
-        cudaMalloc(&dh1, (size_t)n * D * sizeof(float));
-        cudaMalloc(&dqkv, (size_t)n * 3 * D * sizeof(float));
-        cudaMalloc(&dao, (size_t)n * D * sizeof(float));
-        cudaMalloc(&dff, (size_t)n * ffcap * sizeof(float));
+        if (tf_cach_alloc(&cach, n, D, (int)BP_FF, (int)BP_HEAD)) {
+            fprintf(stderr, "tfsel: cache alloc failed\n");
+            return 1;
+        }
         cudaMemcpy(dx2, hx, (size_t)n * D * sizeof(float), cudaMemcpyHostToDevice);
         cudaDeviceSynchronize();
         c0 = clock();
         for (l2 = 0; l2 < tf.L; l2++) {
             bp_dev_tf_lbind(&one, tf.lay + (size_t)l2 * lf);
-            tf_layer_fwd(&one, dx2, n, D, (int)BP_FF, (int)BP_HEAD, dh1, dqkv, dao, dff);
+            tf_layer_fwd(&one, dx2, n, D, (int)BP_FF, (int)BP_HEAD, &cach);
         }
         e = cudaDeviceSynchronize();
         c1 = clock();
@@ -2570,6 +3165,76 @@ static int tf_selftest(void)
                tf.L, n, D, (int)BP_HEAD, (int)BP_FF,
                1000.0 * (double)(c1 - c0) / (double)CLOCKS_PER_SEC, bad4,
                e == cudaSuccess ? "ok" : cudaGetErrorString(e));
+
+        /* 反向：dy 取名前向出层值，双缓冲交替，走回第 0 层 */
+        {
+            float *dyb = 0, *dxb = 0, *dffn = 0, *dff = 0, *dh2 = 0;
+            float *dxa2 = 0, *dao2 = 0, *dqkv2 = 0, *dh1b = 0;
+            int l3, nz = 0, i6;
+            double mB2 = 0.0;
+            float *gb;
+
+            cudaMalloc(&dyb, (size_t)n * D * sizeof(float));
+            cudaMalloc(&dxb, (size_t)n * D * sizeof(float));
+            cudaMalloc(&dffn, (size_t)n * (size_t)BP_FF * sizeof(float));
+            cudaMalloc(&dff, (size_t)n * (size_t)BP_FF * sizeof(float));
+            cudaMalloc(&dh2, (size_t)n * D * sizeof(float));
+            cudaMalloc(&dxa2, (size_t)n * D * sizeof(float));
+            cudaMalloc(&dao2, (size_t)n * D * sizeof(float));
+            cudaMalloc(&dqkv2, (size_t)n * 3 * D * sizeof(float));
+            cudaMalloc(&dh1b, (size_t)n * D * sizeof(float));
+            cudaMemcpy(dyb, dx2, (size_t)n * D * sizeof(float), cudaMemcpyDeviceToDevice);
+            cudaMemset(tf.glay, 0, lfw * sizeof(float));
+            cudaMemset(tf.glnf, 0, (size_t)BP_EMB * 2 * sizeof(float));
+            cudaDeviceSynchronize();
+            c0 = clock();
+            for (l3 = tf.L - 1; l3 >= 0; l3--) {
+                int even = (tf.L - 1 - l3) & 1;
+
+                bp_dev_tf_lbind(&one, tf.lay + (size_t)l3 * lf);
+                bp_dev_tf_lbind(&gv, tf.glay + (size_t)l3 * lf);
+                tf_layer_bwd(&one, &gv, n, D, (int)BP_FF, (int)BP_HEAD, &cach,
+                             even ? dxb : dyb, even ? dyb : dxb,
+                             dffn, dff, dh2, dxa2, dao2, dqkv2, dh1b);
+            }
+            {
+                cudaError_t e2 = cudaDeviceSynchronize();
+
+                c1 = clock();
+                gb = (float *)malloc(lfw * sizeof(float));
+                cudaMemcpy(gb, tf.glay, lfw * sizeof(float), cudaMemcpyDeviceToHost);
+                for (i6 = 0; i6 < (int)lfw; i6++) {
+                    if (!(gb[i6] == gb[i6])) { nz = -1; break; }
+                    if (gb[i6] != 0.0f) nz++;
+                    if (fabsf(gb[i6]) > (float)mB2) mB2 = fabsf(gb[i6]);
+                }
+                printf("layer-bwd:   L=%d  %.2f ms  grad-nonzero=%d/%d  max|g|=%.3e  %s\n",
+                       tf.L, 1000.0 * (double)(c1 - c0) / (double)CLOCKS_PER_SEC,
+                       nz, (int)lfw, mB2, e2 == cudaSuccess ? "ok" : cudaGetErrorString(e2));
+                {
+                    /* 分层看梯度是不是只落在一处：第 0 层与最末层各取几个首元素 */
+                    struct bp_dev_tf_lay gz;
+                    float pr[10];
+
+                    bp_dev_tf_lbind(&gz, tf.glay);
+                    cudaMemcpy(&pr[0], gz.ln1w, 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(&pr[1], gz.wf1, 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(&pr[2], gz.wf2, 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(&pr[3], gz.wqkv, 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(&pr[4], gz.bf2, 4, cudaMemcpyDeviceToHost);
+                    bp_dev_tf_lbind(&gz, tf.glay + (size_t)(tf.L - 1) * lf);
+                    cudaMemcpy(&pr[5], gz.ln1w, 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(&pr[6], gz.wf2, 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(&pr[7], gz.wqkv, 4, cudaMemcpyDeviceToHost);
+                    printf("  probe L0: ln1w=%.3e wf1=%.3e wf2=%.3e wqkv=%.3e bf2=%.3e\n",
+                           pr[0], pr[1], pr[2], pr[3], pr[4]);
+                    printf("  probe L9: ln1w=%.3e wf2=%.3e wqkv=%.3e\n", pr[5], pr[6], pr[7]);
+                    cudaMemcpy(&pr[8], cach.ga, 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(&pr[9], dyb, 4, cudaMemcpyDeviceToHost);
+                    printf("  probe src: ga[0]=%.3e dyb[0]=%.3e\n", pr[8], pr[9]);
+                }
+            }
+        }
     }
 
     {
