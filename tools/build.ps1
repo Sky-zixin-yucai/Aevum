@@ -10,11 +10,12 @@
 #   .\build.ps1 -What standard      编标准层那一路（std_train / std_say / std_export / std_check / std_chat）
 #   .\build.ps1 -What standard -Shape gpt2   同一路但按 768/12/12 编，能吃 gpt2 权重
 #   .\build.ps1 -What grad          编小配置梯度检查，产出 build\std_grad.exe
+#   .\build.ps1 -What selftest      编并跑落盘容器自检（14 项，不过就抛）
 #   .\build.ps1 -What all           都来一遍
 #
 # 形状与词表只写在这一段：改宽度、改词表就改这里，别再靠记命令行。
 param(
-    [ValidateSet('driver', 'board', 'initbig', 'fresh', 'train', 'merge', 'langput', 'gram', 'bpe', 'standard', 'grad', 'all')][string]$What = 'driver',
+    [ValidateSet('driver', 'board', 'initbig', 'fresh', 'train', 'merge', 'langput', 'gram', 'bpe', 'standard', 'selftest', 'grad', 'all')][string]$What = 'driver',
     [ValidateSet('std', 'gpt2')][string]$Shape = 'std',
     [int]$Vocab = 50257,      # 子词表尺寸
     [int]$Hid = 3328,         # 12M 那份的隐藏宽度
@@ -192,6 +193,19 @@ function Build-Standard {
 }
 
 # 小配置梯度检查：全尺寸一次前向要几百毫秒，校验跑不动，只能缩小跑。
+# 落盘容器的自检：写读往返、篡改必拒、老档仍认。同样是缩到 16 词表跑。
+function Build-Selftest {
+    New-Item -ItemType Directory -Force -Path build | Out-Null
+    & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria `
+        -DATT_DIM=8 -DBP_VOCAB=16 -DBP_LAYER=2 -DATT_CTX=4 `
+        tools\state_selftest.c src\kernel\common\memoria\lang.c `
+        src\kernel\common\memoria\lang_att.c src\kernel\common\memoria\project_math.c `
+        -lm -o build\state_selftest.exe
+    if ($LASTEXITCODE -ne 0) { throw "编 state_selftest 失败，退出码 $LASTEXITCODE" }
+    & build\state_selftest.exe
+    if ($LASTEXITCODE -ne 0) { throw "容器自检不过，退出码 $LASTEXITCODE" }
+}
+
 function Build-Grad {
     New-Item -ItemType Directory -Force -Path build | Out-Null
     & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria `
@@ -227,6 +241,7 @@ switch ($What) {
     'gram'    { Build-Gram }
     'bpe'     { Build-Bpe }
     'standard' { Build-Standard }
+    'selftest' { Build-Selftest }
     'grad'    { Build-Grad }
-    'all'     { Build-Driver; Build-InitBig; Build-Train; Build-Merge; Build-LangPut; Build-Gram; Build-Bpe; Build-Standard; Build-Grad }
+    'all'     { Build-Driver; Build-InitBig; Build-Train; Build-Merge; Build-LangPut; Build-Gram; Build-Bpe; Build-Standard; Build-Selftest; Build-Grad }
 }

@@ -198,13 +198,29 @@ int main(int argc, char **argv)
             unsigned char *b = (unsigned char *)calloc(1, n);
             char name[512];
 
-            if (!b) break;
-            if (bp_get(b, n) == n) {
+            if (!b) { fprintf(stderr, "saved 不了：calloc %u B 失败\n", n); break; }
+            {
+                unsigned got = bp_get(b, n);
+
+                if (got != n) {
+                    fprintf(stderr, "saved 不了：bp_get 只给了 %u B，该给 %u B\n", got, n);
+                    free(b);
+                    break;
+                }
+            }
+            {
                 FILE *o;
 
                 snprintf(name, sizeof(name), "%s_%05ld.state", out, i + 1);
                 o = fopen(name, "wb");
-                if (o) { fwrite(b, 1, n, o); fclose(o); printf("saved %s (%u)\n", name, n); }
+                if (!o) {
+                    fprintf(stderr, "saved 不了：开不了 %s\n", name);
+                    free(b);
+                    break;
+                }
+                fwrite(b, 1, n, o);
+                fclose(o);
+                printf("saved %s (%u B, 含容器头)\n", name, n);
             }
             free(b);
         }
@@ -214,14 +230,29 @@ int main(int argc, char **argv)
     if (save_every <= 0) {
         unsigned n = bp_size();
         unsigned char *b = (unsigned char *)calloc(1, n);
+        unsigned got;
 
-        if (b && bp_get(b, n) == n) {
+        if (!b) {
+            fprintf(stderr, "saved 不了：calloc %u B 失败\n", n);
+            return 1;
+        }
+        got = bp_get(b, n);
+        if (got != n) {
+            /* 静默失败最贵：这里以前什么都不说，于是"跑完了但没文件"被当成正常。 */
+            fprintf(stderr, "saved 不了：bp_get 只给了 %u B，该给 %u B\n", got, n);
+            free(b);
+            return 1;
+        }
+        {
             char name[512];
             FILE *o;
 
             snprintf(name, sizeof(name), "%s.state", out);
             o = fopen(name, "wb");
-            if (o) { fwrite(b, 1, n, o); fclose(o); printf("saved %s (%u)\n", name, n); }
+            if (!o) { fprintf(stderr, "saved 不了：开不了 %s\n", name); free(b); return 1; }
+            fwrite(b, 1, n, o);
+            fclose(o);
+            printf("saved %s (%u B, 含容器头)\n", name, n);
         }
         free(b);
     }

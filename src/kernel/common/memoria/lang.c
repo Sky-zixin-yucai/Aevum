@@ -5994,23 +5994,84 @@ unsigned int bp_pick(const mem_fx *score, int temp_q, unsigned int topk)
     return 0u;
 }
 
-mem_u32 bp_size(void)
+/* ============================================================
+ * 落盘容器（MAGIC7 / "BPRT"）
+ *
+ * 里面那一段权重的顺序、类型一字不动（还是 MAGIC6 那一份），容器只在它外面
+ * 加一层自述：这是什么形状、多少步、稀疏度几、成熟度多长。
+ *
+ * 为什么要有这一层：MAGIC6 的读法只判"字节数够不够"。把一个 3328 宽、
+ * 层数不同的箱子塞进 256 宽的槽里，只要字节数对得上就一路读下去，得到的
+ * 是"形状对、数值无意义"的表——静默错，比报错难查得多。有了头，装载时
+ * 先比形状，不合就报出两边数字并拒收。
+ *
+ * 布局：头 96 字节 | 权重段 | 权重段的 crc32（4 字节）。
+ * 头里字段全是小端 u32。头自己不带 crc——头写坏了，形状与字节数两处
+ * 对不上就先拦住了。
+ * ============================================================ */
+#define BP_MAGIC7  0x42505254u   /* "BPRT" */
+#define BP_CHEAD   96u           /* 头长（字节） */
+#define BP_CVER    1u
+#define BP_CFLAG_MAT 0x1u        /* bit0：后面跟着成熟度段 */
+#define BP_CFLAG_SPK 0x2u        /* bit1：这一档是稀疏口径训出来的 */
+
+/* 头的字段序号（×4 = 字节偏移）。改这个枚举就是改格式，BP_CVER 要同时加一。 */
+enum {
+    BPOH_MAGIC = 0, BPOH_VER, BPOH_BYTES, BPOH_CRC,
+    BPOH_STEP, BPOH_FLAGS,
+    BPOH_VOCAB, BPOH_EMB, BPOH_HID, BPOH_LAYER, BPOH_HEAD, BPOH_CTX, BPOH_FF,
+    BPOH_TAIL, BPOH_CH,
+    BPOH_WBYTES, BPOH_SPK, BPOH_LRBASE, BPOH_MATBYTES, BPOH_SEGN,
+    BPOH_TAG = 20            /* 80 字节起：16 字节家族名，不足补 0 */
+};
+
+static mem_u32 bp_crc32(const unsigned char *p, size_t n)
+{
+    static mem_u32 tab[256];
+    static int ready = 0;
+    mem_u32 c = 0xFFFFFFFFu;
+    size_t i;
+
+    if (!ready) {
+        mem_u32 k, j, v;
+
+        for (k = 0; k < 256u; k++) {
+            v = k;
+            for (j = 0; j < 8u; j++)
+                v = (v & 1u) ? (0xEDB88320u ^ (v >> 1)) : (v >> 1);
+            tab[k] = v;
+        }
+        ready = 1;
+    }
+    for (i = 0; i < n; i++)
+        c = tab[(c ^ (mem_u32)p[i]) & 0xffu] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+/* 权重段本身的字节数（不含头与 crc）。 */
+static mem_u32 bp_wsize(void)
 {
     /*
-     * 魔数 + 步数 + 词嵌入（Q20）+ 标准层 float + 位置表（Q20）。
+     * 魔数 + 步数 + 词嵌入（float）+ 标准层 float + 位置表（float）。
      * 步数必须存：学习率按步数衰减，重载后从零算等于把 lr 顶回初值，
      * 续训会把已经学到的东西冲掉——实测续训两万步 loss 反涨。
-     * 老切片、子核、成熟度、att 整块不再进档：标准层不读它们。
+     * 老切片、子核、成熟度、att 整块不在这一段里：标准层不读它们。
      */
     return (mem_u32)(8 + 4 * (size_t)(BP_OUT * BP_EMB) + 4 * BS_WSTD +
                      4 * (size_t)(BP_CTX * BP_EMB));
 }
 
+mem_u32 bp_size(void)
+{
+    return (mem_u32)((size_t)BP_CHEAD + (size_t)bp_wsize() + 4u);
+}
+
 mem_u32 bp_get(void *out, mem_u32 cap)
 {
     unsigned char *z = (unsigned char *)out;
+    mem_u32 *h = (mem_u32 *)out;
     mem_u32 need = bp_size();
-    mem_u32 off = 0;
+    size_t off;
 
     if (!out || cap < need || !bpe)
         return 0;
@@ -6018,19 +6079,21 @@ mem_u32 bp_get(void *out, mem_u32 cap)
         bs_alloc();
     if (!bs_ln1w)
         return 0;
+
+    memset(z, 0, (size_t)BP_CHEAD);
+    off = (size_t)BP_CHEAD;
+    /*
+     * 权重段自己的头：魔数 + 步数。老档就是靠开头这 8 字节认出来的，
+     * 容器把它原样包进去，于是同一段既能当容器的内胆，也能单独当老档被读。
+     */
     memcpy(z + off, &(mem_u32){BP_MAGIC6}, 4);
     off += 4;
     memcpy(z + off, &bpstep, 4);
     off += 4;
-#define BP_PUT(ptr, n)                                         \
-    do {                                                       \
-        memcpy(z + off, (ptr), (size_t)(n) * sizeof(mem_fx));  \
-        off += (mem_u32)((size_t)(n) * sizeof(mem_fx));        \
-    } while (0)
 #define BS_PUT(ptr, n)                                         \
     do {                                                       \
         memcpy(z + off, (ptr), (size_t)(n) * sizeof(float));   \
-        off += (mem_u32)((size_t)(n) * sizeof(float));         \
+        off += (size_t)(n) * sizeof(float);                    \
     } while (0)
     BS_PUT(bs_wte, (size_t)BP_OUT * BP_EMB);
     BS_PUT(bs_ln1w, BS_SZ_L * BS_SZ_D);
@@ -6049,29 +6112,46 @@ mem_u32 bp_get(void *out, mem_u32 cap)
     BS_PUT(bs_lnfb, BS_SZ_D);
     BS_PUT(bs_wpe, (size_t)(BP_CTX * BP_EMB));
 #undef BS_PUT
-#undef BP_PUT
-    return off;
+    {
+        mem_u32 c = bp_crc32(z + (size_t)BP_CHEAD, off - (size_t)BP_CHEAD);
+
+        h[BPOH_MAGIC]    = BP_MAGIC7;
+        h[BPOH_VER]      = BP_CVER;
+        h[BPOH_BYTES]    = need;
+        h[BPOH_CRC]      = c;
+        h[BPOH_STEP]     = bpstep;
+        h[BPOH_FLAGS]    = 0;
+        h[BPOH_VOCAB]    = (mem_u32)BP_OUT;
+        h[BPOH_EMB]      = (mem_u32)BP_EMB;
+        h[BPOH_HID]      = (mem_u32)BP_HID;
+        h[BPOH_LAYER]    = (mem_u32)BP_LAYER;
+        h[BPOH_HEAD]     = (mem_u32)BP_HEAD;
+        h[BPOH_CTX]      = (mem_u32)BP_CTX;
+        h[BPOH_FF]       = (mem_u32)BP_FF;
+        h[BPOH_TAIL]     = 0;   /* 标准层单头整宽，不分尾位 */
+        h[BPOH_CH]       = 0;   /* 不分通道；尾位/通道是 lang_att 与 12M 档的概念 */
+        h[BPOH_WBYTES]   = bp_wsize();
+        h[BPOH_SPK]      = 0;   /* 标准层这一路没有稀疏档位，0 = 稠密 */
+        h[BPOH_LRBASE]   = 0;
+        h[BPOH_MATBYTES] = 0;   /* 成熟度段还没进档 */
+        h[BPOH_SEGN]     = 1;
+        memcpy(z + 80, "aevum-std", 9);
+        memcpy(z + off, &c, 4);
+        off += 4;
+    }
+    return (mem_u32)off;
 }
 
-int bp_set(const void *in, mem_u32 n)
+/* 只吃权重段：z 指向段首，n 是段长。老档与新档共用这一份读法。 */
+static int bp_take_w(const unsigned char *z, mem_u32 n)
 {
-    const unsigned char *z = (const unsigned char *)in;
-    mem_u32 off = 0;
-    mem_u32 magic;
+    size_t off;
 
-    if (!in || n < 8)
-        return 0;
-    memcpy(&magic, z, 4);
-    /*
-     * 只认新档。老档（BP_MAGIC5）里装的是 3328 宽的切片/子核参数，
-     * 标准层一个字节都用不上，硬读进来只会得到一份形状对、数值无意义的表，
-     * 所以直接拒掉，不去猜。
-     */
-    if (magic != BP_MAGIC6)
+    if (!z || n < 8)
         return 0;
     memcpy(&bpstep, z + 4, 4);
     off = 8;
-    if (n < bp_size())
+    if (n < bp_wsize())
         return 0;
     if (!bpe)
         bp_init();
@@ -6079,15 +6159,10 @@ int bp_set(const void *in, mem_u32 n)
         bs_alloc();
     if (!bs_ln1w)
         return 0;
-#define BP_TAKE(ptr, n)                                              \
+#define BS_TAKE(ptr, k)                                              \
     do {                                                             \
-        memcpy((ptr), z + off, (size_t)(n) * sizeof(mem_fx));        \
-        off += (mem_u32)((size_t)(n) * sizeof(mem_fx));              \
-    } while (0)
-#define BS_TAKE(ptr, n)                                              \
-    do {                                                             \
-        memcpy((ptr), z + off, (size_t)(n) * sizeof(float));         \
-        off += (mem_u32)((size_t)(n) * sizeof(float));               \
+        memcpy((ptr), z + off, (size_t)(k) * sizeof(float));         \
+        off += (size_t)(k) * sizeof(float);                          \
     } while (0)
     BS_TAKE(bs_wte, (size_t)BP_OUT * BP_EMB);
     BS_TAKE(bs_ln1w, BS_SZ_L * BS_SZ_D);
@@ -6106,8 +6181,80 @@ int bp_set(const void *in, mem_u32 n)
     BS_TAKE(bs_lnfb, BS_SZ_D);
     BS_TAKE(bs_wpe, (size_t)(BP_CTX * BP_EMB));
 #undef BS_TAKE
-#undef BP_TAKE
     return 1;
+}
+
+int bp_set(const void *in, mem_u32 n)
+{
+    const unsigned char *z = (const unsigned char *)in;
+    mem_u32 magic;
+
+    if (!in || n < 4u)
+        return 0;
+    memcpy(&magic, z, 4);
+
+    if (magic == BP_MAGIC7) {
+        const mem_u32 *h = (const mem_u32 *)z;
+
+        if (n < BP_CHEAD + 4u || h[BPOH_VER] != BP_CVER) {
+            fprintf(stderr, "bp_set: 头不完整，或版本不是 %u\n", (unsigned)BP_CVER);
+            return 0;
+        }
+        if (h[BPOH_BYTES] != n) {
+            fprintf(stderr, "bp_set: 头记 %u B，实际 %u B\n",
+                    (unsigned)h[BPOH_BYTES], (unsigned)n);
+            return 0;
+        }
+        if (h[BPOH_VOCAB] != (mem_u32)BP_OUT || h[BPOH_EMB] != (mem_u32)BP_EMB ||
+            h[BPOH_HID] != (mem_u32)BP_HID || h[BPOH_LAYER] != (mem_u32)BP_LAYER ||
+            h[BPOH_HEAD] != (mem_u32)BP_HEAD || h[BPOH_CTX] != (mem_u32)BP_CTX ||
+            h[BPOH_FF] != (mem_u32)BP_FF) {
+            fprintf(stderr,
+                    "bp_set: 形状不符\n"
+                    "  档里   词表 %u 嵌入 %u 隐藏 %u 层 %u 头 %u 窗口 %u 前馈 %u\n"
+                    "  这一版 词表 %u 嵌入 %u 隐藏 %u 层 %u 头 %u 窗口 %u 前馈 %u\n",
+                    (unsigned)h[BPOH_VOCAB], (unsigned)h[BPOH_EMB], (unsigned)h[BPOH_HID],
+                    (unsigned)h[BPOH_LAYER], (unsigned)h[BPOH_HEAD], (unsigned)h[BPOH_CTX],
+                    (unsigned)h[BPOH_FF],
+                    (unsigned)BP_OUT, (unsigned)BP_EMB, (unsigned)BP_HID,
+                    (unsigned)BP_LAYER, (unsigned)BP_HEAD, (unsigned)BP_CTX, (unsigned)BP_FF);
+            return 0;
+        }
+        if (h[BPOH_WBYTES] != bp_wsize()) {
+            fprintf(stderr, "bp_set: 权重段 %u B，这一版要 %u B\n",
+                    (unsigned)h[BPOH_WBYTES], (unsigned)bp_wsize());
+            return 0;
+        }
+        {
+            mem_u32 c, want;
+
+            memcpy(&want, z + (size_t)BP_CHEAD + (size_t)bp_wsize(), 4);
+            c = bp_crc32(z + (size_t)BP_CHEAD, (size_t)bp_wsize());
+            if (c != want) {
+                fprintf(stderr, "bp_set: crc 不符（档里 %08x，算出来 %08x）\n",
+                        (unsigned)want, (unsigned)c);
+                return 0;
+            }
+        }
+        return bp_take_w(z + (size_t)BP_CHEAD, bp_wsize());
+    }
+
+    if (magic == BP_MAGIC6) {
+        /*
+         * 老档：只有权重段，没有头。仍认，但只能靠长度判断形状——
+         * 它没法告诉我们自己是几层几头，长度对上就收，对不上就报两边数字。
+         */
+        if (n != bp_wsize()) {
+            fprintf(stderr, "bp_set: 老档 %u B，这一版权重段 %u B\n",
+                    (unsigned)n, (unsigned)bp_wsize());
+            return 0;
+        }
+        return bp_take_w(z, n);
+    }
+
+    fprintf(stderr, "bp_set: 认不得的魔数 %08x（认 %08x 容器 / %08x 老档）\n",
+            (unsigned)magic, (unsigned)BP_MAGIC7, (unsigned)BP_MAGIC6);
+    return 0;
 }
 #endif  /* BP_DEVICE：装载、落盘、批结算都是主机侧的活 */
 

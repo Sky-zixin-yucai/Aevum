@@ -55,14 +55,23 @@ grad() {
     echo "编好 build/std_grad"
 }
 
+# 落盘容器的自检：写读往返、篡改必拒、老档仍认。不过就返回非零。
+selftest() {
+    # shellcheck disable=SC2086
+    $CC $BASE $SMALL "tools/state_selftest.c" "$MEM/lang.c" "$MEM/lang_att.c" "$MEM/project_math.c" \
+        -lm -o build/state_selftest || return 1
+    build/state_selftest
+}
+
 case "${1:-standard}" in
     standard) standard ;;
     gpt2)     gpt2 ;;
     bpe)      bpe ;;
     grad)     grad ;;
-    all)      standard; gpt2; bpe; grad ;;
+    selftest) selftest ;;
+    all)      standard; gpt2; bpe; grad; selftest ;;
     *)
-        echo "usage: $0 {standard|gpt2|bpe|grad|all}" >&2
+        echo "usage: $0 {standard|gpt2|bpe|grad|selftest|all}" >&2
         exit 2
         ;;
 esac
