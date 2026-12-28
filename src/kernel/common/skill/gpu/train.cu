@@ -2157,6 +2157,28 @@ static int cs_read(long long pos, unsigned short *buf, long long nw)
  * tile 一旦下标错是静默错算，对拍看不出来，只能看到 loss 不对。
  */
 
+/*
+ * 256 线程的确定性归约：warp 内 shuffle，warp 之间经 shared。
+ * 不用 atomicAdd —— 浮点 atomic 的加法顺序每次不同，前向结果会抖，
+ * 训练就不可复现了（实测同一份权重跑四次数值差分，rel 在 2e-3~5e-3 之间漂）。
+ */
+__device__ __forceinline__ float tf_red256(float v)
+{
+    __shared__ float ws[8];
+    int t = threadIdx.x, o;
+
+    for (o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    if ((t & 31) == 0) ws[t >> 5] = v;
+    __syncthreads();
+    if (t < 8) {
+        v = ws[t];
+        for (o = 4; o > 0; o >>= 1) v += __shfl_down_sync(0xffu, v, o);
+        if (t == 0) ws[0] = v;
+    }
+    __syncthreads();
+    return ws[0];
+}
+
 /* 一行 LN：y[i][d] = (x[i][d]-mu)/sqrt(var+eps) * w[d] + b[d]，eps 与 bs_lnorm 同为 1e-5。 */
 __global__ void k_tf_ln(const float *x, const float *w, const float *b,
                         float *y, int D)
@@ -2164,31 +2186,15 @@ __global__ void k_tf_ln(const float *x, const float *w, const float *b,
     int i = blockIdx.x, t = threadIdx.x, nt = blockDim.x;
     const float *xi = x + (size_t)i * D;
     float *yi = y + (size_t)i * D;
-    __shared__ float s1;
-    float acc;
+    float acc, mu, inv;
+    int d;
 
-    if (t == 0) s1 = 0.0f;
-    __syncthreads();
-    for (acc = 0.0f; t < D; t += nt) acc += xi[t];
-    atomicAdd(&s1, acc);
-    __syncthreads();
-    {
-        float mu = s1 / (float)D;
-
-        t = threadIdx.x;
-        if (t == 0) s1 = 0.0f;
-        __syncthreads();
-        for (acc = 0.0f; t < D; t += nt) { float v = xi[t] - mu; acc += v * v; }
-        atomicAdd(&s1, acc);
-        __syncthreads();
-        {
-            float inv = rsqrtf(s1 / (float)D + 1e-5f);
-
-            t = threadIdx.x;
-            for (; t < D; t += nt)
-                yi[t] = (xi[t] - mu) * inv * w[t] + b[t];
-        }
-    }
+    for (acc = 0.0f, d = t; d < D; d += nt) acc += xi[d];
+    mu = tf_red256(acc) / (float)D;
+    for (acc = 0.0f, d = t; d < D; d += nt) { float v = xi[d] - mu; acc += v * v; }
+    inv = rsqrtf(tf_red256(acc) / (float)D + 1e-5f);
+    for (d = t; d < D; d += nt)
+        yi[d] = (xi[d] - mu) * inv * w[d] + b[d];
 }
 
 /* out[i][o] = sum_k src[i][k] * W[k][o] + (has_b ? b[o] : 0)。W 按 [kw,ow] 行主序，与 bs_mm 同序。
@@ -2410,11 +2416,13 @@ __global__ void k_tf_gelu_bwd(const float *v, const float *dy, float *dx, int cn
 }
 
 /*
- * LayerNorm 反向。一行一个 block，dw/db 跨行 atomicAdd（进来前须清零）。
+ * LayerNorm 反向，只算 dx。
  * xhat = (x-mu)*rs，dx = rs*(dy*w - mean(dy*w) - xhat*mean(dy*w*xhat))。
+ * dw/db 不在这里做：跨行 atomicAdd 的浮点加法顺序每次不同，梯度会漂，
+ * 交给下面的 k_tf_ln_dwb（一 d 一线程，行序固定）。
  */
 __global__ void k_tf_ln_bwd(const float *dy, const float *x, const float *w,
-                            float *dx, float *dw, float *db, int D)
+                            float *dx, int D)
 {
     __shared__ float red[256];
     int i = blockIdx.x;
@@ -2474,9 +2482,36 @@ __global__ void k_tf_ln_bwd(const float *dy, const float *x, const float *w,
         float xh = (xr[d] - mu) * rs;
 
         dxr[d] = (dyh - (s1 + xh * s2) / (float)D) * rs;
-        atomicAdd(&dw[d], dyr[d] * xh);
-        atomicAdd(&db[d], dyr[d]);
     }
+}
+
+/*
+ * LayerNorm 的 dw/db，一 d 一线程：同一个 d 遍历全部 n 行，加的顺序固定，
+ * 结果可复现。代价是重算每行的 mu/rs —— n 是 batch，很小。
+ */
+__global__ void k_tf_ln_dwb(const float *dy, const float *x, const float *w,
+                            int n, int D, float *dw, float *db)
+{
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    float aw = 0.0f, ab = 0.0f;
+    int i, k;
+
+    if (d >= D)
+        return;
+    for (i = 0; i < n; i++) {
+        const float *xi = x + (size_t)i * D;
+        float mu = 0.0f, v2 = 0.0f, rs, xh;
+
+        for (k = 0; k < D; k++) mu += xi[k];
+        mu /= (float)D;
+        for (k = 0; k < D; k++) { float u = xi[k] - mu; v2 += u * u; }
+        rs = rsqrtf(v2 / (float)D + 1e-5f);
+        xh = (xi[d] - mu) * rs;
+        aw += dy[(size_t)i * D + d] * xh;
+        ab += dy[(size_t)i * D + d];
+    }
+    dw[d] = aw;
+    db[d] = ab;
 }
 
 /*
@@ -2565,7 +2600,8 @@ static void tf_layer_bwd(const struct bp_dev_tf_lay *ly, const struct bp_dev_tf_
     tf_mm_dw(c->h2, dff, g->wf1, n, D, FF);
     tf_mm_db(dff, g->bf1, n, FF);
     tf_mm_da(dff, ly->wf1, dh2, n, D, FF);
-    k_tf_ln_bwd<<<n, 256>>>(dh2, c->x1, ly->ln2w, dxa, g->ln2w, g->ln2b, D);
+    k_tf_ln_bwd<<<n, 256>>>(dh2, c->x1, ly->ln2w, dxa, D);
+    k_tf_ln_dwb<<<(D + 255) / 256, 256>>>(dh2, c->x1, ly->ln2w, n, D, g->ln2w, g->ln2b);
     k_tf_add<<<blk, 256>>>(dx, dxa, n * D);
     /* x1 = x0 + mo：dmo = dx */
     tf_mm_dw(c->ao, dx, g->wo, n, D, D);
@@ -2576,7 +2612,8 @@ static void tf_layer_bwd(const struct bp_dev_tf_lay *ly, const struct bp_dev_tf_
     tf_mm_dw(c->h1, dqkv, g->wqkv, n, D, 3 * D);
     tf_mm_db(dqkv, g->bqkv, n, 3 * D);
     tf_mm_da(dqkv, ly->wqkv, dh1, n, D, 3 * D);
-    k_tf_ln_bwd<<<n, 256>>>(dh1, c->x0, ly->ln1w, dxa, g->ln1w, g->ln1b, D);
+    k_tf_ln_bwd<<<n, 256>>>(dh1, c->x0, ly->ln1w, dxa, D);
+    k_tf_ln_dwb<<<(D + 255) / 256, 256>>>(dh1, c->x0, ly->ln1w, n, D, g->ln1w, g->ln1b);
     k_tf_add<<<blk, 256>>>(dx, dxa, n * D);
 }
 
@@ -2992,7 +3029,8 @@ static int tf_selftest(void)
         cudaMemcpy(d5W, lw, (size_t)D * sizeof(float), cudaMemcpyHostToDevice);
         cudaMemset(d5w, 0, (size_t)D * sizeof(float));
         cudaMemset(d5b, 0, (size_t)D * sizeof(float));
-        k_tf_ln_bwd<<<n, 256>>>(d5y, d5x, d5W, d5dx, d5w, d5b, D);
+        k_tf_ln_bwd<<<n, 256>>>(d5y, d5x, d5W, d5dx, D);
+        k_tf_ln_dwb<<<(D + 255) / 256, 256>>>(d5y, d5x, d5W, n, D, d5w, d5b);
         cudaDeviceSynchronize();
         cudaMemcpy(r5x, d5dx, (size_t)n * D * sizeof(float), cudaMemcpyDeviceToHost);
         cudaMemcpy(r5w, d5w, (size_t)D * sizeof(float), cudaMemcpyDeviceToHost);
