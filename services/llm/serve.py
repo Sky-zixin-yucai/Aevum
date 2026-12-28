@@ -23,6 +23,19 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+
+def _core_dir():
+    """往上层找仓库里的 src/kernel/common/skill/lang，从这里借对话器。"""
+    here = Path(__file__).resolve().parent
+    for d in [here, *here.parents]:
+        cand = d / "src" / "kernel" / "common" / "skill" / "lang"
+        if (cand / "chat_talk.py").is_file():
+            return cand
+    raise SystemExit("找不到内核侧的 chat_talk.py：services/ 得放在仓库根下")
+
+
+sys.path.insert(0, str(_core_dir()))
+
 from chat_talk import (  # noqa: E402
     Decoder,
     Engine,

@@ -26,6 +26,13 @@
 | [../config.example.yaml](../config.example.yaml) | 本地网关配置的脱敏样例，复制成 `config.yaml` 再填 |
 | [../.github/workflows/ci.yml](../.github/workflows/ci.yml) | 推送后自动跑的编译与检查 |
 
+## 对外服务
+
+| 文档 | 内容 |
+| --- | --- |
+| [../services/README.md](../services/README.md) | 对外接口层的规矩：只放接口不放算法，一个子目录一个能力 |
+| [../services/llm/README.md](../services/llm/README.md) | 语言模型端点：OpenAI 兼容路由、语义边界、实测数据 |
+
 ## 训练与权重
 
 | 文档 | 内容 |
