@@ -32,6 +32,7 @@
 | --- | --- |
 | [../services/README.md](../services/README.md) | 对外接口层的规矩：只放接口不放算法，一个子目录一个能力 |
 | [../services/llm/README.md](../services/llm/README.md) | 语言模型端点：OpenAI 兼容路由、语义边界、实测数据 |
+| [../services/render/README.md](../services/render/README.md) | 渲染 SDK：一段脚本挂三维角色，动作接口与实测 |
 
 ## 训练与权重
 

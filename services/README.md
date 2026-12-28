@@ -26,6 +26,7 @@
 | 目录 | 能力 | 形态 | 状态 |
 |---|---|---|---|
 | `llm/` | 语言模型推理 | HTTP，OpenAI 兼容（`/v1/chat/completions` 等） | 可跑，见 `llm/README.md` |
+| `render/` | 三维角色渲染 | 前端 SDK，一段 `<script>` 即用 | 可跑（VRM），见 `render/README.md` |
 
 ## 加一个新能力时
 

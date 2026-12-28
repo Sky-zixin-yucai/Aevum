@@ -1,0 +1,32 @@
+{
+  "name": "@aevum/render",
+  "version": "0.1.0",
+  "description": "Aevum 渲染引擎的对外接口：给容器与模型 URL，拿到可编程的 Viewer",
+  "type": "commonjs",
+  "main": "./sdk.js",
+  "module": "./sdk.esm.js",
+  "exports": {
+    ".": {
+      "import": "./sdk.esm.js",
+      "require": "./sdk.js",
+      "default": "./sdk.esm.js"
+    },
+    "./sdk.js": "./sdk.js",
+    "./sdk.esm.js": "./sdk.esm.js",
+    "./package.json": "./package.json"
+  },
+  "sideEffects": [
+    "./sdk.js"
+  ],
+  "files": [
+    "sdk.js",
+    "sdk.esm.js",
+    "README.md"
+  ],
+  "keywords": [
+    "webgl",
+    "vrm",
+    "renderer"
+  ],
+  "license": "MPL-2.0"
+}
