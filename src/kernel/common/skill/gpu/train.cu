@@ -2150,6 +2150,199 @@ static int cs_read(long long pos, unsigned short *buf, long long nw)
     return 0;
 }
 
+/*
+ * ---------------- 通用 transformer 层的两个基础算子 ----------------
+ *
+ * 先求对，不求快：朴素实现，每线程算一个输出格。tile 版等对拍过了再换——
+ * tile 一旦下标错是静默错算，对拍看不出来，只能看到 loss 不对。
+ */
+
+/* 一行 LN：y[i][d] = (x[i][d]-mu)/sqrt(var+eps) * w[d] + b[d]，eps 与 bs_lnorm 同为 1e-5。 */
+__global__ void k_tf_ln(const float *x, const float *w, const float *b,
+                        float *y, int D)
+{
+    int i = blockIdx.x, t = threadIdx.x, nt = blockDim.x;
+    const float *xi = x + (size_t)i * D;
+    float *yi = y + (size_t)i * D;
+    __shared__ float s1;
+    float acc;
+
+    if (t == 0) s1 = 0.0f;
+    __syncthreads();
+    for (acc = 0.0f; t < D; t += nt) acc += xi[t];
+    atomicAdd(&s1, acc);
+    __syncthreads();
+    {
+        float mu = s1 / (float)D;
+
+        t = threadIdx.x;
+        if (t == 0) s1 = 0.0f;
+        __syncthreads();
+        for (acc = 0.0f; t < D; t += nt) { float v = xi[t] - mu; acc += v * v; }
+        atomicAdd(&s1, acc);
+        __syncthreads();
+        {
+            float inv = rsqrtf(s1 / (float)D + 1e-5f);
+
+            t = threadIdx.x;
+            for (; t < D; t += nt)
+                yi[t] = (xi[t] - mu) * inv * w[t] + b[t];
+        }
+    }
+}
+
+/* out[i][o] = sum_k src[i][k] * W[k][o] + (has_b ? b[o] : 0)。W 按 [kw,ow] 行主序，与 bs_mm 同序。
+ * 形参不叫 IN/OUT：Windows 的 sal.h 把它们定义成空宏，用了会报"expected an expression"。 */
+__global__ void k_tf_mm(const float *src, const float *w, const float *b,
+                        float *dst, int rows, int kw, int ow, int has_b)
+{
+    long idx = (long)blockIdx.x * (long)blockDim.x + (long)threadIdx.x;
+    long tot = (long)rows * (long)ow;
+    int i, o;
+    float s;
+    const float *wi;
+
+    if (idx >= tot)
+        return;
+    i = (int)(idx / ow);
+    o = (int)(idx % ow);
+    wi = w + (size_t)o;
+    s = 0.0f;
+    for (int k = 0; k < kw; k++)
+        s += src[(size_t)i * kw + k] * wi[(size_t)k * ow];
+    if (has_b)
+        s += b[o];
+    dst[idx] = s;
+}
+
+/*
+ * tfsel：拿一份 .state 的真权重，只跑"一层的第一段"（LN1 → QKV 投影），
+ * device 与 host 各算一遍，比最大差。权重来自 bs_*（同一 TU 里的 static 全局）。
+ */
+static int tf_selftest(void)
+{
+    int n, D, O, i, d, k, bad = 0;
+    float *hx, *hh, *hy, *hw, *hb, *hq;
+    float *dx, *dy, *dw, *db, *dq;
+    double mx = 0.0;
+    const float *W, *Bv;
+
+    /*
+     * 不读权重文件：定义了 BP_DEVICE 的这份里没有 bs_* 那套主机数组
+     * （它们在 #ifndef BP_DEVICE 段里，lang.c:614-3410），拿 .state 验不了。
+     * 改用固定种子的伪随机值——算子对不对，与权重从哪来无关。
+     */
+    D = (int)BP_EMB;
+    O = 3 * D;
+    n = 8;
+    if (n > (int)BP_CTX) n = (int)BP_CTX;
+
+    hx = (float *)malloc((size_t)n * D * sizeof(float));
+    hh = (float *)malloc((size_t)n * D * sizeof(float));
+    hy = (float *)malloc((size_t)n * O * sizeof(float));
+    hw = (float *)malloc((size_t)D * sizeof(float));
+    hb = (float *)malloc((size_t)D * sizeof(float));
+    hq = (float *)malloc((size_t)n * O * sizeof(float));
+    if (!hx || !hh || !hy || !hw || !hb || !hq) return 1;
+
+    /* 固定种子，量级贴近真实嵌入与权重。 */
+    srand(20261228);
+    for (i = 0; i < n * D; i++) hx[i] = ((float)rand() / (float)RAND_MAX) - 0.5f;
+    for (d = 0; d < D; d++) {
+        hw[d] = 0.5f + (float)rand() / (float)RAND_MAX;
+        hb[d] = ((float)rand() / (float)RAND_MAX) - 0.5f;
+    }
+
+    /* host 参照：LN 与 GEMM 都照 bps_run / bs_lnorm 的口径手算一遍。 */
+    for (i = 0; i < n; i++) {
+        double mu = 0.0, var = 0.0;
+        for (d = 0; d < D; d++) mu += (double)hx[(size_t)i * D + d];
+        mu /= (double)D;
+        for (d = 0; d < D; d++) { double v = (double)hx[(size_t)i * D + d] - mu; var += v * v; }
+        var /= (double)D;
+        for (d = 0; d < D; d++)
+            hh[(size_t)i * D + d] =
+                (float)((((double)hx[(size_t)i * D + d] - mu) / sqrt(var + 1e-5)) * (double)hw[d] + (double)hb[d]);
+    }
+    {
+        float *wbuf = (float *)malloc((size_t)D * O * sizeof(float));
+        float *bbuf = (float *)malloc((size_t)O * sizeof(float));
+
+        if (!wbuf || !bbuf) return 1;
+        for (i = 0; i < D * O; i++) wbuf[i] = ((float)rand() / (float)RAND_MAX - 0.5f) * 0.02f;
+        for (i = 0; i < O; i++) bbuf[i] = ((float)rand() / (float)RAND_MAX - 0.5f) * 0.02f;
+        W = wbuf;
+        Bv = bbuf;
+    }
+    for (i = 0; i < n; i++)
+        for (d = 0; d < O; d++) {
+            double s = 0.0;
+            for (k = 0; k < D; k++)
+                s += (double)hh[(size_t)i * D + k] * (double)W[(size_t)k * O + d];
+            hq[(size_t)i * O + d] = (float)(s + (double)Bv[d]);
+        }
+
+    /* device 同样的事 */
+    cudaMalloc(&dx, (size_t)n * D * sizeof(float));
+    cudaMalloc(&dy, (size_t)n * D * sizeof(float));
+    cudaMalloc(&dw, (size_t)D * sizeof(float));
+    cudaMalloc(&db, (size_t)D * sizeof(float));
+    cudaMalloc(&dq, (size_t)n * O * sizeof(float));
+    cudaMemcpy(dx, hx, (size_t)n * D * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw, hw, (size_t)D * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(db, hb, (size_t)D * sizeof(float), cudaMemcpyHostToDevice);
+    k_tf_ln<<<n, 256>>>(dx, dw, db, dy, D);
+    {
+        static float *dW = 0, *dB = 0;
+
+        if (!dW) {
+            cudaMalloc(&dW, (size_t)D * O * sizeof(float));
+            cudaMalloc(&dB, (size_t)O * sizeof(float));
+        }
+        cudaMemcpy(dW, W, (size_t)D * O * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(dB, Bv, (size_t)O * sizeof(float), cudaMemcpyHostToDevice);
+        {
+            long tot = (long)n * O;
+
+            k_tf_mm<<<(unsigned)((tot + 255) / 256), 256>>>(dy, dW, dB, dq, n, D, O, 1);
+        }
+    }
+    {
+        cudaError_t e = cudaDeviceSynchronize();
+
+        if (e != cudaSuccess) {
+            fprintf(stderr, "tfsel: kernel error: %s\n", cudaGetErrorString(e));
+            return 1;
+        }
+    }
+
+    {
+        float *got = (float *)malloc((size_t)n * O * sizeof(float));
+        float *gotl = (float *)malloc((size_t)n * D * sizeof(float));
+
+        if (!got || !gotl) return 1;
+        cudaMemcpy(gotl, dy, (size_t)n * D * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(got, dq, (size_t)n * O * sizeof(float), cudaMemcpyDeviceToHost);
+        for (i = 0; i < n * D; i++) {
+            double dv = fabs((double)gotl[i] - (double)hh[i]);
+            if (dv > 2e-4) bad++;
+            if (dv > mx) mx = dv;
+        }
+        printf("layer-norm:  n=%d D=%d  maxdiff=%.3e  over-2e-4=%d\n", n, D, mx, bad);
+        mx = 0.0; bad = 0;
+        for (i = 0; i < n * O; i++) {
+            double dv = fabs((double)got[i] - (double)hq[i]);
+            if (dv > 2e-4) bad++;
+            if (dv > mx) mx = dv;
+        }
+        printf("qkv-gemm:    n=%d D=%d out=%d  maxdiff=%.3e  over-2e-4=%d\n", n, D, O, mx, bad);
+        free(got); free(gotl);
+    }
+
+    free(hx); free(hh); free(hy); free(hw); free(hb); free(hq);
+    return bad == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode;
@@ -2222,8 +2415,11 @@ int main(int argc, char **argv)
     struct bp_dev_st *dbst = NULL;
     FILE *g;
 
+    if (argc >= 2 && strcmp(argv[1], "tfsel") == 0)
+        return tf_selftest();
     if (argc < 4) {
-        fprintf(stderr, "usage: train check|bench <model.act> <corpus.u16> [off] [n]\n");
+        fprintf(stderr, "usage: train check|bench <model.act> <corpus.u16> [off] [n]\n"
+                        "       train tfsel\n");
         return 1;
     }
     mode = argv[1];
