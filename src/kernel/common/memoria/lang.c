@@ -4855,6 +4855,16 @@ static __device__ void pp_back_batch(int off)
             a2 += d[t];
         LED_ADD(pbpga2[i], a2);
     }
+    /* gpt2 这一档是 12 层 transformer：隐层的账在 tf.glay（train.cu 的
+     * tf_layer_bwd），下面 12M 单层那几段（gs/g1/gcf/gck/gcn/gcs/glag）在这档
+     * 没有对应张量，照着写就是越界寻址。所以到这里收住——输出层与嵌入（tied，
+     * 同一张 bpe）的账已经记完，够先把"梯度→权重"这条链跑通。隐层接 tf 路径
+     * 之前不往下走。 */
+    __syncthreads();
+    if (BP_LAYER > 1) {
+        __syncthreads();
+        return;
+    }
     /* 隐层到嵌入宽的权重账。 */
     for (u = threadIdx.x; u < (unsigned int)BP_HID; u += blockDim.x) {
         mem_i64 hh[NT];
