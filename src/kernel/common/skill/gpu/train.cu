@@ -3586,6 +3586,11 @@ static int tf_train_run(unsigned char *dmem, unsigned char *wblk,
     float ms_fb = 0.0f, ms_tail = 0.0f;
     int prf = getenv("AETF_PROF") != NULL;
 
+    if (BP_LAYER < 2) {
+        fprintf(stderr, "旧格式（单层 VQ 档）已取消支持：训练只走 12 层 dense 一条路\n");
+        return 1;
+    }
+
     if (prf) {
         cudaEventCreate(&ev0);
         cudaEventCreate(&ev1);
@@ -5672,7 +5677,13 @@ int main(int argc, char **argv)
             /* 每批先把损失槽清零：不清的话，这一批没写到的槽会留着上一批（甚至
              * 第一批）的旧值，累加出来的"平均损失"就永远停在开局那个数上。 */
             cudaMemsetAsync(dloss, 0, (size_t)bt * 4);
-            if (BP_LAYER > 1) {
+            /*
+             * 训练只有一条实现：整步的 12 层前后向全走 tf_train_run。原先这里按
+             * BP_LAYER 分叉，单层的 k_run 是一条并列的路，两套参数口径、两套并行
+             * 方式，配错一个旋钮也不报错。旧格式（单层 VQ 档）已取消，分叉随之
+             * 收掉，块数由行数摊出来，不再外部给定。
+             */
+            {
                 static unsigned char *dmem_tf = NULL;
 
                 if (dmem_tf == NULL &&
@@ -5690,8 +5701,7 @@ int main(int argc, char **argv)
                                      tf_lr, 1) != 0)
                         return 1;
                 }
-            } else
-            k_run<<<grid, block, shb_run>>>( dctx, dtgt, bt, dloss, NULL, 0, dlp);
+            }
             if (getenv("AECK") != NULL) {
                 cudaError_t le = cudaGetLastError();
                 cudaError_t se;
@@ -7294,7 +7304,8 @@ int main(int argc, char **argv)
         cudaEventCreate(&e0);
         cudaEventCreate(&e1);
         cudaEventRecord(e0);
-        if (BP_LAYER > 1) {
+        /* check 也只有一条实现：走 tf 前向，不再按层数分叉到单层定点核。 */
+        {
             /* gpt2 这一档走通用 transformer（12 层 float），替掉单层定点那条。 */
             unsigned char *dmem_tf = NULL;
 
@@ -7306,9 +7317,7 @@ int main(int argc, char **argv)
             }
             if (tf_check_run(dmem_tf, blob, hctx, htgt, nwin, dloss) != 0)
                 return 1;
-        } else
-        k_run<<<grid, block, shb_run>>>( dctx, dtgt, nwin, dloss,
-                               want_grad ? dchk : NULL, 0, NULL);
+        }
         cudaEventRecord(e1);
         cudaEventSynchronize(e1);
         cudaEventElapsedTime(&ms, e0, e1);
