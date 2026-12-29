@@ -729,6 +729,8 @@ sides_save:
 #define GROW_DENSITY_MIN 0.61f
 #define GROW_HOLD 600u
 #define GROW_COOL 4000u
+/* 读数多久报一行。判据用 GROW_HOLD，读数只是看，两者分开。 */
+#define GROW_READ 600u
 
 static mem_u32 g_grow_run;    /* density 已经连续低了几拍 */
 static mem_u32 g_grow_cool;   /* 还要冷却几拍 */
@@ -751,10 +753,10 @@ static void grow_watch(const struct rig *g)
     }
     rep = mem_last_report();
     den = rep ? (double)rep->density / (double)MEM_FX_ONE : 1.0;
-    /* 每 600 拍报一次读数：判据离门槛多远，不用猜。 */
-    if (++g_grow_dbg >= GROW_HOLD) {
+    /* 每 GROW_READ 拍报一次读数：判据离门槛多远，不用猜。 */
+    if (++g_grow_dbg >= GROW_READ) {
         g_grow_dbg = 0u;
-        fprintf(stderr, "grow: density %.2f（门槛 %.2f，units %u/%u）\n",
+        fprintf(stderr, "grow: density %.4f（门槛 %.2f，units %u/%u）\n",
                 den, (double)GROW_DENSITY_MIN, mem_units(), mem_units_max());
     }
     if (den >= (double)GROW_DENSITY_MIN) {
