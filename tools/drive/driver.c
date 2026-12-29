@@ -330,7 +330,7 @@ static double g_act_mix = 0.0;
 #define CAPW_WIN    1200u
 #define CAPW_HIT    6u
 #define CAPW_COOL   6000u
-#define CAPW_MAXEXP 4u
+#define CAPW_MAXEXP 16u
 
 struct capw {
     mem_u32 on;     /* 1 才长；ACT_GROW=0 关掉 */
