@@ -4,6 +4,7 @@
 #include "project_math.h"
 #include "base_types.h"
 #include "base_learn.h"
+#include "shape.h"   /* 形状的唯一来源：宽度从容器那张表取，不再由本文件的常数定 */
 
 /*
  * 初值不是零。零输出等于停着不动，车永远拿不到第一次奖励，学习就无从开始。
@@ -860,6 +861,13 @@ void act_init(void)
     unsigned int j;
     unsigned int k;
 
+    /*
+     * 形状只有一个来源：容器那张表。没人指定过宽度就取表值，出生即表形状——
+     * 不留"先按旧宽分配、再扩宽"那条路，那条路会留下为旧形状写的位。
+     */
+    if (act_nin == (mem_u32)ACT_IN && ae_shape_h[AE_SR_DIM] != 0u &&
+        ae_shape_h[AE_SR_DIM] != (mem_u32)ACT_IN)
+        act_nin = ae_shape_h[AE_SR_DIM];
     if (!act_grow(8u))
         return;
     for (k = 0; k < act_cap; k++) {
@@ -888,7 +896,12 @@ void act_init(void)
     /* 0 号是生来就有的那个，其余专家都是后来分裂出来的。 */
     for (i = 0; i < act_nout; i++)
         for (j = 0; j < act_nin; j++)
-            EXW(0,i,j) = j < ACT_IN ? act_w0[i][j] : 0;
+            /*
+             * 那张粗解表是 17 形状下写的，每一格都对着"这一维是什么"。
+             * 形状不是 17 的时候没有位可对，只能零起——不是不要粗解，
+             * 是这份粗解搬不过去。
+             */
+            EXW(0,i,j) = (act_nin == (mem_u32)ACT_IN && j < ACT_IN) ? act_w0[i][j] : 0;
     act_wtick = 0;
     act_hold = 0;
     act_win = 0;
