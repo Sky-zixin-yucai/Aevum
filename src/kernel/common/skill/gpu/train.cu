@@ -2465,24 +2465,35 @@ __global__ void k_tf_attn(const float *qkv, float *o, float *att,
         lg[j] = red[0] * rsqrtf((float)dh);
         __syncthreads();
     }
+    /*
+     * 下面这段 softmax 只读 lg、把概率算在寄存器里。
+     *
+     * 原来是就地改 lg（lg[j] = expf(lg[j] - mxv)，再除以 sum），而这一段是
+     * 全部 64 个线程一起跑的：某个线程刚把 lg[j] 改写成概率，另一个线程才读到
+     * 它并再 expf 一次，概率就变成 exp(exp(...)) 量级。参数量小时看不出来，
+     * 但同一窗同一批跑三遍损失能差 9.10 / 9.97 / 10.41——注意力输出自己就没
+     * 定数，组批之间更是没法对拍（wins>1 的"损失不等价"有一部分就是它）。
+     */
     mxv = -1e30f;
     for (j = 0; j <= m; j++)
         if (lg[j] > mxv) mxv = lg[j];
     {
         float sum = 0.0f;
 
-        for (j = 0; j <= m; j++) { lg[j] = expf(lg[j] - mxv); sum += lg[j]; }
-        for (j = 0; j <= m; j++) lg[j] /= sum;
-    }
-    if (t == 0)
         for (j = 0; j <= m; j++)
-            att[(size_t)i * nh * n + (size_t)h * n + (size_t)base + j] = lg[j];
-    {
-        float acc = 0.0f;
+            sum += __expf(lg[j] - mxv);
+        if (t == 0)
+            for (j = 0; j <= m; j++)
+                att[(size_t)i * nh * n + (size_t)h * n + (size_t)base + j] =
+                    __expf(lg[j] - mxv) / sum;
+        {
+            float acc = 0.0f;
 
-        for (j = 0; j <= m; j++)
-            acc += lg[j] * qkv[(size_t)(base + j) * qs + 2 * D + off + t];
-        o[(size_t)i * D + off + t] = acc;
+            for (j = 0; j <= m; j++)
+                acc += (__expf(lg[j] - mxv) / sum) *
+                       qkv[(size_t)(base + j) * qs + 2 * D + off + t];
+            o[(size_t)i * D + off + t] = acc;
+        }
     }
 }
 
