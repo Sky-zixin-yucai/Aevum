@@ -4453,8 +4453,13 @@ int main(int argc, char **argv)
         batch = atoi(argv[10]);
     if (batch > nwin || batch < 1)
         batch = nwin;
-    if (nblk > batch)
-        nblk = batch;
+    /* nblk 与 batch 不是一个量纲：nblk 是"同时开多少块"，batch 是"一批几个窗"。
+     * 原来按 batch 钳制，check 下 batch = nwin = 4，nblk 给 72 还是 648 都被砍成 4，
+     * 测不出块的收益。只留 grid 上限。 */
+    if (nblk < 1)
+        nblk = 1;
+    if (nblk > 65535)
+        nblk = 65535;
     if (is_flow && argc <= 7 && nblk > 64)
         nblk = 64;
     /* 整步训练：argv[4]=起点，argv[5]=共吃几个样本，argv[10]=一批几个，argv[11]=落盘。 */
