@@ -1495,6 +1495,9 @@ static void bps_run(int base, const unsigned short *ctx)
     /* 输出与词嵌入绑定：末位与整张 float 词嵌入点积，bpb2 不在标准键里，不参与 */
     {
         const double *xl = x + (size_t)(n - 1) * D;
+        /* 末位隐状态留一份：行为侧读的是它，不是词表分数。 */
+        for (d = 0; d < D; d++)
+            bph[d] = (mem_fx)(long long)(xl[d] * 1048576.0);
         for (f = 0; f < BP_OUT; f++) {
             const float *e = bs_wte + (size_t)f * D;
             double s = 0.0, q;
@@ -3012,6 +3015,31 @@ const mem_fx *bp_forward(const unsigned short *ctx)
         att_forward(bpxw);
     bp_run(BP_CTX - 1);
     return bpl;
+}
+
+/*
+ * 只前向，返回末位隐状态（BP_HID 维，Q20），不是词表分数。
+ * n 是窗口里真正有几个字：不满一窗就只算 n 位。行为侧每一步都要问一次，
+ * 省下的就是实时的命；末尾那些空位置不参与，也不占时间。
+ */
+const mem_fx *bp_forward_n(const unsigned short *ctx, int n)
+{
+    if (!bpe)
+        bp_init();
+    if (!syn_ready) {
+        syn_init_env();
+        if (syn_on)
+            bp_biasfn = syn_bias;
+    }
+    if (n < 1)
+        n = 1;
+    if (n > (int)BP_CTX)
+        n = (int)BP_CTX;
+    bp_put(ctx);
+    if (!bp_noatt)
+        att_forward(bpxw);
+    bp_run(n - 1);
+    return bph;
 }
 
 /*
@@ -6351,18 +6379,42 @@ mem_u32 bp_get(void *out, mem_u32 cap)
         off += (size_t)(n) * sizeof(float);                    \
     } while (0)
     BS_PUT(bs_wte, (size_t)BP_OUT * BP_EMB);
-    BS_PUT(bs_ln1w, BS_SZ_L * BS_SZ_D);
-    BS_PUT(bs_ln1b, BS_SZ_L * BS_SZ_D);
-    BS_PUT(bs_aw,   BS_SZ_L * BS_SZ_D * BS_SZ_Q);
-    BS_PUT(bs_ab,   BS_SZ_L * BS_SZ_Q);
-    BS_PUT(bs_aob,  BS_SZ_L * BS_SZ_D);
-    BS_PUT(bs_wo,   BS_SZ_L * BS_SZ_D * BS_SZ_D);
-    BS_PUT(bs_ln2w, BS_SZ_L * BS_SZ_D);
-    BS_PUT(bs_ln2b, BS_SZ_L * BS_SZ_D);
-    BS_PUT(bs_fw,   BS_SZ_L * BS_SZ_D * BS_SZ_F);
-    BS_PUT(bs_fb,   BS_SZ_L * BS_SZ_F);
-    BS_PUT(bs_pw,   BS_SZ_L * BS_SZ_F * BS_SZ_D);
-    BS_PUT(bs_pb,   BS_SZ_L * BS_SZ_D);
+    /*
+     * 层内十二段按层排，和生态里那份权重同一种排法（pre → layer × L → post）。
+     * 内存里仍是段排（bs_ln1w + l*D），只在这里换搬运的偏移。
+     * bp_take_w 是它的逆，两处必须一起改，否则写读两边对不上。
+     */
+    {
+        const size_t D = SHD, Q = 3u * SHD, F = SHF;
+        const size_t lf = (4u * D * D + 2u * D * F + 9u * D + F) * sizeof(float);
+        size_t l;
+
+        for (l = 0; l < SHL; l++) {
+            unsigned char *p = z + off + l * lf;
+            size_t o = 0;
+
+#define LPUT(ptr, stride, k)                                            \
+            do {                                                        \
+                memcpy(p + o, (ptr) + l * (stride),                     \
+                       (size_t)(k) * sizeof(float));                    \
+                o += (size_t)(k) * sizeof(float);                       \
+            } while (0)
+            LPUT(bs_ln1w, D, D);
+            LPUT(bs_ln1b, D, D);
+            LPUT(bs_aw,   Q * D, Q * D);
+            LPUT(bs_ab,   Q, Q);
+            LPUT(bs_aob,  D, D);
+            LPUT(bs_wo,   D * D, D * D);
+            LPUT(bs_ln2w, D, D);
+            LPUT(bs_ln2b, D, D);
+            LPUT(bs_fw,   D * F, D * F);
+            LPUT(bs_fb,   F, F);
+            LPUT(bs_pw,   F * D, F * D);
+            LPUT(bs_pb,   D, D);
+#undef LPUT
+        }
+        off += SHL * lf;
+    }
     BS_PUT(bs_lnfw, BS_SZ_D);
     BS_PUT(bs_lnfb, BS_SZ_D);
     BS_PUT(bs_wpe, (size_t)(BP_CTX * BP_EMB));
@@ -6436,18 +6488,42 @@ static int bp_take_w(const unsigned char *z, mem_u32 n)
         off += (size_t)(k) * sizeof(float);                          \
     } while (0)
     BS_TAKE(bs_wte, SHV * SHD);
-    BS_TAKE(bs_ln1w, BS_SZ_L * BS_SZ_D);
-    BS_TAKE(bs_ln1b, BS_SZ_L * BS_SZ_D);
-    BS_TAKE(bs_aw,   BS_SZ_L * BS_SZ_D * BS_SZ_Q);
-    BS_TAKE(bs_ab,   BS_SZ_L * BS_SZ_Q);
-    BS_TAKE(bs_aob,  BS_SZ_L * BS_SZ_D);
-    BS_TAKE(bs_wo,   BS_SZ_L * BS_SZ_D * BS_SZ_D);
-    BS_TAKE(bs_ln2w, BS_SZ_L * BS_SZ_D);
-    BS_TAKE(bs_ln2b, BS_SZ_L * BS_SZ_D);
-    BS_TAKE(bs_fw,   BS_SZ_L * BS_SZ_D * BS_SZ_F);
-    BS_TAKE(bs_fb,   BS_SZ_L * BS_SZ_F);
-    BS_TAKE(bs_pw,   BS_SZ_L * BS_SZ_F * BS_SZ_D);
-    BS_TAKE(bs_pb,   BS_SZ_L * BS_SZ_D);
+    /*
+     * 层内十二段按层排，不按段排：容器与生态里那份权重都是 pre → layer × L
+     * → post。整段跨层连拷会把层 1 的 ln1w 当成层 0 的 ln1b，一路错位到底。
+     * 内存里仍是段排，只在这里换搬运的偏移；bp_get 是它的逆。
+     */
+    {
+        const size_t D = SHD, Q = 3u * SHD, F = SHF;
+        const size_t lf = (4u * D * D + 2u * D * F + 9u * D + F) * sizeof(float);
+        size_t l;
+
+        for (l = 0; l < SHL; l++) {
+            const unsigned char *p = z + off + l * lf;
+            size_t o = 0;
+
+#define LTAKE(ptr, stride, k)                                           \
+            do {                                                        \
+                memcpy((ptr) + l * (stride), p + o,                     \
+                       (size_t)(k) * sizeof(float));                    \
+                o += (size_t)(k) * sizeof(float);                       \
+            } while (0)
+            LTAKE(bs_ln1w, D, D);
+            LTAKE(bs_ln1b, D, D);
+            LTAKE(bs_aw,   Q * D, Q * D);
+            LTAKE(bs_ab,   Q, Q);
+            LTAKE(bs_aob,  D, D);
+            LTAKE(bs_wo,   D * D, D * D);
+            LTAKE(bs_ln2w, D, D);
+            LTAKE(bs_ln2b, D, D);
+            LTAKE(bs_fw,   D * F, D * F);
+            LTAKE(bs_fb,   F, F);
+            LTAKE(bs_pw,   F * D, F * D);
+            LTAKE(bs_pb,   D, D);
+#undef LTAKE
+        }
+        off += SHL * lf;
+    }
     BS_TAKE(bs_lnfw, BS_SZ_D);
     BS_TAKE(bs_lnfb, BS_SZ_D);
     BS_TAKE(bs_wpe, SHC * SHD);

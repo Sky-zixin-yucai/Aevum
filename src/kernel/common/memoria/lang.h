@@ -91,6 +91,12 @@ int bp_train_span(const unsigned short *ctx, const unsigned short *targets,
 const mem_fx *bp_forward(const unsigned short *ctx);
 
 /*
+ * 只前向，不改权重。返回末位隐状态（BP_HID 维，Q20），不是词表分数。
+ * n 是窗口里真正有几个字，不满一窗就只算 n 位。
+ */
+const mem_fx *bp_forward_n(const unsigned short *ctx, int n);
+
+/*
  * 2 号 网络层：把最近一次前向算出的子核响应按 LAG 接法压成 Q/K/V（各 16 维）。
  * 必须在 bp_forward / bp_train 之后调用，否则读到的是上一次的子核状态。
  */
