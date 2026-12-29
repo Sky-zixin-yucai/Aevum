@@ -2742,6 +2742,212 @@ static int tf_cach_alloc(struct tf_cach *c, int n, int D, int FF, int nh)
     return 0;
 }
 
+/* ================= 通用 transformer 训练路径（tf） =================
+ *
+ * 这一套不认 12M 小车那套单层定点（bpe / w1 / w2 / cf / cvk / 位图稀疏），
+ * 权重按 gpt2 的 bp_dev_tf 布局装进来，前向与反向都走上面那族 tf_* kernel。
+ *
+ * 权重件里十表是 float32 原样，次序是：
+ *   magic6(4) + step(4)
+ *   wte   V×D
+ *   lay   L × lf      （层内十二段与 bp_dev_tf_lbind 同序，整段可一次搬）
+ *   lnfw  D
+ *   lnfb  D
+ *   wpe   C×D
+ *   成熟度 + crc
+ * 注意 lnfw/lnfb 排在 wpe 之前，与 bp_dev_tf_bind 的次序不同，得分开搬。
+ */
+__global__ void k_tf_emb(const unsigned short *ctx, const float *wte,
+                         const float *wpe, float *x, int n, int D)
+{
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    int i, k;
+
+    if (idx >= (long)n * D)
+        return;
+    i = (int)(idx / D);
+    k = (int)(idx % D);
+    x[idx] = wte[(size_t)ctx[i] * D + k] + wpe[(size_t)i * D + k];
+}
+
+/* 输出层：out[v] = sum_k h[k] * wte[v*D+k]。tied，权重就是 wte 本身，不另开一份。 */
+__global__ void k_tf_head_fwd(const float *h, const float *wte, float *out,
+                              int D, int V)
+{
+    long v = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    int k;
+    float s = 0.0f;
+
+    if (v >= V)
+        return;
+    for (k = 0; k < D; k++)
+        s += h[k] * wte[(size_t)v * D + k];
+    out[v] = s;
+}
+
+/* 输出层对输入的梯度：dh[k] = sum_v dlog[v] * wte[v*D+k]。 */
+__global__ void k_tf_head_da(const float *dlog, const float *wte, float *dh,
+                             int D, int V)
+{
+    long k = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    int v;
+    float s = 0.0f;
+
+    if (k >= D)
+        return;
+    for (v = 0; v < V; v++)
+        s += dlog[v] * wte[(size_t)v * D + k];
+    dh[k] = s;
+}
+
+/* 单窗 softmax + 损失 + dlog。loss 口径与 pp_* 一致：-ln p × 1000，同样封顶。 */
+__global__ void k_tf_soft(int *loss, float *dlog, const float *logits,
+                          int V, int tgt)
+{
+    __shared__ float sm[256];
+    int i;
+    float mx = -1e30f, s = 0.0f, pt;
+
+    for (i = threadIdx.x; i < V; i += blockDim.x) {
+        float v = logits[i];
+
+        if (v > mx)
+            mx = v;
+    }
+    sm[threadIdx.x] = mx;
+    __syncthreads();
+    for (i = blockDim.x / 2; i > 0; i >>= 1) {
+        if (threadIdx.x < i && sm[threadIdx.x + i] > sm[threadIdx.x])
+            sm[threadIdx.x] = sm[threadIdx.x + i];
+        __syncthreads();
+    }
+    mx = sm[0];
+    for (i = threadIdx.x; i < V; i += blockDim.x)
+        s += __expf(logits[i] - mx);
+    sm[threadIdx.x] = s;
+    __syncthreads();
+    for (i = blockDim.x / 2; i > 0; i >>= 1) {
+        if (threadIdx.x < i)
+            sm[threadIdx.x] += sm[threadIdx.x + i];
+        __syncthreads();
+    }
+    s = sm[0];
+    pt = __expf(logits[tgt] - mx) / s;
+    if (threadIdx.x == 0 && loss != NULL) {
+        float lp = logf(pt > 1e-12f ? pt : 1e-12f);
+        int l = (int)(-lp * 1000.0f);
+
+        if (l > BP_LOSS_CAP)
+            l = BP_LOSS_CAP;
+        loss[0] = l;
+    }
+    for (i = threadIdx.x; i < V; i += blockDim.x)
+        dlog[i] = __expf(logits[i] - mx) / s - (i == tgt ? 1.0f : 0.0f);
+}
+
+/* 权重件 → tf 容器。w 指向权重件 96 头之后（magic6+step 的起点）。 */
+static int tf_load_w(const unsigned char *w, struct bp_dev_tf *tf)
+{
+    const size_t D = BP_EMB, V = BP_OUT, C = BP_CTX;
+    const size_t lf = bp_dev_tf_lflt();
+    const unsigned char *p = w + 8;
+
+    if (cudaMemcpy(tf->wte, p, V * D * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+        return 1;
+    p += V * D * 4;
+    if (cudaMemcpy(tf->lay, p, (size_t)BP_LAYER * lf * 4,
+                   cudaMemcpyHostToDevice) != cudaSuccess)
+        return 1;
+    p += (size_t)BP_LAYER * lf * 4;
+    if (cudaMemcpy(tf->lnfw, p, D * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+        return 1;
+    p += D * 4;
+    if (cudaMemcpy(tf->lnfb, p, D * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+        return 1;
+    p += D * 4;
+    if (cudaMemcpy(tf->wpe, p, C * D * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+        return 1;
+    if (cudaMemset(tf->glay, 0, (size_t)BP_LAYER * lf * 4) != cudaSuccess)
+        return 1;
+    if (cudaMemset(tf->glnf, 0, (size_t)BP_EMB * 2 * 4) != cudaSuccess)
+        return 1;
+    return 0;
+}
+
+/* 一窗前向：embedding → L 层 → 末层 LN → 只算最后那个位置的 logits。
+ * dctx 是 n 个 token 的设备缓冲，x 是 n×D，hln 是 n×D，logits 是 V。 */
+static int tf_fwd_win(const struct bp_dev_tf *tf, struct tf_cach *cach,
+                      const unsigned short *ctx, int n, unsigned short *dctx,
+                      float *x, float *hln, float *logits)
+{
+    const int D = (int)BP_EMB, FF = (int)BP_FF, nh = (int)BP_HEAD;
+    const size_t lf = bp_dev_tf_lflt();
+    int l;
+
+    if (cudaMemcpy(dctx, ctx, (size_t)n * 2, cudaMemcpyHostToDevice) != cudaSuccess)
+        return 1;
+    k_tf_emb<<<(unsigned)((n * D + 255) / 256), 256>>>(dctx, tf->wte, tf->wpe, x,
+                                                       n, D);
+    for (l = 0; l < tf->L; l++) {
+        struct bp_dev_tf_lay ly;
+
+        bp_dev_tf_lbind(&ly, (float *)(tf->lay + (size_t)l * lf));
+        tf_layer_fwd(&ly, x, n, D, FF, nh, &cach[l]);
+    }
+    k_tf_ln<<<n, 256>>>(x, tf->lnfw, tf->lnfb, hln, D);
+    k_tf_head_fwd<<<(unsigned)((BP_OUT + 255) / 256), 256>>>(
+        hln + (size_t)(n - 1) * D, tf->wte, logits, D, (int)BP_OUT);
+    return 0;
+}
+
+/* 通用 transformer 的逐窗前向 + 损失：nwin 个窗，结果写进 dloss[0..nwin)。
+ * 这就是替掉 12M 单层定点那条路的那一处——check 与 train 共用它。 */
+static int tf_check_run(unsigned char *dmem, const unsigned char *wblk,
+                        const unsigned short *hctx, const unsigned int *htgt,
+                        int nwin, int *dloss)
+{
+    struct bp_dev_tf tf;
+    struct tf_cach *cach = NULL;
+    unsigned short *dctx = NULL;
+    float *x = NULL, *hln = NULL, *logits = NULL, *dlog = NULL;
+    const int n = (int)BP_CTX, D = (int)BP_EMB;
+    int l, k, ok = 0;
+
+    bp_dev_tf_bind(&tf, dmem);
+    if (tf_load_w(wblk, &tf) != 0)
+        goto out;
+    cach = (struct tf_cach *)calloc((size_t)BP_LAYER, sizeof(struct tf_cach));
+    if (!cach)
+        goto out;
+    for (l = 0; l < (int)BP_LAYER; l++)
+        if (tf_cach_alloc(&cach[l], n, D, (int)BP_FF, (int)BP_HEAD))
+            goto out;
+    if (cudaMalloc((void **)&dctx, (size_t)n * 2) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&x, (size_t)n * D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&hln, (size_t)n * D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&logits, (size_t)BP_OUT * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&dlog, (size_t)BP_OUT * 4) != cudaSuccess)
+        goto out;
+    for (k = 0; k < nwin; k++) {
+        if (tf_fwd_win(&tf, cach, hctx + (size_t)k * BP_CTX, n, dctx, x, hln,
+                       logits) != 0)
+            goto out;
+        k_tf_soft<<<1, 256>>>(dloss + k, dlog, logits, (int)BP_OUT,
+                              (int)htgt[k]);
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess)
+        goto out;
+    ok = 1;
+out:
+    if (!ok)
+        fprintf(stderr, "tf 前向：%s\n", cudaGetErrorString(cudaGetLastError()));
+    return ok ? 0 : 1;
+}
+
 /*
  * tfsel：拿一份 .state 的真权重，只跑"一层的第一段"（LN1 → QKV 投影），
  * device 与 host 各算一遍，比最大差。权重来自 bs_*（同一 TU 里的 static 全局）。
@@ -6108,6 +6314,19 @@ int main(int argc, char **argv)
         cudaEventCreate(&e0);
         cudaEventCreate(&e1);
         cudaEventRecord(e0);
+        if (BP_LAYER > 1) {
+            /* gpt2 这一档走通用 transformer（12 层 float），替掉单层定点那条。 */
+            unsigned char *dmem_tf = NULL;
+
+            if (cudaMalloc((void **)&dmem_tf, bp_dev_tf_bytes()) != cudaSuccess) {
+                fprintf(stderr, "tf 容器分配 %zu B 失败：%s\n",
+                        (size_t)bp_dev_tf_bytes(),
+                        cudaGetErrorString(cudaGetLastError()));
+                return 1;
+            }
+            if (tf_check_run(dmem_tf, blob, hctx, htgt, nwin, dloss) != 0)
+                return 1;
+        } else
         k_run<<<grid, block, shb_run>>>( dctx, dtgt, nwin, dloss,
                                want_grad ? dchk : NULL, 0, NULL);
         cudaEventRecord(e1);
