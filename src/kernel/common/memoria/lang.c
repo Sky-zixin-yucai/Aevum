@@ -1144,6 +1144,10 @@ static void bs_set1(float *p, size_t n)
  * 关掉之后 bps_back / bps_apply 会因为梯度块是空的而直接报错，不会静默算错。
  */
 static int bs_fwd_only;
+/* 只取隐状态、不算词表分数。词表那一步是 50257×768 次点积，一拍近四千万次
+ * 乘加——而行为侧要的只是末位隐状态，分数一个都用不上。由 bp_forward_n
+ * 打开，整表打分的程序照旧关着。 */
+static int bs_skip_logits;
 
 void bps_set_fwd_only(int on)
 {
@@ -1232,9 +1236,16 @@ static void bs_alloc(void)
         g_wpe  = g + o; o += (size_t)BP_CTX * BP_EMB;
         if (o != BS_GTOT) { fprintf(stderr, "bp_std: grad size %zu != %zu\n", o, BS_GTOT); exit(1); }
     }
-    /* 多开一槽：最后一层输出（LNf 之前）也要留一份，LNf 是原地改写 */
-    bs_gtmp = (double *)calloc(((size_t)BS_SZ_L + 1) * BS_GRSZ, sizeof(double));
-    if (!bs_gtmp) { fprintf(stderr, "bp_std: oom tmp\n"); exit(1); }
+    /*
+     * 多开一槽：最后一层输出（LNf 之前）也要留一份，LNf 是原地改写。
+     * 只前向的核不建它：这一块是给反向读中间量用的，前向里每一层那几段
+     * 回写（x/a/qkv/o/FF 各一份，一拍十几 MB 纯搬运）全都白做。
+     * 各处的 if (bs_gtmp) 本来就当它是"训练才有"，这里留空即是跳过。
+     */
+    bs_gtmp = bs_fwd_only ? NULL
+                          : (double *)calloc(((size_t)BS_SZ_L + 1) * BS_GRSZ,
+                                             sizeof(double));
+    if (!bs_gtmp && !bs_fwd_only) { fprintf(stderr, "bp_std: oom tmp\n"); exit(1); }
     bs_gbk = (double *)calloc(BS_GBK, sizeof(double));
     if (!bs_gbk) { fprintf(stderr, "bp_std: oom bk\n"); exit(1); }
     bs_logit = (double *)calloc((size_t)BP_OUT, sizeof(double));
@@ -1297,27 +1308,138 @@ static void bs_lnorm(double *v, int n, const float *w, const float *b)
 
 static double bs_gelu(double v)
 {
-    return 0.5 * v * (1.0 + tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)));
+    /*
+     * tanh 走 float 版：这一层的输入本来就是 float 权重算出来的，
+     * 七位有效数字够用；双精度 tanh 慢一倍多，而一拍要算六十多万次
+     * （十二层 × 18 位 × 3072 隐宽），实测这里曾是整拍的第二大开销。
+     */
+    return 0.5 * v * (1.0 + (double)tanhf((float)(0.7978845608028654 *
+                     (v + 0.044715 * v * v * v))));
 }
 
 /* (in, out) 的稠密乘：a 是 n 行 IN 列，W 是 IN×OUT，o 是 n 行 OUT 列 */
+#define BS_MM_COL 256
+
 static void bs_mm(const double *a, int n, const float *W, int IN, int OUT,
                   double *o)
+{
+    int i, d, u, ub;
+
+    for (i = 0; i < n; i++) {
+        double *oi = o + (size_t)i * OUT;
+
+        for (u = 0; u < OUT; u++)
+            oi[u] = 0.0;
+    }
+    /*
+     * 按输出的列块并行，块内先走输入维、再走块里那 256 列。
+     * 三件事叠在一起才够快：
+     *   1 权重全拍只读一遍。原来是样本行在外层，W 被 18 个样本各整扫一次，
+     *     四百多 MB 的权重一拍要读九 GB，内存带宽直接见底——实测每拍 141 ms
+     *     里有八成是这么等掉的。
+     *   2 块内 W 的一行是连续 1 KB，顺序流，缓存吃得下；按输出列扫的写法
+     *     每推一列跳 OUT 个 float，一步 12 KB，一条缓存行也用不上几次。
+     *   3 列块之间互不重叠，各线程写各自的输出列，不需要任何同步。
+     * 累加器 o 是 n 行小表（最宽一层也才 440 KB），按行跨步复用，落在 L2。
+     */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) private(ub, d, u, i)
+#endif
+    for (ub = 0; ub < OUT; ub += BS_MM_COL) {
+        int hi = ub + BS_MM_COL < OUT ? ub + BS_MM_COL : OUT;
+
+        for (d = 0; d < IN; d++) {
+            const float *wr = W + (size_t)d * OUT;
+
+            for (u = ub; u < hi; u++) {
+                const double wv = (double)wr[u];
+
+                for (i = 0; i < n; i++)
+                    o[(size_t)i * OUT + u] += a[(size_t)i * IN + d] * wv;
+            }
+        }
+    }
+}
+
+/*
+ * 推理侧的转置权重：布局按 [层][出][入] 重排。
+ * 这样外层走输出，每个输出的权重是连续 IN 个 float——整份权重一拍只读一遍；
+ * 输入那 n 行（行为侧就 18 行）常驻 L1，同一行的十八个乘加共享一次读。
+ * 上面的 bs_mm 是给训练侧用的：那里权重每步都在动，重建转置不值当。
+ * 只前向的核（driver 的 --lang）才建这份，内存约与权重同量。
+ */
+static float *bs_awt, *bs_wot, *bs_fwt, *bs_pwt;
+static int bs_tr_on;
+
+static float *bs_tr_make(const float *W, int L, int IN, int OUT)
+{
+    size_t lay = (size_t)IN * (size_t)OUT, l, a, b;
+    float *T;
+
+    if (!W || !lay)
+        return NULL;
+    T = (float *)malloc(lay * (size_t)L * sizeof(float));
+    if (!T)
+        return NULL;
+    for (l = 0; l < (size_t)L; l++) {
+        const float *src = W + l * lay;
+        float *dst = T + l * lay;
+
+        for (a = 0; a < (size_t)IN; a++)
+            for (b = 0; b < (size_t)OUT; b++)
+                dst[b * (size_t)IN + a] = src[a * (size_t)OUT + b];
+    }
+    return T;
+}
+
+static void bs_mm_tr_build(void)
+{
+    if (bs_tr_on || !bs_fwd_only)
+        return;
+    /* 注意：BS_SZ_Q 本身就是 3·D（2304），不是"头数"那种 3，别再乘一遍。 */
+    bs_awt = bs_tr_make(bs_aw, (int)BS_SZ_L, (int)BS_SZ_D, (int)BS_SZ_Q);
+    bs_wot = bs_tr_make(bs_wo, (int)BS_SZ_L, (int)BS_SZ_D, (int)BS_SZ_D);
+    bs_fwt = bs_tr_make(bs_fw, (int)BS_SZ_L, (int)BS_SZ_D, (int)BS_SZ_F);
+    bs_pwt = bs_tr_make(bs_pw, (int)BS_SZ_L, (int)BS_SZ_F, (int)BS_SZ_D);
+    if (bs_awt && bs_wot && bs_fwt && bs_pwt) {
+        bs_tr_on = 1;
+        fprintf(stderr, "bp_std: 转置权重就位（一拍只读一遍）\n");
+    } else {
+        fprintf(stderr, "bp_std: 转置权重建不起来，回落到逐列扫\n");
+    }
+}
+
+/* 用转置权重做这一乘：输出外层、输入内层，输出只写一次，权重只读一遍。 */
+static void bs_mmt(const double *a, int n, const float *T, int IN, int OUT,
+                   double *o)
 {
     int i, d, u;
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) private(i, d, u)
+#pragma omp parallel for schedule(static) private(u, d, i)
 #endif
-    for (i = 0; i < n; i++) {
-        const double *ai = a + (size_t)i * IN;
-        double *oi = o + (size_t)i * OUT;
-        for (u = 0; u < OUT; u++) {
+    for (u = 0; u < OUT; u++) {
+        const float *wu = T + (size_t)u * (size_t)IN;
+
+        for (i = 0; i < n; i++) {
+            const double *ai = a + (size_t)i * (size_t)IN;
             double s = 0.0;
-            for (d = 0; d < IN; d++) s += ai[d] * (double)W[(size_t)d * OUT + u];
-            oi[u] = s;
+
+            for (d = 0; d < IN; d++)
+                s += ai[d] * (double)wu[d];
+            o[(size_t)i * (size_t)OUT + (size_t)u] = s;
         }
     }
+}
+
+/* 一处分派：转置表在就用它，不在就回落到原来那版。 */
+static void bs_mm_l(const double *a, int n, const float *W, const float *T,
+                    int IN, int OUT, double *o)
+{
+    if (T && n > 0 && n <= (int)BP_CTX)
+        bs_mmt(a, n, T, IN, OUT, o);
+    else
+        bs_mm(a, n, W, IN, OUT, o);
 }
 
 /*
@@ -1339,6 +1461,9 @@ static void bps_run(int base, const unsigned short *ctx)
     if (n < 1) n = 1;
     if (n > (int)SHC) n = (int)SHC;
     bs_alloc();
+    /* 只前向的核：权重就位后建一次转置表，之后每拍都走那版乘法。 */
+    if (bs_fwd_only && !bs_tr_on)
+        bs_mm_tr_build();
 
     x   = bs_act;
     a   = x + (size_t)n * D;
@@ -1388,6 +1513,11 @@ static void bps_run(int base, const unsigned short *ctx)
         const float *bf   = bs_fb   + (size_t)l * FF;
         const float *Wp   = bs_pw   + (size_t)l * FF * D;
         const float *pb   = bs_pb   + (size_t)l * D;
+        /* 同一个“层偏移”转到转置表上：只前向时走这四份，训练时它们是空的。 */
+        const float *Wt3  = bs_awt  ? bs_awt + (size_t)l * D * 3 * D : NULL;
+        const float *Wot  = bs_wot  ? bs_wot + (size_t)l * D * D     : NULL;
+        const float *Wft  = bs_fwt  ? bs_fwt + (size_t)l * FF * D    : NULL;
+        const float *Wpt  = bs_pwt  ? bs_pwt + (size_t)l * D * FF    : NULL;
 
         for (i = 0; i < n; i++)
             for (d = 0; d < D; d++) a[(size_t)i * D + d] = x[(size_t)i * D + d];
@@ -1395,7 +1525,7 @@ static void bps_run(int base, const unsigned short *ctx)
         if (bs_gtmp)
             for (i = 0; i < n; i++)
                 for (d = 0; d < D; d++) rga1[(size_t)i * D + d] = a[(size_t)i * D + d];
-        bs_mm(a, n, W, D, 3 * D, qkv);
+        bs_mm_l(a, n, W, Wt3, D, 3 * D, qkv);
         for (i = 0; i < n; i++)
             for (d = 0; d < 3 * D; d++)
                 qkv[(size_t)i * 3 * D + d] += (double)ab[d];
@@ -1455,7 +1585,7 @@ static void bps_run(int base, const unsigned short *ctx)
         if (bs_gtmp)
             for (i = 0; i < n; i++)
                 for (d = 0; d < D; d++) rgo[(size_t)i * D + d] = o[(size_t)i * D + d];
-        bs_mm(o, n, Wo, D, D, t);
+        bs_mm_l(o, n, Wo, Wot, D, D, t);
         for (i = 0; i < n; i++)
             for (d = 0; d < D; d++)
                 x[(size_t)i * D + d] += t[(size_t)i * D + d] + (double)aob[d];
@@ -1469,7 +1599,7 @@ static void bps_run(int base, const unsigned short *ctx)
         if (bs_gtmp)
             for (i = 0; i < n; i++)
                 for (d = 0; d < D; d++) rg2[(size_t)i * D + d] = a[(size_t)i * D + d];
-        bs_mm(a, n, Wf, D, FF, h);
+        bs_mm_l(a, n, Wf, Wft, D, FF, h);
         for (i = 0; i < n; i++)
             for (f = 0; f < FF; f++) {
                 double u = h[(size_t)i * FF + f] + (double)bf[f];
@@ -1479,7 +1609,7 @@ static void bps_run(int base, const unsigned short *ctx)
         if (bs_gtmp)
             for (i = 0; i < n; i++)
                 for (f = 0; f < FF; f++) rgh[(size_t)i * FF + f] = h[(size_t)i * FF + f];
-        bs_mm(h, n, Wp, FF, D, t);
+        bs_mm_l(h, n, Wp, Wpt, FF, D, t);
         for (i = 0; i < n; i++)
             for (d = 0; d < D; d++)
                 x[(size_t)i * D + d] += t[(size_t)i * D + d] + (double)pb[d];
@@ -1498,14 +1628,20 @@ static void bps_run(int base, const unsigned short *ctx)
         /* 末位隐状态留一份：行为侧读的是它，不是词表分数。 */
         for (d = 0; d < D; d++)
             bph[d] = (mem_fx)(long long)(xl[d] * 1048576.0);
-        for (f = 0; f < BP_OUT; f++) {
-            const float *e = bs_wte + (size_t)f * D;
-            double s = 0.0, q;
-            for (d = 0; d < D; d++) s += xl[d] * (double)e[d];
-            q = s * 1048576.0;
-            if (q > 2147483000.0) q = 2147483000.0;
-            if (q < -2147483000.0) q = -2147483000.0;
-            bpl[f] = (mem_fx)(long long)(q >= 0 ? q + 0.5 : q - 0.5);
+        /*
+         * 整表打分只给需要词表分数的调用；行为侧只要 bph，这一段整节跳过。
+         * 一拍 50257 个点积、每个 768 维，近四千万次乘加，跳掉就是实打实省下的。
+         */
+        if (!bs_skip_logits) {
+            for (f = 0; f < BP_OUT; f++) {
+                const float *e = bs_wte + (size_t)f * D;
+                double s = 0.0, q;
+                for (d = 0; d < D; d++) s += xl[d] * (double)e[d];
+                q = s * 1048576.0;
+                if (q > 2147483000.0) q = 2147483000.0;
+                if (q < -2147483000.0) q = -2147483000.0;
+                bpl[f] = (mem_fx)(long long)(q >= 0 ? q + 0.5 : q - 0.5);
+            }
         }
     }
 }
@@ -3011,7 +3147,13 @@ const mem_fx *bp_forward(const unsigned short *ctx)
             bp_biasfn = syn_bias;
     }
     bp_put(ctx);
-    if (!bp_noatt)
+    /*
+     * 标准层那条路（bp_std）直接按 token 从 bs_wte 取嵌入，另有自己的十二层
+     * 因果注意力；att_forward 是老路径的整窗注意力，它写下的 bpxw 在这条路上
+     * 一个字节都不读。窗宽 64 位、每层三次 768×768 乘向量，一拍一亿两千万次
+     * 乘加白做——占实测每拍的一多半。只在老路径上叫它。
+     */
+    if (!bp_std && !bp_noatt)
         att_forward(bpxw);
     bp_run(BP_CTX - 1);
     return bpl;
@@ -3036,9 +3178,12 @@ const mem_fx *bp_forward_n(const unsigned short *ctx, int n)
     if (n > (int)BP_CTX)
         n = (int)BP_CTX;
     bp_put(ctx);
-    if (!bp_noatt)
-        att_forward(bpxw);
+    if (!bp_std && !bp_noatt)
+        att_forward(bpxw);   /* 同 bp_forward：标准层这条路用不到整窗注意力 */
+    /* 这一路只要末位隐状态，整表打分那四千万次乘加整节跳过。 */
+    bs_skip_logits = 1;
     bp_run(n - 1);
+    bs_skip_logits = 0;
     return bph;
 }
 
@@ -3738,7 +3883,14 @@ static mem_i64 pbcgcs[BP_HID];
 /* 输出层概率表：16384 项是 128 KB，放不进栈，只能走线程私有的静态区。 */
 static double pbsp[BP_OUT];
 
-#ifdef _OPENMP
+/*
+ * 线程私有只服务于训练批：那一串 pb* 是每线程一份的批次梯度缓存。
+ * 代价很实在——PE 的 TLS 节会按线程整份复制它们，静态链接进 driver 之后
+ * 能把 exe 从几百 KB 胀到四百多 MB。只做前向的核（driver）一个都不用，
+ * 所以这份声明挂在单独的宏后面：编训练程序时定义 AE_BP_TLS，编核时不定义，
+ * 它们就退回普通静态区，既不胀 TLS 也不影响前向。
+ */
+#if defined(_OPENMP) && defined(AE_BP_TLS)
 #pragma omp threadprivate(pbpxw, pbpx, pbph, pbpz, pbpl, pbpdh, pbpdax, \
                           pbpzp, pbpctx, pbpge, pbpg1, pbpgs,     \
                           pbpga1, pbpga2, pbpgpos,               \
@@ -3746,7 +3898,7 @@ static double pbsp[BP_OUT];
                           pba1n, pba1, pbda1, pbpg2w,             \
                           pbcvn, pbcvc, pbcgck, pbcgcs, pbcgcn, pbpcsn, \
                           pbsp)
-#endif  /* _OPENMP */
+#endif  /* _OPENMP && AE_BP_TLS */
 #endif
 
 /* 摊开给线程：主机 NT=1、T0=0，就是原来那一条一条的串行。 */

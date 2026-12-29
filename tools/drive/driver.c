@@ -27,9 +27,18 @@
 #include <windows.h>
 #include <io.h>
 #define SLEEP_MS(x) Sleep(x)
+#define NOW_MS() ((unsigned long long)GetTickCount64())
 #else
 #include <unistd.h>
+#include <time.h>
 #define SLEEP_MS(x) usleep((x) * 1000)
+static unsigned long long NOW_MS(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000ull + (unsigned long long)ts.tv_nsec / 1000000ull;
+}
 #endif
 
 #include "shape.h"   /* 形状档：BP_VOCAB / BP_EMB 等从这里取，不再靠命令行 -D 传 */
@@ -303,6 +312,83 @@ static mem_u32 g_think_budget = 24;
 static int g_force_mood = -1;
 /* 动作头接管比例：0 全听 skill，1 全听动作头。 */
 static double g_act_mix = 0.0;
+
+/*
+ * 增长：只长"能落盘的那一格"。
+ *
+ * 判据用撞树率。撞树是"看见了却没躲开"，是动作头容量不够唯一能直接看见的
+ * 证据——别的信号（奖励多少、走得远近）都掺着林子这一趟的运气。一个窗口
+ * （CAPW_WIN 拍）里撞够 CAPW_HIT 次，就加一位专家。
+ *
+ * 新专家从当前那位复制出来，加进去那一拍输出不变（函数保持），不是推倒重来；
+ * 长完冷却 CAPW_COOL 拍，防着刚长一位又立刻再长。
+ *
+ * 为什么只加专家、不加基：专家表整张落在 <主件>.exps 里，长了几位就装回来
+ * 几位，留得住；基的系数（act_uw / act_eua）不在任何器官文件里，加了重启就
+ * 丢，那是长着玩。要加基得先扩器官格式，不在这里顺手做。
+ */
+#define CAPW_WIN    1200u
+#define CAPW_HIT    6u
+#define CAPW_COOL   6000u
+#define CAPW_MAXEXP 4u
+
+struct capw {
+    mem_u32 on;     /* 1 才长；ACT_GROW=0 关掉 */
+    mem_u32 win;    /* 一个窗口多少拍（ACT_GWIN 可改） */
+    mem_u32 hit;    /* 窗口内撞够几次算"躲不开"（ACT_GHIT 可改） */
+    mem_u32 from;   /* 本窗口起于哪一拍 */
+    mem_u32 seen;   /* 上一窗口末尾的累计撞树数 */
+    mem_u32 last;   /* 上一次增长发生在哪一拍 */
+    mem_u32 grew;   /* 一共长了几位；0 表示还没长过 */
+    mem_u32 quiet;  /* 到顶之后那句"先不再长"只报一次 */
+};
+static struct capw g_cw;
+
+static void cap_tick(struct rig *g)
+{
+    mem_u32 now = g->steps;
+    mem_u32 dh;
+    mem_u32 e;
+
+    if (!g_cw.on)
+        return;
+    /* 步数或撞树计数被复位过（--bench 每轮清一次）：本窗口作废，重挂。 */
+    if (now < g_cw.from || g->hits < g_cw.seen) {
+        g_cw.from = now;
+        g_cw.seen = g->hits;
+        return;
+    }
+    if (now - g_cw.from < g_cw.win)
+        return;
+
+    dh = g->hits - g_cw.seen;
+    g_cw.seen = g->hits;
+    g_cw.from = now;
+    if (dh < g_cw.hit)
+        return;
+    if (g_cw.grew != 0u && now - g_cw.last < CAPW_COOL)
+        return;
+
+    e = act_experts();
+    if (e >= CAPW_MAXEXP) {
+        if (!g_cw.quiet) {
+            g_cw.quiet = 1u;
+            fprintf(stderr, "capw: 专家已到 %u 位，这一段仍撞 %u 次；先不再长\n",
+                    e, dh);
+        }
+        return;
+    }
+    act_grow_to(e + 1u);
+    if (act_experts() > e) {
+        g_cw.last = now;
+        g_cw.grew++;
+        fprintf(stderr, "capw: %u 拍撞 %u 次 -> 专家 %u 长到 %u；"
+                        "动作头 %u 个数，专家表 %u 个数\n",
+                g_cw.win, dh, e, act_experts(),
+                (unsigned)((mem_u32)act_width() * act_nin_of() + act_width()),
+                (unsigned)(act_experts() * act_expert_rec()));
+    }
+}
 
 /*
  * 器官指纹：把当前动作头的权值与偏置扫一遍卷成一个数，只读不改。
@@ -716,6 +802,17 @@ static void state_load(struct rig *g)
          * 装进来之后行为核仍是初值、器官照常按派生名读——"一份权重几个器官"
          * 就是这种装法，不需要第二份权重。
          */
+        {
+            /*
+             * 只前向的两件事，都必须在 bp_set 之前定死：
+             * 一是不建那 990 MB 梯度块（driver 从不反向，建了只是白占内存）；
+             * 二是权重就位后要建转置表，行为侧每拍只读一遍权重。顺序反了
+             * 就先按全量分配、转置也建在初值上。
+             */
+            void bp_forward_init_std(void);
+
+            bp_forward_init_std();
+        }
         if (bp_set(g_blob, (mem_u32)sz)) {
             g_bpt = 1;
             fprintf(stderr, "state: %s 是语言主件（BPRT）%ld B，语言权重已装；"
@@ -798,24 +895,29 @@ sides:
     }
     mem_side(side, sizeof side, g_state, MEM_SIDE_RIG);
     f = fopen(side, "r");
-    if (!f)
-        return;
-    if (fscanf(f, "%lf %lf %lf %lf %u %u %u", &g->x, &g->z, &g->head,
-               &g->speed, &g->steps, &g->hits, &g->outs) != 7) {
-        fprintf(stderr, "state: %s unreadable, pose left at the origin\n", side);
+    /*
+     * .rig 只是"走到哪、朝哪、还剩多远"的一份位置快照。它缺了，位置从原点
+     * 重挑一段就是；但动作头、评分权重、专家表、价值头是各自独立的器官，
+     * 不该因为这一份不在就全部不读——原来这里一句 return，把后面四份整个
+     * 挡在门外，等于"少一个位置文件，五个器官一起不装"。
+     */
+    if (!f) {
+        fprintf(stderr, "state: 没有 %s，位置从原点重挑；其余器官照读\n", side);
+    } else {
+        if (fscanf(f, "%lf %lf %lf %lf %u %u %u", &g->x, &g->z, &g->head,
+                   &g->speed, &g->steps, &g->hits, &g->outs) != 7) {
+            fprintf(stderr, "state: %s unreadable, pose left at the origin\n", side);
+        } else if (fscanf(f, "%lf %lf %u %u %u %u", &tx, &tz, &g->roam.have,
+                          &g->roam.leg, &g->roam.taps, &g->roam.turns) == 6) {
+            /* 老的一行只有七项：那时还没存目标，读不到就让它自己重新挑一段。 */
+            g->roam.tx = (mem_fx)tx;
+            g->roam.tz = (mem_fx)tz;
+            /* 再往后一项是够到过几次：奖励是攒下来的东西，跟着人走。 */
+            if (fscanf(f, "%u", &g->rewards) != 1)
+                g->rewards = 0;
+        }
         fclose(f);
-        return;
     }
-    /* 老的一行只有七项：那时还没存目标，读不到就让它自己重新挑一段。 */
-    if (fscanf(f, "%lf %lf %u %u %u %u", &tx, &tz, &g->roam.have, &g->roam.leg,
-               &g->roam.taps, &g->roam.turns) == 6) {
-        g->roam.tx = (mem_fx)tx;
-        g->roam.tz = (mem_fx)tz;
-        /* 再往后一项是够到过几次：奖励是攒下来的东西，跟着人走。 */
-        if (fscanf(f, "%u", &g->rewards) != 1)
-            g->rewards = 0;
-    }
-    fclose(f);
 
     /* 评分权重：读得到就接着学。读不到就留在原表上，不算错。 */
     mem_side(side, sizeof side, g_state, MEM_SIDE_W);
@@ -1155,6 +1257,19 @@ static void rig_init(struct rig *g)
             if (td)
                 act_set_td((mem_u32)atoi(td));
         }
+        /*
+         * 增长判据的开关：默认开（在线训练本来就该按不足长），ACT_GROW=0 关。
+         * 窗口起点按当前步数挂，不从零起——读回来的旧个体不该一开机就长。
+         */
+        g_cw.on = getenv("ACT_GROW") ? (mem_u32)atoi(getenv("ACT_GROW")) : 1u;
+        g_cw.win = getenv("ACT_GWIN") ? (mem_u32)atoi(getenv("ACT_GWIN")) : CAPW_WIN;
+        g_cw.hit = getenv("ACT_GHIT") ? (mem_u32)atoi(getenv("ACT_GHIT")) : CAPW_HIT;
+        if (g_cw.win == 0u)
+            g_cw.win = CAPW_WIN;      /* 窗口为 0 会永远不判，退回缺省 */
+        if (g_cw.hit == 0u)
+            g_cw.hit = CAPW_HIT;
+        g_cw.from = g->steps;
+        g_cw.seen = g->hits;
     }
     settle(g);
     /* 存档里那个目标早就没意义了，开机踩第一步就重挑，别让它按旧目标顶上去。 */
@@ -1609,6 +1724,8 @@ static void rig_step(struct rig *g, struct mem_report *rep)
     g->pose.x = (mem_fx)(g->x * 65536.0);
     g->pose.z = (mem_fx)(g->z * 65536.0);
     g->steps++;
+    /* 每拍末尾过一遍增长判据：撞得多了就长一格，长完要落盘（sides_save 那一路）。 */
+    cap_tick(g);
 
     /* 前 20 次避障打一行：石头在哪一侧、打多少方向、增益被压到多少。 */
     if (!g_quiet && (g->out.gain < MEM_FX_ONE || g->out.blocked) && g->avoid_prints < 20u) {
@@ -1974,6 +2091,18 @@ mem_u32 bp_steps(void);
 static void lang_restore_trained(void)
 {
     mem_u32 off = 0, len = 0;
+
+    /*
+     * 主件是 BPRT：整份权重在 state_load 里已经由 bp_set 装进来了。段 1 的
+     * WBK1 子头、段 4 的词汇表，都是 MCPK 旧容器的分段办法；拿它去 BPRT 上
+     * 找，只会找不到，然后报一句"两段都没有可用的语言权重"——明明装着。
+     * 换容器不该把"已装"变成误报，所以这里先认容器再谈分段。
+     */
+    if (g_bpt) {
+        fprintf(stderr, "语言核：主件是 BPRT，权重已随主件装好（步 %u）\n",
+                (unsigned)bp_steps());
+        return;
+    }
 
     if (!g_blob || !g_blob_cap) {
         fprintf(stderr, "语言核：主件没读进来，用现初始化的权重\n");
@@ -2446,6 +2575,8 @@ static int run_serve(void)
     fflush(stdout);
 
     for (;;) {
+        unsigned long long t_pace = NOW_MS();
+
         drain_cmd_sock(&g);
         rig_step(&g, &rep);
         /* 无限思考环：每一拍先喂世界，再让它往下想固定步数，永不停。
@@ -2620,7 +2751,18 @@ static int run_serve(void)
             state_save(&g);
         if (g_stop)
             break;
-        SLEEP_MS(100);
+        /*
+         * 节拍补足，而不是每拍固定再睡 100 ms。
+         * 设计是 10 拍/秒：一拍该占 100 ms。原来无条件 Sleep(100)，于是
+         * "算 88 ms + 睡 100 ms" 变成 188 ms 一拍，五拍/秒——主机越快越快不了。
+         * 现在只补到 100 ms 为止；某拍真超过 100 ms 就不再睡，跑满算力。
+         */
+        {
+            unsigned long long spent = NOW_MS() - t_pace;
+
+            if (spent < 100ull)
+                SLEEP_MS((int)(100ull - spent));
+        }
     }
     state_save(&g);
     fprintf(stderr, "actfp: end steps=%u cr=%u fp=%08x%s\n", act_steps(), act_cr_n,

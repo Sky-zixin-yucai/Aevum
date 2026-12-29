@@ -94,7 +94,10 @@ function Build-Driver {
     if ($Shape -eq 'gpt2') { $defs += "-DAEVUM_SHAPE_GPT2"; $tag = 'gpt2' }
     elseif ($Wide) { $defs += $shapeDefs; $tag = 'wide' }
     else { $defs += "-DAEVUM_SHAPE_LEGACY"; $tag = 'default' }
-    & $Gcc -O2 -std=c99 -Wall -Isrc/kernel/common/memoria -Isrc/kernel/common/skill `
+    # -fopenmp：语言核前向里的 bs_mm 按行并行，行为侧每拍都要过一遍这份前向。
+    # 不带它，那些 #pragma omp 会被整体忽略，整份前向退化成单线程。
+    # -O3：矩阵乘的内层要向量化，-O2 只做标量版，差两三倍。
+    & $Gcc -O3 -std=c99 -Wall -fopenmp -Isrc/kernel/common/memoria -Isrc/kernel/common/skill `
         -Itools/probe `
         @defs @kernelSources -lm -lws2_32 -o build\driver.exe
     if ($LASTEXITCODE -ne 0) { throw "编核失败，退出码 $LASTEXITCODE" }
@@ -179,7 +182,8 @@ function Build-Bpe {
 # chat_talk.py 会按 .state 的 magic 自己挑它。
 function Build-Standard {
     New-Item -ItemType Directory -Force -Path build | Out-Null
-    $defs = @("-fopenmp") + $stdDefs
+    # -DAE_BP_TLS：训练批那几个批次梯度缓存必须按线程私有，不能共享。
+    $defs = @("-fopenmp", "-DAE_BP_TLS") + $stdDefs
     # 源码分两处：语言侧在 tools\std、容器侧在 tools\state；同一份 lang.c，编法一样。
     foreach ($grp in @(@('std', @('std_train', 'std_say', 'std_export', 'std_check', 'std_chat')),
                        @('state', @('state_peek')))) {
