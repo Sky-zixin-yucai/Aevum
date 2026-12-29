@@ -709,6 +709,86 @@ sides_save:
     }
 }
 
+/*
+ * 权重单元的生长。
+ *
+ * 原版在 fortuna 的 cognition.c 里：density 连续 60 s < 0.61，或读出 drift
+ * 连续 30 s > 0.35，到 MEM_UNITS_MAX 就静默。那次"主干收成一个环"把它搬进
+ * memoria_task.c 时丢了，只剩 ring.c 里 mem_grow_unit 本体没人调。
+ *
+ * 这里接回去，用的是同一个信号、同一个阈值：核每拍在 mem_report 里自己
+ * 报 density（branch balance，0..1），低于 0.61 说明这条分支已经被一个
+ * 视角占满、别的分支分不到份额——这时加一格去相关的孪生（mem_grow_unit
+ * 复制 unit 0、子网顺序转一位、给 1% 份额），旧 unit 一个字不动，读出只是
+ * 多一个看同一份权重的视角。drift 那条不接：现在 plasticity 的 drift 一直
+ * 报 0（没人算它），拿它当判据等于永远不触发。
+ *
+ * 拍率设计是 10 拍/秒，所以 600 拍就是原版那 60 秒。到顶静默，长过之后
+ * 冷却一段，别连着长。三个数在这里，要改只改这里。
+ */
+#define GROW_DENSITY_MIN 0.61f
+#define GROW_HOLD 600u
+#define GROW_COOL 4000u
+
+static mem_u32 g_grow_run;    /* density 已经连续低了几拍 */
+static mem_u32 g_grow_cool;   /* 还要冷却几拍 */
+static mem_u32 g_grow_dbg;    /* 读数用的计数 */
+static int g_grow_off;        /* --nogrow 关掉 */
+static int g_grow_now;        /* --grow 起来先手动长一格 */
+
+static void grow_watch(const struct rig *g)
+{
+    const struct mem_report *rep;
+    double den;
+
+    if (g_grow_off)
+        return;
+    if (mem_units() >= mem_units_max())
+        return;
+    if (g_grow_cool) {
+        g_grow_cool--;
+        return;
+    }
+    rep = mem_last_report();
+    den = rep ? (double)rep->density / (double)MEM_FX_ONE : 1.0;
+    /* 每 600 拍报一次读数：判据离门槛多远，不用猜。 */
+    if (++g_grow_dbg >= GROW_HOLD) {
+        g_grow_dbg = 0u;
+        fprintf(stderr, "grow: density %.2f（门槛 %.2f，units %u/%u）\n",
+                den, (double)GROW_DENSITY_MIN, mem_units(), mem_units_max());
+    }
+    if (den >= (double)GROW_DENSITY_MIN) {
+        g_grow_run = 0u;
+        return;
+    }
+    if (++g_grow_run < GROW_HOLD) {
+        /* 刚掉到阈值以下时打一行：判据到底会不会被走到，一眼能看出来。 */
+        if (g_grow_run == 1u)
+            fprintf(stderr, "grow: density 掉到 %.2f（门槛 %.2f），开始计拍\n",
+                    den, (double)GROW_DENSITY_MIN);
+        return;
+    }
+    g_grow_run = 0u;
+    {
+        int nu = mem_grow_unit();
+
+        if (nu < 0) {
+            /* 到顶了。原版到顶也静默，这里留一行日志，只在第一次报。 */
+            if (!g_grow_cool)
+                fprintf(stderr, "grow: 已到 %u 格上限，不再长\n",
+                        mem_units_max());
+            g_grow_cool = GROW_COOL;
+            return;
+        }
+        g_grow_cool = GROW_COOL;
+        fprintf(stderr, "grow: units -> %d（density 连续 %.0f 拍 < %.2f），"
+                        "旧格权重不动\n", nu, (double)GROW_HOLD,
+                (double)GROW_DENSITY_MIN);
+        /* 长完立刻落盘：进程一退不能白长，这一格必须在主件里。 */
+        state_save(g);
+    }
+}
+
 static void lang_restore_trained(void);
 
 /* 主件（BPRT）由 lang.c 装。state_load 在它上面，先给个原型。 */
@@ -2542,6 +2622,22 @@ static int run_serve(void)
 
     place_forest();
     rig_init(&g);
+    /*
+     * 原版的手动口：内核那边是 SYS_MIND_GROW + shell "mind grow"。这里是
+     * --grow：起来先长一格再照常跑，好验证"长出来的那一格确实带得走"。
+     */
+    if (g_grow_now) {
+        int nu = mem_grow_unit();
+
+        if (nu < 0)
+            fprintf(stderr, "grow: 已到 %u 格上限，没长\n", mem_units_max());
+        else {
+            fprintf(stderr, "grow: 手动长到 %d 格，立刻落盘（写前 mem_units=%u）\n",
+                    nu, mem_units());
+            state_save(&g);
+            fprintf(stderr, "grow: 落盘后 mem_units=%u\n", mem_units());
+        }
+    }
     cmd_sock_open();
     signal(SIGINT, on_stop);
     signal(SIGTERM, on_stop);
@@ -2719,6 +2815,7 @@ static int run_serve(void)
          */
         if (g.dead)
             reset_run(&g, 0.0, 0.0, 0.0);
+        grow_watch(&g);
         /* 每两秒把 mindset 和它换来的动作配在一起打一行：看标签和动作对不对得上。 */
         if (g.steps % 20u == 0u)
             fprintf(stderr, "tick mood=%s v=%.2f thr=%.2f steer=%.2f arr=%u rw=%u prog=%.3f credit=%u npcl=%u act=%u drift=%.4f\n",
@@ -2775,6 +2872,10 @@ int main(int argc, char **argv)
             fast = (unsigned int)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--state") == 0 && i + 1 < argc) {
             snprintf(g_state, sizeof g_state, "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--nogrow") == 0) {
+            g_grow_off = 1;
+        } else if (strcmp(argv[i], "--grow") == 0) {
+            g_grow_now = 1;
         } else if (strcmp(argv[i], "--no-bracket") == 0) {
             /* 摘夹子：倒车回到 VREV，跟没戴过一样。想对照就这一行。 */
             vrev_used = VREV;
