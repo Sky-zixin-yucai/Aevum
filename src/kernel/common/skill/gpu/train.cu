@@ -33,6 +33,9 @@
  */
 __device__ int g_out2 = 0;
 __global__ void k_setout2(int v) { g_out2 = v; }
+/* 诊断口：AECK 打开时让 k_run 报一次自己的取窗段，用来判断"批里到底跑没跑"。 */
+__device__ int g_ck = 0;
+__global__ void k_setck(int v) { g_ck = v; }
 
 /*
  * 一本梯度账的布局：前面 sizeof(struct bp_dev_gr)（十二个指针）是"目录"，
@@ -243,7 +246,7 @@ static __device__ void st_move(struct bp_dev_st *d, const struct bp_dev_st *s)
  * 全部样本跑完后，块尾把账本各自求一个和，原子加进 chk——用来和 CPU 对拍。
  * fwd_only 为真时只跑前向，那是量吞吐的路径。
  */
-__global__ void __launch_bounds__(256, 2)
+__global__ void __launch_bounds__(256, 1)
 k_run(const unsigned short *ctxs, const unsigned int *tgts,
       int n, int *loss, mem_i64 *chk, int fwd_only, double *lps)
 {
@@ -252,38 +255,37 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
 
     __shared__ int s_gok;
 
-    for (s = bp_first(n, &bp_end, &bp_step); s < bp_end; s += bp_step) {
+    s = bp_first(n, &bp_end, &bp_step);
+    if (g_ck != 0 && blockIdx.x == 0 && threadIdx.x == 0) {
+        printf("RUN n=%d first=%d end=%d step=%d tile=%d nsh=%d gx=%d slot=%d "
+               "hid=%d emb=%d out=%d in=%d ctx=%d cvt=%d\n",
+               n, s, bp_end, bp_step, (int)BP_TILE, (int)g_k_nsh,
+               (int)gridDim.x, (int)bp_slot(), (int)BP_HID, (int)BP_EMB,
+               (int)BP_OUT, (int)BP_IN, (int)BP_CTX, (int)ATT_TAIL);
+    }
+    for (; s < bp_end; s += bp_step) {
         int nt = (bp_end - s) < BP_TILE ? (bp_end - s) : BP_TILE;
         int t;
 
-        /* 一块 BP_TILE 窗共读一遍权重，搬运摊薄 BP_TILE 倍。 */
-        pp_run_batch(ctxs + (size_t)s * BP_CTX, nt);
+        /* 逐窗跑：共享内存只要一窗（BP_IN 个 int）。
+         * 批版 NT=BP_TILE 要 8 窗共 193 KB，超过本机 sharedMemPerBlockOptin
+         * （101376 B），内核 launch 直接 invalid argument、一步都没算过——这才
+         * 是"损失恒 0、权重不动"的真因。批内并行先让位给"能跑"。 */
+        for (t = 0; t < nt; t++)
+            pp_batch_t<1>(ctxs + (size_t)(s + t) * BP_CTX, t);
         if (fwd_only == 1)
             continue;
-        if (nt == BP_TILE) {
-            pp_grad_batch<BP_TILE>(tgts + s, loss != NULL ? loss + s : NULL,
-                                   NULL, lps != NULL ? lps + s : NULL, 0);
+        for (t = 0; t < nt; t++) {
+            pp_grad_batch<1>(tgts + s + t,
+                             loss != NULL ? loss + s + t : NULL, NULL,
+                             lps != NULL ? lps + s + t : NULL, t);
             if (fwd_only != 2) {
                 if (g_out2)
-                    trim_dlog(tgts + s, nt, 0);
+                    trim_dlog(tgts + s + t, 1, t);
                 if (g_spk > 0)
-                    pp_back_sp<BP_TILE>(0, tgts + s);
+                    pp_back_sp<1>(t, tgts + s + t);
                 else
-                    pp_back_batch<BP_TILE>(0);
-            }
-        } else {
-            for (t = 0; t < nt; t++) {
-                pp_grad_batch<1>(tgts + s + t,
-                                 loss != NULL ? loss + s + t : NULL, NULL,
-                                 lps != NULL ? lps + s + t : NULL, t);
-                if (fwd_only != 2) {
-                    if (g_out2)
-                        trim_dlog(tgts + s + t, 1, t);
-                    if (g_spk > 0)
-                        pp_back_sp<1>(t, tgts + s + t);
-                    else
-                        pp_back_batch<1>(t);
-                }
+                    pp_back_batch<1>(t);
             }
         }
         /* 连接项：见文件头 g_conn 的注释。只在本块反传之后累账，不进前向。 */
@@ -409,7 +411,7 @@ k_run(const unsigned short *ctxs, const unsigned int *tgts,
  */
 __device__ unsigned int g_cnt[AE_VOCAB_MAX];
 
-__global__ void __launch_bounds__(256, 2)
+__global__ void __launch_bounds__(256, 1)
 k_hebb(const unsigned short *ctxs, const unsigned int *tgts, int n,
        int *loss, mem_i32 lr)
 {
@@ -473,7 +475,7 @@ k_hebb(const unsigned short *ctxs, const unsigned int *tgts, int n,
  */
 #define BP_SK 32
 
-__global__ void __launch_bounds__(256, 2)
+__global__ void __launch_bounds__(256, 1)
 k_deep(const unsigned short *ctxs, const unsigned int *tgts, int n,
        int *loss, mem_i32 lr, mem_i32 lw, int nk)
 {
@@ -591,7 +593,7 @@ k_deep(const unsigned short *ctxs, const unsigned int *tgts, int n,
  * 每窗约 nk*400 + 1024 次，nk=8 时 4 千次，比全量反向的 145 万参数少三个量级。
  * 跳过 cf/cvk 支路（近似），实测轨迹见 docs/learn-step.md。
  */
-__global__ void __launch_bounds__(256, 2)
+__global__ void __launch_bounds__(256, 1)
 k_emb(const unsigned short *ctxs, const unsigned int *tgts, int n,
       int *loss, mem_i32 lr, int nk, mem_i32 le)
 {
@@ -3551,6 +3553,7 @@ int main(int argc, char **argv)
     int is_train;
     int is_learn;
     int shb;                /* 每窗 BP_IN 份 px/din + 位图与并集表；BP_* 是运行时量，下面才够算 */
+    int shb_run;            /* k_run 逐窗跑，共享只要一窗；批版的 193 KB 本机装不下 */
     int is_eval;
     side_mom sm;            /* 主件八张动量表的地址清单（旁路 mom.bin 用） */
     void *ce_ptr = NULL;    /* 连接账设备地址（旁路 connce.bin 用） */
@@ -3569,12 +3572,35 @@ int main(int argc, char **argv)
                 bp_dev_st_bytes(), bp_dev_gr_bytes(),
                 bp_dev_tf_bytes(), bp_dev_tf_lflt());
     shb = (BP_TILE * BP_IN + (BP_HID / 32 + 1) + BP_TILE * BP_SK) * (int)sizeof(int);
+    /* k_run 现在逐窗跑（NT=1）：sdin 一窗 BP_IN，位图 BP_HID/32+1，并集表
+     * BP_TILE*BP_SK（pp_back_sp 按上限开表）。按批版算出来的 193 KB 超过本机
+     * sharedMemPerBlockOptin=101376 B，内核 launch 直接 invalid argument。 */
+    shb_run = (BP_IN + (BP_HID / 32 + 1) + BP_TILE * BP_SK) * (int)sizeof(int);
+    if (getenv("AECK") != NULL) {
+        cudaDeviceProp pr;
+        cudaError_t pe = cudaGetDeviceProperties(&pr, 0);
+
+        fprintf(stderr,
+                "DEV props=%s optin=%zu perSM=%zu perBlk=%zu shb=%d sm=%d.%d\n",
+                cudaGetErrorString(pe), (size_t)pr.sharedMemPerBlockOptin,
+                (size_t)pr.sharedMemPerMultiprocessor,
+                (size_t)pr.sharedMemPerBlock, shb, pr.major, pr.minor);
+        fflush(stderr);
+    }
     if (shb > 48 * 1024) {
         /* BP_TILE 16 时每块要 64 KB 动态共享，超过静态 48 KB 上限，得显式放开。 */
-        cudaFuncSetAttribute(k_run, cudaFuncAttributeMaxDynamicSharedMemorySize, shb);
-        cudaFuncSetAttribute(k_hebb, cudaFuncAttributeMaxDynamicSharedMemorySize, shb);
-        cudaFuncSetAttribute(k_deep, cudaFuncAttributeMaxDynamicSharedMemorySize, shb);
-        cudaFuncSetAttribute(k_emb, cudaFuncAttributeMaxDynamicSharedMemorySize, shb);
+        cudaError_t f1, f2, f3, f4;
+
+        f1 = cudaFuncSetAttribute(k_run, cudaFuncAttributeMaxDynamicSharedMemorySize, shb_run);
+        f2 = cudaFuncSetAttribute(k_hebb, cudaFuncAttributeMaxDynamicSharedMemorySize, shb);
+        f3 = cudaFuncSetAttribute(k_deep, cudaFuncAttributeMaxDynamicSharedMemorySize, shb);
+        f4 = cudaFuncSetAttribute(k_emb, cudaFuncAttributeMaxDynamicSharedMemorySize, shb);
+        if (getenv("AECK") != NULL) {
+            fprintf(stderr, "SETATTR run=%s hebb=%s deep=%s emb=%s\n",
+                    cudaGetErrorString(f1), cudaGetErrorString(f2),
+                    cudaGetErrorString(f3), cudaGetErrorString(f4));
+            fflush(stderr);
+        }
     }
     long total = 0;
     long long base_step = 0;   /* 续训起点步数：只用于学习率与落盘 step */
@@ -3998,6 +4024,7 @@ int main(int argc, char **argv)
 #endif
     k_set<<<1, 1>>>(net, dst, dgr, dled, dbst,
                     slot_cnt, nblk, slot_cnt * BP_TILE);
+    k_setck<<<1, 1>>>(getenv("AECK") != NULL ? 1 : 0);
     if (getenv("AECK") != NULL) {
         cudaError_t ce = cudaDeviceSynchronize();
 
@@ -4478,7 +4505,20 @@ int main(int argc, char **argv)
             /* 每批先把损失槽清零：不清的话，这一批没写到的槽会留着上一批（甚至
              * 第一批）的旧值，累加出来的"平均损失"就永远停在开局那个数上。 */
             cudaMemsetAsync(dloss, 0, (size_t)bt * 4);
-            k_run<<<grid, block, shb>>>( dctx, dtgt, bt, dloss, NULL, 0, dlp);
+            k_run<<<grid, block, shb_run>>>( dctx, dtgt, bt, dloss, NULL, 0, dlp);
+            if (getenv("AECK") != NULL) {
+                cudaError_t le = cudaGetLastError();
+                cudaError_t se;
+                int probe[2] = {0, 0};
+
+                se = cudaDeviceSynchronize();
+                cudaMemcpy(probe, dloss, 8, cudaMemcpyDeviceToHost);
+                fprintf(stderr,
+                        "CK launch=%s sync=%s loss0=%d loss1=%d\n",
+                        cudaGetErrorString(le), cudaGetErrorString(se), probe[0],
+                        probe[1]);
+                fflush(stderr);
+            }
             if (getenv("AECK") != NULL) {
                 cudaError_t ce = cudaDeviceSynchronize();
 
@@ -4489,6 +4529,23 @@ int main(int argc, char **argv)
                     return 1;
             }
             cudaMemcpy(hloss, dloss, (size_t)bt * 4, cudaMemcpyDeviceToHost);
+            if (getenv("AECK") != NULL) {
+                int z = 0, kk, nz = 0;
+                double sm = 0.0;
+
+                for (kk = 0; kk < (int)bt; kk++) {
+                    if (hloss[kk] == 0.0f)
+                        z++;
+                    else {
+                        nz++;
+                        sm += (double)hloss[kk];
+                    }
+                }
+                fprintf(stderr, "CK loss bt=%d zero=%d nz=%d sum=%.4f [%.4f %.4f]\n",
+                        (int)bt, z, nz, sm, (double)hloss[0],
+                        (double)hloss[bt > 1 ? 1 : 0]);
+                fflush(stderr);
+            }
             /* 计数必须每批都加。以前写成 if (!hp_replay) nbatch++：nbatch 一到
              * 5（每次 6 批里的那一批重放）就永远满足 nbatch % 6 == 5，重放批又不
              * 加计数，于是 nbatch 永久停在 5，整段每一批都是重放批——新样本一个
@@ -5304,7 +5361,7 @@ int main(int argc, char **argv)
                                 cudaMemcpy(edtgt, ehtgt, (size_t)got4 * 4,
                                            cudaMemcpyHostToDevice);
                                 cudaMemset(edloss, 0, (size_t)got4 * 4);
-                                k_run<<<grid, block, shb>>>(edctx, edtgt, got4, edloss, NULL, 2,
+                                k_run<<<grid, block, shb_run>>>(edctx, edtgt, got4, edloss, NULL, 2,
                                                             NULL);
                                 e8 = cudaDeviceSynchronize();
                                 cudaMemcpy(ehloss, edloss, (size_t)got4 * 4,
@@ -5585,7 +5642,7 @@ int main(int argc, char **argv)
                                cudaMemcpyHostToDevice);
                     cudaMemcpy(dtgt, htgt, (size_t)got * 4, cudaMemcpyHostToDevice);
                     cudaMemsetAsync(dloss, 0, (size_t)got * 4);
-                    k_run<<<grid, block, shb>>>(dctx, dtgt, got, dloss, NULL, 2,
+                    k_run<<<grid, block, shb_run>>>(dctx, dtgt, got, dloss, NULL, 2,
                                                 NULL);
                     cudaDeviceSynchronize();
                     cudaMemcpy(hloss, dloss, (size_t)got * 4,
@@ -5857,7 +5914,7 @@ int main(int argc, char **argv)
             }
             cudaMemcpy(dctx, hctx, (size_t)bt * BP_CTX * 2, cudaMemcpyHostToDevice);
             cudaMemcpy(dtgt, htgt, (size_t)bt * 4, cudaMemcpyHostToDevice);
-            k_run<<<grid, block, shb>>>( dctx, dtgt, bt, dloss, NULL, 2, NULL);
+            k_run<<<grid, block, shb_run>>>( dctx, dtgt, bt, dloss, NULL, 2, NULL);
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 fprintf(stderr, "kernel: %s\n",
                         cudaGetErrorString(cudaGetLastError()));
@@ -5942,7 +5999,7 @@ int main(int argc, char **argv)
                         for (gbd = 0; gbd < nblk; gbd++)
                             cudaMemset((unsigned char *)dgr + (size_t)gbd * (bp_dev_gr_bytes() + BP_GR_HDR) + BP_GR_HDR, 0, bp_dev_gr_bytes());
                     }
-                    k_run<<<grid, block, shb>>>( dctx, dtgt, cnt, dloss, dchk, 0, NULL);
+                    k_run<<<grid, block, shb_run>>>( dctx, dtgt, cnt, dloss, dchk, 0, NULL);
                     if (cudaDeviceSynchronize() != cudaSuccess) {
                         fprintf(stderr, "kernel: %s\n",
                                 cudaGetErrorString(cudaGetLastError()));
@@ -5986,7 +6043,7 @@ int main(int argc, char **argv)
                         for (gbd = 0; gbd < nblk; gbd++)
                             cudaMemset((unsigned char *)dgr + (size_t)gbd * (bp_dev_gr_bytes() + BP_GR_HDR) + BP_GR_HDR, 0, bp_dev_gr_bytes());
                     }
-                k_run<<<grid, block, shb>>>( dctx, dtgt, cnt, dloss, dchk, 0, NULL);
+                k_run<<<grid, block, shb_run>>>( dctx, dtgt, cnt, dloss, dchk, 0, NULL);
                 if (cudaDeviceSynchronize() != cudaSuccess) {
                     fprintf(stderr, "kernel: %s\n",
                             cudaGetErrorString(cudaGetLastError()));
@@ -6029,7 +6086,7 @@ int main(int argc, char **argv)
             cudaEventCreate(&e1);
             cudaEventRecord(e0);
             for (int r = 0; r < reps; r++)
-                k_run<<<grid, block, shb>>>( dctx, dtgt, nwin, NULL, NULL, 1, NULL);
+                k_run<<<grid, block, shb_run>>>( dctx, dtgt, nwin, NULL, NULL, 1, NULL);
             cudaEventRecord(e1);
             cudaEventSynchronize(e1);
             cudaEventElapsedTime(&ms, e0, e1);
@@ -6051,7 +6108,7 @@ int main(int argc, char **argv)
         cudaEventCreate(&e0);
         cudaEventCreate(&e1);
         cudaEventRecord(e0);
-        k_run<<<grid, block, shb>>>( dctx, dtgt, nwin, dloss,
+        k_run<<<grid, block, shb_run>>>( dctx, dtgt, nwin, dloss,
                                want_grad ? dchk : NULL, 0, NULL);
         cudaEventRecord(e1);
         cudaEventSynchronize(e1);

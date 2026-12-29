@@ -4034,7 +4034,7 @@ BP_PPF void pp_run(void)
 
 #ifdef BP_DEVICE
 /* 稀疏通道索引表在动态共享内存里的起点，避开每窗 BP_IN 份 px/din。 */
-#define SPIOFF (BP_TILE * BP_IN)
+#define SPIOFF (NT * BP_IN)
 /*
  * 批前向：一块吃 BP_TILE 个窗，权重外层、窗内层。
  *
