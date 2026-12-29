@@ -53,14 +53,16 @@ function Get-AbilityPath([string]$main, [string]$ability) {
     return "$stem.$ability.state"
 }
 
-# 累计步数：完整 .state（MCPK）在头的第 16 字节；裸档在第 4 字节。
+# 累计步数：两种主件的步数都在头偏移 16 字节（MCPK v5 与 BPRT 在这一格对齐），
+# 裸档在偏移 4。只按一种容器写死，会把 BPRT 的版本号当步数读出来。
 function Get-ActStep([string]$p) {
     $fs = [System.IO.File]::OpenRead($p)
     try {
-        $b = New-Object byte[] 32
-        [void]$fs.Read($b, 0, 32)
+        $b = New-Object byte[] 96
+        $n = $fs.Read($b, 0, 96)
     } finally { $fs.Close() }
-    if ([BitConverter]::ToUInt32($b, 0) -eq 0x4B50434D) {
+    $m = [BitConverter]::ToUInt32($b, 0)
+    if ($n -ge 96 -and ($m -eq 0x4B50434D -or $m -eq 0x42505254 -or $m -eq 0x42505253)) {
         return [long][BitConverter]::ToUInt32($b, 16)
     }
     return [long][BitConverter]::ToUInt32($b, 4)
@@ -76,19 +78,34 @@ if (-not (Test-Path -LiteralPath $OutDirPath)) {
     [void](New-Item -ItemType Directory -Path $OutDirPath)
 }
 
-# 读出 MCPK 的段表：段号 → payload 起始偏移与长度。
-# 语言专家在段 4，装回时要按段核对比，不能靠“文件大小一样”判断没动过。
+# 读出主件的段表：段号 → payload 起始偏移与长度。
+#
+# 两种容器都在这里认，不另开第二条路：
+#   MCPK v5：32 字节头 + 段表（id + bytes）
+#   BPRT   ：96 字节头，没有段表。按布局给出等价的两段——段 1 权重、段 2 成熟度。
+#            语言专家（段 4）在这个容器里根本不存在：语言权重就是段 1 本身。
+#            上层按号找段 4 自然找不到，就不会误以为"有语言段可以单独训"。
 function Get-SegTable([string]$p) {
     $fs = [System.IO.File]::OpenRead($p)
     try {
-        $h = New-Object byte[] 32
-        [void]$fs.Read($h, 0, 32)
-        if ([BitConverter]::ToUInt32($h, 0) -ne 0x4B50434D) { throw "$p 不是 MCPK" }
+        $h = New-Object byte[] 96
+        $hn = $fs.Read($h, 0, 96)
+        $magic = [BitConverter]::ToUInt32($h, 0)
+        if ($magic -eq 0x42505254) {
+            $wb = [BitConverter]::ToUInt32($h, 60)
+            $mb = [BitConverter]::ToUInt32($h, 72)
+            return @(
+                [pscustomobject]@{ Id = 1; Off = 96; Len = $wb },
+                [pscustomobject]@{ Id = 2; Off = 96 + $wb; Len = $mb }
+            )
+        }
+        if ($hn -lt 32 -or $magic -ne 0x4B50434D) { throw "$p 既不是 MCPK 也不是 BPRT" }
         $bytes = [BitConverter]::ToUInt32($h, 8)
         $secs = [BitConverter]::ToUInt32($h, 24)
         $end = 32 + $bytes
         $t = @()
         $off = 32
+        [void]$fs.Seek(32, 'Begin')
         for ($i = 0; $i -lt $secs -and $off + 8 -le $end; $i++) {
             $b = New-Object byte[] 8
             [void]$fs.Read($b, 0, 8)
@@ -136,6 +153,20 @@ function Get-SegStep([string]$p, [int]$id) {
 # 能力文件是二进制的单项权重；训练只改它，不动主件的状态与可塑性。
 if ($Ability -eq 'behavior') {
     if ($Fast -le 0) { throw "行为核要 -Fast：跑多少拍" }
+    # 页面在跑时，driver 正连着同一份主件一拍一拍地学——那就是在线训练本身。
+    # 这时再起第二个实例，两个进程会抢同一份旁注（谁后写谁赢），学出来的东西
+    # 互相覆盖。所以先认有没有活的 driver：有就只报状态，不另起。
+    # 命令行里记的是调用时给的路径（可能是相对路径），所以按主件文件名认，
+    # 不按拼好的绝对路径认，否则永远匹配不上、等于没接这道门。
+    $leaf = Split-Path -Leaf $StatePath
+    $live = @(Get-CimInstance Win32_Process -Filter "Name='driver.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($leaf, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    if ($live.Count -gt 0) {
+        $ids = ($live | ForEach-Object { $_.ProcessId }) -join ', '
+        Write-Host ("页面正在跑（driver {0}），它就是在线的这一路：同一份主件、同一拍循环。" -f $ids)
+        Write-Host "不另起实例，避免两个写者抢同一份器官。进度看 build\srv.err，或直接看页面。"
+        return
+    }
     $log = Join-Path $OutDirPath 'behavior.log'
     Write-Host ("训练 {0}：行为核在线学 {1} 拍，日志 {2}" -f $StatePath, $Fast, $log)
     $prev = $ErrorActionPreference
@@ -155,6 +186,14 @@ if ($Ability -eq 'behavior') {
 $segs = Get-SegTable $StatePath
 $langSeg = @($segs | Where-Object { $_.Id -eq 4 })
 if ($langSeg.Count -eq 0) {
+    $hb = New-Object byte[] 4
+    $fs = [System.IO.File]::OpenRead($StatePath)
+    try { [void]$fs.Read($hb, 0, 4) } finally { $fs.Close() }
+    if ([BitConverter]::ToUInt32($hb, 0) -eq 0x42505254) {
+        throw ("主件是 BPRT：这个容器里没有段 4。语言权重就是权重段本身（段 1），" +
+               "不存在一份可以单独训的语言专家。行为训练走 -Ability behavior；" +
+               "段 4 那一条（含 segput 装回、段 5 学习参数）属于 MCPK 旧容器，不在主路上")
+    }
     throw "主件没有段 4（语言专家）：先用 m12mk -lang 装一次，再训"
 }
 if ($Corpus.Count -eq 0) { throw "语言能力要 -Corpus：语料片" }

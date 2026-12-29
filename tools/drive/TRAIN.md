@@ -33,6 +33,12 @@ tools\drive\train.ps1 -State build\_t\probe.state -Ability behavior -Exe build\d
 
 入口只做一件事：拼成 `--state <主件> --fast <拍数>` 并把输出写进 `build\train\behavior.log`（UTF-8）。
 
+**页面已经在跑时，不用再起一次**：那份 `driver --serve` 就是在线训练本身——它连着同一份主件一拍一拍地学、顺手把器官写回盘。这时再起第二个实例，两个写者会抢同一份 `.act/.v/.w/.rig/.exps`，谁后写谁赢。入口认得这一点：主件文件名出现在某个活着的 `driver.exe` 命令行里，就只报一句、直接返回，不另起：
+
+```
+页面正在跑（driver 106296），它就是在线的这一路：同一份主件、同一拍循环。
+```
+
 看什么：
 
 | 输出 | 意思 |
@@ -54,7 +60,7 @@ tools\drive\restart.ps1 -Build -Act 1         # 改了 driver.c，重编再起
 
 起完看 `build\srv.err` 的前几条（`restored` / `units` / `bracket`），页面在 `http://127.0.0.1:8091/forest.html`。
 
-`-Build` 会先调 `tools/build.ps1 -What driver`；driver 正在跑时覆盖会失败，`restart.ps1` 会先停它。
+`-Build` 会先调 `tools/build.ps1 -What driver`；driver 正在跑时它的 exe 被占用、链接会以 `ld returned 1 exit status` 失败，所以脚本先把旧进程停掉再编（顺序反了必然编不过）。
 
 ## 3. 语言训练（批训，写段 4）
 
@@ -67,13 +73,13 @@ tools\drive\train.ps1 -State models\aevum\aevum.state -Ability lang `
 
 `train_long.ps1` 是**离线**脚本：一段一进程、段间搬八件势能、断点续；由 `train.ps1` 调用，不直接跑——绕过它就没有段表核对与装回。
 
-**现在这条跑不起来**：`train.ps1:86` 的 `Get-SegTable` 只认 `MCPK`（`0x4B50434D`），主件已经是 BPRT（`TRPB` / `0x42505254`），一进去就抛：
+**这条路现在认两种主件，但只有 MCPK 能走完**：`Get-SegTable`、`Get-ActStep`、`Get-SegStep` 都按头里的魔数分支，BPRT（`TRPB` / `0x42505254`）不再抛 `不是 MCPK`。BPRT 没有段表，按布局给出等价两段——段 1 权重、段 2 成熟度；段 4 在这个容器里不存在，所以语言分支会明确拒绝：
 
 ```
-<主件> 不是 MCPK
+主件是 BPRT：这个容器里没有段 4。语言权重就是权重段本身（段 1）……
 ```
 
-这是容器换代留下的缝：行为分支不吃段表所以不受影响，语言分支的段表、`Get-ActStep`、装回核对全按 MCPK 写。要跑语言，先得让这三处认 BPRT 头（沿用 `bp_size/bp_get` 的头字段，不是另造解析）。
+这不是"还没接好"，是结构决定：一个权重就是一份权重，语言与行为共用它，没有可单独训的语言专家。要跑语言批训，得回到 MCPK 旧容器（`m12mk -lang` 装段 4），那条属于旧路，不在主线上。
 
 ## 4. 判据
 
@@ -90,7 +96,9 @@ tools\drive\train.ps1 -State models\aevum\aevum.state -Ability lang `
 
 | 现象 | 原因 |
 |---|---|
-| `collect2.exe: error: ld returned 1 exit status` | driver 还在跑，覆盖不了 exe；先停进程 |
-| `不是 MCPK` | 拿 BPRT 主件走了语言分支 |
+| `collect2.exe: error: ld returned 1 exit status` | driver 还在跑，覆盖不了 exe；先停进程（`restart.ps1 -Build` 已把停进程排在编译前） |
+| `主件是 BPRT：这个容器里没有段 4` | 拿 BPRT 主件走了语言分支。不是故障：这个容器没有可单独训的语言段，行为训练走 `-Ability behavior` |
+| `既不是 MCPK 也不是 BPRT` | 给的不是主件（裸权重档或半截件），换一份 `<id>.state` |
+| `词表器官 … 是 N B（tokenizer.json）；定长字面照旧从 vocab.txt 读` | 正常一行。词表只存一份 JSON，行为侧不解析它，按 `dist\corpus\bpe50257\vocab.txt` 的字面读 |
 | `models 下有 N 份主件` | 自动发现不唯一，传 `-State` 指定 |
 | 日志里中文成“鍊掕溅” | 没按 UTF-8 读原生输出；`train.ps1` 已处理 |

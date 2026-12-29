@@ -256,6 +256,16 @@ def cmd_assemble(indir, out):
     print("复核 %d 件全部一致" % len(man["files"]))
 
     main = os.path.dirname(os.path.abspath(out))
+    # 主件名是记录里的权威名：旁注是按 <主件>.act 这样派生的，主件一改名，
+    # 旁注立刻对不上号。所以输出名跟主件名不一致时按主件名落盘，而不是照
+    # 调用者给的 out 写出去、再回头检查一个不存在的路径。
+    main_name = next((n for n in man["files"] if n.endswith(".state")), None)
+    if main_name is None:
+        raise SystemExit("organ.json 里没有主件（*.state 结尾的那一件）")
+    if os.path.basename(out) != main_name:
+        print("输出名 %s 与主件名 %s 不同：按主件名写，旁注才与主件同名"
+              % (os.path.basename(out), main_name))
+        out = os.path.join(main, main_name)
     os.makedirs(main, exist_ok=True)
     for name in man["files"]:
         src = os.path.join(indir, name)

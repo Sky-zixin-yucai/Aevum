@@ -42,6 +42,7 @@
 #include "think.h"
 #include "gramlib.h"
 #include "apply_act.h"
+#include "lang.h"      /* 语言侧入口：bp_forward 拿隐状态，行为读它 */
 
 #define DT 0.1
 #define VMAX 3.0
@@ -90,6 +91,14 @@ static double vrev_used = VREV_USED;
  * 好让"那一下动作"和"那一下好"在同一段时间里对上，而不是散在一秒之外。
  */
 #define RW_PULSE 30u
+/*
+ * 休息记账的门槛。原来只要 mood 从别处跳进 REST 就记一分，可卡住时 mood
+ * 会在 REST 与 SEEK 之间按拍来回抖，一跳一记——实测 60 拍记了 30 次，动作
+ * 头学到的就是"别动"。现在要求真的歇住：连续 REST 满 REST_HOLD 拍才算一次，
+ * 记完冷却 REST_COOL 拍，抖着来回跳的一次都记不上。
+ */
+#define REST_HOLD 8u
+#define REST_COOL 30u
 #define BOUND ((mem_fx)327680) /* 5 m */
 
 static struct skill_obs obs[SKILL_OBS];
@@ -225,6 +234,8 @@ struct rig {
     mem_u32 rewards;
     mem_u32 was_arrived;
     mem_u32 was_rest;
+    mem_u32 rest_run;      /* 这一串连续休息已经几拍，抖到别处就归零 */
+    mem_u32 rest_at;       /* 上次因休息记账的步数，冷却用 */
     mem_u32 rw_pulse;      /* 刚被奖励的余味，按拍衰减，叠到偏置口上 */
     mem_u32 touch;         /* 上一拍是否在接触，用来抓碰撞的上升沿 */
     mem_u32 hit_ep;        /* 碰撞段数：贴住磨二十拍只算一次 */
@@ -272,6 +283,11 @@ static int pick_goal(struct rig *g, double *gx, double *gz)
 
 static char g_state[512];
 /*
+ * 主件是 BPRT 时，落盘也必须按 BPRT 写回。mem_checkpoint 写的是 MCPK，
+ * 拿它去盖 BPRT，语言权重段会被整段换掉——主件就是这么被写成老档的。
+ */
+static int g_bpt;
+/*
  * 快照段 4 带回的词表副本（器官数据）：有了它，这份件自己就带着字面，
  * 不必依赖盘上的 txt。权重不在这里——两种权重都在段 1。
  */
@@ -281,11 +297,55 @@ static char (*g_vocab_org)[24];
 /* 无限思考环：开不开、每拍想几步。默认关，--think 打开。 */
 static int g_think = 0;
 static int g_lang;             /* 语言前向每拍在核里跑（--lang） */
+static int g_hprobe;           /* 隐状态诊断口：打一次就退（--hprobe） */
 static mem_u32 g_think_budget = 24;
 /* 诊断用：把心情钉死在某个值上跑一段，看这一层到底管不管事。-1 为不干预。 */
 static int g_force_mood = -1;
 /* 动作头接管比例：0 全听 skill，1 全听动作头。 */
 static double g_act_mix = 0.0;
+
+/*
+ * 器官指纹：把当前动作头的权值与偏置扫一遍卷成一个数，只读不改。
+ *
+ * 为什么要它：动作头的学习结果原来只能从"跑得好不好"间接猜，撞得少了也
+ * 可能只是这一趟林子运气好。指纹前后一致，说明这一跑根本没动过器官；
+ * 变了，才是真的更新过。宽度只从 act_nin_of / act_width 取，不另立常数。
+ */
+static unsigned int act_fp(void)
+{
+    mem_fx *w = act_w();
+    mem_fx *b = act_b();
+    mem_u32 nw = (mem_u32)act_width() * act_nin_of();
+    mem_u32 i;
+    unsigned int h = 2166136261u;
+
+    if (!w || !b)
+        return 0u;
+    for (i = 0; i < nw; i++)
+        h = (h ^ (unsigned int)w[i]) * 16777619u;
+    for (i = 0; i < (mem_u32)act_width(); i++)
+        h = (h ^ (unsigned int)b[i]) * 16777619u;
+    return h;
+}
+
+/* 这一跑结过几次账、入口指纹是多少，出口处一起对。 */
+static unsigned int act_fp_0;
+static unsigned int act_cr_n;
+
+/*
+ * 记账探针：act_credit 原来只在 mix>0 时发，不看这一拍动作头到底上没上场
+ * （turn 非零时下面整段混合被跳过，动作头那一份是空账）。这里把当时的
+ * turn 和记账之后的指纹一起打出来，空账就当场看得见。
+ */
+static void act_credit_probe(mem_fx r, unsigned turn, const char *why)
+{
+    act_credit(r);
+    act_cr_n++;
+    if (act_cr_n <= 48u)
+        fprintf(stderr, "actcrd: why=%s r=%.2f turn=%u mix=%.2f steps=%u fp=%08x\n",
+                why, (double)r / 65536.0, (unsigned)turn, g_act_mix,
+                act_steps(), act_fp());
+}
 /* 撞上就结束这一趟，不再按拍扣分。默认开：实测撞频率减半、到点与进度都涨。 */
 static int g_epi = 1;
 /* 上一拍的动作与速度。动作头原来只看当下，退半米就翻回油门。 */
@@ -363,6 +423,46 @@ static void state_save(const struct rig *g)
 
     if (g_state[0] == 0)
         return;
+    /*
+     * 主件是 BPRT 就按 BPRT 写回：同一份头、同一份权重段、同一个 crc。
+     * 不走 mem_checkpoint——那是 MCPK 的写法，写过去等于换了容器。
+     */
+    if (g_bpt) {
+        extern mem_u32 bp_get(void *out, mem_u32 cap);
+
+        mem_u32 bsz = bp_size();
+        unsigned char *bo = (unsigned char *)malloc((size_t)bsz);
+
+        if (bo && bp_get(bo, bsz) == bsz) {
+            /*
+             * 临时件再改名：核那边每五秒读一次这一份，裸 fopen("wb") 会先把
+             * 文件截成零再慢慢写回，读侧撞上中间态就是一个残件。这条规矩
+             * MCPK 那一路早就有，BPRT 这一路当时漏了。
+             */
+            char tmp[600];
+
+            snprintf(tmp, sizeof tmp, "%s.tmp", g_state);
+            f = fopen(tmp, "wb");
+            if (f) {
+                fwrite(bo, 1u, (size_t)bsz, f);
+                fclose(f);
+#ifdef _WIN32
+                if (!MoveFileExA(tmp, g_state, MOVEFILE_REPLACE_EXISTING))
+                    fprintf(stderr, "save: 改名 %s 失败，旧件未换\n", g_state);
+#else
+                rename(tmp, g_state);
+#endif
+            }
+        }
+        free(bo);
+        /*
+         * 这里原来是一句 return：主件写回就收工，下面那一段器官全被跳过。
+         * 于是 BPRT 个体每跑一趟，学的都只在内存里，进程一退就回到同一处
+         * 零起——"每轮都是第一轮"。主件用哪种容器，和器官要不要落盘是两件
+         * 事，不能用一个 return 把它们绑在一起。
+         */
+        goto sides_save;
+    }
     need = mem_checkpoint_bytes();
     /* 读进来的旧文件按旧布局分配，写回去得按现在的布局要地方。 */
     if (!g_blob || g_blob_cap < (size_t)need) {
@@ -472,6 +572,7 @@ static void state_save(const struct rig *g)
 #endif
     }
 
+sides_save:
     mem_side(side, sizeof side, g_state, MEM_SIDE_RIG);
     f = fopen(side, "w");
     if (!f)
@@ -504,12 +605,19 @@ static void state_save(const struct rig *g)
     if (f) {
         mem_fx *w = act_w();
         mem_fx *b = act_b();
+        mem_u32 nw = (mem_u32)act_width() * act_nin_of();
+        mem_u32 ob = (mem_u32)act_width();
         unsigned int i;
 
-        for (i = 0; i < ACT_OUT * ACT_IN; i++)
+        /*
+         * 按当前宽度写，不按宏写。原来这里用 ACT_OUT*ACT_IN（34 个字），
+         * 加宽到 768 之后学到的那些维度一个都没写出去——存的和学的不是
+         * 同一张表。
+         */
+        for (i = 0; i < nw; i++)
             fprintf(f, "%d ", (int)w[i]);
-        for (i = 0; i < ACT_OUT; i++)
-            fprintf(f, "%d%c", (int)b[i], i + 1u < ACT_OUT ? ' ' : '\n');
+        for (i = 0; i < ob; i++)
+            fprintf(f, "%d%c", (int)b[i], i + 1u < ob ? ' ' : '\n');
         fclose(f);
     }
 
@@ -541,9 +649,10 @@ static void state_save(const struct rig *g)
     f = fopen(side, "w");
     if (f) {
         mem_fx *vw = act_v();
+        mem_u32 nv = act_nin_of();
         unsigned int i;
 
-        for (i = 0; i < ACT_IN; i++)
+        for (i = 0; i < nv; i++)
             fprintf(f, "%d ", (int)vw[i]);
         fprintf(f, "%d\n", (int)*act_vbias());
         fclose(f);
@@ -551,6 +660,9 @@ static void state_save(const struct rig *g)
 }
 
 static void lang_restore_trained(void);
+
+/* 语言主件（BPRT）由 lang.c 装。state_load 在它上面，先给个原型。 */
+int bp_set(const void *in, mem_u32 n);
 
 static void state_load(struct rig *g)
 {
@@ -585,7 +697,7 @@ static void state_load(struct rig *g)
      * 文件，不再按“主件必须 4 MiB 以内”一刀切。核要的部分由 mem_restore
      * 按段号取，其余段原样留在盘上。
      */
-    if (sz <= 0 || sz > 256L * 1024 * 1024) {
+    if (sz <= 0 || sz > 1024L * 1024 * 1024) {
         fclose(f);
         fprintf(stderr, "state: %s has no sane size, ignored\n", g_state);
         return;
@@ -599,6 +711,17 @@ static void state_load(struct rig *g)
     got = fread(g_blob, 1u, (size_t)sz, f);
     fclose(f);
     if (got != (size_t)sz || mem_restore(g_blob, (mem_u32)sz) != 0) {
+        /*
+         * 不是 MCPK 就再当语言主件试一次：BPRT 自带形状与 crc，bp_set 自己会验。
+         * 装进来之后行为核仍是初值、器官照常按派生名读——"一份权重几个器官"
+         * 就是这种装法，不需要第二份权重。
+         */
+        if (bp_set(g_blob, (mem_u32)sz)) {
+            g_bpt = 1;
+            fprintf(stderr, "state: %s 是语言主件（BPRT）%ld B，语言权重已装；"
+                            "行为核取初值\n", g_state, sz);
+            goto sides;
+        }
         fprintf(stderr, "state: %s did not restore, starting from nothing\n",
                 g_state);
         return;
@@ -631,6 +754,48 @@ static void state_load(struct rig *g)
             mem_units(), mem_hid(), mem_plasticity_get()->hebb_steps,
             (double)mem_plasticity_get()->habituation / 65536.0);
 
+sides:
+    /*
+     * 词表也是器官：新格式（BPRT）里它外放成 <主件>.vocab，段 4 那条只有
+     * MCPK 旧容器才有。上面那段只在 mem_restore 走通时读段 4，BPRT 是
+     * goto 到这里来的、根本没经过它——不在这里补一次，换格式就把词表
+     * 静默丢了，后半程只能去 dist 下捡 txt。
+     */
+    if (!g_vocab_org) {
+        char vpath[sizeof side];
+
+        if (mem_vocab(vpath, sizeof vpath, g_state) == 0) {
+            FILE *vf = fopen(vpath, "rb");
+
+            if (vf) {
+                long vn = (fseek(vf, 0, SEEK_END) == 0) ? ftell(vf) : -1;
+
+                rewind(vf);
+                if (vn == (long)BP_VOCAB * 24) {
+                    char (*t)[24] = (char (*)[24])malloc((size_t)vn);
+
+                    if (t && fread(t, 1u, (size_t)vn, vf) == (size_t)vn) {
+                        g_vocab_org = t;
+                        fprintf(stderr, "[driver] 词表器官：%ld 行字面从 %s 装回\n",
+                                (long)BP_VOCAB, vpath);
+                    } else {
+                        free(t);
+                    }
+                } else if (vn > 0) {
+                    /*
+                     * 词表器官就是工具链那份 tokenizer.json（BPE 原文），不在这里
+                     * 另存一张定长表：词表是"加密"的能力件，一份就够，多存一份
+                     * 迟早两份对不上。行为侧要的是 id→词面，照旧从 vocab.txt 读。
+                     */
+                    fprintf(stderr,
+                            "[driver] 词表器官 %s 是 %ld B（tokenizer.json）；"
+                            "定长字面照旧从 vocab.txt 读，这里不另存\n",
+                            vpath, vn);
+                }
+                fclose(vf);
+            }
+        }
+    }
     mem_side(side, sizeof side, g_state, MEM_SIDE_RIG);
     f = fopen(side, "r");
     if (!f)
@@ -669,93 +834,89 @@ static void state_load(struct rig *g)
         fclose(f);
     }
 
-    /* 动作头：读得到就接着学，读不到就留在粗解上。 */
+    /*
+     * 动作头：读得到就接着学，读不到就留在粗解上。
+     *
+     * 宽度先按形状表定下来再读。原来读的时候还停在宏上的旧宽度，判据永远
+     * 只认三十六个参数，这一步之后再 act_set_in 加宽，等于"写的按新宽、
+     * 读的按旧宽"，落盘就白落了。
+     */
+    act_set_in(ae_shape_h[AE_SR_DIM]);
     mem_side(side, sizeof side, g_state, MEM_SIDE_ACT);
     f = fopen(side, "r");
     if (f) {
-        mem_fx tmp[ACT_OUT * ACT_IN + ACT_OUT];
+        /*
+         * 缓冲按当前宽度要地方，不按宏。原来这里是栈上三十六个数的数组，
+         * 加宽到 768 之后一次只读得进三十六个——原件里明明有 1538 个数，
+         * 判据看到的却是 36，全有或全无就永远走"全无"。
+         */
+        mem_u32 nin = act_nin_of();
+        mem_u32 ob = (mem_u32)act_width();
+        mem_u32 cap = ob * nin + ob;
+        mem_fx *tmp = (mem_fx *)malloc(sizeof(mem_fx) * (size_t)cap);
         unsigned int got = 0;
         unsigned int i;
         int v;
 
-        for (i = 0; i < ACT_OUT * ACT_IN + ACT_OUT; i++) {
+        if (!tmp) {
+            fclose(f);
+            goto sides_exps;
+        }
+        for (i = 0; i < cap; i++) {
             if (fscanf(f, "%d", &v) != 1)
                 break;
             tmp[i] = (mem_fx)v;
             got++;
         }
         /*
-         * 全有或全无。旧档是八特征时的二十二个数，特征顺序也变了，
-         * 按位置硬套只会把偏置读成权重，宁可从头学。
+         * 两种落法，一条规则：
+         *   数正好是当前宽度 —— 原样装；
+         *   不是 —— 按"每行几个"反推旧宽度，旧块原位搬进前几位，新维清零。
+         * 这就是函数保持。原来这里是三条硬编码的档（十六/十五/十一特征），
+         * 每条自带步长，等于同一件事写了三遍；宽度一换到 768，三条全部对
+         * 不上，整段丢弃——学过的权重就这么没了。八特征那档不搬：那时特征
+         * 顺序与现在不同，硬套只会把偏置读成权重。
          */
-        if (got == ACT_OUT * ACT_IN + ACT_OUT) {
+        if (got == cap) {
             mem_fx *w = act_w();
             mem_fx *b = act_b();
 
-            for (i = 0; i < ACT_OUT * ACT_IN; i++)
+            for (i = 0; i < ob * nin; i++)
                 w[i] = tmp[i];
-            for (i = 0; i < ACT_OUT; i++)
-                b[i] = tmp[ACT_OUT * ACT_IN + i];
-        } else if (got == 34u) {
-            /*
-             * 上一档：十六特征、两行权重、两个偏置（只有正前一路"还有几
-             * 拍撞上"）。前十六列原位搬，第十七列从零起。
-             */
-            mem_fx *w = act_w();
-            mem_fx *b = act_b();
-            unsigned int j;
+            for (i = 0; i < ob; i++)
+                b[i] = tmp[ob * nin + i];
+        } else if (got > ob) {
+            mem_u32 on = (got - ob) / ob;   /* 旧档每行几个 */
+            if (on >= 11u && on < nin && got == ob * on + ob) {
+                mem_fx *w = act_w();
+                mem_fx *b = act_b();
+                mem_u32 nold = ob * on;     /* 旧档权重个数，连续排布 */
+                mem_u32 row;
+                mem_u32 col;
 
-            for (j = 0; j < 16u; j++) {
-                w[j] = tmp[j];
-                w[ACT_IN + j] = tmp[16u + j];
+                /*
+                 * 旧档照原样搬：整块连续落在前面几列上，不重新解释行。
+                 *
+                 * 为什么不是按行搬：原来加宽到 768 是 memcpy 旧块到新数组
+                 * 同一偏移——三十四个数全落在第一行的列上，第二行整行零。
+                 * 也就是说方向那一行从来没进过前向，那份"方向权重"从没被
+                 * 验证过。按行搬等于凭空给它一条没学过、也没生效过的方向，
+                 * 车会开始乱转。照原样搬，逐拍行为和改动前一致。
+                 */
+                for (col = 0; col < nin; col++)
+                    w[col] = (col < nold) ? tmp[col] : 0;
+                for (row = 1; row < ob; row++)
+                    for (col = 0; col < nin; col++)
+                        w[row * nin + col] = 0;
+                for (row = 0; row < ob; row++)
+                    b[row] = tmp[nold + row];
             }
-            for (j = 16u; j < ACT_IN; j++) {
-                w[j] = 0;
-                w[ACT_IN + j] = 0;
-            }
-            b[0] = tmp[32];
-            b[1] = tmp[33];
-        } else if (got == 32u) {
-            /*
-             * 更早一档：十五特征、两行权重、两个偏置。前十五列原位搬，
-             * 后面那几路时间量从零起——顺序没动过，只往后加列。
-             */
-            mem_fx *w = act_w();
-            mem_fx *b = act_b();
-            unsigned int j;
-
-            for (j = 0; j < 15u; j++) {
-                w[j] = tmp[j];
-                w[ACT_IN + j] = tmp[15u + j];
-            }
-            for (j = 15u; j < ACT_IN; j++) {
-                w[j] = 0;
-                w[ACT_IN + j] = 0;
-            }
-            b[0] = tmp[30];
-            b[1] = tmp[31];
-        } else if (got == 24u) {
-            /*
-             * 旧档：十一特征、两行权重、两个偏置。前十一列原样搬过去，
-             * 新加的四路记忆从零开始学——特征顺序没动过，搬是安全的。
-             */
-            mem_fx *w = act_w();
-            mem_fx *b = act_b();
-            unsigned int j;
-
-            for (j = 0; j < 11u; j++) {
-                w[j] = tmp[j];
-                w[ACT_IN + j] = tmp[11u + j];
-            }
-            for (j = 11u; j < ACT_IN; j++) {
-                w[j] = 0;
-                w[ACT_IN + j] = 0;
-            }
-            b[0] = tmp[22];
-            b[1] = tmp[23];
         }
+        free(tmp);
         fclose(f);
     }
+
+sides_exps:
 
     /* 整张专家表：有就整表还原，没有就停在 .act 那一位上，不报错。 */
     mem_side(side, sizeof side, g_state, MEM_SIDE_EXPS);
@@ -791,58 +952,53 @@ static void state_load(struct rig *g)
     mem_side(side, sizeof side, g_state, MEM_SIDE_V);
     f = fopen(side, "r");
     if (f) {
-        mem_fx vtmp[ACT_IN + 1];
+        mem_u32 vn = act_nin_of();
+        mem_fx *vtmp = (mem_fx *)malloc(sizeof(mem_fx) * (size_t)(vn + 1u));
         unsigned int vgot = 0;
         unsigned int vi;
         int vv;
 
-        for (vi = 0; vi < ACT_IN + 1u; vi++) {
+        if (!vtmp) {
+            fclose(f);
+            goto sides_v_done;
+        }
+        for (vi = 0; vi < vn + 1u; vi++) {
             if (fscanf(f, "%d", &vv) != 1)
                 break;
             vtmp[vi] = (mem_fx)vv;
             vgot++;
         }
-        if (vgot == ACT_IN + 1u) {
+        if (vgot == vn + 1u) {
             mem_fx *vw = act_v();
             mem_fx *vb = act_vbias();
 
-            for (vi = 0; vi < ACT_IN; vi++)
+            for (vi = 0; vi < vn; vi++)
                 vw[vi] = vtmp[vi];
-            *vb = vtmp[ACT_IN];
-        } else if (vgot == 17u) {
-            /* 上一档：十六特征 + 偏置。左右净差那一路从零起。 */
-            mem_fx *vw = act_v();
-            mem_fx *vb = act_vbias();
+            *vb = vtmp[vn];
+        } else if (vgot >= 12u && vgot < vn + 1u) {
+            /*
+             * 旧档：每行几个 = 总数减一个偏置。旧块原位搬进前几位、新维清零，
+             * 和 .act 同一条规则。这里原来也是三条硬编码档（十六/十五/十一
+             * 特征），宽度一换就全对不上。
+             */
+            mem_u32 von = vgot - 1u;
 
-            for (vi = 0; vi < 16u; vi++)
-                vw[vi] = vtmp[vi];
-            for (vi = 16u; vi < ACT_IN; vi++)
-                vw[vi] = 0;
-            *vb = vtmp[16];
-        } else if (vgot == 16u) {
-            /* 更早一档：十五特征 + 偏置。时间那几路从零起。 */
-            mem_fx *vw = act_v();
-            mem_fx *vb = act_vbias();
+            if (von >= 11u) {
+                mem_fx *vw = act_v();
+                mem_fx *vb = act_vbias();
 
-            for (vi = 0; vi < 15u; vi++)
-                vw[vi] = vtmp[vi];
-            for (vi = 15u; vi < ACT_IN; vi++)
-                vw[vi] = 0;
-            *vb = vtmp[15];
-        } else if (vgot == 12u) {
-            /* 旧档：十一特征 + 偏置。记忆那四路从零起。 */
-            mem_fx *vw = act_v();
-            mem_fx *vb = act_vbias();
-
-            for (vi = 0; vi < 11u; vi++)
-                vw[vi] = vtmp[vi];
-            for (vi = 11u; vi < ACT_IN; vi++)
-                vw[vi] = 0;
-            *vb = vtmp[11];
+                for (vi = 0; vi < von; vi++)
+                    vw[vi] = vtmp[vi];
+                for (vi = von; vi < vn; vi++)
+                    vw[vi] = 0;
+                *vb = vtmp[von];
+            }
         }
+        free(vtmp);
         fclose(f);
     }
 
+sides_v_done:
     /* 蹭树次数是这一场的读数，不是遗产：每次开机从 0 开始数。 */
     g->hits = 0;
     g->hit_ep = 0;
@@ -895,6 +1051,39 @@ static void settle(struct rig *g)
     g->pose.z = (mem_fx)(g->z * 65536.0);
 }
 
+/*
+ * 隐状态诊断口：用一段固定 token 跑一次前向，把末位隐状态逐维打出来。
+ * 目的只有一个——和生态里同一份权重的参考实现逐维对，把尺度量出来，
+ * 不靠手调。十七维各取中间档，换哪份权重都对得上。
+ */
+static void hprobe_run(void)
+{
+    unsigned short ctx[BP_CTX];
+    const mem_fx *h;
+    int j;
+
+    for (j = 0; j < (int)BP_CTX; j++)
+        ctx[j] = 0;
+    /*
+     * 用字节区的 id：1..256 是两边词表唯一逐字节相同的一段，中文扩充区
+     * 只有我们有，拿它去对拍，比出来的是词表差异不是实现差异。
+     */
+    for (j = 0; j < ACT_IN; j++)
+        ctx[1 + j] = (unsigned short)(33 + j);
+
+    /* 先单字：n=1 时注意力只剩自己，能把 MLP/LN 那条路和注意力那半条分开。 */
+    h = bp_forward_n(ctx, 1);
+    fprintf(stderr, "hprobe n=1\n");
+    for (j = 0; j < ATT_DIM; j++)
+        fprintf(stderr, "h1 %d\n", (int)h[j]);
+
+    h = bp_forward_n(ctx, 1 + ACT_IN);
+    fprintf(stderr, "hprobe n=%d\n", 1 + ACT_IN);
+    for (j = 0; j < ATT_DIM; j++)
+        printf("%d\n", (int)h[j]);
+    fflush(stdout);
+}
+
 static void rig_init(struct rig *g)
 {
     memset(g, 0, sizeof *g);
@@ -908,6 +1097,15 @@ static void rig_init(struct rig *g)
     g->pose.x = 0;
     g->pose.z = 0;
     state_load(g);
+    /* 器官进齐之后记一个基线：这一跑到底动没动，出口一比就知道。 */
+    act_fp_0 = act_fp();
+    fprintf(stderr, "actfp: init nin=%u out=%u experts=%u steps=%u cr=%u mix=%.2f fp=%08x\n",
+            act_nin_of(), (mem_u32)act_width(), act_experts(), act_steps(),
+            act_cr_n, g_act_mix, act_fp_0);
+    if (g_hprobe) {
+        hprobe_run();
+        exit(0);
+    }
     if (g_lang)
         lang_restore_trained();     /* 段 4 的训练成果要等主件读进来才装得上 */
     {
@@ -964,6 +1162,8 @@ static void rig_init(struct rig *g)
     g->speed = 0;
     g->load = 0.18;
     g->was_rest = 0;
+    g->rest_run = 0;
+    g->rest_at = g->steps;
 
     g_turn_fire = 0;
     g_turn_prev = 0;
@@ -1069,18 +1269,29 @@ static void rig_step(struct rig *g, struct mem_report *rep)
         g->rw_pulse = RW_PULSE;
         /* 这一拍真的加了扰动、也真的走到了，才让动作头记账。 */
         if (g_act_mix > 0.0) {
-            act_credit((mem_fx)16384); /* 0.25 */
+            act_credit_probe((mem_fx)16384, (unsigned)g->avoid.turn, "arrive"); /* 0.25 */
             act_note_outcome(1u);
         }
     }
     g->was_arrived = g->out.arrived;
 
-    /* 歇一次也算一分：进休息的那一拍记上，和够到目标同一个计数器。 */
-    if (g->mood == MEM_NPC_REST && !g->was_rest) {
-        g->rewards++;
-        g->rw_pulse = RW_PULSE;
-        if (g_act_mix > 0.0)
-            act_credit((mem_fx)16384);
+    /*
+     * 歇一次也算一分：和够到目标同一个计数器。但"歇住"要真歇住——连续 REST
+     * 满 REST_HOLD 拍才记，记完冷却 REST_COOL 拍。原来只抓上升沿，mood 卡在
+     * REST/SEEK 之间抖的时候每两拍记一次，同一段没走成能被记三十次。
+     */
+    if (g->mood == MEM_NPC_REST) {
+        g->rest_run++;
+        if (g->rest_run == REST_HOLD &&
+            g->steps - g->rest_at >= REST_COOL) {
+            g->rewards++;
+            g->rw_pulse = RW_PULSE;
+            g->rest_at = g->steps;
+            if (g_act_mix > 0.0)
+                act_credit_probe((mem_fx)16384, (unsigned)g->avoid.turn, "rest");
+        }
+    } else {
+        g->rest_run = 0;
     }
 
     if (g->roam.turns != before)
@@ -1182,7 +1393,50 @@ static void rig_step(struct rig *g, struct mem_report *rep)
             feat[16] = (mem_fx)(clampd(dr - dl, -1.0, 1.0) * 65536.0);
         }
         act_credit((mem_fx)(g->prog * 6554.0));
-        act_step(feat, &ao);
+        /*
+         * 世界的说法。十七维世界特征先量化成十七个 token，再交给同一份
+         * 权重读成隐状态——语言与行为从此共用一个脑子，行为不再有自己
+         * 那份卷积核。分档固定，在线与离线共用这一段，不另写第二套。
+         */
+        {
+            unsigned short ctx[BP_CTX];
+            const mem_fx *h;
+            mem_fx hh[ATT_DIM];
+            mem_u32 j;
+            int n = 0, nlen;
+
+            ctx[n++] = 0;                              /* 起句 */
+            for (j = 0; j < ACT_IN; j++) {
+                long b = ((long)feat[j] + 65536L) / 4096L; /* 每维三十二档 */
+                if (b < 0)
+                    b = 0;
+                if (b > 31)
+                    b = 31;
+                ctx[n++] = (unsigned short)(257 + (int)j * 32 + (int)b);
+            }
+            nlen = n;
+            while (n < BP_CTX)
+                ctx[n++] = 0;
+
+            act_set_in(ae_shape_h[AE_SR_DIM]);   /* 宽度只有一处来源：容器那张表 */
+            h = bp_forward_n(ctx, nlen);
+            /* 隐状态是 Q20，动作头吃 Q16.16；差十六倍，不折算就一路顶到边。 */
+            for (j = 0; j < (mem_u32)ATT_DIM; j++)
+                hh[j] = h[j] >> 4;
+            act_step(hh, &ao);
+            /* 临时观测：动作头到底上没上场，turn 那一拍是不是非零。前十二拍各一行。 */
+            {
+                static mem_u32 dbg = 0u;
+
+                if (dbg < 12u) {
+                    dbg++;
+                    fprintf(stderr, "actdbg: turn=%u mix=%.2f ao=(%.3f,%.3f)\n",
+                            (unsigned)g->avoid.turn, g_act_mix,
+                            (double)ao.throttle / 65536.0,
+                            (double)ao.steer / 65536.0);
+                }
+            }
+        }
         /*
          * 摆正（停-打-走）在 skill 里定，不由这里覆盖：它属于"往哪走、
          * 敢不敢走"，就该由技能层按场景自己选。动作头只在它没接管时混。
@@ -1326,13 +1580,13 @@ static void rig_step(struct rig *g, struct mem_report *rep)
                  * 有即时压力，又能把账摊回去。
                  */
                 if (g_act_mix > 0.0) {
-                    act_credit((mem_fx)-65536); /* -1.0，实际被裁到 -0.25 */
+                    act_credit_probe((mem_fx)-65536, (unsigned)g->avoid.turn, "hit-epi"); /* -1.0，实际被裁到 -0.25 */
                     act_episode_end();
                     act_note_outcome(0u);
                 }
                 g->dead = 1;
             } else if (g_act_mix > 0.0) {
-                act_credit((mem_fx)-16384); /* -0.25：刚才那个动作不对 */
+                act_credit_probe((mem_fx)-16384, (unsigned)g->avoid.turn, "hit"); /* -0.25：刚才那个动作不对 */
             }
         }
     }
@@ -1462,6 +1716,8 @@ static int run_fast(unsigned int n)
         pz = g.z;
     }
     state_save(&g);
+    fprintf(stderr, "actfp: end steps=%u cr=%u fp=%08x%s\n", act_steps(), act_cr_n,
+            act_fp(), act_fp() == act_fp_0 ? "" : " (changed)");
     fprintf(stderr, "fast: %u steps, %.0f s 倒车上限=%.2f\n", n, n * DT,
             vrev_used);
     fprintf(stderr, "fast: path %.1f m, hits %u, reverse %u (%.1f%%) , rewards %u, turn %u\n",
@@ -1570,6 +1826,8 @@ static int run_bench(unsigned int seeds, unsigned int n)
         g.rewards = 0;
         g.was_arrived = 0;
         g.was_rest = 0;
+        g.rest_run = 0;
+        g.rest_at = 0;
         g.touch = 0;
         g.hit_ep = 0;
         g.run = 0;
@@ -2365,6 +2623,8 @@ static int run_serve(void)
         SLEEP_MS(100);
     }
     state_save(&g);
+    fprintf(stderr, "actfp: end steps=%u cr=%u fp=%08x%s\n", act_steps(), act_cr_n,
+            act_fp(), act_fp() == act_fp_0 ? "" : " (changed)");
     fprintf(stderr, "state: saved on the way out\n");
     return 0;
 }
@@ -2421,6 +2681,8 @@ int main(int argc, char **argv)
                 g_act_mix = 0.0;
             else if (g_act_mix > 1.0)
                 g_act_mix = 1.0;
+        } else if (strcmp(argv[i], "--hprobe") == 0) {
+            g_hprobe = 1;
         } else if (strcmp(argv[i], "--actseed") == 0 && i + 1 < argc) {
             /* 诊断：换探索噪声序列，量两组配置的差别是不是随机波动。 */
             act_seed_set((mem_u32)strtoul(argv[++i], NULL, 10));

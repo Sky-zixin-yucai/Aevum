@@ -57,10 +57,13 @@ function Res([string]$p) {
 function Get-ActStep([string]$p) {
     $fs = [System.IO.File]::OpenRead($p)
     try {
-        $b = New-Object byte[] 32
-        [void]$fs.Read($b, 0, 32)
+        $b = New-Object byte[] 96
+        $n = $fs.Read($b, 0, 96)
     } finally { $fs.Close() }
-    if ([BitConverter]::ToUInt32($b, 0) -eq 0x4B50434D) { return [long][BitConverter]::ToUInt32($b, 16) }
+    $m = [BitConverter]::ToUInt32($b, 0)
+    if ($n -ge 96 -and ($m -eq 0x4B50434D -or $m -eq 0x42505254 -or $m -eq 0x42505253)) {
+        return [long][BitConverter]::ToUInt32($b, 16)
+    }
     return [long][BitConverter]::ToUInt32($b, 4)
 }
 # 步长带宽下发：定值就是三处同一个数；否则上下沿各给一个，引擎取 clamp。
