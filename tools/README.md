@@ -25,7 +25,7 @@
 | 给 `.act` 补训 / 加宽（不吃行为数据） | `probe/fit_real.c` | 手工编：`--data <文件> --model <文件>.act --dim 768 --steps N` |
 | 训语言 | `drive/train.ps1` | `-Ability lang -Exe build/train12m.exe -Corpus <片> -Holdout <片>` |
 | 造一份全新权重 | `gpu/initbig.c` | `tools/build.ps1 -What fresh` |
-| 装语言块回主件 | `gpu/langput.c` / `gpu/segput.c` | `tools/build.ps1 -What langput` |
+| 装权重段回主件 | `gpu/langput.c` / `gpu/segput.c` | `tools/build.ps1 -What langput` |
 | 看容器里到底有什么 | `state/state_peek.c`、`state/state_parts.py`、`state/state_organ.py` | `build/state_peek.exe <state>` |
 | 把 safetensors 变成本仓主件 | `state/gpt2_to_state.py` | `python tools/state/gpt2_to_state.py gpt2 <srcdir> <out.state>` |
 | 对拍 C 前向与 transformers | `compat/` 六个脚本 | 先看各自头注释，参数都是位置参数 |
@@ -56,7 +56,7 @@
 | `std_nats.c` | 只算损失不动权重 | 诊断 |
 | `std_grad.c` | 小配置中心差分梯度检查 | 在跑（`-What grad`） |
 | `bpe_test.c` | 分词器往返自测 | 在跑（`-What bpe`） |
-| `langd.c` | 语言核独立进程（一个进程一套形状） | 备用 |
+| `langd.c` | 核独立进程（一个进程一套形状） | 备用 |
 | `load_check.c` | 读别人的 safetensors，前向一次写 `logits_c.bin` | 对拍 |
 
 ### `state/` —— 容器与器官
@@ -100,9 +100,9 @@
 
 | 文件 | 作用 | 状态 |
 | --- | --- | --- |
-| `initbig.c` | 按当前档造全新语言权重，落单段 `.state` | 在跑（`-What initbig/fresh`） |
+| `initbig.c` | 按当前档造全新权重，落单段 `.state` | 在跑（`-What initbig/fresh`） |
 | `m12mk.c` | 12M 行为模型落盘（与小车同一套规则） | 在跑（`-What merge`） |
-| `langput.c` | 训练产物的语言块换进主件段 1 | 在跑（`-What langput`） |
+| `langput.c` | 训练产物的权重段换进主件段 1 | 在跑（`-What langput`） |
 | `segput.c` | 段级覆盖：只动指定段 | 在跑（语言装回） |
 | `setlearn.c` | 改段 5 的语言学习率与退火除数 | 备用 |
 | `famnew.c` | 按族规则从父族生成新个体 | 备用 |

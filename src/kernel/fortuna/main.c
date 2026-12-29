@@ -29,14 +29,14 @@
 
 /*
  * 认知核（memoria）。板上没有分片机、没有线程，所以不开 MEM_W_DYNAMIC：
- * 权重体落静态区（.bss），由链接脚本的 512 KB SRAM 装；语言网与思考环
+ * 权重体落静态区（.bss），由链接脚本的 512 KB SRAM 装；权重段与思考环
  * 由 memoria_stub.c 答成"没有"。核跑在节拍循环里，每 10 拍一步。
  */
 #include "ring.h"
 #include "score_mood.h"
 
 /*
- * 随身的那份权重：训练机存下来的行为网快照，body_s31.S 把它 incbin 进镜像。
+ * 随身的那份权重：训练机存下来的核网快照，body_s31.S 把它 incbin 进镜像。
  * 板子上没有文件系统，所以"带着走的那份个体"只能是镜像的一段。
  */
 extern const unsigned char fortuna_body_blob[];

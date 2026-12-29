@@ -36,7 +36,7 @@ void mem_rms_norm(mem_fx *v, unsigned int n, mem_fx eps);
 /*
  * 随机源。全项目只有这两条式子，状态由调用方各自持有——所以原来七处内联
  * 现在只有一份实现，而每条随机序列与改之前逐位相同。
- *   lcg_a：1664525 / 1013904223，语言核的权重初始化与注意力扰动用它。
+ *   lcg_a：1664525 / 1013904223，核的权重初始化与注意力扰动用它。
  *   lcg_b：1103515245 / 12345，动作核的探索噪声用它。
  */
 static inline mem_u32 mem_lcg_a(mem_u32 s)
@@ -52,10 +52,10 @@ static inline mem_u32 mem_lcg_b(mem_u32 s)
 /*
  * 矩阵 × 向量：全项目只有这一份。
  *
- * 原来三处各写各的：ring 的 mat_vec（Q16.16，逐项 >>16）、语言核的切片点积
+ * 原来三处各写各的：ring 的 mat_vec（Q16.16，逐项 >>16）、核的切片点积
  * （Q20，逐项 >>20）、动作核的价值头（逐项 /65536）。它们是同一件事，
  * 只是权重的定点位数不同。这里把位数做成参数 shift：
- *   Q16.16 传 MEM_FX_BITS，语言核的 Q20 传 20。
+ *   Q16.16 传 MEM_FX_BITS，核的 Q20 传 20。
  * 顺序与原写法一致——int64 累加、每项先右移、最后饱和，所以逐位不变。
  */
 void mem_linear(mem_fx *out, const mem_fx *w, const mem_fx *b,
@@ -74,7 +74,7 @@ void mem_emb_run(mem_fx *h, mem_u32 dim,
                  mem_u32 shift);
 
 /*
- * 同一个"id → 向量"的实现，按位置各写一格（不求和）。语言核的窗口摊开走这条。
+ * 同一个"id → 向量"的实现，按位置各写一格（不求和）。核的窗口摊开走这条。
  */
 void mem_emb_place(mem_fx *dst, mem_u32 width, const mem_fx *tab, mem_u32 tabw,
                    const unsigned short *ids, mem_u32 nids,

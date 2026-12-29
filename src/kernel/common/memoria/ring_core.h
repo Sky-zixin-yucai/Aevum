@@ -9,7 +9,7 @@
 /*
  * 主干的一个实例：一条固定的拍流程，所有状态都在这里。
  *
- * 语言核（bp/att）与行为核（memoria/act）不是两个模块，是同一套机制的两个
+ * 权重前向（bp/att）与核网（memoria/act）不是两个模块，是同一套机制的两个
  * head：一张定点权重表 + 一个前向 + 一个更新。这一层让它们共用同一条拍、
  * 同一个实例、同一份 .state，而不是各自被调用方拼装。
  *
@@ -75,7 +75,7 @@ struct core_in {
 
 struct core_out {
     struct mem_report mem; /* 记忆核本拍报告；没跑时清零 */
-    const mem_fx *score;   /* 语言核分数，BP_OUT 路，只读；下一拍前有效 */
+    const mem_fx *score;   /* 核分数，BP_OUT 路，只读；下一拍前有效 */
     unsigned int nscore;
     unsigned int next_word; /* 采样出的下一个字；语言环节没跑时为 0 */
     struct act_out act;     /* 动作核本拍意图 */

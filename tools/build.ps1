@@ -94,7 +94,7 @@ function Build-Driver {
     if ($Shape -eq 'gpt2') { $defs += "-DAEVUM_SHAPE_GPT2"; $tag = 'gpt2' }
     elseif ($Wide) { $defs += $shapeDefs; $tag = 'wide' }
     else { $defs += "-DAEVUM_SHAPE_LEGACY"; $tag = 'default' }
-    # -fopenmp：语言核前向里的 bs_mm 按行并行，行为侧每拍都要过一遍这份前向。
+    # -fopenmp：权重前向里的 bs_mm 按行并行，行为侧每拍都要过一遍这份前向。
     # 不带它，那些 #pragma omp 会被整体忽略，整份前向退化成单线程。
     # -O3：矩阵乘的内层要向量化，-O2 只做标量版，差两三倍。
     & $Gcc -O3 -std=c99 -Wall -fopenmp -Isrc/kernel/common/memoria -Isrc/kernel/common/skill `
@@ -161,7 +161,7 @@ function Build-Merge {
     "编好 build\m12mk.exe（把语言件装成主件的段 4：m12mk <主件> <语言件> <合并件> <steps>）"
 }
 
-# langput：把训练产物的语言块换进主件段 1（浏览器读的就是主件）。
+# langput：把训练产物的权重段换进主件段 1（浏览器读的就是主件）。
 function Build-LangPut {
     New-Item -ItemType Directory -Force -Path build | Out-Null
     & $Gcc -O2 -std=c99 -Wall tools\gpu\langput.c -o build\langput.exe

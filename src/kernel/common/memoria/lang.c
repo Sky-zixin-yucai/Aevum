@@ -616,10 +616,10 @@ static int bp_rand(void)
 /*
  * 卷积池单独一份口：只给思考环用。
  *
- * 池子就是语言核自己那一张 bpcvk（BP_HID × BPCV_N 个外层子核，
+ * 池子就是权重自己那一张 bpcvk（BP_HID × BPCV_N 个外层子核，
  * 每个子核 BPCV_W × BP_EMB 个格），初值也用同一配方 bp_rand()*2。
- * 语言核真进来以后 bp_init 拿到的就是这张，不另建第二张——这就是"统一到卷积池"。
- * 核进程里不分配语言核那一整套大表，所以这里只占 384 KB。
+ * 权重真进来以后 bp_init 拿到的就是这张，不另建第二张——这就是"统一到卷积池"。
+ * 核进程里不分配权重那一整套大表，所以这里只占 384 KB。
  */
 void bp_conv_only_init(void)
 {
@@ -6463,6 +6463,24 @@ void bps_mat_fill(unsigned char v)
 static mem_u32 bp_matbytes(void)
 {
     return bs_mat ? (mem_u32)((size_t)BS_GTOT) : 0u;
+}
+
+/*
+ * 权重段与成熟度段各有多长：容器头要记这两个数，读的人不必先拆段
+ * 就能认出这是一份什么权重的家。两个数都按"表已经立起来"之后算。
+ */
+mem_u32 bp_wbytes(void)
+{
+    if (!bs_mat)
+        bs_alloc();
+    return bp_wsize();
+}
+
+mem_u32 bp_matbytes_n(void)
+{
+    if (!bs_mat)
+        bs_alloc();
+    return bp_matbytes();
 }
 
 mem_u32 bp_size(void)

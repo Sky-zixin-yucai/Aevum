@@ -1,7 +1,7 @@
 """把 PC 训练出来的 behavior.state 压到 S31 板核的容量上。
 
-训练机按 MEM_UNITS_MAX=3 / MEM_HID_MAX=64 存快照，段 1 里的行为网是
-462,124 B；S31 的核按 MEM_UNITS_MAX=2 / MEM_HID_MAX=32 编译，行为网只有
+训练机按 MEM_UNITS_MAX=3 / MEM_HID_MAX=64 存快照，段 1 里的核网是
+462,124 B；S31 的核按 MEM_UNITS_MAX=2 / MEM_HID_MAX=32 编译，核网只有
 161,996 B。两者布局的差别只在 unit[] 里的行宽/列宽，前后的字段一模一样。
 
 所以这里做的不是训练、不是裁剪精度，只是把 active 的 32 宽重新排进 32 宽的

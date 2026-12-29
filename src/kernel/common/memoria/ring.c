@@ -1302,7 +1302,7 @@ int mem_learn_read(struct mem_learn *p, const void *src, mem_u32 len)
 /*
  * 段 1 的子头：一个模型、两种能力。
  *
- * 行为网与语言网的权重都写在这一个权重段里，不再给语言另开段 4
+ * 旧格式（MCPK）的段 1：核网在前、权重段在后，都写在这一段里，不再给权重另开段 4
  * ——段 4 只留词汇表这种"器官数据"，权重一律归段 1。
  *
  * 老件没有这个子头（段 1 的字节数正好等于 sizeof(struct mem_weights)），
@@ -1311,8 +1311,8 @@ int mem_learn_read(struct mem_learn *p, const void *src, mem_u32 len)
 struct mem_wblk {
     mem_u32 magic;
     mem_u32 version;
-    mem_u32 wbytes;   /* 行为网字节数 */
-    mem_u32 lbytes;   /* 语言网字节数；没有就是 0 */
+    mem_u32 wbytes;   /* 核网字节数 */
+    mem_u32 lbytes;   /* 权重段字节数；没有就是 0 */
 };
 
 #define MEM_WBLK_MAGIC 0x314B4257u   /* 'W','B','K','1' */
@@ -1375,6 +1375,7 @@ mem_u32 mem_checkpoint(void *dst, mem_u32 cap)
     unsigned char *p = (unsigned char *)dst;
     mem_u32 total = mem_checkpoint_bytes();
     mem_u32 off;
+    mem_u32 whead_at = 0;   /* 段 1 里那个权重头的位置：外层头照它填 */
 
     if (dst == 0 || cap < total)
         return 0;
@@ -1395,8 +1396,8 @@ mem_u32 mem_checkpoint(void *dst, mem_u32 cap)
     sec.id = MEM_CKPT_SECTION_WEIGHTS;
     {
         /*
-         * 语言网只有在前向/训练把表立起来之后才导得出来；导不出来就写 0，
-         * 读侧看到 lbytes == 0 就当这份件还没有语言权重。
+         * 权重段只有在权重前向/训练把表立起来之后才导得出来；导不出来就写 0，
+         * 读侧看到 lbytes == 0 就当这份件还没有装权重。
          * 段的字节数要等导出完才知道，所以先占位、写完回来补两个长度。
          */
         struct mem_wblk lb;
@@ -1413,6 +1414,8 @@ mem_u32 mem_checkpoint(void *dst, mem_u32 cap)
         off += (mem_u32)sizeof(lb);
         blob_put(p + off, mem_w, lb.wbytes);
         off += lb.wbytes;
+        /* 权重段紧跟核网：它的头就是外层头要照着填的那一份。 */
+        whead_at = off;
         if (bp_size() > 0u)
             ln = bp_get(p + off, bp_size());
         off += ln;
@@ -1461,67 +1464,31 @@ mem_u32 mem_checkpoint(void *dst, mem_u32 cap)
     mem_think_get((mem_fx *)(p + off), sec.bytes);
     off += sec.bytes;
 
+    /*
+     * 外层头与段 1 里那个权重头同一种排法（都是 BPRT 那 20 格）。
+     * 形状、词表长度、步数原样从内层抄上来，只改"这一份是整个文件"
+     * 相关的三格：版本、总长、crc，外加段表条数与谱系名。
+     */
+    if (whead_at != 0u && whead_at + 96u <= off)
+        blob_get(&head, p + whead_at, 96u);
     head.magic = MEM_CKPT_MAGIC;
     head.version = MEM_CKPT_VERSION;
-    head.bytes = off - (mem_u32)sizeof(head);
-    head.dim = (mem_u32)MEM_DIM;
+    head.bytes = off;
+    head.crc = mem_crc32(p + sizeof(head), off - (mem_u32)sizeof(head));
     head.steps = mem_st.steps;
-    head.sections = mem_vocab_len ? 6u : 5u;
-    head.flags = 0u;   /* nothing left behind: weights, working memory, adapt */
-    head.crc = mem_crc32(p + sizeof(head), head.bytes);
+    head.flags = 0u;
+    head.vocab = mem_vocab_len;
+    head.segn = mem_vocab_len ? 6u : 5u;
     blob_put(p, &head, (mem_u32)sizeof(head));
 
     return off;
 }
-
-/* The v4 header, kept so a new build can still read a file written before it. */
-struct mem_ckpt_head_v4 {
-    mem_u32 magic;
-    mem_u32 version;
-    mem_u32 bytes;
-    mem_u32 dim;
-    mem_u32 steps;
-    mem_u32 crc;
-};
 
 static struct mem_restore_info mem_rinfo;
 
 const struct mem_restore_info *mem_restore_last(void)
 {
     return &mem_rinfo;
-}
-
-/*
- * v4 recorded only the weights; adapters, oscillator phase and the plasticity
- * ledger lived in RAM and died with the process.  Lifting it forward starts
- * from the prior and lays the learned weights on top: whatever came from
- * repetition is gone because it was never written down.
- */
-static int restore_v4(const unsigned char *p, mem_u32 len)
-{
-    struct mem_ckpt_head_v4 old;
-    mem_u32 bytes = (mem_u32)sizeof(struct mem_weights);
-
-    if (len < (mem_u32)sizeof(old) + bytes)
-        return -1;
-    blob_get(&old, p, (mem_u32)sizeof(old));
-    if (old.magic != MEM_CKPT_MAGIC || old.dim != (mem_u32)MEM_DIM ||
-        old.bytes != bytes)
-        return -1;
-    if (mem_crc32(p + sizeof(old), old.bytes) != old.crc)
-        return -1;
-
-    mem_init();
-    blob_get(mem_w, p + sizeof(old), bytes);
-    mem_st.steps = old.steps;
-
-    mem_rinfo.version_in = 4u;
-    mem_rinfo.version_out = MEM_CKPT_VERSION;
-    mem_rinfo.migrations = 1u;
-    mem_rinfo.sections = 1u;
-    mem_rinfo.carried_status = 0u;
-    drift_measure();
-    return 0;
 }
 
 int mem_restore(const void *src, mem_u32 len)
@@ -1540,22 +1507,20 @@ int mem_restore(const void *src, mem_u32 len)
     if (src == 0 || len < (mem_u32)sizeof(head))
         return -1;
     blob_get(&head, p, (mem_u32)sizeof(head));
-    if (head.magic != MEM_CKPT_MAGIC || head.dim != (mem_u32)MEM_DIM)
+    if (head.magic != MEM_CKPT_MAGIC)
         return -1;
-    if (head.version == 4u)
-        return restore_v4(p, len);
     if (head.version != MEM_CKPT_VERSION)
         return -1;
-    if (len < (mem_u32)sizeof(head) + head.bytes)
+    if (len < head.bytes || head.bytes < (mem_u32)sizeof(head))
         return -1;
-    if (mem_crc32(p + sizeof(head), head.bytes) != head.crc)
+    if (mem_crc32(p + sizeof(head), head.bytes - (mem_u32)sizeof(head)) != head.crc)
         return -1;
 
     if (!mem_ready)
         mem_init();
 
     off = (mem_u32)sizeof(head);
-    end = off + head.bytes;
+    end = head.bytes;
     while (off + (mem_u32)sizeof(struct mem_ckpt_section) <= end) {
         struct mem_ckpt_section sec;
 
@@ -1565,9 +1530,9 @@ int mem_restore(const void *src, mem_u32 len)
             return -1;
         if (sec.id == MEM_CKPT_SECTION_WEIGHTS) {
             /*
-             * 两种段 1 都认：老件是裸的行为网；新件前面多了 16 字节子头，
-             * 后面还跟着语言网。语言网这一段 ring 不装——它由核那边的
-             * 语言前向自己从同一个段里取，行为网先落地。
+             * 两种段 1 都认：老件是裸的核网；新件前面多了 16 字节子头，
+             * 后面还跟着权重段。权重段这一段 ring 不装——它由核那边的
+             * 权重前向自己从同一个段里取，核网先落地。
              */
             if (sec.bytes == (mem_u32)sizeof(struct mem_weights)) {
                 blob_get(mem_w, p + off, sec.bytes);

@@ -1,12 +1,12 @@
 /*
- * langput：把一份训练产物里的"语言块"换进主件的段 1。
+ * langput：把一份训练产物里的"权重段"换进主件的段 1。
  *
  *   langput <主件 .state> <训练产物 .state>
  *
  * 为什么需要它：train12m 落盘的是自己那份副本（ckpt_*.state），主件是核和
  * 浏览器在读的那一份。不换回去，训一小时页面也不动——"看个寂寞"。
  *
- * 只动段 1 里 16+wbytes 之后那 lbytes 字节（语言网），行为网、段 2/3/4/5/6
+ * 只动段 1 里 16+wbytes 之后那 lbytes 字节（权重段），核网、段 2/3/4/5/6
  * 一个字节都不碰；换完重算 MCPK 的 CRC，再原子改名，读侧不会读到半份。
  */
 #include <stdio.h>
@@ -129,13 +129,13 @@ int main(int argc, char **argv)
     swb = le32(s + soff + 8);
     slb = le32(s + soff + 12);
     /*
-     * 只要求语言块长度一致，不要求行为网长度一致：新造件的段 1 里可能还没有
-     * 行为网（wb=0），而核落盘时会把它的行为网补进去（wb=462124），两边
-     * wb 不同但语言块是同一块 76004304 字节。以前按 wb+lb 一起比，碰到
+     * 只要求权重段长度一致，不要求核网长度一致：新造件的段 1 里可能还没有
+     * 核网（wb=0），而核落盘时会把它的核网补进去（wb=462124），两边
+     * wb 不同但权重段是同一块 76004304 字节。以前按 wb+lb 一起比，碰到
      * "新件 → 核写过一次" 的文件就永远换不进去，训练进度只能在 run 目录里打转。
      */
     if (tlb != slb) {
-        fprintf(stderr, "langput: 语言块形状不一样（主件 %u，产物 %u），不换\n",
+        fprintf(stderr, "langput: 权重段形状不一样（主件 %u，产物 %u），不换\n",
                 tlb, slb);
         return 2;
     }
@@ -153,7 +153,7 @@ int main(int argc, char **argv)
         memcpy(t + 16, &sstep, 4);
         tstep = sstep;
     }
-    /* 语言块自己的步数（BP_MAGIC5 之后那 4 字节）也跟着产物走，已在 memcpy 里。 */
+    /* 权重段自己的步数（BP_MAGIC5 之后那 4 字节）也跟着产物走，已在 memcpy 里。 */
     bytes = le32(t + 8);
     crc = crc32_mcpk(t + 32, bytes);
     memcpy(t + 20, &crc, 4);
@@ -178,6 +178,6 @@ int main(int argc, char **argv)
         return 1;
     }
 #endif
-    printf("langput: 语言块 %u B 已换进 %s，步数 %u\n", tlb, argv[1], tstep);
+    printf("langput: 权重段 %u B 已换进 %s，步数 %u\n", tlb, argv[1], tstep);
     return 0;
 }

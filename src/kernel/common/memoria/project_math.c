@@ -221,7 +221,7 @@ void mem_rms_norm(mem_fx *v, unsigned int n, mem_fx eps)
 /*
  * 矩阵 × 向量的一份实现。n_out 行，每行 n_in 个权重，外加各自的偏置。
  * 逐项先按 shift 右移再累加，与 ring.c 原来的 mat_vec 逐位相同；
- * 语言核的 Q20 只要把 shift 传 20 就是从前的算法。
+ * 核的 Q20 只要把 shift 传 20 就是从前的算法。
  */
 void mem_linear(mem_fx *out, const mem_fx *w, const mem_fx *b,
                 const mem_fx *x, mem_u32 n_out, mem_u32 n_in, mem_u32 shift)
@@ -241,7 +241,7 @@ void mem_linear(mem_fx *out, const mem_fx *w, const mem_fx *b,
 
 /*
  * 一个位置落一格：查表（可选逐位置固定置换），叠上位置向量，写进自己的槽。
- * 全项目只有这一处做"id → 向量"：语言核的窗口摊开、语义入口的词那一支，
+ * 全项目只有这一处做"id → 向量"：核的窗口摊开、语义入口的词那一支，
  * 都从这里过。
  */
 static void emb_slot(mem_fx *dst, const mem_fx *tab, mem_u32 tabw,
@@ -261,7 +261,7 @@ static void emb_slot(mem_fx *dst, const mem_fx *tab, mem_u32 tabw,
 }
 
 /*
- * 每位置落格：dst[t*width ..] 各自一格，不求和。语言核的窗口摊开走这条。
+ * 每位置落格：dst[t*width ..] 各自一格，不求和。核的窗口摊开走这条。
  */
 void mem_emb_place(mem_fx *dst, mem_u32 width, const mem_fx *tab, mem_u32 tabw,
                    const unsigned short *ids, mem_u32 nids,

@@ -21,7 +21,7 @@
 #include "ring.h"
 
 /* 子核不再自带一套：就是卷积池里那 1536 个外层子核的前 48 个。
-   池子与语言核共用一张表（lang.c 的 bpcvk），这里只借它的响应。 */
+   池子与核共用一张表（lang.c 的 bpcvk），这里只借它的响应。 */
 #define TH_SUB 48u
 #define TH_LAGS 6u
 /* 每份取的子核数：48/6*2 = 16，Q 拿滞后 0/1，K 拿 2/3，V 拿 4/5。 */
@@ -698,7 +698,7 @@ void mem_think_heard(const char *text)
     }
 }
 
-/* 语言核跑完一拍，把它的隐层签名接进同一组耳偏置：听得懂的那部分进想法。 */
+/* 核跑完一拍，把它的隐层签名接进同一组耳偏置：听得懂的那部分进想法。 */
 void mem_think_lang(const mem_fx *sig, mem_u32 n)
 {
     mem_u32 i;

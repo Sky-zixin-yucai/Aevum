@@ -293,7 +293,7 @@ static int pick_goal(struct rig *g, double *gx, double *gz)
 static char g_state[512];
 /*
  * 主件是 BPRT 时，落盘也必须按 BPRT 写回。mem_checkpoint 写的是 MCPK，
- * 拿它去盖 BPRT，语言权重段会被整段换掉——主件就是这么被写成老档的。
+ * 拿它去盖 BPRT，权重段会被整段换掉——主件就是这么被写成老档的。
  */
 static int g_bpt;
 /*
@@ -467,31 +467,33 @@ static mem_u32 le32(const unsigned char *p)
            ((mem_u32)p[2] << 16) | ((mem_u32)p[3] << 24);
 }
 
-/* 找 MCPK 段表里某个段的 payload 偏移与长度；找不到返回 0。 */
+/* 在容器里找某个段的 payload 偏移与长度；找不到返回 0。
+ * 头 96 字节、段表紧接着头，每段前带 {id, bytes}，段与段串着排。 */
 static int seg_find(const unsigned char *p, mem_u32 n, mem_u32 id,
                     mem_u32 *off, mem_u32 *len)
 {
-    mem_u32 bytes, secs, at = 32u, i;
-    int found = 0;
+    mem_u32 secs, at, i;
 
-    if (n < 40u || le32(p) != 0x4B50434Du)
+    if (n < 96u || le32(p) != 0x42505254u)
         return 0;
-    bytes = le32(p + 8);
-    secs = le32(p + 24);
-    if (bytes > n - 32u || secs > 16u)
+    secs = le32(p + 76u);        /* SEGN：头里第 20 格 */
+    if (secs > 8u)
         return 0;
-    for (i = 0; i < secs && at + 8u <= 32u + bytes; i++) {
+    at = 96u;
+    for (i = 0; i < secs && at + 8u <= n; i++) {
         mem_u32 sid = le32(p + at);
         mem_u32 slen = le32(p + at + 4);
 
+        if (at + 8u + slen > n)
+            return 0;
         if (sid == id) {
             *off = at + 8u;
             *len = slen;
-            found = 1;
+            return 1;
         }
         at += 8u + slen;
     }
-    return found;
+    return 0;
 }
 
 /*
@@ -509,46 +511,8 @@ static void state_save(const struct rig *g)
 
     if (g_state[0] == 0)
         return;
-    /*
-     * 主件是 BPRT 就按 BPRT 写回：同一份头、同一份权重段、同一个 crc。
-     * 不走 mem_checkpoint——那是 MCPK 的写法，写过去等于换了容器。
-     */
-    if (g_bpt) {
-        extern mem_u32 bp_get(void *out, mem_u32 cap);
-
-        mem_u32 bsz = bp_size();
-        unsigned char *bo = (unsigned char *)malloc((size_t)bsz);
-
-        if (bo && bp_get(bo, bsz) == bsz) {
-            /*
-             * 临时件再改名：核那边每五秒读一次这一份，裸 fopen("wb") 会先把
-             * 文件截成零再慢慢写回，读侧撞上中间态就是一个残件。这条规矩
-             * MCPK 那一路早就有，BPRT 这一路当时漏了。
-             */
-            char tmp[600];
-
-            snprintf(tmp, sizeof tmp, "%s.tmp", g_state);
-            f = fopen(tmp, "wb");
-            if (f) {
-                fwrite(bo, 1u, (size_t)bsz, f);
-                fclose(f);
-#ifdef _WIN32
-                if (!MoveFileExA(tmp, g_state, MOVEFILE_REPLACE_EXISTING))
-                    fprintf(stderr, "save: 改名 %s 失败，旧件未换\n", g_state);
-#else
-                rename(tmp, g_state);
-#endif
-            }
-        }
-        free(bo);
-        /*
-         * 这里原来是一句 return：主件写回就收工，下面那一段器官全被跳过。
-         * 于是 BPRT 个体每跑一趟，学的都只在内存里，进程一退就回到同一处
-         * 零起——"每轮都是第一轮"。主件用哪种容器，和器官要不要落盘是两件
-         * 事，不能用一个 return 把它们绑在一起。
-         */
-        goto sides_save;
-    }
+    /* 一套容器：BPRT 头 + 段表 + 六段。核网、权重段、状态、可塑性、
+       词表、学习参数、思考环都在里面，写一次就全带走。 */
     need = mem_checkpoint_bytes();
     /* 读进来的旧文件按旧布局分配，写回去得按现在的布局要地方。 */
     if (!g_blob || g_blob_cap < (size_t)need) {
@@ -563,10 +527,10 @@ static void state_save(const struct rig *g)
         return;
 
     /*
-     * 段1 里装两种权重：前一块行为网（核自己的），后一块语言网（GPU 训练器
-     * 的）。盘上那种语言网可能刚被训练器推进过，核手里只有开机读进来的旧
-     * 副本——整份重写会把 GPU 的进度按旧副本盖回去。所以落盘只覆盖行为块，
-     * 语言块从盘上原样搬回来，CRC 下面统一重算。
+     * 段 1 是旧格式（MCPK）的写法：里面并排放着核网与权重段（GPU 训练器
+     * 的）。盘上那份权重段可能刚被训练器推进过，核手里只有开机读进来的旧
+     * 副本——整份重写会把 GPU 的进度按旧副本盖回去。所以落盘只覆盖核网块，
+     * 权重段从盘上原样搬回来，CRC 下面统一重算。
      */
     {
         FILE *df = fopen(g_state, "rb");
@@ -592,7 +556,7 @@ static void state_save(const struct rig *g)
                     if (dsteps > le32(g_blob + 16))
                         memcpy(g_blob + 16, &dsteps, 4);
                 } else {
-                    fprintf(stderr, "save: 段 1 的语言网对不上（盘上 %u+%u，核 %u+%u），"
+                    fprintf(stderr, "save: 段 1 的权重段对不上（盘上 %u+%u，核 %u+%u），"
                                     "这一次整份写\n", dwb, dlb, wb, lb);
                 }
             }
@@ -601,7 +565,7 @@ static void state_save(const struct rig *g)
     }
 
     /*
-     * 一个模型、两种能力：语言网的权重也在段 1 里，快照本身已经是完整的，
+     * 权重只有一份：段 1 里就是它，快照本身已经是完整的，
      * 不再去旧文件里捡段 4 拼回去。段 4 只留词汇表（见 mem_vocab 那一路），
      * 不参与这里的拼接。
      */
@@ -747,7 +711,7 @@ sides_save:
 
 static void lang_restore_trained(void);
 
-/* 语言主件（BPRT）由 lang.c 装。state_load 在它上面，先给个原型。 */
+/* 主件（BPRT）由 lang.c 装。state_load 在它上面，先给个原型。 */
 int bp_set(const void *in, mem_u32 n);
 
 static void state_load(struct rig *g)
@@ -796,32 +760,49 @@ static void state_load(struct rig *g)
     g_blob_cap = (size_t)sz;
     got = fread(g_blob, 1u, (size_t)sz, f);
     fclose(f);
-    if (got != (size_t)sz || mem_restore(g_blob, (mem_u32)sz) != 0) {
-        /*
-         * 不是 MCPK 就再当语言主件试一次：BPRT 自带形状与 crc，bp_set 自己会验。
-         * 装进来之后行为核仍是初值、器官照常按派生名读——"一份权重几个器官"
-         * 就是这种装法，不需要第二份权重。
-         */
-        {
-            /*
-             * 只前向的两件事，都必须在 bp_set 之前定死：
-             * 一是不建那 990 MB 梯度块（driver 从不反向，建了只是白占内存）；
-             * 二是权重就位后要建转置表，行为侧每拍只读一遍权重。顺序反了
-             * 就先按全量分配、转置也建在初值上。
-             */
-            void bp_forward_init_std(void);
+    if (got != (size_t)sz) {
+        fprintf(stderr, "state: %s 只读到 %ld/%ld B，按坏件丢下\n",
+                g_state, (long)got, sz);
+        return;
+    }
+    /*
+     * 只前向这一件事必须在装权重之前定死：不建那 990 MB 梯度块
+     * （driver 从不反向，建了只是白占内存），权重就位后建转置表。
+     */
+    {
+        void bp_forward_init_std(void);
 
-            bp_forward_init_std();
-        }
-        if (bp_set(g_blob, (mem_u32)sz)) {
-            g_bpt = 1;
-            fprintf(stderr, "state: %s 是语言主件（BPRT）%ld B，语言权重已装；"
-                            "行为核取初值\n", g_state, sz);
-            goto sides;
-        }
-        fprintf(stderr, "state: %s did not restore, starting from nothing\n",
+        bp_forward_init_std();
+    }
+    if (mem_restore(g_blob, (mem_u32)sz) != 0) {
+        fprintf(stderr, "state: %s 不是 BPRT 容器，装不进来（先迁移再跑）\n",
                 g_state);
         return;
+    }
+    /*
+     * 段 1 = 子头 + 核网 + 权重段。核网上面已经装回核里；权重段是完整一份
+     * 自己的容器，交 bp_set 自己验形状与 crc。一份权重，两个读它的人。
+     */
+    {
+        mem_u32 so = 0, sl = 0;
+        mem_u32 wb = mem_weights_bytes();
+
+        if (seg_find(g_blob, sz, MEM_CKPT_SECTION_WEIGHTS, &so, &sl) &&
+            sl > MEM_CKPT_WBLK_HEAD + wb) {
+            const unsigned char *bpz = g_blob + so + MEM_CKPT_WBLK_HEAD + wb;
+            mem_u32 bpn = sl - MEM_CKPT_WBLK_HEAD - wb;
+
+            if (!bp_set(bpz, bpn)) {
+                fprintf(stderr, "state: %s 段 1 里的权重段装不进来\n", g_state);
+                return;
+            }
+            g_bpt = 1;
+            fprintf(stderr, "state: %s 是主件（BPRT）%ld B，核网与权重都已装\n",
+                    g_state, sz);
+        } else {
+            fprintf(stderr, "state: %s 段 1 里没有权重段\n", g_state);
+            return;
+        }
     }
     ri = mem_restore_last();
     {
@@ -2073,7 +2054,7 @@ static char (*g_vtext)[24];
 /* 语言前向的窗：最近说过/听过的 64 个字号。词表里没有的字就空着。 */
 static unsigned short g_lctx[64];
 
-/* 语言核前向的口，定义在 lang.c。核进程里只立前向要用的表。 */
+/* 权重前向的口，定义在 lang.c。核进程里只立前向要用的表。 */
 void bp_forward_init(void);
 int bp_forward_tick(const unsigned short *ctx);
 mem_u32 bp_forward_sig(mem_fx *out, mem_u32 n);
@@ -2085,7 +2066,7 @@ mem_u32 bp_size(void);
 mem_u32 bp_steps(void);
 
 /*
- * 段 4 里存的是语言侧训练出来的整份权重。核进程只立了前向要用的表，
+ * 段 4 里存的是训练出来的整份权重。核进程只立了前向要用的表，
  * 从来没把它们填成训练结果——这里把段 4 装进去，否则前向跑的是随机初值。
  */
 static void lang_restore_trained(void)
@@ -2095,22 +2076,22 @@ static void lang_restore_trained(void)
     /*
      * 主件是 BPRT：整份权重在 state_load 里已经由 bp_set 装进来了。段 1 的
      * WBK1 子头、段 4 的词汇表，都是 MCPK 旧容器的分段办法；拿它去 BPRT 上
-     * 找，只会找不到，然后报一句"两段都没有可用的语言权重"——明明装着。
+     * 找，只会找不到，然后报一句"两段都没有可用的权重"——明明装着。
      * 换容器不该把"已装"变成误报，所以这里先认容器再谈分段。
      */
     if (g_bpt) {
-        fprintf(stderr, "语言核：主件是 BPRT，权重已随主件装好（步 %u）\n",
+        fprintf(stderr, "权重：主件是 BPRT，权重已随主件装好（步 %u）\n",
                 (unsigned)bp_steps());
         return;
     }
 
     if (!g_blob || !g_blob_cap) {
-        fprintf(stderr, "语言核：主件没读进来，用现初始化的权重\n");
+        fprintf(stderr, "权重：主件没读进来，用现初始化的权重\n");
         return;
     }
     /*
-     * 权重归段 1：前面的 16 字节是子头（魔数/版本/行为网长度/语言网长度），
-     * 行为网之后紧跟语言网。段 4 不再放权重，它只留词汇表这种器官数据。
+     * 旧格式（MCPK）的权重归段 1：前面 16 字节是子头（魔数/版本/核网长度/权重段长度），
+     * 核网之后紧跟权重段。段 4 不再放权重，它只留词汇表这种器官数据。
      */
     if (seg_find(g_blob, (mem_u32)g_blob_cap, 1u, &off, &len) && len >= 16u) {
         mem_u32 hdr[4];
@@ -2121,34 +2102,34 @@ static void lang_restore_trained(void)
             const unsigned char *w = g_blob + off + 16u + hdr[2];
 
             if (bp_set(w, hdr[3])) {
-                fprintf(stderr, "语言核：段 1 里的语言网已装进 %u B，步 %u\n",
+                fprintf(stderr, "权重：段 1 的权重段已装进 %u B，步 %u\n",
                         (unsigned)hdr[3], (unsigned)bp_steps());
                 return;
             }
-            fprintf(stderr, "语言核：段 1 的语言网装不进（%u B），试段 4\n",
+            fprintf(stderr, "权重：段 1 的权重段装不进（%u B），试段 4\n",
                     (unsigned)hdr[3]);
         } else if (hdr[0] == 0x314B4257u) {
-            fprintf(stderr, "语言核：段 1 的语言网是 %u B，这份二进制要 %u B，不装\n",
+            fprintf(stderr, "权重：段 1 的权重段是 %u B，这份二进制要 %u B，不装\n",
                     (unsigned)hdr[3], (unsigned)bp_size());
             return;
         }
     }
     if (!seg_find(g_blob, (mem_u32)g_blob_cap, 4u, &off, &len) || len < 8u) {
-        fprintf(stderr, "语言核：段 1 与段 4 都没有可用的语言权重，用现初始化的权重\n");
+        fprintf(stderr, "权重：段 1 与段 4 都没有可用的权重，用现初始化的权重\n");
         return;
     }
-    fprintf(stderr, "语言核：段 4 有 %u B，这份二进制要 %u B\n",
+    fprintf(stderr, "权重：段 4 有 %u B，这份二进制要 %u B\n",
             (unsigned)len, (unsigned)bp_size());
     if (len != bp_size()) {
-        fprintf(stderr, "语言核：段 4 与这份二进制不是同一套形状，不装（前向仍用初值）\n");
+        fprintf(stderr, "权重：段 4 与这份二进制不是同一套形状，不装（前向仍用初值）\n");
         return;
     }
     if (!bp_set(g_blob + off, len)) {
-        fprintf(stderr, "语言核：段 4 装不进（%u B，期望 %u），用现初始化的权重\n",
+        fprintf(stderr, "权重：段 4 装不进（%u B，期望 %u），用现初始化的权重\n",
                 (unsigned)len, (unsigned)bp_size());
         return;
     }
-    fprintf(stderr, "语言核：段 4 已装进 %u B，步 %u\n", (unsigned)len,
+    fprintf(stderr, "权重：段 4 已装进 %u B，步 %u\n", (unsigned)len,
             (unsigned)bp_steps());
 }
 
@@ -2584,7 +2565,7 @@ static int run_serve(void)
         if (g_think) {
             mem_fx w[MEM_THINK_WORLD];
 
-            /* 语言核这一拍的前向：整窗前向一次，把隐层签名接进思考的耳朵。
+            /* 权重这一拍的前向：整窗前向一次，把隐层签名接进思考的耳朵。
                它自己说的字、听见的字都进了这个 64 位窗。 */
             if (g_lang) {
                 mem_fx sig[8];
@@ -2701,7 +2682,7 @@ static int run_serve(void)
                 /* 说完整的比例：奖惩次数只涨不落，看不出学没学到，这个比例有上限。 */
                 if (g_gram)
                     printf(",\"fs\":%u,\"ft\":%u", g_fin_n, g_sent_n);
-                /* 语言核输出层的前五也一起带上：卡片下面那一排用它。 */
+                /* 权重输出层的前五也一起带上：卡片下面那一排用它。 */
                 if (g_lang) {
                     mem_u32 ids[5];
                     mem_i64 ls[5];
@@ -2803,7 +2784,7 @@ int main(int argc, char **argv)
             if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9')
                 g_think_budget = (mem_u32)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--lang") == 0) {
-            /* 语言核每拍在核里跑一次完整前向：注意力整窗 + 卷积池 + 细切片 + 组合层。 */
+            /* 权重每拍在核里跑一次完整前向：注意力整窗 + 卷积池 + 细切片 + 组合层。 */
             g_lang = 1;
         } else if (strcmp(argv[i], "--gram") == 0) {
             /* 文法奖惩：说的话逐字判"落在允许类 / 第一处破格"，奖惩打回读出表。
@@ -2847,7 +2828,7 @@ int main(int argc, char **argv)
         }
         if (g_lang) {
             bp_forward_init();
-            fprintf(stderr, "语言核：前向开在核里（注意力 + 卷积池 + 细切片 + 组合层）\n");
+            fprintf(stderr, "权重：前向开在核里（注意力 + 卷积池 + 细切片 + 组合层）\n");
         }
         if (g_gram) {
             if (gl_load("grammar\\zh.bnf", "grammar\\zh.auto;grammar\\zh.lex")) {

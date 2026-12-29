@@ -83,7 +83,7 @@ if (-not (Test-Path -LiteralPath $OutDirPath)) {
 # 两种容器都在这里认，不另开第二条路：
 #   MCPK v5：32 字节头 + 段表（id + bytes）
 #   BPRT   ：96 字节头，没有段表。按布局给出等价的两段——段 1 权重、段 2 成熟度。
-#            语言专家（段 4）在这个容器里根本不存在：语言权重就是段 1 本身。
+#            语言专家（段 4）在这个容器里根本不存在：权重就是段 1 本身。
 #            上层按号找段 4 自然找不到，就不会误以为"有语言段可以单独训"。
 function Get-SegTable([string]$p) {
     $fs = [System.IO.File]::OpenRead($p)
@@ -190,7 +190,7 @@ if ($langSeg.Count -eq 0) {
     $fs = [System.IO.File]::OpenRead($StatePath)
     try { [void]$fs.Read($hb, 0, 4) } finally { $fs.Close() }
     if ([BitConverter]::ToUInt32($hb, 0) -eq 0x42505254) {
-        throw ("主件是 BPRT：这个容器里没有段 4。语言权重就是权重段本身（段 1），" +
+        throw ("主件是 BPRT：这个容器里没有段 4。权重就是权重段本身（段 1），" +
                "不存在一份可以单独训的语言专家。行为训练走 -Ability behavior；" +
                "段 4 那一条（含 segput 装回、段 5 学习参数）属于 MCPK 旧容器，不在主路上")
     }

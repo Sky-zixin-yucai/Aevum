@@ -124,10 +124,21 @@ void mem_forget_once(void);
  * core learned.  Version 4 -> 5 is the first migration in the chain; it adds
  * the status and plasticity sections that v4 kept only in RAM.
  */
-#define MEM_CKPT_MAGIC 0x4B50434Du   /* "MCPK" */
-#define MEM_CKPT_VERSION 5u
+/*
+ * 容器头：一份权重的家。
+ *
+ * 名字是 BPRT。旧格式（MCPK）那套容器已经整体换成这一个，两套不并存——
+ * 这里只有一种头、一种读法。96 字节定长，后面跟段表；段的 id 与含义
+ * 沿用它原来那一套：1 权重（核网 + 权重段）、2 状态、3 可塑性、4 词表、
+ * 5 学习参数、6 思考环。
+ *
+ * 头里记形状与两段字节数，是为了让读的人不必先拆段就能认出这是一份
+ * 什么权重的家；真正的边界仍以段表为准。
+ */
+#define MEM_CKPT_MAGIC 0x42505254u   /* "BPRT" */
+#define MEM_CKPT_VERSION 2u
 
-/* Section ids inside a v5 payload. */
+/* Section ids inside a payload. */
 #define MEM_CKPT_SECTION_WEIGHTS 1u
 #define MEM_CKPT_SECTION_STATUS  2u
 #define MEM_CKPT_SECTION_PLASTIC 3u
@@ -136,20 +147,36 @@ void mem_forget_once(void);
 #define MEM_CKPT_SECTION_THINK   6u   /* 无限思考环：子核、LAG 与读出（约 100 KB） */
 
 struct mem_ckpt_head {
-    mem_u32 magic;
+    mem_u32 magic;      /* "BPRT" */
     mem_u32 version;
-    mem_u32 bytes;      /* payload bytes that follow the header */
-    mem_u32 dim;
+    mem_u32 bytes;      /* 整个文件的字节数（含这个头） */
+    mem_u32 crc;        /* over [头之后, bytes) */
     mem_u32 steps;      /* core step count when saved */
-    mem_u32 crc;        /* over the payload bytes */
-    mem_u32 sections;   /* section records in the payload (v5+) */
-    mem_u32 flags;      /* bit 0: working memory left out of the blob (0 now) */
+    mem_u32 flags;
+    mem_u32 vocab;      /* 词表字节数 */
+    mem_u32 emb;
+    mem_u32 hid;
+    mem_u32 layer;
+    mem_u32 head;
+    mem_u32 ctx;
+    mem_u32 ff;
+    mem_u32 tail;       /* 未用，恒 0 */
+    mem_u32 ch;         /* 未用，恒 0 */
+    mem_u32 wbytes;     /* 权重段字节数 */
+    mem_u32 spk;        /* 未用，恒 0 */
+    mem_u32 lrbase;     /* 未用，恒 0 */
+    mem_u32 matbytes;   /* 成熟度段字节数 */
+    mem_u32 segn;       /* 段表条数 */
+    char    tag[16];    /* 谱系名 */
 };
 
 struct mem_ckpt_section {
     mem_u32 id;
     mem_u32 bytes;
 };
+
+/* 段 1 开头那个权重子块的定长头：magic / version / wbytes / lbytes。 */
+#define MEM_CKPT_WBLK_HEAD 16u
 
 /* What a checkpoint has to carry so the core wakes up where it stopped.  Fixed
  * layout: every field is a fixed-width core number, so the record is portable
@@ -184,7 +211,7 @@ struct mem_restore_info {
 mem_u32 mem_checkpoint_bytes(void);
 
 /* 段 4（词汇表）由宿主填：写快照前 set 上，读快照后 restored 取回。
-   权重不在这里——行为网和语言网都在段 1。 */
+   权重不在这里——核网与权重段都在段 1。 */
 void mem_vocab_set(const void *p, mem_u32 n);
 mem_u32 mem_vocab_size(void);
 const void *mem_vocab_restored(mem_u32 *n);

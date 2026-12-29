@@ -64,7 +64,7 @@
 
 /*
  * 12M 小车：128 宽、3328 隐层、9 层（3 单元 x 3 子网）、卷积子核那套。
- * train12m 与 driver 的行为网走这一档。它和 gpt2 不是同一个形状，
+ * train12m 与 driver 的核网走这一档。它和 gpt2 不是同一个形状，
  * 也不能互读 .state——这点别指望，两档就是两档。
  */
 #define AEVUM_SHAPE_VER   1u

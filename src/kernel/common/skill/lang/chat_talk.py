@@ -4,7 +4,7 @@
 #
 # 权重只要给 --state 一份就行，两种形态都认：
 #   · 主件（带段 4 的 MCPK，森林 + 语言）—— 直接用；
-#   · 训练产物（单段 .state，语言块在段 1）—— 段 1 里套着 16 字节 'WBK1' 子头，
+#   · 训练产物（单段 .state，权重段在段 1）—— 段 1 里套着 16 字节 'WBK1' 子头，
 #     这里把它剥掉、按"头 + 段 4"重写成一份临时主件，chat_cpu 才收。
 #   以前这一步要人手截字节再跑 m12mk，段号、子头、CRC 任何一处对不上就是
 #   "拒绝"，忘了就以为模型坏了。现在全在脚本里，错也只错一次、报得出原因。
@@ -134,10 +134,10 @@ def read_head(path):
 
 
 def take_lang(path):
-    """从任意一份 .state 里取出纯语言块。
+    """从任意一份 .state 里取出纯权重段。
 
     段表是内联的：32 字节头之后，反复 (id, len, payload)。
-    返回 (语言块字节, 头里的步数, 说明)。段 4 优先；只有段 1 时剥 'WBK1' 子头。
+    返回 (权重段字节, 头里的步数, 说明)。段 4 优先；只有段 1 时剥 'WBK1' 子头。
     """
     with open(path, "rb") as f:
         h = f.read(32)
@@ -165,7 +165,7 @@ def take_lang(path):
     if seg4 is not None:
         blob, ln = seg4
         if struct.unpack("<I", blob[0:4])[0] == WBK_MAGIC:
-            # 段 4 里还套着行为网子头（老件才会这样）：剥掉，语言块按声明长度走。
+            # 段 4 里还套着核网子头（老件才会这样）：剥掉，权重段按声明长度走。
             declared = struct.unpack("<I", blob[12:16])[0]
             blob = blob[16:16 + declared]
             return blob, steps, f"段4 剥 WBK1 子头（→{len(blob)} B）"
@@ -179,11 +179,11 @@ def take_lang(path):
         declared = struct.unpack("<I", blob[12:16])[0]
         blob = blob[16:16 + declared]
         return blob, steps, f"段1 剥 WBK1 子头（{ln}→{len(blob)} B，训练产物）"
-    return blob, steps, f"段1 整块当语言块（{ln} B）"
+    return blob, steps, f"段1 整块当权重段（{ln} B）"
 
 
 def make_main(lang, steps, out_path):
-    """把一段语言块写成 chat_cpu 认的临时主件：头 + 一个内联段 4。"""
+    """把一段权重段写成 chat_cpu 认的临时主件：头 + 一个内联段 4。"""
     total = 32 + 8 + len(lang)
     buf = bytearray(total)
     struct.pack_into("<II", buf, 32, SEG_LANG, len(lang))

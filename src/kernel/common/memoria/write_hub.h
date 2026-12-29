@@ -19,7 +19,7 @@
 #define MEM_LEARN_ACT 1u  /* 动作核的资格迹与价值 */
 #define MEM_LEARN_MOOD 2u /* 行为层"什么感觉配什么心情"的评分 */
 #define MEM_LEARN_MEM 4u  /* 记忆核：事件标记，权重由核自己更新 */
-#define MEM_LEARN_LANG 8u /* 语言核：这一拍的窗口与真值字（bp_train） */
+#define MEM_LEARN_LANG 8u /* 核：这一拍的窗口与真值字（bp_train） */
 #define MEM_LEARN_ALL (MEM_LEARN_ACT | MEM_LEARN_MOOD | MEM_LEARN_MEM)
 
 struct mem_learn_req {

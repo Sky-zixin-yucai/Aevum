@@ -30,7 +30,7 @@ const BOARD = path.resolve(__dirname, 'board.py');
 const BOARD_EXE = path.resolve(__dirname, '..', '..', 'build', 'board.exe');
 
 /*
- * 核也可以不在这个进程里：S31 那块板子上跑着一份行为核，串口那头由
+ * 核也可以不在这个进程里：S31 那块板子上跑着一份核，串口那头由
  * tools/drive/board.py 翻译成同样的话。--bridge 表示"核在别处，别报 idle"，
  * --board COM7 顺手把桥拉起来；两个都不用，就还是原来的等 driver。
  */
@@ -225,7 +225,7 @@ function startDriver() {
   if (ai > 0 && process.argv[ai + 1]) args.push('--act', process.argv[ai + 1]);
   /* 无限思考环也原样透传：开着就在后台一直想，这几拍想几步由 driver 的默认值定。 */
   if (process.argv.indexOf('--think') > 0) args.push('--think');
-  /* 语言核每拍前向也原样透传：开了核里就真的跑注意力与卷积池，页面才计分。 */
+  /* 权重每拍前向也原样透传：开了核里就真的跑注意力与卷积池，页面才计分。 */
   if (process.argv.indexOf('--lang') > 0) args.push('--lang');
   /* 文法奖惩：说的话逐字判一遍，合 +250 / 首处破格 −600 / 收尾 +900。 */
   if (process.argv.indexOf('--gram') > 0) args.push('--gram');
@@ -243,7 +243,7 @@ function startDriver() {
 
 if (process.argv.indexOf('--driver') > 0) startDriver();
 
-/* --board COM7: 板上那份行为核当核用，串口进、JSON 出 */
+/* --board COM7: 板上那份核接手，串口进、JSON 出 */
 const bp = process.argv.indexOf('--board');
 if (bp > 0 && process.argv[bp + 1]) startBoard(process.argv[bp + 1]);
 
