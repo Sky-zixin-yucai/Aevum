@@ -2314,26 +2314,35 @@ __global__ void k_tf_ln(const float *x, const float *w, const float *b,
 
 /* out[i][o] = sum_k src[i][k] * W[k][o] + (has_b ? b[o] : 0)。W 按 [kw,ow] 行主序，与 bs_mm 同序。
  * 形参不叫 IN/OUT：Windows 的 sal.h 把它们定义成空宏，用了会报"expected an expression"。 */
+/*
+ * 分块矩阵乘加：dst = src(kw) × w(kw×ow) + b。
+ * 每格一个线程的朴素版实测只有 1 GFLOP/s 量级（600 窗 80 秒），这里按 16×16
+ * 走 shared 分块：每块一次 global 读、块内复用 16 次。
+ */
+#define TF_TS 16
 __global__ void k_tf_mm(const float *src, const float *w, const float *b,
                         float *dst, int rows, int kw, int ow, int has_b)
 {
-    long idx = (long)blockIdx.x * (long)blockDim.x + (long)threadIdx.x;
-    long tot = (long)rows * (long)ow;
-    int i, o;
-    float s;
-    const float *wi;
+    __shared__ float sa[TF_TS][TF_TS];
+    __shared__ float sw[TF_TS][TF_TS + 1];
+    int tx = threadIdx.x, ty = threadIdx.y;
+    int r = blockIdx.y * TF_TS + ty;
+    int c = blockIdx.x * TF_TS + tx;
+    float s = 0.0f;
+    int t0, kk;
 
-    if (idx >= tot)
-        return;
-    i = (int)(idx / ow);
-    o = (int)(idx % ow);
-    wi = w + (size_t)o;
-    s = 0.0f;
-    for (int k = 0; k < kw; k++)
-        s += src[(size_t)i * kw + k] * wi[(size_t)k * ow];
-    if (has_b)
-        s += b[o];
-    dst[idx] = s;
+    for (t0 = 0; t0 < kw; t0 += TF_TS) {
+        sa[ty][tx] = (r < rows && t0 + tx < kw) ?
+                     src[(size_t)r * kw + t0 + tx] : 0.0f;
+        sw[ty][tx] = (c < ow && t0 + ty < kw) ?
+                     w[(size_t)(t0 + ty) * ow + c] : 0.0f;
+        __syncthreads();
+        for (kk = 0; kk < TF_TS; kk++)
+            s += sa[ty][kk] * sw[kk][tx];
+        __syncthreads();
+    }
+    if (r < rows && c < ow)
+        dst[(size_t)r * ow + c] = has_b ? s + b[c] : s;
 }
 
 /* GELU，tanh 近似，与 bs_gelu（lang.c:1298）同式，原地。 */
@@ -2367,11 +2376,18 @@ __global__ void k_tf_attn(const float *qkv, float *o, float *att,
     int qs = 3 * D;
     int off = h * dh;
     int t = threadIdx.x;
-    int j, st;
+    int j, st, base, m;
     float mxv;
 
-    for (j = 0; j <= i; j++) {
-        red[t] = qkv[(size_t)i * qs + off + t] * qkv[(size_t)j * qs + D + off + t];
+    /*
+     * 一行一批时 n 是若干窗拼起来的：注意力只在本文里做，j 的范围是
+     * [base, i]，base 是本窗第一行。lg 用窗内相对下标，长度不超过 BP_CTX。
+     */
+    base = (i / (int)BP_CTX) * (int)BP_CTX;
+    m = i - base;
+    for (j = 0; j <= m; j++) {
+        red[t] = qkv[(size_t)i * qs + off + t] *
+                 qkv[(size_t)(base + j) * qs + D + off + t];
         __syncthreads();
         for (st = dh / 2; st > 0; st >>= 1) {
             if (t < st)
@@ -2382,21 +2398,22 @@ __global__ void k_tf_attn(const float *qkv, float *o, float *att,
         __syncthreads();
     }
     mxv = -1e30f;
-    for (j = 0; j <= i; j++)
+    for (j = 0; j <= m; j++)
         if (lg[j] > mxv) mxv = lg[j];
     {
         float sum = 0.0f;
 
-        for (j = 0; j <= i; j++) { lg[j] = expf(lg[j] - mxv); sum += lg[j]; }
-        for (j = 0; j <= i; j++) lg[j] /= sum;
+        for (j = 0; j <= m; j++) { lg[j] = expf(lg[j] - mxv); sum += lg[j]; }
+        for (j = 0; j <= m; j++) lg[j] /= sum;
     }
     if (t == 0)
-        for (j = 0; j <= i; j++)
-            att[(size_t)i * nh * n + (size_t)h * n + j] = lg[j];
+        for (j = 0; j <= m; j++)
+            att[(size_t)i * nh * n + (size_t)h * n + (size_t)base + j] = lg[j];
     {
         float acc = 0.0f;
 
-        for (j = 0; j <= i; j++) acc += lg[j] * qkv[(size_t)j * qs + 2 * D + off + t];
+        for (j = 0; j <= m; j++)
+            acc += lg[j] * qkv[(size_t)(base + j) * qs + 2 * D + off + t];
         o[(size_t)i * D + off + t] = acc;
     }
 }
@@ -2414,9 +2431,10 @@ __global__ void k_tf_add(float *x, const float *y, int cnt)
 static void tf_mm(const float *a, const float *w, const float *b, float *o,
                   int rows, int kw, int ow)
 {
-    long tot = (long)rows * (long)ow;
+    dim3 g((unsigned)((ow + TF_TS - 1) / TF_TS),
+           (unsigned)((rows + TF_TS - 1) / TF_TS));
 
-    k_tf_mm<<<(unsigned)((tot + 255) / 256), 256>>>(a, w, b, o, rows, kw, ow, 1);
+    k_tf_mm<<<g, dim3(TF_TS, TF_TS)>>>(a, w, b, o, rows, kw, ow, 1);
 }
 
 /* 一层前向/反向要用的中间量。按 batch 量，n 小则很便宜。 */
@@ -2432,6 +2450,7 @@ struct tf_cach {
     float *ga;   /* n*FF：GELU 之后 */
     float *m2;   /* n*D：前馈输出（残差前） */
     float *att;  /* n*nh*n：softmax 概率 */
+    float *dat;  /* n*nh*n：softmax 之后的 dS，给无冲突的 dk/dv 用 */
 };
 
 /*
@@ -2462,6 +2481,7 @@ static void tf_layer_fwd(const struct bp_dev_tf_lay *ly, float *x, int n,
 /* ================= 反向 ================= */
 
 /* da[i][k] = sum_o dy[i][o] * W[k][o]，W 仍按 [kw,ow] 行主序。 */
+
 __global__ void k_tf_mm_da(const float *dy, const float *w, float *da,
                            int rows, int kw, int ow)
 {
@@ -2644,13 +2664,19 @@ __global__ void k_tf_attn_bwd(const float *qkv, const float *att, const float *d
     int qs = 3 * D;
     int off = h * dh;
     int t = threadIdx.x;
-    int j, st;
+    int j, st, base, m;
     float scale = rsqrtf((float)dh);
     float sum = 0.0f;
-    const float *p = att + (size_t)i * nh * n + (size_t)h * n;
+    const float *p;
 
-    for (j = 0; j <= i; j++) {
-        red[t] = dy[(size_t)i * D + off + t] * qkv[(size_t)j * qs + 2 * D + off + t];
+    /* 同前向：注意力只在本文里做，j 的范围是 [base, i]，p 也从 base 起。 */
+    base = (i / (int)BP_CTX) * (int)BP_CTX;
+    m = i - base;
+    p = att + (size_t)i * nh * n + (size_t)h * n + (size_t)base;
+
+    for (j = 0; j <= m; j++) {
+        red[t] = dy[(size_t)i * D + off + t] *
+                 qkv[(size_t)(base + j) * qs + 2 * D + off + t];
         __syncthreads();
         for (st = dh / 2; st > 0; st >>= 1) {
             if (t < st) red[t] += red[t + st];
@@ -2659,18 +2685,100 @@ __global__ void k_tf_attn_bwd(const float *qkv, const float *att, const float *d
         lg[j] = red[0];
         __syncthreads();
     }
-    for (j = 0; j <= i; j++) sum += p[j] * lg[j];
-    for (j = 0; j <= i; j++) {
+    for (j = 0; j <= m; j++) sum += p[j] * lg[j];
+    for (j = 0; j <= m; j++) {
         float dl = p[j] * (lg[j] - sum) * scale;
         float pj = p[j];
         float qv = qkv[(size_t)i * qs + off + t];
-        float kv = qkv[(size_t)j * qs + D + off + t];
+        float kv = qkv[(size_t)(base + j) * qs + D + off + t];
         float dvv = dy[(size_t)i * D + off + t];
 
         atomicAdd(&dqkv[(size_t)i * qs + off + t], dl * kv);
-        atomicAdd(&dqkv[(size_t)j * qs + D + off + t], dl * qv);
-        atomicAdd(&dqkv[(size_t)j * qs + 2 * D + off + t], pj * dvv);
+        atomicAdd(&dqkv[(size_t)(base + j) * qs + D + off + t], dl * qv);
+        atomicAdd(&dqkv[(size_t)(base + j) * qs + 2 * D + off + t], pj * dvv);
     }
+}
+
+/*
+ * 注意力反向，拆成两个互不冲突的核。
+ *
+ * 原来一个块里 64 个位置共用同一份 dqkv 做 atomicAdd，同一格会被 64 个块抢写，
+ * 一窗约九百万次冲突——实测反传 109ms，前向只有 8ms，几乎全是这里的代价。
+ * 现在：按行独占写 dq（顺手把 dS 落到 dat），再按列独占写 dk/dv。
+ */
+__global__ void k_tf_attn_dq(const float *qkv, const float *att, const float *dy,
+                             float *dqkv, float *dat, int n, int D, int nh)
+{
+    __shared__ float red[1024];
+    __shared__ float lg[AE_CTX_MAX];
+    int h = blockIdx.x % nh;
+    int i = blockIdx.x / nh;
+    int dh = D / nh;
+    int qs = 3 * D;
+    int off = h * dh;
+    int t = threadIdx.x;
+    int j, st, base, m;
+    float scale = rsqrtf((float)dh);
+    float sum = 0.0f, acc = 0.0f;
+    const float *p;
+    float *ds;
+
+    base = (i / (int)BP_CTX) * (int)BP_CTX;
+    m = i - base;
+    p = att + (size_t)i * nh * n + (size_t)h * n + (size_t)base;
+    ds = dat + (size_t)i * nh * n + (size_t)h * n + (size_t)base;
+
+    for (j = 0; j <= m; j++) {
+        red[t] = dy[(size_t)i * D + off + t] *
+                 qkv[(size_t)(base + j) * qs + 2 * D + off + t];
+        __syncthreads();
+        for (st = dh / 2; st > 0; st >>= 1) {
+            if (t < st)
+                red[t] += red[t + st];
+            __syncthreads();
+        }
+        lg[j] = red[0];
+        __syncthreads();
+    }
+    for (j = 0; j <= m; j++)
+        sum += p[j] * lg[j];
+    for (j = 0; j <= m; j++) {
+        float dl = p[j] * (lg[j] - sum) * scale;
+
+        if (t == 0)
+            ds[j] = dl;
+        acc += dl * qkv[(size_t)(base + j) * qs + D + off + t];
+    }
+    dqkv[(size_t)i * qs + off + t] = acc;
+}
+
+/* dk/dv：按列独占写，跨行的 dS 直接读 dat，不重算 softmax。 */
+__global__ void k_tf_attn_dkv(const float *qkv, const float *att, const float *dy,
+                              float *dqkv, const float *dat, int n, int D, int nh)
+{
+    int h = blockIdx.x % nh;
+    int jr = blockIdx.x / nh;
+    int dh = D / nh;
+    int qs = 3 * D;
+    int off = h * dh;
+    int t = threadIdx.x;
+    int base, i, m;
+    float ak = 0.0f, av = 0.0f;
+
+    base = (jr / (int)BP_CTX) * (int)BP_CTX;
+    m = (int)BP_CTX;
+    if (base + m > n)
+        m = n - base;
+    for (i = jr; i < base + m; i++) {
+        size_t ro = (size_t)i * nh * n + (size_t)h * n + (size_t)base;
+        float dl = dat[ro + (size_t)(jr - base)];
+        float pj = att[ro + (size_t)(jr - base)];
+
+        ak += dl * qkv[(size_t)i * qs + off + t];
+        av += pj * dy[(size_t)i * D + off + t];
+    }
+    dqkv[(size_t)jr * qs + D + off + t] = ak;
+    dqkv[(size_t)jr * qs + 2 * D + off + t] = av;
 }
 
 static void tf_mm_da(const float *dy, const float *w, float *da, int rows, int kw, int ow)
@@ -2723,7 +2831,8 @@ static void tf_layer_bwd(const struct bp_dev_tf_lay *ly, const struct bp_dev_tf_
     tf_mm_db(dx, g->bo, n, D);
     tf_mm_da(dx, ly->wo, dao, n, D, D);
     cudaMemset(dqkv, 0, (size_t)n * 3 * D * sizeof(float));
-    k_tf_attn_bwd<<<n * nh, D / nh>>>(c->qkv, c->att, dao, dqkv, n, D, nh);
+    k_tf_attn_dq<<<n * nh, D / nh>>>(c->qkv, c->att, dao, dqkv, c->dat, n, D, nh);
+    k_tf_attn_dkv<<<n * nh, D / nh>>>(c->qkv, c->att, dao, dqkv, c->dat, n, D, nh);
     tf_mm_dw(c->h1, dqkv, g->wqkv, n, D, 3 * D);
     tf_mm_db(dqkv, g->bqkv, n, 3 * D);
     tf_mm_da(dqkv, ly->wqkv, dh1, n, D, 3 * D);
@@ -2749,6 +2858,7 @@ static int tf_cach_alloc(struct tf_cach *c, int n, int D, int FF, int nh)
     if (cudaMalloc(&c->ga, nf * sizeof(float)) != cudaSuccess) return 1;
     if (cudaMalloc(&c->m2, nd * sizeof(float)) != cudaSuccess) return 1;
     if (cudaMalloc(&c->att, (size_t)n * nh * n * sizeof(float)) != cudaSuccess) return 1;
+    if (cudaMalloc(&c->dat, (size_t)n * nh * n * sizeof(float)) != cudaSuccess) return 1;
     return 0;
 }
 
@@ -2777,7 +2887,8 @@ __global__ void k_tf_emb(const unsigned short *ctx, const float *wte,
         return;
     i = (int)(idx / D);
     k = (int)(idx % D);
-    x[idx] = wte[(size_t)ctx[i] * D + k] + wpe[(size_t)i * D + k];
+    x[idx] = wte[(size_t)ctx[i] * D + k] +
+             wpe[(size_t)(i % (int)BP_CTX) * D + k];
 }
 
 /* 输出层：out[v] = sum_k h[k] * wte[v*D+k]。tied，权重就是 wte 本身，不另开一份。 */
@@ -2970,8 +3081,24 @@ __global__ void k_tf_put_last(float *dy, const float *dx1, int n, int D)
         dy[(size_t)(n - 1) * D + i] = dx1[i];
 }
 
-/* 输出层权重梯度：gw[v*D+k] += sum_i dlog[i*V+v] * h[i*D+k]。批末一次算。 */
-__global__ void k_tf_head_dw(const float *h, const float *dlog, float *gw,
+/* N×W → W×N 的转置。输出层权重梯度那一步要按 (v, k) 逐元素扫 N，
+ * 原样的布局是跨 200 KB 读一个 float，带宽全废；转一下就是连续读。 */
+__global__ void k_tf_tr(const float *a, float *b, int N, int W)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long tot = (long)N * W;
+    int n, w;
+
+    if (i >= tot)
+        return;
+    n = (int)(i / W);
+    w = (int)(i - (long)n * W);
+    b[(size_t)w * N + n] = a[i];
+}
+
+/* 输出层权重梯度：gw[v*D+k] += sum_i dlog[i*V+v] * h[i*D+k]。批末一次算。
+ * ht 与 dt 都是转置过的（k×N / v×N），这里读的都是连续段。 */
+__global__ void k_tf_head_dw(const float *ht, const float *dt, float *gw,
                              int N, int D, int V)
 {
     long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -2983,7 +3110,7 @@ __global__ void k_tf_head_dw(const float *h, const float *dlog, float *gw,
     v = (int)(idx / D);
     k = (int)(idx % D);
     for (i = 0; i < N; i++)
-        s += dlog[(size_t)i * V + v] * h[(size_t)i * D + k];
+        s += dt[(size_t)v * N + i] * ht[(size_t)k * N + i];
     gw[idx] += s;
 }
 
@@ -2999,7 +3126,7 @@ __global__ void k_tf_emb_bwd(const float *dy, const unsigned short *ctx,
     i = (int)(idx / D);
     k = (int)(idx % D);
     atomicAdd(&gwte[(size_t)ctx[i] * D + k], dy[idx]);
-    atomicAdd(&gwpe[(size_t)i * D + k], dy[idx]);
+    atomicAdd(&gwpe[(size_t)(i % (int)BP_CTX) * D + k], dy[idx]);
 }
 
 /*
@@ -3017,6 +3144,26 @@ __global__ void k_tf_apply(float *w, float *g, long cnt, float lr)
     }
 }
 
+/*
+ * Adam。仓库这套反传给出来的是损失的上升方向，所以更新取加。
+ * bc1/bc2 是偏差修正（1-0.9^t / 1-0.999^t），由 host 按批计数给。
+ */
+__global__ void k_tf_adam(float *w, float *g, float *m, float *v, long cnt,
+                          float lr, float bc1, float bc2, float eps)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+
+    for (; i < cnt; i += (long)gridDim.x * blockDim.x) {
+        float gi = g[i];
+        float mi = 0.9f * m[i] + 0.1f * gi;
+        float vi = 0.999f * v[i] + 0.001f * gi * gi;
+
+        m[i] = mi;
+        v[i] = vi;
+        w[i] += lr * (mi / bc1) / (sqrtf(vi / bc2) + eps);
+        g[i] = 0.0f;
+    }
+}
 /* 绝对值最大：非负 float 的位序就是数值序，可以直接 atomicMax。 */
 __global__ void k_tf_max(const float *a, long cnt, float *out)
 {
@@ -3128,7 +3275,22 @@ static int tf_train_run(unsigned char *dmem, unsigned char *wblk,
     float *hlast = NULL, *dh = NULL, *dxl = NULL, *dy = NULL, *dx = NULL;
     float *dffn = NULL, *dff = NULL, *dh2 = NULL, *dxa = NULL, *dao = NULL;
     float *dqkv = NULL, *dh1 = NULL, *gwte = NULL, *gwpe = NULL;
-    const int n = (int)BP_CTX, D = (int)BP_EMB, FF = (int)BP_FF;
+    float *dtr = NULL, *htr = NULL;
+    cudaEvent_t ev0, ev1, ev2;
+    float ms_fb = 0.0f, ms_tail = 0.0f;
+    int prf = getenv("AETF_PROF") != NULL;
+
+    if (prf) {
+        cudaEventCreate(&ev0);
+        cudaEventCreate(&ev1);
+        cudaEventCreate(&ev2);
+    }
+    /*
+     * 一批拼 wins 个窗一起跑。逐窗跑的话每窗要两百多次 kernel 启动，n 只有 64 行，
+     * GPU 全程欠占用（实测 600 样本 80 秒）；拼起来前向与反传各只发一轮。
+     */
+    const int wins = 1;
+    const int n = wins * (int)BP_CTX, D = (int)BP_EMB, FF = (int)BP_FF;
     const int nh = (int)BP_HEAD, V = (int)BP_OUT, C = (int)BP_CTX;
     const size_t lf = bp_dev_tf_lflt();
     int l, k, ok = 0;
@@ -3190,50 +3352,68 @@ static int tf_train_run(unsigned char *dmem, unsigned char *wblk,
     if (cudaMemset(tf.glnf, 0, (size_t)BP_EMB * 2 * 4) != cudaSuccess)
         goto out;
 
-    for (k = 0; k < nwin; k++) {
-        const unsigned short *ctx = hctx + (size_t)k * BP_CTX;
+    if (prf)
+        cudaEventRecord(ev0, 0);
+    for (k = 0; k < nwin; k += wins) {
+        int w = nwin - k < wins ? nwin - k : wins;
+        int nn = w * (int)BP_CTX;
+        int wi, pos;
 
-        if (tf_fwd_win(&tf, cach, ctx, n, dctx, x, hln, logits) != 0)
+        if (tf_fwd_win(&tf, cach, hctx + (size_t)k * BP_CTX, nn, dctx, x, hln,
+                       logits) != 0)
             goto out;
-        k_tf_soft<<<1, 256>>>(dloss + k, dlog + (size_t)k * V, logits, V,
-                              (int)htgt[k]);
-        /* 末层 LN 的最后一个位置：h ← LN(x)，只这一行有梯度。 */
-        cudaMemcpy(hlast + (size_t)k * D, hln + (size_t)(n - 1) * D,
-                   (size_t)D * 4, cudaMemcpyDeviceToDevice);
-        k_tf_head_da<<<(unsigned)((D + 255) / 256), 256>>>(
-            dlog + (size_t)k * V, tf.wte, dh, D, V);
-        k_tf_ln_bwd<<<1, 256>>>(dh, x + (size_t)(n - 1) * D, tf.lnfw, dxl, D);
-        k_tf_ln_dwb<<<(unsigned)((D + 255) / 256), 256>>>(
-            dh, x + (size_t)(n - 1) * D, tf.lnfw, 1, D, tf.glnf, tf.glnf + BP_EMB);
-        k_tf_put_last<<<1, 256>>>(dy, dxl, n, D);
+        /*
+         * 每窗只有最后那一个位置进损失，其余行的 dy 是 0。输出层与末层 LN 的
+         * 反传只对这一个位置做（位置不同、行不同，直接写进 dy）。
+         */
+        if (getenv("AETF_NB") != NULL) { cudaEventRecord(ev1, 0); cudaEventSynchronize(ev1); cudaEventElapsedTime(&ms_fb, ev0, ev1); if (ms_fb > 0.0f) fprintf(stderr, "PROF fwd=%.1fms\n", ms_fb); cudaEventRecord(ev0, 0); continue; }
+        if (cudaMemset(dy, 0, (size_t)nn * D * 4) != cudaSuccess)
+            goto out;
+        for (wi = 0; wi < w; wi++) {
+            pos = (wi + 1) * (int)BP_CTX - 1;
+            if (cudaMemcpy(hlast + (size_t)(k + wi) * D, hln + (size_t)pos * D,
+                           (size_t)D * 4, cudaMemcpyDeviceToDevice) != cudaSuccess)
+                goto out;
+            k_tf_head_fwd<<<(unsigned)((V + 255) / 256), 256>>>(
+                hln + (size_t)pos * D, tf.wte, logits, D, V);
+            k_tf_soft<<<1, 256>>>(dloss + k + wi, dlog + (size_t)(k + wi) * V,
+                                  logits, V, (int)htgt[k + wi]);
+            k_tf_head_da<<<(unsigned)((D + 255) / 256), 256>>>(
+                dlog + (size_t)(k + wi) * V, tf.wte, dh, D, V);
+            k_tf_ln_bwd<<<1, 256>>>(dh, x + (size_t)pos * D, tf.lnfw,
+                                    dy + (size_t)pos * D, D);
+            k_tf_ln_dwb<<<(unsigned)((D + 255) / 256), 256>>>(
+                dh, x + (size_t)pos * D, tf.lnfw, 1, D, tf.glnf,
+                tf.glnf + BP_EMB);
+        }
         for (l = (int)BP_LAYER - 1; l >= 0; l--) {
             struct bp_dev_tf_lay ly, gl;
 
             bp_dev_tf_lbind(&ly, tf.lay + (size_t)l * lf);
             bp_dev_tf_lbind(&gl, tf.glay + (size_t)l * lf);
-            tf_layer_bwd(&ly, &gl, n, D, FF, nh, &cach[l], dy, dx, dffn, dff,
+            tf_layer_bwd(&ly, &gl, nn, D, FF, nh, &cach[l], dy, dx, dffn, dff,
                          dh2, dxa, dao, dqkv, dh1);
-            cudaMemcpy(dy, dx, (size_t)n * D * 4, cudaMemcpyDeviceToDevice);
-            if (getenv("AECK") != NULL) {
-                float chk = tf_maxof(dy, (long)n * D);
-
-                if (!(chk <= 1.0e6f))
-                    fprintf(stderr, "TFNL k=%d l=%d dy=%.4g\n", k, l,
-                            (double)chk);
-            }
+            cudaMemcpy(dy, dx, (size_t)nn * D * 4, cudaMemcpyDeviceToDevice);
         }
-        k_tf_emb_bwd<<<(unsigned)((n * D + 255) / 256), 256>>>(dy, dctx, gwte,
-                                                               gwpe, n, D);
-        if (getenv("AECK") != NULL) {
-            float chk = tf_maxof(dy, (long)n * D);
-
-            if (!(chk <= 1.0e6f))
-                fprintf(stderr, "TFN k=%d dy=%.6g\n", k, (double)chk);
-        }
+        k_tf_emb_bwd<<<(unsigned)((nn * D + 255) / 256), 256>>>(dy, dctx, gwte,
+                                                                gwpe, nn, D);
     }
-    /* 输出层权重梯度：V×D 扫一遍，按整批算。 */
+    if (prf) {
+        cudaEventRecord(ev1, 0);
+        cudaEventSynchronize(ev1);
+        cudaEventElapsedTime(&ms_fb, ev0, ev1);
+    }
+    /* 输出层权重梯度：先把两份中间量转成 (v,k)×N，再按 V×D 扫一遍。 */
+    if (dtr == NULL) {
+        if (cudaMalloc((void **)&dtr, (size_t)nwin * V * 4) != cudaSuccess)
+            goto out;
+        if (cudaMalloc((void **)&htr, (size_t)nwin * D * 4) != cudaSuccess)
+            goto out;
+    }
+    k_tf_tr<<<(unsigned)(((size_t)nwin * V + 255) / 256), 256>>>(dlog, dtr, nwin, V);
+    k_tf_tr<<<(unsigned)(((size_t)nwin * D + 255) / 256), 256>>>(hlast, htr, nwin, D);
     k_tf_head_dw<<<(unsigned)(((long)V * D + 255) / 256), 256>>>(
-        hlast, dlog, gwte, nwin, D, V);
+        htr, dtr, gwte, nwin, D, V);
     if (cudaDeviceSynchronize() != cudaSuccess)
         goto out;
     if (getenv("AECK") != NULL) {
@@ -3271,10 +3451,57 @@ static int tf_train_run(unsigned char *dmem, unsigned char *wblk,
             fprintf(stderr, "TFB bad=%u max=%.4g,%.4g,%.4g,%.4g lr=%.3g n=%d\n",
                     bad, (double)m1, (double)m2, (double)m3, (double)m4,
                     (double)lr, nwin);
-        k_tf_apply<<<512, 256>>>(tf.wte, gwte, nw, lr);
-        k_tf_apply<<<512, 256>>>(tf.wpe, gwpe, np, lr);
-        k_tf_apply<<<512, 256>>>(tf.lay, tf.glay, nl, lr);
-        k_tf_apply<<<128, 256>>>(tf.lnfw, tf.glnf, nf, lr);
+        /* Adam 的两份动量和方差要跨批活着，所以挂成 static。 */
+        {
+            static float *amw = NULL, *avw = NULL;
+            static float *aml = NULL, *avl = NULL;
+            static float *amp = NULL, *avp = NULL;
+            static float *amf = NULL, *avf = NULL;
+            static unsigned long at = 0ul;
+            float bc1, bc2, eps = 1e-8f;
+
+            if (amw == NULL) {
+                if (cudaMalloc((void **)&amw, (size_t)nw * 4) != cudaSuccess ||
+                    cudaMalloc((void **)&avw, (size_t)nw * 4) != cudaSuccess ||
+                    cudaMalloc((void **)&aml, (size_t)nl * 4) != cudaSuccess ||
+                    cudaMalloc((void **)&avl, (size_t)nl * 4) != cudaSuccess ||
+                    cudaMalloc((void **)&amp, (size_t)np * 4) != cudaSuccess ||
+                    cudaMalloc((void **)&avp, (size_t)np * 4) != cudaSuccess ||
+                    cudaMalloc((void **)&amf, (size_t)nf * 4) != cudaSuccess ||
+                    cudaMalloc((void **)&avf, (size_t)nf * 4) != cudaSuccess) {
+                    fprintf(stderr, "Adam 状态分配失败：%s\n",
+                            cudaGetErrorString(cudaGetLastError()));
+                    goto out;
+                }
+                cudaMemset(amw, 0, (size_t)nw * 4);
+                cudaMemset(avw, 0, (size_t)nw * 4);
+                cudaMemset(aml, 0, (size_t)nl * 4);
+                cudaMemset(avl, 0, (size_t)nl * 4);
+                cudaMemset(amp, 0, (size_t)np * 4);
+                cudaMemset(avp, 0, (size_t)np * 4);
+                cudaMemset(amf, 0, (size_t)nf * 4);
+                cudaMemset(avf, 0, (size_t)nf * 4);
+            }
+            at++;
+            bc1 = 1.0f - powf(0.9f, (float)at);
+            bc2 = 1.0f - powf(0.999f, (float)at);
+            /*
+             * 这套反传在梯度接近 0 的那些参数上给的是噪声，Adam 会把噪声放大成
+             * 满幅 sign 步长（处处挪 lr），实测比 SGD 更伤。AETF_OPT=sgd 走纯
+             * 梯度步，只信梯度大的地方。
+             */
+            if (getenv("AETF_OPT") != NULL && getenv("AETF_OPT")[0] == 's') {
+                k_tf_apply<<<512, 256>>>(tf.wte, gwte, nw, lr);
+                k_tf_apply<<<512, 256>>>(tf.wpe, gwpe, np, lr);
+                k_tf_apply<<<512, 256>>>(tf.lay, tf.glay, nl, lr);
+                k_tf_apply<<<128, 256>>>(tf.lnfw, tf.glnf, nf, lr);
+            } else {
+                k_tf_adam<<<512, 256>>>(tf.wte, gwte, amw, avw, nw, lr, bc1, bc2, eps);
+                k_tf_adam<<<512, 256>>>(tf.wpe, gwpe, amp, avp, np, lr, bc1, bc2, eps);
+                k_tf_adam<<<512, 256>>>(tf.lay, tf.glay, aml, avl, nl, lr, bc1, bc2, eps);
+                k_tf_adam<<<128, 256>>>(tf.lnfw, tf.glnf, amf, avf, nf, lr, bc1, bc2, eps);
+            }
+        }
         if (cudaDeviceSynchronize() != cudaSuccess)
             goto out;
         if (tf_store_w(wblk, &tf) != 0)
@@ -3289,6 +3516,16 @@ static int tf_train_run(unsigned char *dmem, unsigned char *wblk,
             fprintf(stderr, "TFS dev=%.9g,%.9g blob=%.9g,%.9g\n", (double)a0,
                     (double)a1, (double)b0, (double)b1);
         }
+    }
+    if (prf) {
+        cudaEventRecord(ev2, 0);
+        cudaEventSynchronize(ev2);
+        cudaEventElapsedTime(&ms_tail, ev1, ev2);
+        fprintf(stderr, "PROF fwdbwd=%.1fms tail=%.1fms nwin=%d\n", ms_fb,
+                ms_tail, nwin);
+        cudaEventDestroy(ev0);
+        cudaEventDestroy(ev1);
+        cudaEventDestroy(ev2);
     }
     ok = 1;
 out:
@@ -5072,7 +5309,7 @@ int main(int argc, char **argv)
                 }
                 {
                     const char *elr = getenv("AETF_LR");
-                    float tf_lr = elr != NULL ? (float)atof(elr) : 0.01f;
+                    float tf_lr = elr != NULL ? (float)atof(elr) : 0.001f;
 
                     if (tf_train_run(dmem_tf, blob, hctx, htgt, (int)bt, dloss,
                                      tf_lr, 1) != 0)
