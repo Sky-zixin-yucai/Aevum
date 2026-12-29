@@ -2558,6 +2558,107 @@ static void tf_layer_fwd(const struct bp_dev_tf_lay *ly, float *x, int n,
 
 /* ================= 反向 ================= */
 
+/*
+ * da 的张量核版：da[i][k] = sum_o dy[i][o] * W[k][o]。
+ *
+ * 原来 k_tf_mm_da 一格一线程、沿 o 全量扫，一窗一层要读 (rows×kw) 行 dy 与 W，
+ * 12 层四步合计几十 GB，实测反传 106 ms/窗。这里按 32×32 输出块做，W 视为
+ * [kw, ow] 的转置，用 col_major 直接读，K 步 8 走 mma_sync。
+ * 约束：kw、kw 维输出块 16 对齐，ow（K 维）8 对齐。
+ */
+__global__ void k_tf_mm_da_w(const float *dy, const float *w, float *da,
+                             int rows, int kw, int ow)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    using namespace nvcuda;
+    {
+        const int wz = (int)(threadIdx.x >> 5);
+        const int ty = wz >> 1, tx = wz & 1;
+        const int r0 = ((int)blockIdx.y * 2 + ty) * 16;
+        const int c0 = ((int)blockIdx.x * 2 + tx) * 16;
+        wmma::fragment<wmma::accumulator, 16, 16, 8, float> fc;
+        wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::row_major> fa;
+        wmma::fragment<wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::col_major> fb;
+        int t0;
+
+        if (r0 >= rows || c0 >= kw)
+            return;
+        wmma::fill_fragment(fc, 0.0f);
+        for (t0 = 0; t0 < ow; t0 += 8) {
+            wmma::load_matrix_sync(fa, dy + (size_t)r0 * ow + t0, ow);
+            wmma::load_matrix_sync(fb, w + (size_t)c0 * ow + t0, ow);
+            wmma::mma_sync(fc, fa, fb, fc);
+        }
+        wmma::store_matrix_sync(da + (size_t)r0 * kw + c0, fc, kw, wmma::mem_row_major);
+    }
+#else
+    {
+        /* 非 sm_80：同一份发射按步长扫完，只为结果正确，不追性能。 */
+        const long tot = (long)rows * kw;
+        const long stride = (long)gridDim.x * gridDim.y * blockDim.x;
+        long idx = ((long)blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+
+        for (; idx < tot; idx += stride) {
+            int i = (int)(idx / kw), k = (int)(idx % kw), o;
+            float s = 0.0f;
+
+            for (o = 0; o < ow; o++)
+                s += dy[(size_t)i * ow + o] * w[(size_t)k * ow + o];
+            da[idx] = s;
+        }
+    }
+#endif
+}
+
+/*
+ * dw 的张量核版：dw[k][o] += sum_i a[i][k] * dy[i][o]。
+ * A 用 col_major 读成 a 的转置（K 维是行号 i），累加器先从 dw 预载，算完存回，
+ * 因此是累加语义，与原来 k_tf_mm_dw 的 += 一致。
+ * 约束：kw、ow 16 对齐，rows（K 维）8 对齐。
+ */
+__global__ void k_tf_mm_dw_w(const float *a, const float *dy, float *dw,
+                             int rows, int kw, int ow)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    using namespace nvcuda;
+    {
+        const int wz = (int)(threadIdx.x >> 5);
+        const int ty = wz >> 1, tx = wz & 1;
+        const int r0 = ((int)blockIdx.y * 2 + ty) * 16;
+        const int c0 = ((int)blockIdx.x * 2 + tx) * 16;
+        wmma::fragment<wmma::accumulator, 16, 16, 8, float> fc;
+        wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::col_major> fa;
+        wmma::fragment<wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::row_major> fb;
+        int t0;
+
+        if (r0 >= kw || c0 >= ow)
+            return;
+        wmma::load_matrix_sync(fc, dw + (size_t)r0 * ow + c0, ow, wmma::mem_row_major);
+        for (t0 = 0; t0 < rows; t0 += 8) {
+            wmma::load_matrix_sync(fa, a + (size_t)t0 * kw + r0, kw);
+            wmma::load_matrix_sync(fb, dy + (size_t)t0 * ow + c0, ow);
+            wmma::mma_sync(fc, fa, fb, fc);
+        }
+        wmma::store_matrix_sync(dw + (size_t)r0 * ow + c0, fc, ow, wmma::mem_row_major);
+    }
+#else
+    {
+        const long tot = (long)kw * ow;
+        const long stride = (long)gridDim.x * gridDim.y * blockDim.x;
+        long idx = ((long)blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+
+        for (; idx < tot; idx += stride) {
+            int k = (int)(idx / ow), o = (int)(idx % ow), i;
+            float s = 0.0f;
+
+            for (i = 0; i < rows; i++)
+                s += a[(size_t)i * kw + k] * dy[(size_t)i * ow + o];
+            dw[idx] += s;
+        }
+    }
+#endif
+}
+
 /* da[i][k] = sum_o dy[i][o] * W[k][o]，W 仍按 [kw,ow] 行主序。 */
 
 __global__ void k_tf_mm_da(const float *dy, const float *w, float *da,
@@ -2863,6 +2964,12 @@ static void tf_mm_da(const float *dy, const float *w, float *da, int rows, int k
 {
     long tot = (long)rows * kw;
 
+    if ((kw % 16) == 0 && (ow % 8) == 0 && (rows % 16) == 0) {
+        dim3 g((unsigned)((kw + 31) / 32), (unsigned)((rows + 31) / 32));
+
+        k_tf_mm_da_w<<<g, 128>>>(dy, w, da, rows, kw, ow);
+        return;
+    }
     k_tf_mm_da<<<(unsigned)((tot + 255) / 256), 256>>>(dy, w, da, rows, kw, ow);
 }
 
@@ -2870,6 +2977,12 @@ static void tf_mm_dw(const float *a, const float *dy, float *dw, int rows, int k
 {
     long tot = (long)kw * ow;
 
+    if ((kw % 16) == 0 && (ow % 16) == 0 && (rows % 8) == 0) {
+        dim3 g((unsigned)((ow + 31) / 32), (unsigned)((kw + 31) / 32));
+
+        k_tf_mm_dw_w<<<g, 128>>>(a, dy, dw, rows, kw, ow);
+        return;
+    }
     k_tf_mm_dw<<<(unsigned)((tot + 255) / 256), 256>>>(a, dy, dw, rows, kw, ow);
 }
 
@@ -2997,6 +3110,62 @@ __global__ void k_tf_head_da(const float *dlog, const float *wte, float *dh,
     for (v = 0; v < V; v++)
         s += dlog[v] * wte[(size_t)v * D + k];
     dh[k] = s;
+}
+
+/* 批量输出层前向：w 个窗的末位行一次发射。
+ *
+ * 原来每窗 196 个块、串行排 w 次队；这里按 (窗, V 的分块) 铺开，w=8 时 1568 个块，
+ * A800 的 108 个 SM 才吃得上劲。chunks = (V + 255) / 256。 */
+__global__ void k_tf_head_fwd_b(const float *hln, const float *wte, float *out,
+                                int D, int V, int ctx, long wv)
+{
+    long g = (long)blockIdx.x * (long)blockDim.x + (long)threadIdx.x;
+    int wi;
+    long v;
+    const float *h;
+    int k;
+    float s = 0.0f;
+
+    if (g >= wv)
+        return;
+    wi = (int)(g / V);
+    v = g % V;
+    h = hln + (size_t)((wi + 1) * ctx - 1) * D;
+    for (k = 0; k < D; k++)
+        s += h[k] * wte[(size_t)v * D + k];
+    out[(size_t)wi * V + v] = s;
+}
+
+/* 批量输出层反传：dh[wi][k] = sum_v dlog[wi][v] * wte[v][k]。
+ *
+ * 逐窗版一个块只有 256 线程、3 个块（D=768），50257 长的循环全压在少数 SM 上，
+ * 一窗要读一遍 154 MB 的 wte 却几乎不并行——这是整段里最钝的一处。这里把
+ * V 摊到 8 个 warp、把 k 摊到 32 列、把窗摊到 grid 的 x 上，w=8 时 192 个块。
+ * 归约走 shared 树的固定次序，不用 atomicAdd，结果可复现。kr = D / 32。 */
+__global__ void k_tf_head_da_b(const float *dlog, const float *wte, float *dh,
+                               int D, int V, int kr)
+{
+    __shared__ float red[8][32];
+    int wi = (int)blockIdx.x / kr;
+    int kb = (int)blockIdx.x % kr;
+    int tx = (int)(threadIdx.x & 31);
+    int ty = (int)(threadIdx.x >> 5);
+    int k = kb * 32 + tx;
+    const float *dl = dlog + (size_t)wi * V;
+    int v;
+    float s = 0.0f;
+
+    for (v = ty; v < V; v += 8)
+        s += dl[v] * wte[(size_t)v * D + k];
+    red[ty][tx] = s;
+    __syncthreads();
+    for (int st = 4; st > 0; st >>= 1) {
+        if (ty < st)
+            red[ty][tx] += red[ty + st][tx];
+        __syncthreads();
+    }
+    if (ty == 0)
+        dh[(size_t)wi * D + k] = red[0][tx];
 }
 
 /* 批量版：一块一窗，一次发射把 nwin 个窗的 softmax 全做完。
@@ -3412,6 +3581,7 @@ static int tf_train_run(unsigned char *dmem, unsigned char *wblk,
     float *dffn = NULL, *dff = NULL, *dh2 = NULL, *dxa = NULL, *dao = NULL;
     float *dqkv = NULL, *dh1 = NULL, *gwte = NULL, *gwpe = NULL;
     float *dtr = NULL, *htr = NULL;
+    int *dtgt = NULL; /* 本组各窗的目标词表下标，批量 softmax 从 device 上取 */
     cudaEvent_t ev0, ev1, ev2;
     float ms_fb = 0.0f, ms_tail = 0.0f;
     int prf = getenv("AETF_PROF") != NULL;
@@ -3422,17 +3592,16 @@ static int tf_train_run(unsigned char *dmem, unsigned char *wblk,
         cudaEventCreate(&ev2);
     }
     /*
-     * 一批拼 wins 个窗一起跑。逐窗跑的话每窗要两百多次 kernel 启动，n 只有 64 行，
-     * GPU 全程欠占用（实测 600 样本 80 秒）；拼起来前向与反传各只发一轮。
-     *
-     * 实测 wins=8 相对 wins=1 只快 3%（7175 对 7388 ms / 64 样本），原因是输出块的总数
-     * 与 wins 无关（144 块 × 64 次 与 1152 块 × 8 次相等），拼窗只省发射次数；同时
-     * 损失从 10.38 变成 15.04，软最大与输出层回写不一致，暂不可用。这里保持 wins=1，
-     * 若后续要组批，须先修正输出层那一份按窗写回。
+     * 一批拼几窗。wins=1 时每窗只有 64 行，输出块总数 144，A800 108 个 SM 一人一块
+     * 都排不满；整批窗拼成一次前向才是 k_run 那条路（bench 里 2.5 万窗/秒）的并行方式。
+     * 拼窗受 att 显存限制：cach 里的 att 是 n×nh×n，n = wins×BP_CTX，
+     * wins=32 时 2048 行、att 约 201 MB，wins=64 时就要 805 MB，故上限即按此取。
      */
-    const int wins = 1;
+    const char *e_wins = getenv("AETF_WINS");
+    const int wins = (e_wins != NULL && atoi(e_wins) > 0) ? atoi(e_wins) : 1;
     const int n = wins * (int)BP_CTX, D = (int)BP_EMB, FF = (int)BP_FF;
     const int nh = (int)BP_HEAD, V = (int)BP_OUT, C = (int)BP_CTX;
+    const int hch = (V + 255) / 256; /* 输出层每窗要多少块 */
     const size_t lf = bp_dev_tf_lflt();
     int l, k, ok = 0;
 
@@ -3451,13 +3620,15 @@ static int tf_train_run(unsigned char *dmem, unsigned char *wblk,
         goto out;
     if (cudaMalloc((void **)&hln, (size_t)n * D * 4) != cudaSuccess)
         goto out;
-    if (cudaMalloc((void **)&logits, (size_t)V * 4) != cudaSuccess)
+    if (cudaMalloc((void **)&logits, (size_t)wins * V * 4) != cudaSuccess)
         goto out;
     if (cudaMalloc((void **)&dlog, (size_t)nwin * V * 4) != cudaSuccess)
         goto out;
     if (cudaMalloc((void **)&hlast, (size_t)nwin * D * 4) != cudaSuccess)
         goto out;
-    if (cudaMalloc((void **)&dh, (size_t)D * 4) != cudaSuccess)
+    if (cudaMalloc((void **)&dh, (size_t)wins * D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&dtgt, (size_t)wins * 4) != cudaSuccess)
         goto out;
     if (cudaMalloc((void **)&dxl, (size_t)D * 4) != cudaSuccess)
         goto out;
@@ -3507,25 +3678,83 @@ static int tf_train_run(unsigned char *dmem, unsigned char *wblk,
          * 每窗只有最后那一个位置进损失，其余行的 dy 是 0。输出层与末层 LN 的
          * 反传只对这一个位置做（位置不同、行不同，直接写进 dy）。
          */
-        if (getenv("AETF_NB") != NULL) { cudaEventRecord(ev1, 0); cudaEventSynchronize(ev1); cudaEventElapsedTime(&ms_fb, ev0, ev1); if (ms_fb > 0.0f) fprintf(stderr, "PROF fwd=%.1fms\n", ms_fb); cudaEventRecord(ev0, 0); continue; }
         if (cudaMemset(dy, 0, (size_t)nn * D * 4) != cudaSuccess)
             goto out;
+        if (cudaMemcpy(dtgt, htgt + k, (size_t)w * 4, cudaMemcpyHostToDevice) !=
+            cudaSuccess)
+            goto out;
+        /*
+         * 输出层整组一起做：head 前向、softmax、head 反传各一次发射，覆盖本组
+         * 全部窗的末位行。原先每窗三次小发射，且 head 反传只有 3 个块，
+         * D=768 时 A800 的 108 个 SM 有 105 个在空转。
+         */
+        k_tf_head_fwd_b<<<(unsigned)(((long)w * V + 255) / 256), 256>>>(
+            hln, tf.wte, logits, D, V, (int)BP_CTX, (long)w * V);
+        /* dtgt 每批写在起点，内核按 blockIdx 取第 w 个目标，所以只传基址。 */
+        k_tf_soft_b<<<(unsigned)w, 256>>>(dloss + k, dlog + (size_t)k * V, logits, V,
+                                          dtgt);
+        if (D % 32 == 0)
+            k_tf_head_da_b<<<(unsigned)(w * (D / 32)), 256>>>(
+                dlog + (size_t)k * V, tf.wte, dh, D, V, D / 32);
+        else
+            for (wi = 0; wi < w; wi++)
+                k_tf_head_da<<<(unsigned)((D + 255) / 256), 256>>>(
+                    dlog + (size_t)(k + wi) * V, tf.wte, dh + (size_t)wi * D, D, V);
         for (wi = 0; wi < w; wi++) {
             pos = (wi + 1) * (int)BP_CTX - 1;
             if (cudaMemcpy(hlast + (size_t)(k + wi) * D, hln + (size_t)pos * D,
                            (size_t)D * 4, cudaMemcpyDeviceToDevice) != cudaSuccess)
                 goto out;
-            k_tf_head_fwd<<<(unsigned)((V + 255) / 256), 256>>>(
-                hln + (size_t)pos * D, tf.wte, logits, D, V);
-            k_tf_soft<<<1, 256>>>(dloss + k + wi, dlog + (size_t)(k + wi) * V,
-                                  logits, V, (int)htgt[k + wi]);
-            k_tf_head_da<<<(unsigned)((D + 255) / 256), 256>>>(
-                dlog + (size_t)(k + wi) * V, tf.wte, dh, D, V);
-            k_tf_ln_bwd<<<1, 256>>>(dh, x + (size_t)pos * D, tf.lnfw,
+            k_tf_ln_bwd<<<1, 256>>>(dh + (size_t)wi * D, x + (size_t)pos * D, tf.lnfw,
                                     dy + (size_t)pos * D, D);
             k_tf_ln_dwb<<<(unsigned)((D + 255) / 256), 256>>>(
-                dh, x + (size_t)pos * D, tf.lnfw, 1, D, tf.glnf,
+                dh + (size_t)wi * D, x + (size_t)pos * D, tf.lnfw, 1, D, tf.glnf,
                 tf.glnf + BP_EMB);
+        }
+        /* AETF_LDBG：把本组每窗的损失打出来，用于核对组批与逐窗是否等价。 */
+        if (getenv("AETF_LDBG") != NULL && w <= 64) {
+            int lb[64];
+            int q;
+
+            if (cudaMemcpy(lb, dloss + k, (size_t)w * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+                goto out;
+            fprintf(stderr, "LDBG k=%d w=%d", k, w);
+            for (q = 0; q < w; q++)
+                fprintf(stderr, " %d", lb[q]);
+            {
+                unsigned long long tks = 0;
+                int q3;
+
+                for (q3 = 0; q3 < w * (int)BP_CTX; q3++)
+                    tks += (unsigned long long)hctx[(size_t)k * BP_CTX + q3];
+                fprintf(stderr, " toks=%llu tgt=%d", tks, (int)htgt[k]);
+            }
+            {
+                float lo, la;
+
+                for (q = 0; q < w; q++) {
+                    if (cudaMemcpy(&lo, logits + (size_t)q * V, 4,
+                                   cudaMemcpyDeviceToHost) != cudaSuccess)
+                        goto out;
+                    if (cudaMemcpy(&la, logits + (size_t)q * V + htgt[k + q], 4,
+                                   cudaMemcpyDeviceToHost) != cudaSuccess)
+                        goto out;
+                    fprintf(stderr, " [w%d lg0=%.4f lgt=%.4f tg=%d]", q, (double)lo,
+                            (double)la, (int)htgt[k + q]);
+                }
+            }
+            fprintf(stderr, "\n");
+        }
+        /* AETF_NB：只跑前向与损失，不进反传。测前向并行度时用。 */
+        if (getenv("AETF_NB") != NULL) {
+            if (prf) {
+                cudaEventRecord(ev1, 0);
+                cudaEventSynchronize(ev1);
+                cudaEventElapsedTime(&ms_fb, ev0, ev1);
+                fprintf(stderr, "PROF fwd=%.1fms\n", (double)ms_fb);
+                cudaEventRecord(ev0, 0);
+            }
+            continue;
         }
         for (l = (int)BP_LAYER - 1; l >= 0; l--) {
             struct bp_dev_tf_lay ly, gl;
