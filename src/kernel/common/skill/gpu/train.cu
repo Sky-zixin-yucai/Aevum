@@ -35,6 +35,20 @@ __device__ int g_out2 = 0;
 __global__ void k_setout2(int v) { g_out2 = v; }
 
 /*
+ * 一本梯度账的布局：前面 sizeof(struct bp_dev_gr)（十二个指针）是"目录"，
+ * 后面才是数据。目录与数据必须分开——早期把 bind 的 base 直接指到结构体自身，
+ * 于是第一次写 ge[0..11] 就把 ge/g1/... 这些指针本身覆盖掉了：k_led 并完第一本，
+ * 结构体已经烂掉，第二本立刻踩野指针（unspecified launch failure /
+ * illegal memory access，与形状、批大小、显存都无关）。
+ * 主机侧一直是分开用的（bp_dev_gr_bind(hg, hraw)，结构体与数据各一块），
+ * 这里把设备侧对齐成同一个规矩：每份账 = [目录 BP_GR_HDR][数据 sgr_bytes]。
+ */
+#define BP_GR_HDR ((size_t)sizeof(struct bp_dev_gr))
+#define BP_ST_HDR ((size_t)sizeof(struct bp_dev_st))
+#define BP_GR_BODY(p) ((void *)((unsigned char *)(p) + BP_GR_HDR))
+
+
+/*
  * 连接项（第三档：快=重放、慢=主权重、连接=这一项）。
  *
  * 规则：一窗里的共现伙伴行朝本窗 h 的方向推，另外抽几个随机行朝反方向推。
@@ -869,7 +883,7 @@ __global__ void k_led_sp(int nblk, int full)
 }
 #undef LSUA
 
-__global__ void k_led(int nblk)
+__global__ void k_led(int nblk, int only)
 {
     int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     int stride = (int)(blockDim.x * gridDim.x);
@@ -877,6 +891,15 @@ __global__ void k_led(int nblk)
     int b;
     mem_i64 s;
 
+    /* only < 0 时并全部十二本；给 0..11 只并那一本（定位越界用，AECK 下逐本跑）。
+     * only == 99 时把符号里那两个指针写出来，用来判断内核到底看不看得见 k_set 设的值。 */
+    if (only == 99) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            g_led->ge[0] = (mem_i64)(size_t)g_gr;
+            g_led->ge[1] = (mem_i64)(size_t)g_led;
+        }
+        return;
+    }
 #define LED(FIELD, CNT)                                                        \
     for (i = (unsigned int)tid; i < (unsigned int)(CNT);                       \
          i += (unsigned int)stride) {                                          \
@@ -887,19 +910,19 @@ __global__ void k_led(int nblk)
         }                                                                      \
         g_led->FIELD[i] = s;                                                   \
     }
-    LED(ge, BP_OUT * BP_EMB)
-    LED(g1, BP_HID * BP_IN)
-    LED(g2w, BP_HID * BP_L2W)
-    LED(gs, BP_HID * BP_EMB)
-    LED(ga1, BP_HID)
-    LED(ga2, BP_OUT)
-    LED(gpos, BP_CTX * BP_EMB)
-    LED(gcf, BP_HID * BP_IN)
-    LED(gck, BP_HID * BPCV_N * BPCV_W * BP_EMB)
-    LED(gcn, BP_HID * BPCV_N)
-    LED(gcs, BP_HID)
+    if (only < 0 || only == 0) LED(ge, BP_OUT * BP_EMB)
+    if (only < 0 || only == 1) LED(g1, BP_HID * BP_IN)
+    if (only < 0 || only == 2) LED(g2w, BP_HID * BP_L2W)
+    if (only < 0 || only == 3) LED(gs, BP_HID * BP_EMB)
+    if (only < 0 || only == 4) LED(ga1, BP_HID)
+    if (only < 0 || only == 5) LED(ga2, BP_OUT)
+    if (only < 0 || only == 6) LED(gpos, BP_CTX * BP_EMB)
+    if (only < 0 || only == 7) LED(gcf, BP_HID * BP_IN)
+    if (only < 0 || only == 8) LED(gck, BP_HID * BPCV_N * BPCV_W * BP_EMB)
+    if (only < 0 || only == 9) LED(gcn, BP_HID * BPCV_N)
+    if (only < 0 || only == 10) LED(gcs, BP_HID)
     /* LAG 的 V 段账：以前没人并、也没人结，白算。 */
-    LED(glag, BP_LAGD * BP_LAGN)
+    if (only < 0 || only == 11) LED(glag, BP_LAGD * BP_LAGN)
 #undef LED
 }
 
@@ -1063,12 +1086,12 @@ __global__ void k_set(struct bp_dev_net n, struct bp_dev_st *s,
     g_led = l;
     g_bst = gb;
     for (b = 0; b < nst; b++)
-        bp_dev_st_bind(&s[b], (unsigned char *)s + (size_t)b * sb);
+        bp_dev_st_bind(&s[b], (unsigned char *)s + (size_t)nst * BP_ST_HDR + (size_t)b * sb);
     for (b = 0; b < ngr; b++)
-        bp_dev_gr_bind(&g[b], (unsigned char *)g + (size_t)b * gb_bytes);
+        bp_dev_gr_bind(&g[b], (unsigned char *)g + (size_t)ngr * BP_GR_HDR + (size_t)b * gb_bytes);
     for (b = 0; b < nbst; b++)
-        bp_dev_st_bind(&gb[b], (unsigned char *)gb + (size_t)b * sb);
-    bp_dev_gr_bind(l, (unsigned char *)l);
+        bp_dev_st_bind(&gb[b], (unsigned char *)gb + (size_t)nbst * BP_ST_HDR + (size_t)b * sb);
+    bp_dev_gr_bind(l, (unsigned char *)l + BP_GR_HDR);
 }
 
 /* 稀疏度也得靠 kernel 设：extern __device__ 在单 TU 下是 static，按名字拷不到。 */
@@ -1127,19 +1150,17 @@ static uint32_t leu32(const unsigned char *p)
 
 static int seg_set_lang_lr(unsigned char *p, uint32_t n, uint32_t lr)
 {
-    uint32_t bytes, secs, at = 32u, i;
+    uint32_t bytes, secs, at = 96u, i;
 
-    if (p == 0 || n < 40u)
+    if (p == 0 || n < 96u || leu32(p) != 0x42505254u)
         return 0;
-    memcpy(&bytes, p + 8, 4);
-    memcpy(&secs, p + 24, 4);
-    if (bytes > n - 32u)
+    bytes = leu32(p + 8);
+    secs = leu32(p + 76);
+    if (bytes > n || bytes < 96u)
         return 0;
-    for (i = 0; i < secs && at + 8u <= 32u + bytes; i++) {
-        uint32_t id, len;
+    for (i = 0; i < secs && at + 8u <= bytes; i++) {
+        uint32_t id = leu32(p + at), len = leu32(p + at + 4);
 
-        memcpy(&id, p + at, 4);
-        memcpy(&len, p + at + 4, 4);
         if (id == 5u && len >= 8u + 112u && leu32(p + at + 8u) == 0x4D52504Cu) {
             /* 段表项 8 字节之后是 mem_learn 本体：8 字节头 + 28 个 u32，
              * lang_lr 是第 26 个（0 起算），落点 = 段起点 + 16 + 26*4。 */
@@ -1154,26 +1175,30 @@ static int seg_set_lang_lr(unsigned char *p, uint32_t n, uint32_t lr)
 
 static uint32_t seg_lang_step(const unsigned char *p, uint32_t n)
 {
-    uint32_t bytes, secs, at = 32u, i;
+    uint32_t bytes, secs, at = 96u, i;
 
-    if (p == 0 || n < 40u)
+    if (p == 0 || n < 96u || leu32(p) != 0x42505254u)
         return 0u;
-    memcpy(&bytes, p + 8, 4);
-    memcpy(&secs, p + 24, 4);
-    if (bytes > n - 32u)
+    bytes = leu32(p + 8);
+    secs = leu32(p + 76);
+    if (bytes > n || bytes < 96u)
         return 0u;
-    for (i = 0; i < secs && at + 8u <= 32u + bytes; i++) {
-        uint32_t id, len, st;
+    for (i = 0; i < secs && at + 8u <= bytes; i++) {
+        uint32_t id = leu32(p + at), len = leu32(p + at + 4);
 
-        memcpy(&id, p + at, 4);
-        memcpy(&len, p + at + 4, 4);
-        if (id == 1u && len >= 8u) {
-            memcpy(&st, p + at + 8u + 4u, 4);
-            return st;
+        if (id == 1u && len >= 16u) {
+            const unsigned char *b = p + at + 8u;
+            uint32_t wb = leu32(b + 8), lb = leu32(b + 12);
+
+            /* 段 1：WBK1 子头 + 核网 + 权重件。步数以权重件自己的头为准。 */
+            if (leu32(b) == 0x314B4257u && 16u + wb + lb <= len &&
+                lb > 96u && leu32(b + 16u + wb) == 0x42505254u)
+                return leu32(b + 16u + wb + 16u);
+            return leu32(b + 4u);
         }
         at += 8u + len;
     }
-    return 0u;
+    return leu32(p + 16);
 }
 
 /*
@@ -1593,65 +1618,114 @@ static int load_act(const char *path, unsigned char **blob, long *sz)
     g_state = 0;
     g_state_sz = 0;
     g_seg = 1u;
-    if (n >= 40) {
-        uint32_t magic, bytes, secs, off = 32u, i;
+    if (n >= 96u) {
+        uint32_t magic, bytes, secs, off = 96u, i;
         uint32_t p1 = 0, l1 = 0;
 
         memcpy(&magic, raw, 4);
+        if (magic != 0x42505254u) {
+            /* 只剩一种容器：旧 MCPK 不再支持，裸档也不猜。认不出就报清楚。 */
+            fprintf(stderr, "%s 不是 BPRT 容器（magic %08x），不装\n",
+                    path, (unsigned)magic);
+            free(raw);
+            return 0;
+        }
         memcpy(&bytes, raw + 8, 4);
-        memcpy(&secs, raw + 24, 4);
-        if (magic == 0x4B50434Du) {
-            for (i = 0; i < secs && off + 8u <= 32u + bytes &&
-                        off + 8u <= (uint32_t)n; i++) {
-                uint32_t id, len;
+        memcpy(&secs, raw + 76, 4);
+        if (bytes > (uint32_t)n || bytes < 96u) {
+            fprintf(stderr, "%s 头记 %u B，文件 %u B，不装\n", path,
+                    (unsigned)bytes, (unsigned)n);
+            free(raw);
+            return 0;
+        }
+        for (i = 0; i < secs && off + 8u <= bytes; i++) {
+            uint32_t id, len;
 
-                memcpy(&id, raw + off, 4);
-                memcpy(&len, raw + off + 4, 4);
-                if (id == 1u) {
-                    p1 = off + 8u;
-                    l1 = len;
-                }
-                off += 8u + len;
+            memcpy(&id, raw + off, 4);
+            memcpy(&len, raw + off + 4, 4);
+            if (id == 1u) {
+                p1 = off + 8u;
+                l1 = len;
             }
-            /* 语言一律落段 1。以前合并件把语言放段 4、单段件放段 1，同一个
-             * 器官两条段号路径，训练器得按件型分叉；现在收成一条：段 1 就是
-             * 语言，全族不再有第二处。段 4 只留在旧件里，读到也不认。 */
-            if (p1 != 0u) {
-                uint32_t wm = 0, wb = 0, lb = 0;
+            off += 8u + len;
+        }
+        if (p1 == 0u || l1 < 16u) {
+            fprintf(stderr, "%s 没有段 1（语言一律落段 1）\n", path);
+            free(raw);
+            return 0;
+        }
+        {
+            uint32_t wm, wb, lb;
+
+            memcpy(&wm, raw + p1, 4);
+            memcpy(&wb, raw + p1 + 8, 4);
+            memcpy(&lb, raw + p1 + 12, 4);
+            if (wm != 0x314B4257u || lb == 0u || 16u + wb + lb > l1) {
+                fprintf(stderr, "%s 段 1 不是 'WBK1 + 核网 + 权重件'，不装\n", path);
+                free(raw);
+                return 0;
+            }
+            {
+                unsigned char *b = raw + p1 + 16u + wb;
+                long z = (long)lb;
 
                 /*
-                 * 新段 1：16 字节子头（'WBK1'/版本/核网字节/权重段字节），
-                 * 后面先核网、再权重段。训练器只碰语言那一块，指针要挪到
-                 * 子头 + 核网之后；整个段仍从 +0 算起，写回只改权重段。
+                 * 段 1 的权重段是一份完整 BPRT 单段件：96 头 + 十表 + 成熟度 +
+                 * crc。形状与词表维度在它自己的头里，十张表在它头之后；容器
+                 * 头那几格（含 vocab）是整份件的属性，不拿来当模型形状。
+                 * 只支持这一种读法。
                  */
-                if (l1 >= 16u) {
-                    memcpy(&wm, raw + p1, 4);
-                    memcpy(&wb, raw + p1 + 8, 4);
-                    memcpy(&lb, raw + p1 + 12, 4);
-                }
-                if (wm == 0x314B4257u && lb > 0u && 16u + wb + lb <= l1) {
-                    g_state = raw;
-                    g_state_sz = n;
-                    g_seg = 1u;
-                    *blob = raw + p1 + 16u + wb;
-                    *sz = (long)lb;
-                    return 1;
+                if (z > 96u && leu32(b) == 0x42505254u) {
+                    uint32_t ih2 = leu32(b + 8);
+                    uint32_t ih6 = leu32(b + 24);
+                    uint32_t ih7 = leu32(b + 28);
+                    uint32_t ih8 = leu32(b + 32);
+                    uint32_t ih9 = leu32(b + 36);
+                    uint32_t ih10 = leu32(b + 40);
+                    uint32_t ih11 = leu32(b + 44);
+                    uint32_t ih12 = leu32(b + 48);
+                    mem_u32 tb[AE_SR_N];
+                    int k;
+
+                    for (k = 0; k < AE_SR_N; k++)
+                        tb[k] = ae_shape_h[k];
+                    if (ih7 > 0u)
+                        tb[AE_SR_DIM] = ih7;
+                    if (ih8 > 0u)
+                        tb[AE_SR_HID] = ih8;
+                    if (ih9 > 0u)
+                        tb[AE_SR_LAYER] = ih9;
+                    if (ih10 > 0u)
+                        tb[AE_SR_HEAD] = ih10;
+                    if (ih11 > 0u)
+                        tb[AE_SR_CTX] = ih11;
+                    if (ih12 > 0u)
+                        tb[AE_SR_FF] = ih12;
+                    if (ih6 > 0u)
+                        tb[AE_SR_VOCAB] = ih6;
+                    ae_shape_rt_set(tb);
+                    fprintf(stderr,
+                            "model: 段 1 的权重件 dim=%u hid=%u layer=%u head=%u"
+                            " ctx=%u ff=%u vocab=%u（%u B）\n",
+                            (unsigned)ih7, (unsigned)ih8, (unsigned)ih9,
+                            (unsigned)ih10, (unsigned)ih11, (unsigned)ih12,
+                            (unsigned)ih6, (unsigned)ih2);
+                    b += 96;
+                    if (ih2 > 96u && (long)ih2 <= z + 96)
+                        z = (long)ih2 - 96;
                 }
                 g_state = raw;
                 g_state_sz = n;
                 g_seg = 1u;
-                *blob = raw + p1;
-                *sz = (long)l1;
+                *blob = b;
+                *sz = z;
                 return 1;
             }
-            fprintf(stderr, "%s 是 .state 但没有段 1（语言一律落段 1）\n", path);
-            free(raw);
-            return 0;
         }
     }
-    *blob = raw;
-    *sz = n;
-    return 1;
+    fprintf(stderr, "%s 只有 %u B，连 BPRT 头都不够\n", path, (unsigned)n);
+    free(raw);
+    return 0;
 }
 
 /* .act 布局与 bp_get 一致：magic/step 之后是十张权重表，跳过成熟度，再是位置表。 */
@@ -1781,9 +1855,38 @@ static int save_act(const char *path, unsigned char *blob, long sz,
         if (lstep > out_step)
             out_step = lstep;
         memcpy(g_state + 16, &out_step, 4);
-        memcpy(&bytes, g_state + 8, 4);
-        crc = mcpk_crc(g_state + 32, bytes);
-        memcpy(g_state + 20, &crc, 4);
+        /* BPRT：总长在 +8，crc 在 +12，覆盖 [96, bytes)。 */
+        bytes = (uint32_t)g_state_sz;
+        memcpy(g_state + 8, &bytes, 4);
+        crc = mcpk_crc(g_state + 96, bytes - 96u);
+        memcpy(g_state + 12, &crc, 4);
+        /* 步数也写进段 1 那份权重件的头——driver 读的是它的这一格。 */
+        {
+            uint32_t secs = leu32(g_state + 76), at = 96u, i;
+
+            for (i = 0; i < secs && at + 8u <= bytes; i++) {
+                uint32_t id = leu32(g_state + at), len = leu32(g_state + at + 4);
+
+                if (id == 1u && len >= 16u) {
+                    unsigned char *b = g_state + at + 8u;
+                    uint32_t wb = leu32(b + 8), lb = leu32(b + 12);
+
+                    if (leu32(b) == 0x314B4257u && 16u + wb + lb <= len &&
+                        lb > 96u && leu32(b + 16u + wb) == 0x42505254u) {
+                        unsigned char *w = b + 16u + wb;
+                        uint32_t iwsz = leu32(w + 8), iwc;
+
+                        memcpy(w + 16, &out_step, 4);
+                        if (iwsz > 96u) {
+                            iwc = mcpk_crc(w + 96, iwsz - 96u);
+                            memcpy(w + 12, &iwc, 4);
+                        }
+                    }
+                    break;
+                }
+                at += 8u + len;
+            }
+        }
         if (!put_file(path, g_state, g_state_sz)) {
             fprintf(stderr, "写不进 %s\n", path);
             return 0;
@@ -1815,7 +1918,7 @@ static uint32_t learn_u32(const unsigned char *p)
 static int learn_from(const char *p, struct mem_learn *ml)
 {
     FILE *f;
-    unsigned char h[32], b[160];
+    unsigned char h[96], b[160];
     uint32_t bytes, secs, off, end;
     int i;
 
@@ -1824,12 +1927,12 @@ static int learn_from(const char *p, struct mem_learn *ml)
     f = fopen(p, "rb");
     if (!f)
         return -1;
-    if (fread(h, 1, 32, f) != 32) { fclose(f); return -1; }
-    if (learn_u32(h) != 0x4B50434Du) { fclose(f); return -1; }
+    if (fread(h, 1, 96, f) != 96) { fclose(f); return -1; }
+    if (learn_u32(h) != 0x42505254u) { fclose(f); return -1; }
     bytes = learn_u32(h + 8);
-    secs = learn_u32(h + 24);
-    off = 32u;
-    end = 32u + bytes;
+    secs = learn_u32(h + 76);
+    off = 96u;
+    end = bytes;
     for (i = 0; i < (int)secs && off + 8u <= end; i++) {
         uint32_t id, len;
 
@@ -3833,25 +3936,45 @@ int main(int argc, char **argv)
     const size_t sst_bytes = bp_dev_st_bytes();
     const size_t sgr_bytes = bp_dev_gr_bytes();
 
-    cudaMalloc((void **)&dst, (size_t)slot_cnt * sst_bytes);
+    if (getenv("AECK3") != NULL) {
+        fprintf(stderr,
+                "GRD OUT=%d IN=%d EMB=%d HID=%d L2W=%d L1=%d CVN=%d CVW=%d "
+                "LAGD=%d LAGN=%d\n",
+                (int)BP_OUT, (int)BP_IN, (int)BP_EMB, (int)BP_HID,
+                (int)BP_L2W, (int)BP_L1, (int)BPCV_N, (int)BPCV_W,
+                (int)BP_LAGD, (int)BP_LAGN);
+        fprintf(stderr,
+                "GRD ge=%zu g1=%zu g2w=%zu gs=%zu ga1=%zu ga2=%zu gpos=%zu "
+                "gcf=%zu gck=%zu gcn=%zu gcs=%zu glag=%zu | bytes=%zu\n",
+                (size_t)BP_OUT * BP_EMB, (size_t)BP_HID * BP_IN,
+                (size_t)BP_HID * BP_L2W, (size_t)BP_HID * BP_EMB,
+                (size_t)BP_HID, (size_t)BP_OUT, (size_t)BP_CTX * BP_EMB,
+                (size_t)BP_HID * BP_IN,
+                (size_t)BP_HID * BPCV_N * BPCV_W * BP_EMB,
+                (size_t)BP_HID * BPCV_N, (size_t)BP_HID,
+                (size_t)BP_LAGD * BP_LAGN, sgr_bytes);
+        fflush(stderr);
+    }
+
+    cudaMalloc((void **)&dst, (size_t)slot_cnt * (sst_bytes + BP_ST_HDR));
     if (dst == NULL) {
         fprintf(stderr, "状态表分配失败：%d 块 × %zu B（%s）\n", slot_cnt,
                 sst_bytes, cudaGetErrorString(cudaGetLastError()));
         return 1;
     }
-    cudaMalloc((void **)&dled, sgr_bytes);
+    cudaMalloc((void **)&dled, sgr_bytes + BP_GR_HDR);
     if (dled == NULL) {
         fprintf(stderr, "总账分配失败：%.1f MB（%s）\n",
                 (double)sgr_bytes / 1048576.0,
                 cudaGetErrorString(cudaGetLastError()));
         return 1;
     }
-    cudaMemset(dled, 0, sgr_bytes);
+    cudaMemset(dled, 0, sgr_bytes + BP_GR_HDR);
 #ifdef BP_SHARE_LED
     /* 不复制：块直接原子加进这一本总账，g_gr 也指到这里，多块共用一份。 */
     dgr = dled;
 #else
-    cudaMalloc((void **)&dgr, (size_t)nblk * sgr_bytes);
+    cudaMalloc((void **)&dgr, (size_t)nblk * sgr_bytes + (size_t)nblk * BP_GR_HDR);
     if (dgr == NULL) {
         fprintf(stderr, "梯度账分配失败：%d 块 × %.1f MB（%s）\n", nblk,
                 (double)sgr_bytes / 1048576.0,
@@ -3860,16 +3983,46 @@ int main(int argc, char **argv)
     }
 #endif
     cudaMalloc((void **)&dbst,
-               (size_t)slot_cnt * BP_TILE * sst_bytes);
+               (size_t)slot_cnt * BP_TILE * sst_bytes + (size_t)slot_cnt * BP_TILE * BP_ST_HDR);
     if (dbst == NULL) {
         fprintf(stderr, "批前向状态分配失败：%d 块 × %d 窗 × %zu B（%s）\n",
                 slot_cnt, BP_TILE, sst_bytes,
                 cudaGetErrorString(cudaGetLastError()));
         return 1;
     }
+#ifndef BP_SHARE_LED
+    /* 块账必须在 bind 之前清零。每个 bp_dev_gr 的头一格就是那十二个指针，
+     * 放到 bind 之后 memset，等于把指针全抹成 NULL——k_led 读 g_gr[b].ge
+     * 立刻非法地址（表现为 unspecified launch failure，与形状、批大小无关）。 */
+    cudaMemset(dgr, 0, (size_t)nblk * sgr_bytes + (size_t)nblk * BP_GR_HDR);
+#endif
     k_set<<<1, 1>>>(net, dst, dgr, dled, dbst,
                     slot_cnt, nblk, slot_cnt * BP_TILE);
+    if (getenv("AECK") != NULL) {
+        cudaError_t ce = cudaDeviceSynchronize();
 
+        fprintf(stderr, "CK k_set -> %s netB=%zu grB=%zu st=%zu\n",
+                cudaGetErrorString(ce), sizeof(net), sgr_bytes, sst_bytes);
+        fflush(stderr);
+        {
+            struct bp_dev_gr *hg = (struct bp_dev_gr *)malloc(sizeof(*hg));
+
+            if (hg != NULL) {
+                cudaMemcpy(hg, dgr, sizeof(*hg), cudaMemcpyDeviceToHost);
+                fprintf(stderr, "CK dgr0 ge=%p g1=%p gck=%p glag=%p ^dgr=%p\n",
+                        (void *)hg->ge, (void *)hg->g1, (void *)hg->gck,
+                        (void *)hg->glag, (void *)dgr);
+                cudaMemcpy(hg, dled, sizeof(*hg), cudaMemcpyDeviceToHost);
+                fprintf(stderr, "CK dled ge=%p g1=%p gck=%p glag=%p ^dled=%p\n",
+                        (void *)hg->ge, (void *)hg->g1, (void *)hg->gck,
+                        (void *)hg->glag, (void *)dled);
+                fflush(stderr);
+                free(hg);
+            }
+        }
+        if (ce != cudaSuccess)
+            return 1;
+    }
     cudaMalloc((void **)&dctx, (size_t)batch * BP_CTX * 2);
     cudaMalloc((void **)&dtgt, (size_t)batch * 4);
     cudaMalloc((void **)&dloss, (size_t)batch * 4);
@@ -3884,7 +4037,7 @@ int main(int argc, char **argv)
     dim3 block(bsz);
 
 #ifndef BP_SHARE_LED
-    cudaMemset(dgr, 0, (size_t)nblk * bp_dev_gr_bytes());
+    /* 清零已挪到 k_set 之前（bind 之后 memset 会把指针字段抹掉）。 */
 #endif
     cudaMalloc((void **)&dchk, 11 * sizeof(mem_i64));
     cudaMemset(dchk, 0, 11 * sizeof(mem_i64));
@@ -4326,6 +4479,15 @@ int main(int argc, char **argv)
              * 第一批）的旧值，累加出来的"平均损失"就永远停在开局那个数上。 */
             cudaMemsetAsync(dloss, 0, (size_t)bt * 4);
             k_run<<<grid, block, shb>>>( dctx, dtgt, bt, dloss, NULL, 0, dlp);
+            if (getenv("AECK") != NULL) {
+                cudaError_t ce = cudaDeviceSynchronize();
+
+                fprintf(stderr, "CK k_run grid=%u block=%u shb=%d bt=%d -> %s\n",
+                        grid.x, block.x, shb, (int)bt, cudaGetErrorString(ce));
+                fflush(stderr);
+                if (ce != cudaSuccess)
+                    return 1;
+            }
             cudaMemcpy(hloss, dloss, (size_t)bt * 4, cudaMemcpyDeviceToHost);
             /* 计数必须每批都加。以前写成 if (!hp_replay) nbatch++：nbatch 一到
              * 5（每次 6 批里的那一批重放）就永远满足 nbatch % 6 == 5，重放批又不
@@ -4474,7 +4636,7 @@ int main(int argc, char **argv)
                 int w;
                 mem_i64 s2[11];
 
-                cudaMemcpy(hg2raw, dled, bp_dev_gr_bytes(),
+                cudaMemcpy(hg2raw, BP_GR_BODY(dled), bp_dev_gr_bytes(),
                            cudaMemcpyDeviceToHost);
                 bp_dev_gr_bind(hg2, hg2raw);
                 for (w = 0; w < 11; w++)
@@ -4572,7 +4734,7 @@ int main(int argc, char **argv)
                 unsigned int q;
                 int w;
 
-                cudaMemcpy(hraw, dled, bp_dev_gr_bytes(),
+                cudaMemcpy(hraw, BP_GR_BODY(dled), bp_dev_gr_bytes(),
                            cudaMemcpyDeviceToHost);
                 bp_dev_gr_bind(hg, hraw);
                 for (w = 0; w < 11; w++)
@@ -4637,8 +4799,51 @@ int main(int argc, char **argv)
                     sg = 1024;
                 cudaEventRecord(ev2b);
                 k_setgr<<<1, 1>>>(dled);
+                if (getenv("AECK2") != NULL) {
+                    cudaError_t ce = cudaDeviceSynchronize();
+                    struct bp_dev_gr *hgr = NULL, *hled = NULL;
+
+                    cudaMemcpyFromSymbol(&hgr, g_gr, sizeof(hgr));
+                    cudaMemcpyFromSymbol(&hled, g_led, sizeof(hled));
+                    fprintf(stderr,
+                            "CK setgr1 -> %s gr=%p led=%p dgr=%p dled=%p grB=%zu\n",
+                            cudaGetErrorString(ce), (void *)hgr, (void *)hled,
+                            (void *)dgr, (void *)dled, bp_dev_gr_bytes());
+                    fflush(stderr);
+                    if (ce != cudaSuccess)
+                        return 1;
+                }
 #ifndef BP_SHARE_LED
-                k_led<<<kg, 256>>>(nblk);
+                if (getenv("AECK") != NULL) {
+                    int li;
+
+                    {
+                        mem_i64 hsym[2];
+
+                        k_led<<<1, 1>>>(nblk, 99);
+                        cudaDeviceSynchronize();
+                        cudaMemcpy(hsym, dled, sizeof(hsym),
+                                   cudaMemcpyDeviceToHost);
+                        fprintf(stderr, "CK sym gr=%p led=%p | dgr=%p dled=%p\n",
+                                (void *)(size_t)hsym[0],
+                                (void *)(size_t)hsym[1], (void *)dgr,
+                                (void *)dled);
+                        fflush(stderr);
+                    }
+                    for (li = 0; li < 12; li++) {
+                        cudaError_t ce;
+
+                        k_led<<<kg, 256>>>(nblk, li);
+                        ce = cudaDeviceSynchronize();
+                        fprintf(stderr, "CK led[%d] -> %s\n", li,
+                                cudaGetErrorString(ce));
+                        fflush(stderr);
+                        if (ce != cudaSuccess)
+                            return 1;
+                    }
+                } else {
+                    k_led<<<kg, 256>>>(nblk, -1);
+                }
 #endif
                 k_setgr<<<1, 1>>>(dled);
                 /* Q20 量子账只能在这里数：k_led 合完账、k_settle 还没把它清掉。
@@ -4714,7 +4919,7 @@ int main(int argc, char **argv)
                         unsigned long long q;
                         double dot = 0.0;
 
-                        cudaMemcpy(scur, dled, bp_dev_gr_bytes(),
+                        cudaMemcpy(scur, BP_GR_BODY(dled), bp_dev_gr_bytes(),
                                    cudaMemcpyDeviceToHost);
                         for (q = 0; q < nq; q++) {
                             double v = (double)((mem_i64 *)scur)[q];
@@ -4796,6 +5001,14 @@ int main(int argc, char **argv)
                     }
                 }
                 k_settle<<<sg, 256>>>(btx, lrb, advq, 0u, tot);
+                if (getenv("AECK") != NULL) {
+                    cudaError_t ce = cudaDeviceSynchronize();
+
+                    fprintf(stderr, "CK settle -> %s\n", cudaGetErrorString(ce));
+                    fflush(stderr);
+                    if (ce != cudaSuccess)
+                        return 1;
+                }
                 /* 一次性探针：确认 LAG 的账真的被 k_settle 结算进了 bplagw。
                  * m 非零说明 Adam 走了，w 偏离初值（±0.0039）说明权重真的动了。 */
                 {
@@ -4822,6 +5035,14 @@ int main(int argc, char **argv)
                  * 这一笔不过 Adam——频次就是厚度。 */
                 if (conn > 0 && cfold > 0)
                     k_confold<<<(int)((BPSZ_TOT + 255u) / 256u), 256>>>(cfold, absorb);
+                if (getenv("AECK") != NULL) {
+                    cudaError_t ce = cudaDeviceSynchronize();
+
+                    fprintf(stderr, "CK confold -> %s\n", cudaGetErrorString(ce));
+                    fflush(stderr);
+                    if (ce != cudaSuccess)
+                        return 1;
+                }
             }
             /* 结算完，问一下这次到底碰了多少格。梯度为零的格子在
              * bp_settle_one 里早就 return 了，所以这个数就是"稀疏写入"的实测值。 */
@@ -4890,7 +5111,7 @@ int main(int argc, char **argv)
                     cudaMemset(dckv, 0, (size_t)SZ_CVK * sizeof(bp_opt));
                     cudaMemset(daml, 0, (size_t)BPSZ_LAG * sizeof(bp_opt));
                     cudaMemset(davl, 0, (size_t)BPSZ_LAG * sizeof(bp_opt));
-                    cudaMemset(dled, 0, bp_dev_gr_bytes());
+                    cudaMemset(BP_GR_BODY(dled), 0, bp_dev_gr_bytes());
                     qNext = (done / qRst + 1) * qRst;
                     printf("QRST done=%lld 成熟度与矩清零（AEQRESET=%lld）\n",
                            (long long)done, qRst);
@@ -5715,7 +5936,12 @@ int main(int argc, char **argv)
                                cudaMemcpyHostToDevice);
                     cudaMemcpy(dtgt, htgt, (size_t)cnt * 4,
                                cudaMemcpyHostToDevice);
-                    cudaMemset(dgr, 0, (size_t)nblk * bp_dev_gr_bytes());
+                    {
+                        int gbd;
+
+                        for (gbd = 0; gbd < nblk; gbd++)
+                            cudaMemset((unsigned char *)dgr + (size_t)gbd * (bp_dev_gr_bytes() + BP_GR_HDR) + BP_GR_HDR, 0, bp_dev_gr_bytes());
+                    }
                     k_run<<<grid, block, shb>>>( dctx, dtgt, cnt, dloss, dchk, 0, NULL);
                     if (cudaDeviceSynchronize() != cudaSuccess) {
                         fprintf(stderr, "kernel: %s\n",
@@ -5754,7 +5980,12 @@ int main(int argc, char **argv)
                 cudaMemcpy(dtgt, htgt, (size_t)cnt * 4,
                            cudaMemcpyHostToDevice);
                 ae_flow_ack(&fl, cnt);
-                cudaMemset(dgr, 0, (size_t)nblk * bp_dev_gr_bytes());
+                {
+                        int gbd;
+
+                        for (gbd = 0; gbd < nblk; gbd++)
+                            cudaMemset((unsigned char *)dgr + (size_t)gbd * (bp_dev_gr_bytes() + BP_GR_HDR) + BP_GR_HDR, 0, bp_dev_gr_bytes());
+                    }
                 k_run<<<grid, block, shb>>>( dctx, dtgt, cnt, dloss, dchk, 0, NULL);
                 if (cudaDeviceSynchronize() != cudaSuccess) {
                     fprintf(stderr, "kernel: %s\n",
