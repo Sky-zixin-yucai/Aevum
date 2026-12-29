@@ -2529,7 +2529,14 @@ struct tf_cach {
     float *m2;   /* n*D：前馈输出（残差前） */
     float *att;  /* n*nh*n：softmax 概率 */
     float *dat;  /* n*nh*n：softmax 之后的 dS，给无冲突的 dk/dv 用 */
+    int *sel;    /* BP_SK：本批点亮的 FF 通道（并集），只在 g_spk>0 时用 */
+    float *dffk; /* n*BP_SK：只在这几条通道上的 dFF，稀疏反传的入口 */
+    int nsel;    /* 点亮了几条；0 = 稠密，走原来的 tf_mm 那一套 */
 };
+
+/* 点亮几条 FF 通道（0 = 稠密）。由 argv[14] 的 spk 同步过来，训练与评测同一个数。 */
+static int g_tf_sk = 0;
+__global__ void k_tf_gate(const float *ga, int n, int FF, int k, int *sel);
 
 /*
  * 一层前向，pre-LN 残差，x 原地更新。
@@ -2552,6 +2559,16 @@ static void tf_layer_fwd(const struct bp_dev_tf_lay *ly, float *x, int n,
     tf_mm(c->h2, ly->wf1, ly->bf1, c->ff, n, D, FF);
     cudaMemcpy(c->ga, c->ff, (size_t)n * FF * sizeof(float), cudaMemcpyDeviceToDevice);
     k_tf_gelu<<<(unsigned)((n * FF + 255) / 256), 256>>>(c->ga, n * FF);
+    /* 选道：点亮本批的 k 条 FF 通道。前向仍全算——选道要看全量 |ga| 才准；
+     * 省下来的是反向那一侧（dFF/w1/w2/dh2 都只在这几条上算）。 */
+    if (g_tf_sk > 0) {
+        int kk = g_tf_sk > (int)BP_SK ? (int)BP_SK : g_tf_sk;
+
+        k_tf_gate<<<1, 256, (size_t)FF * sizeof(float)>>>(c->ga, n, FF, kk, c->sel);
+        c->nsel = kk;
+    } else {
+        c->nsel = 0;
+    }
     tf_mm(c->ga, ly->wf2, ly->bf2, c->m2, n, FF, D);
     k_tf_add<<<(unsigned)((n * D + 255) / 256), 256>>>(x, c->m2, n * D);
 }
@@ -2726,6 +2743,153 @@ __global__ void k_tf_gelu_bwd(const float *v, const float *dy, float *dx, int cn
                 + 0.5f * x * (1.0f - t * t) * c * (1.0f + 3.0f * 0.044715f * x * x);
 
         dx[i] = dy[i] * g;
+    }
+}
+
+/* ================= FFN 的选道与稀疏反向（只算被点亮的那几条通道） =============
+ *
+ * docs/learn-step.md:65-101 的结论：前向自己稀疏不改吞吐，它让 dh 只在少数通道
+ * 非零；真少算在反向——w1/w2 的梯度、dh2 的 K 维，都只需在这几条通道上算。
+ * 这里按整批列能量（各窗 |ga| 之和）取前 k 条，整批共用一张表：同一批内累加
+ * 次序固定，结果可复现，不靠 atomic 浮点。k = 0 时退回稠密，走原 tf_mm 那一套。
+ */
+
+/* 选道：列能量 = sum_i |ga[i][j]|，取前 k，写进 sel。 */
+__global__ void k_tf_gate(const float *ga, int n, int FF, int k, int *sel)
+{
+    extern __shared__ float en[];
+    int w = (int)blockDim.x;
+    int j, t;
+
+    for (j = (int)threadIdx.x; j < FF; j += w) {
+        float s = 0.0f;
+        int i;
+
+        for (i = 0; i < n; i++)
+            s += fabsf(ga[(size_t)i * FF + j]);
+        en[j] = s;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (t = 0; t < k; t++) {
+            int bi = 0;
+            float bv = -1.0f;
+            int m;
+
+            for (m = 0; m < FF; m++) {
+                if (en[m] > bv) {
+                    bv = en[m];
+                    bi = m;
+                }
+            }
+            sel[t] = bi;
+            en[bi] = -1.0f;
+        }
+    }
+}
+
+/* dFF 只算选中的 k 条：dffk[i][jj] = (dy_i · wf2[col]) * gelu'(ff[i][col])。 */
+__global__ void k_tf_dffk(const float *dy, const float *wf2, const float *ff,
+                          const int *sel, float *dffk, int n, int D, int FF, int K)
+{
+    long g = (long)blockIdx.x * (long)blockDim.x + (long)threadIdx.x;
+
+    if (g >= (long)n * K)
+        return;
+    {
+        const float c = 0.7978845608f;
+        int i = (int)(g / K), jj = (int)(g % K);
+        int col = sel[jj];
+        const float *dv = dy + (size_t)i * D;
+        const float *wv = wf2 + (size_t)col * D;
+        float s = 0.0f;
+        float x = ff[(size_t)i * FF + col];
+        float th = tanhf(c * (x + 0.044715f * x * x * x));
+        float gl = 0.5f * (1.0f + th)
+                 + 0.5f * x * (1.0f - th * th) * c * (1.0f + 3.0f * 0.044715f * x * x);
+        int t;
+
+        for (t = 0; t < D; t++)
+            s += dv[t] * wv[t];
+        dffk[(size_t)i * K + jj] = s * gl;
+    }
+}
+
+/* dW2 只写选中的 k 行：gw2[col][d] = sum_i ga[i][col] * dy[i][d]。 */
+__global__ void k_tf_dw2k(const float *ga, const float *dy, float *gw2,
+                          const int *sel, int n, int FF, int D, int K)
+{
+    long g = (long)blockIdx.x * (long)blockDim.x + (long)threadIdx.x;
+
+    if (g >= (long)K * D)
+        return;
+    {
+        int jj = (int)(g / D), d = (int)(g % D);
+        int col = sel[jj];
+        float s = 0.0f;
+        int i;
+
+        for (i = 0; i < n; i++)
+            s += ga[(size_t)i * FF + col] * dy[(size_t)i * D + d];
+        gw2[(size_t)col * D + d] = s;
+    }
+}
+
+/* dW1 只写选中的 k 列；bf1 同理只在这 k 列上。 */
+__global__ void k_tf_dw1k(const float *h2, const float *dffk, float *gw1,
+                          const int *sel, int n, int D, int FF, int K)
+{
+    long g = (long)blockIdx.x * (long)blockDim.x + (long)threadIdx.x;
+
+    if (g >= (long)D * K)
+        return;
+    {
+        int d = (int)(g / K), jj = (int)(g % K);
+        int col = sel[jj];
+        float s = 0.0f;
+        int i;
+
+        for (i = 0; i < n; i++)
+            s += h2[(size_t)i * D + d] * dffk[(size_t)i * K + jj];
+        gw1[(size_t)d * FF + col] = s;
+    }
+}
+
+/* dh2 的 K 维只剩这 k 条：dh2[i][d] = sum_jj dffk[i][jj] * wf1[d][col]。 */
+__global__ void k_tf_dh2k(const float *dffk, const float *wf1, float *dh2,
+                          const int *sel, int n, int D, int FF, int K)
+{
+    long g = (long)blockIdx.x * (long)blockDim.x + (long)threadIdx.x;
+
+    if (g >= (long)n * D)
+        return;
+    {
+        int i = (int)(g / D), d = (int)(g % D);
+        float s = 0.0f;
+        int jj;
+
+        for (jj = 0; jj < K; jj++)
+            s += dffk[(size_t)i * K + jj] * wf1[(size_t)d * FF + sel[jj]];
+        dh2[(size_t)i * D + d] = s;
+    }
+}
+
+/* bf1 同样只在这 k 列上：gw[col] = sum_i dffk[i][jj]。 */
+__global__ void k_tf_db1k(const float *dffk, float *gw, const int *sel, int n, int K)
+{
+    long g = (long)blockIdx.x * (long)blockDim.x + (long)threadIdx.x;
+
+    if (g >= (long)K)
+        return;
+    {
+        int jj = (int)g;
+        int col = sel[jj];
+        float s = 0.0f;
+        int i;
+
+        for (i = 0; i < n; i++)
+            s += dffk[(size_t)i * K + jj];
+        gw[col] = s;
     }
 }
 
@@ -3007,13 +3171,31 @@ static void tf_layer_bwd(const struct bp_dev_tf_lay *ly, const struct bp_dev_tf_
 
     /* x2 = x1 + m2：dm2 = dy，dx1 = dy */
     cudaMemcpy(dx, dy, nb, cudaMemcpyDeviceToDevice);
-    tf_mm_dw(c->ga, dy, g->wf2, n, FF, D);
-    tf_mm_db(dy, g->bf2, n, D);
-    tf_mm_da(dy, ly->wf2, dffn, n, FF, D);
-    k_tf_gelu_bwd<<<(unsigned)((n * FF + 255) / 256), 256>>>(c->ff, dffn, dff, n * FF);
-    tf_mm_dw(c->h2, dff, g->wf1, n, D, FF);
-    tf_mm_db(dff, g->bf1, n, FF);
-    tf_mm_da(dff, ly->wf1, dh2, n, D, FF);
+    if (c->nsel > 0) {
+        /* 稀疏反向：只有 c->sel 这几条通道上 dh 非零，所以 w1/w2 的梯度、
+         * dh2 的 K 维都只在这几条上算，其余列梯度留 0 不动（账已清零）。
+         * 这是 docs/learn-step.md:94-101 那条“少算”的落点，不是近似。 */
+        int K = c->nsel;
+
+        k_tf_dffk<<<(unsigned)(((long)n * K + 255) / 256), 256>>>(
+            dy, ly->wf2, c->ff, c->sel, c->dffk, n, D, FF, K);
+        k_tf_dw2k<<<(unsigned)(((long)K * D + 255) / 256), 256>>>(
+            c->ga, dy, g->wf2, c->sel, n, FF, D, K);
+        k_tf_dw1k<<<(unsigned)(((long)D * K + 255) / 256), 256>>>(
+            c->h2, c->dffk, g->wf1, c->sel, n, D, FF, K);
+        k_tf_dh2k<<<(unsigned)(((long)n * D + 255) / 256), 256>>>(
+            c->dffk, ly->wf1, dh2, c->sel, n, D, FF, K);
+        k_tf_db1k<<<(unsigned)((K + 255) / 256), 256>>>(c->dffk, g->bf1, c->sel, n, K);
+        tf_mm_db(dy, g->bf2, n, D);
+    } else {
+        tf_mm_dw(c->ga, dy, g->wf2, n, FF, D);
+        tf_mm_db(dy, g->bf2, n, D);
+        tf_mm_da(dy, ly->wf2, dffn, n, FF, D);
+        k_tf_gelu_bwd<<<(unsigned)((n * FF + 255) / 256), 256>>>(c->ff, dffn, dff, n * FF);
+        tf_mm_dw(c->h2, dff, g->wf1, n, D, FF);
+        tf_mm_db(dff, g->bf1, n, FF);
+        tf_mm_da(dff, ly->wf1, dh2, n, D, FF);
+    }
     k_tf_ln_bwd<<<n, 256>>>(dh2, c->x1, ly->ln2w, dxa, D);
     k_tf_ln_dwb<<<(D + 255) / 256, 256>>>(dh2, c->x1, ly->ln2w, n, D, g->ln2w, g->ln2b);
     k_tf_add<<<blk, 256>>>(dx, dxa, n * D);
@@ -3050,7 +3232,30 @@ static int tf_cach_alloc(struct tf_cach *c, int n, int D, int FF, int nh)
     if (cudaMalloc(&c->m2, nd * sizeof(float)) != cudaSuccess) return 1;
     if (cudaMalloc(&c->att, (size_t)n * nh * n * sizeof(float)) != cudaSuccess) return 1;
     if (cudaMalloc(&c->dat, (size_t)n * nh * n * sizeof(float)) != cudaSuccess) return 1;
+    if (cudaMalloc(&c->sel, (size_t)BP_SK * sizeof(int)) != cudaSuccess) return 1;
+    if (cudaMalloc(&c->dffk, (size_t)n * BP_SK * sizeof(float)) != cudaSuccess) return 1;
     return 0;
+}
+
+/* 一块窗缓存全放掉。原先 tf_check_run 只 free 目标表，评测每段调一次，
+ * 一次漏掉几十 MB，跑几段就把显存吃干净——长跑必崩。 */
+static void tf_cach_free(struct tf_cach *c)
+{
+    cudaFree(c->x0);
+    cudaFree(c->x1);
+    cudaFree(c->h1);
+    cudaFree(c->h2);
+    cudaFree(c->qkv);
+    cudaFree(c->ao);
+    cudaFree(c->mo);
+    cudaFree(c->ff);
+    cudaFree(c->ga);
+    cudaFree(c->m2);
+    cudaFree(c->att);
+    cudaFree(c->dat);
+    cudaFree(c->sel);
+    cudaFree(c->dffk);
+    memset(c, 0, sizeof(*c));
 }
 
 /* ================= 通用 transformer 训练路径（tf） =================
@@ -3371,7 +3576,40 @@ out:
         fprintf(stderr, "tf 前向：%s\n", cudaGetErrorString(cudaGetLastError()));
     if (dtgt)
         cudaFree(dtgt);
+    if (dlog)
+        cudaFree(dlog);
+    if (logits)
+        cudaFree(logits);
+    if (hln)
+        cudaFree(hln);
+    if (x)
+        cudaFree(x);
+    if (dctx)
+        cudaFree(dctx);
+    if (cach) {
+        for (l = 0; l < (int)BP_LAYER; l++)
+            tf_cach_free(&cach[l]);
+        free(cach);
+    }
     return ok ? 0 : 1;
+}
+
+/* 评测前向：权重从权重件里取当前值，只跑前向与损失。
+ *
+ * 段末留出与段末复查原先是两条 k_run（单层定点核），12 层档下量到的不是训练
+ * 出来的那个模型。评测与训练必须同一条前向，这一条只留一个容器，反复用。 */
+static int tf_eval_nats(const unsigned char *wblk, const unsigned short *hctx,
+                        const unsigned int *htgt, int nwin, int *dloss)
+{
+    static unsigned char *dmem_ev = NULL;
+
+    if (dmem_ev == NULL &&
+        cudaMalloc((void **)&dmem_ev, bp_dev_tf_bytes()) != cudaSuccess) {
+        fprintf(stderr, "评测容器分配 %zu B 失败：%s\n",
+                (size_t)bp_dev_tf_bytes(), cudaGetErrorString(cudaGetLastError()));
+        return 1;
+    }
+    return tf_check_run(dmem_ev, wblk, hctx, htgt, nwin, dloss);
 }
 
 /* 整窗梯度只落在最后一个位置：dy 清零，末行填 dx1。 */
@@ -3567,6 +3805,10 @@ static int tf_store_w(unsigned char *w, const struct bp_dev_tf *tf)
     return 0;
 }
 
+/* 许诺层发给 tf 的额度窗：SM × 每 SM 驻留块 × 波，再用 att 显存反算封顶。
+ * 0 表示额度层没打开，wins 退回 1。 */
+static int g_tf_credit = 0;
+
 /* 通用 transformer 的一批：逐窗前向 → softmax/损失 → 12 层反向 → 批末应用。
  * 梯度按窗累加，批末除以窗数再更新。lr 由调用者给。 */
 static int tf_train_run(unsigned char *dmem, unsigned char *wblk,
@@ -3603,7 +3845,14 @@ static int tf_train_run(unsigned char *dmem, unsigned char *wblk,
      * wins=32 时 2048 行、att 约 201 MB，wins=64 时就要 805 MB，故上限即按此取。
      */
     const char *e_wins = getenv("AETF_WINS");
-    const int wins = (e_wins != NULL && atoi(e_wins) > 0) ? atoi(e_wins) : 1;
+    int wins = (e_wins != NULL && atoi(e_wins) > 0) ? atoi(e_wins) : 0;
+
+    /* 不给 wins 就用许诺层发下来的额度：额度 = SM × 驻留块 × 波，并用 att 显存反算过。
+     * 这样并行度是这张卡自己算出来的，不靠人手拍一个数。 */
+    if (wins <= 0)
+        wins = g_tf_credit > 0 ? g_tf_credit : 1;
+    else if (g_tf_credit > 0 && wins > g_tf_credit)
+        wins = g_tf_credit;
     const int n = wins * (int)BP_CTX, D = (int)BP_EMB, FF = (int)BP_FF;
     const int nh = (int)BP_HEAD, V = (int)BP_OUT, C = (int)BP_CTX;
     const int hch = (V + 255) / 256; /* 输出层每窗要多少块 */
@@ -4918,8 +5167,14 @@ int main(int argc, char **argv)
             int res;
             size_t fret = 0, ftot = 0;
 
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, (const void *)k_run,
-                                                         bsz, shb);
+            /* 探测对象跟着当前档走：12 层档探 tf 前向核（128 线程、无共享），
+             * 旧档仍探 k_run。额度算法本身一行不改。 */
+            if (BP_LAYER > 1)
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ,
+                                                              (const void *)k_tf_mm_wmma, 128, 0);
+            else
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, (const void *)k_run,
+                                                              bsz, shb);
             if (occ < 1)
                 occ = 1;
             res = prop.multiProcessorCount * occ;
@@ -4943,6 +5198,26 @@ int main(int argc, char **argv)
                         (double)res * BP_TILE * bp_dev_st_bytes() / 1048576.0);
             } else if (vm > 0) {
                 fprintf(stderr, "许诺层：块数 %d 不超过驻留 %d，槽不用取模\n", nblk, res);
+            }
+            /* 同一份额度交给 tf：额度块数 = 同时在飞的窗数，再用 att 显存反算封顶。
+             * att 是 n×nh×n，n = wins×64，所以是 wins 的平方项，按平方根取。 */
+            if (BP_LAYER > 1) {
+                double per = (double)BP_CTX * (double)BP_CTX * (double)BP_HEAD * 4.0;
+                int capw = 1;
+
+                if (per > 0.0) {
+                    double lim = (double)fret * 0.5 / per;
+
+                    while ((double)capw * capw < lim && capw < 1024)
+                        capw++;
+                    if ((double)capw * capw > lim && capw > 1)
+                        capw--;
+                }
+                g_tf_credit = res * (wv > 0 ? wv : 1);
+                if (g_tf_credit > capw)
+                    g_tf_credit = capw;
+                fprintf(stderr, "许诺层：tf 额度 %d 窗（块 %d × 波 %d，att 显存容得下 %d 窗）\n",
+                        g_tf_credit, res, wv > 0 ? wv : 1, capw);
             }
         }
         if (shn > 1 && shn < CS_MAX) {
@@ -5465,6 +5740,9 @@ int main(int argc, char **argv)
                        (size_t)nblk * BP_HID * sizeof(unsigned short));
             k_setspk<<<1, 1>>>(spk, dspi);
             k_setspb<<<1, 1>>>(dsub, dsgb, dsn, dsul);
+            /* tf 那条路也吃同一份 spk：前向选道、反传只算选中的通道。
+             * 这是同一个 g_spk 的第二个落点，不是第二套参数。 */
+            g_tf_sk = spk;
         }
         if (out2)
             k_setout2<<<1, 1>>>(out2);
@@ -6557,8 +6835,8 @@ int main(int argc, char **argv)
                                 cudaMemcpy(edtgt, ehtgt, (size_t)got4 * 4,
                                            cudaMemcpyHostToDevice);
                                 cudaMemset(edloss, 0, (size_t)got4 * 4);
-                                k_run<<<grid, block, shb_run>>>(edctx, edtgt, got4, edloss, NULL, 2,
-                                                            NULL);
+                                if (tf_eval_nats(blob, ehctx, ehtgt, got4, edloss) != 0)
+                                    return 1;
                                 e8 = cudaDeviceSynchronize();
                                 cudaMemcpy(ehloss, edloss, (size_t)got4 * 4,
                                            cudaMemcpyDeviceToHost);
@@ -6838,8 +7116,8 @@ int main(int argc, char **argv)
                                cudaMemcpyHostToDevice);
                     cudaMemcpy(dtgt, htgt, (size_t)got * 4, cudaMemcpyHostToDevice);
                     cudaMemsetAsync(dloss, 0, (size_t)got * 4);
-                    k_run<<<grid, block, shb_run>>>(dctx, dtgt, got, dloss, NULL, 2,
-                                                NULL);
+                    if (tf_eval_nats(blob, hctx, htgt, got, dloss) != 0)
+                        return 1;
                     cudaDeviceSynchronize();
                     cudaMemcpy(hloss, dloss, (size_t)got * 4,
                                cudaMemcpyDeviceToHost);
@@ -7078,6 +7356,9 @@ int main(int argc, char **argv)
                        (size_t)nblk * BP_HID * sizeof(unsigned short));
             k_setspk<<<1, 1>>>(espk, dspi);
             k_setspb<<<1, 1>>>(esub, esgb, esn, esul);
+            /* 留出必须与训练同一条前向：训练点亮 g_spk 条通道，评测也点同样多。
+             * 两边偏差一格，读数就不可比。 */
+            g_tf_sk = espk;
             fprintf(stderr, "eval: spk=%d 稀疏前向\n", espk);
         }
         long long done = 0;
@@ -7108,10 +7389,7 @@ int main(int argc, char **argv)
                 memcpy(hctx + (size_t)k * BP_CTX, buf, BP_CTX * 2);
                 htgt[k] = buf[BP_CTX];
             }
-            cudaMemcpy(dctx, hctx, (size_t)bt * BP_CTX * 2, cudaMemcpyHostToDevice);
-            cudaMemcpy(dtgt, htgt, (size_t)bt * 4, cudaMemcpyHostToDevice);
-            k_run<<<grid, block, shb_run>>>( dctx, dtgt, bt, dloss, NULL, 2, NULL);
-            if (cudaDeviceSynchronize() != cudaSuccess) {
+            if (tf_eval_nats(blob, hctx, htgt, bt, dloss) != 0) {
                 fprintf(stderr, "kernel: %s\n",
                         cudaGetErrorString(cudaGetLastError()));
                 return 1;

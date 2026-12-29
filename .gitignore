@@ -45,6 +45,8 @@ archive/backend-python/monitor/build/
 checkpoint*/
 # 本地模型档与训练日志：只在工作机，不进版本库
 /models/
+# 云端跑批脚本与上传凭据只在本地，不进版本库
+/cloud/
 build/trainer.out.log
 build/trainer.err.log
 build/training_metrics.jsonl

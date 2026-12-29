@@ -24,6 +24,7 @@ param(
     [string]$Holdout = '',
     [string]$Exe = '',
     [string]$OutDir = 'models\logs\train',
+    [string]$LogDir = '',                # 日志三件（train.log/train.csv/detail.log）落这里；空则跟 OutDir 同目录
     [int]$SegSamples = 25000,            # 一段吃多少样本
     [int]$Segments = 400,                # 最多几段
     [double]$Minutes = 240,              # 总时限
@@ -114,10 +115,17 @@ if ($Holdout) {
 }
 
 if (-not (Test-Path -LiteralPath $OutDirPath)) { [void](New-Item -ItemType Directory -Path $OutDirPath) }
+# 存档（state.json / ckpt_*.state）留在 OutDir；日志可以单开一个目录，便于一夜下来的
+# 记录与模型分开放。
+$LogDirPath = $OutDirPath
+if ($LogDir) {
+    $LogDirPath = Res $LogDir
+    if (-not (Test-Path -LiteralPath $LogDirPath)) { [void](New-Item -ItemType Directory -Path $LogDirPath) }
+}
 $stateFile = Join-Path $OutDirPath 'state.json'
-$logPath = Join-Path $OutDirPath 'train.log'
-$csvPath = Join-Path $OutDirPath 'train.csv'
-$detailPath = Join-Path $OutDirPath 'detail.log'
+$logPath = Join-Path $LogDirPath 'train.log'
+$csvPath = Join-Path $LogDirPath 'train.csv'
+$detailPath = Join-Path $LogDirPath 'detail.log'
 
 # 光标口径：每次前进 Stride 个词元，偏移 = 光标 × Stride。片尾要留出 65 个词元的窗。
 $maxPer = @()
@@ -228,9 +236,11 @@ $savedState = {
 # 额度层关掉、按 Nblk 直接给块：额度层按"驻留块 × 波"算，30 波 = 2160 块，
 # 2160 × 125.7 MB 在 16 GB 卡上必然 out of memory（实测就是这样退的）。
 # 这三格写死，不留开关——开着跑不起来的东西不该是默认可选项。
+# 槽（VMSLOT）只在单层 VQ 档接过分片换入换出；12 层 dense 这条路上没人用它，
+# 开着只会把显存吃到爆（实测 32 窗一批就 out of memory）。这里关掉。
 $env:BP_AUTOGRID = '0'
 $env:BP_WAVES = '30'
-$env:BP_VMSLOT = '1'
+$env:BP_VMSLOT = '0'
 $env:BP_SHARD = "$Shard"
 
 # 一条固定不变的环境：段内不吐 PROG、不留出（留出由脚本在段末单独量）、不回放、不钉长。

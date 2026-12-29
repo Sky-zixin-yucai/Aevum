@@ -143,8 +143,12 @@ function Build-Train {
     # nvcc 在 Windows 上要 MSVC 作宿主编译器，vcvars 只影响这一层 cmd，退出即散。
     # _Static_assert：base_types.h 用 C11 的写法，.cu 走 C++ 编，桥到 static_assert。
     # /utf-8：不指定的话 cl 按 936 代码页读中文注释，一片 C4819。
+    # BP_TILE 与 BP_SHARE_LED 必须跟着编：不给 BP_SHARE_LED，梯度账就按块数各分
+    # 一本（72 块 × 433.7 MB ≈ 31 GB），16 GB 卡上必然 out of memory；云端那份
+    # mk2004.sh 一直是带着这两个宏编的，这里是补齐同一个口径。
     $cmd = "call `"$Vcvars`" >nul && nvcc -O3 -std=c++17 -arch=sm_120 " +
            "-D_Static_assert=static_assert -Xcompiler /utf-8 $defs " +
+           "-DBP_TILE=1 -DBP_SHARE_LED " +
            "-Isrc/kernel/common/memoria -Isrc/kernel/common/skill/gpu " +
            "src/kernel/common/skill/gpu/train.cu -o build\train12m.exe"
     cmd /c $cmd
