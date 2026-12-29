@@ -1814,6 +1814,12 @@ static int save_act(const char *path, unsigned char *blob, long sz,
     size_t i = 0;
     FILE *f;
 
+    /*
+     * 单层定点那套（std/tiny）的表就装在 blob 里，写盘前从 net 抄回去。
+     * gpt2 档走通用 12 层，权重件由 tf 那条路自己写进 blob——net 在这档没有
+     * 意义，抄回去就是把整片权重盖成垃圾，所以这一段必须整段跳过。
+     */
+    if (BP_LAYER <= 1) {
     memcpy(blob + 4, &step, 4);
 #define DOWN(field, cnt)                                                      \
     do {                                                                      \
@@ -1840,6 +1846,10 @@ static int save_act(const char *path, unsigned char *blob, long sz,
         { mem_m32 *_t = (mem_m32 *)malloc((size_t)SZ_W1 * sizeof(mem_m32)); size_t _k; cudaMemcpy(_t, n->m1, (size_t)SZ_W1 * sizeof(mem_m32), cudaMemcpyDeviceToHost); for (_k = 0; _k < (size_t)SZ_W1; _k++) q[SZ_E + _k] = (unsigned char)(_t[_k] > 255 ? 255 : _t[_k]); free(_t); }
         { mem_m32 *_t = (mem_m32 *)malloc((size_t)SZ_WP * sizeof(mem_m32)); size_t _k; cudaMemcpy(_t, n->m2, (size_t)SZ_WP * sizeof(mem_m32), cudaMemcpyDeviceToHost); for (_k = 0; _k < (size_t)SZ_WP; _k++) q[SZ_E + SZ_W1 + _k] = (unsigned char)(_t[_k] > 255 ? 255 : _t[_k]); free(_t); }
         cudaMemcpy(qpos, n->pos, (size_t)SZ_POS * 4, cudaMemcpyDeviceToHost);
+    }
+    } else {
+        (void)p;
+        (void)i;
     }
     /*
      * 输入是 .state：本次训练的那个段已经在原件里改完，这里只补头（累计步数
@@ -2945,6 +2955,345 @@ static int tf_check_run(unsigned char *dmem, const unsigned char *wblk,
 out:
     if (!ok)
         fprintf(stderr, "tf 前向：%s\n", cudaGetErrorString(cudaGetLastError()));
+    return ok ? 0 : 1;
+}
+
+/* 整窗梯度只落在最后一个位置：dy 清零，末行填 dx1。 */
+__global__ void k_tf_put_last(float *dy, const float *dx1, int n, int D)
+{
+    size_t i;
+
+    for (i = (size_t)threadIdx.x; i < (size_t)n * D; i += blockDim.x)
+        dy[i] = 0.0f;
+    __syncthreads();
+    for (i = (size_t)threadIdx.x; i < (size_t)D; i += blockDim.x)
+        dy[(size_t)(n - 1) * D + i] = dx1[i];
+}
+
+/* 输出层权重梯度：gw[v*D+k] += sum_i dlog[i*V+v] * h[i*D+k]。批末一次算。 */
+__global__ void k_tf_head_dw(const float *h, const float *dlog, float *gw,
+                             int N, int D, int V)
+{
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    int v, k, i;
+    float s = 0.0f;
+
+    if (idx >= (long)V * D)
+        return;
+    v = (int)(idx / D);
+    k = (int)(idx % D);
+    for (i = 0; i < N; i++)
+        s += dlog[(size_t)i * V + v] * h[(size_t)i * D + k];
+    gw[idx] += s;
+}
+
+/* 嵌入与位置表的梯度：只按窗里出现过的 token 累，V×D 不用扫。 */
+__global__ void k_tf_emb_bwd(const float *dy, const unsigned short *ctx,
+                             float *gwte, float *gwpe, int n, int D)
+{
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    int i, k;
+
+    if (idx >= (long)n * D)
+        return;
+    i = (int)(idx / D);
+    k = (int)(idx % D);
+    atomicAdd(&gwte[(size_t)ctx[i] * D + k], dy[idx]);
+    atomicAdd(&gwpe[(size_t)i * D + k], dy[idx]);
+}
+
+/*
+ * 权重更新。注意方向：仓库这套反传（tf_layer_bwd 一族）给出来的账是损失
+ * 的上升方向，所以这里用加法配上正的 lr 才是下降——负 lr 试过，loss 会涨。
+ * 顺手把梯度清掉。
+ */
+__global__ void k_tf_apply(float *w, float *g, long cnt, float lr)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+
+    for (; i < cnt; i += (long)gridDim.x * blockDim.x) {
+        w[i] += lr * g[i];
+        g[i] = 0.0f;
+    }
+}
+
+/* 绝对值最大：非负 float 的位序就是数值序，可以直接 atomicMax。 */
+__global__ void k_tf_max(const float *a, long cnt, float *out)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    float m = 0.0f;
+
+    for (; i < cnt; i += (long)gridDim.x * blockDim.x) {
+        float v = fabsf(a[i]);
+
+        if (!(v == v) || v > 1e30f)
+            v = 1e30f;
+        if (v > m)
+            m = v;
+    }
+    atomicMax((int *)out, __float_as_int(m));
+}
+
+static float tf_maxof(const float *a, long cnt)
+{
+    float *d = NULL, h = 0.0f;
+
+    if (cudaMalloc((void **)&d, 4) != cudaSuccess)
+        return -1.0f;
+    cudaMemset(d, 0, 4);
+    k_tf_max<<<512, 256>>>(a, cnt, d);
+    cudaMemcpy(&h, d, 4, cudaMemcpyDeviceToHost);
+    cudaFree(d);
+    return h;
+}
+
+/*
+ * 梯度里的非有限值置 0 并计数。权重还没训好时个别窗会算出 inf/nan，
+ * 不动它，一步 update 就把整片权重带成 nan——这是 transformer 训练的常规清理。
+ */
+__global__ void k_tf_scrub(float *g, long cnt, unsigned int *bad)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int nb = 0;
+
+    for (; i < cnt; i += (long)gridDim.x * blockDim.x) {
+        float v = g[i];
+
+        if (!(v == v) || v > 3.0e38f || v < -3.0e38f) {
+            g[i] = 0.0f;
+            nb++;
+        }
+    }
+    if (nb != 0u)
+        atomicAdd(bad, nb);
+}
+
+static unsigned int tf_scrub(float *g, long cnt)
+{
+    unsigned int *d = NULL, h = 0u;
+
+    if (cudaMalloc((void **)&d, 4) != cudaSuccess)
+        return 0u;
+    cudaMemset(d, 0, 4);
+    k_tf_scrub<<<512, 256>>>(g, cnt, d);
+    cudaMemcpy(&h, d, 4, cudaMemcpyDeviceToHost);
+    cudaFree(d);
+    return h;
+}
+
+/* 按一个系数等比缩放整张梯度表。 */
+__global__ void k_tf_scale(float *g, long cnt, float s)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+
+    for (; i < cnt; i += (long)gridDim.x * blockDim.x)
+        g[i] *= s;
+}
+
+/* 训练完把 tf 里的权重原样写回权重件（float 原样，次序同 tf_load_w）。 */
+static int tf_store_w(unsigned char *w, const struct bp_dev_tf *tf)
+{
+    const size_t D = BP_EMB, V = BP_OUT, C = BP_CTX;
+    const size_t lf = bp_dev_tf_lflt();
+    unsigned char *p = w + 8;
+
+    if (cudaMemcpy(p, tf->wte, V * D * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+        return 1;
+    p += V * D * 4;
+    if (cudaMemcpy(p, tf->lay, (size_t)BP_LAYER * lf * 4,
+                   cudaMemcpyDeviceToHost) != cudaSuccess)
+        return 1;
+    p += (size_t)BP_LAYER * lf * 4;
+    if (cudaMemcpy(p, tf->lnfw, D * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+        return 1;
+    p += D * 4;
+    if (cudaMemcpy(p, tf->lnfb, D * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+        return 1;
+    p += D * 4;
+    if (cudaMemcpy(p, tf->wpe, C * D * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+        return 1;
+    return 0;
+}
+
+/* 通用 transformer 的一批：逐窗前向 → softmax/损失 → 12 层反向 → 批末应用。
+ * 梯度按窗累加，批末除以窗数再更新。lr 由调用者给。 */
+static int tf_train_run(unsigned char *dmem, unsigned char *wblk,
+                        const unsigned short *hctx, const unsigned int *htgt,
+                        int nwin, int *dloss, float lr, int do_update)
+{
+    struct bp_dev_tf tf;
+    struct tf_cach *cach = NULL;
+    unsigned short *dctx = NULL;
+    float *x = NULL, *hln = NULL, *logits = NULL, *dlog = NULL;
+    float *hlast = NULL, *dh = NULL, *dxl = NULL, *dy = NULL, *dx = NULL;
+    float *dffn = NULL, *dff = NULL, *dh2 = NULL, *dxa = NULL, *dao = NULL;
+    float *dqkv = NULL, *dh1 = NULL, *gwte = NULL, *gwpe = NULL;
+    const int n = (int)BP_CTX, D = (int)BP_EMB, FF = (int)BP_FF;
+    const int nh = (int)BP_HEAD, V = (int)BP_OUT, C = (int)BP_CTX;
+    const size_t lf = bp_dev_tf_lflt();
+    int l, k, ok = 0;
+
+    bp_dev_tf_bind(&tf, dmem);
+    if (tf_load_w(wblk, &tf) != 0)
+        goto out;
+    cach = (struct tf_cach *)calloc((size_t)BP_LAYER, sizeof(struct tf_cach));
+    if (!cach)
+        goto out;
+    for (l = 0; l < (int)BP_LAYER; l++)
+        if (tf_cach_alloc(&cach[l], n, D, FF, nh))
+            goto out;
+    if (cudaMalloc((void **)&dctx, (size_t)n * 2) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&x, (size_t)n * D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&hln, (size_t)n * D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&logits, (size_t)V * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&dlog, (size_t)nwin * V * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&hlast, (size_t)nwin * D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&dh, (size_t)D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&dxl, (size_t)D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&dy, (size_t)n * D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&dx, (size_t)n * D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&dffn, (size_t)n * FF * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&dff, (size_t)n * FF * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&dh2, (size_t)n * D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&dxa, (size_t)n * D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&dao, (size_t)n * D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&dqkv, (size_t)n * 3 * D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&dh1, (size_t)n * D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&gwte, (size_t)V * D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMalloc((void **)&gwpe, (size_t)C * D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMemset(gwte, 0, (size_t)V * D * 4) != cudaSuccess)
+        goto out;
+    if (cudaMemset(gwpe, 0, (size_t)C * D * 4) != cudaSuccess)
+        goto out;
+    /* 层内与末层 LN 的梯度账在 tensor 里，这条路径没人替它清零，先扫一遍。 */
+    if (cudaMemset(tf.glay, 0, (size_t)BP_LAYER * lf * 4) != cudaSuccess)
+        goto out;
+    if (cudaMemset(tf.glnf, 0, (size_t)BP_EMB * 2 * 4) != cudaSuccess)
+        goto out;
+
+    for (k = 0; k < nwin; k++) {
+        const unsigned short *ctx = hctx + (size_t)k * BP_CTX;
+
+        if (tf_fwd_win(&tf, cach, ctx, n, dctx, x, hln, logits) != 0)
+            goto out;
+        k_tf_soft<<<1, 256>>>(dloss + k, dlog + (size_t)k * V, logits, V,
+                              (int)htgt[k]);
+        /* 末层 LN 的最后一个位置：h ← LN(x)，只这一行有梯度。 */
+        cudaMemcpy(hlast + (size_t)k * D, hln + (size_t)(n - 1) * D,
+                   (size_t)D * 4, cudaMemcpyDeviceToDevice);
+        k_tf_head_da<<<(unsigned)((D + 255) / 256), 256>>>(
+            dlog + (size_t)k * V, tf.wte, dh, D, V);
+        k_tf_ln_bwd<<<1, 256>>>(dh, x + (size_t)(n - 1) * D, tf.lnfw, dxl, D);
+        k_tf_ln_dwb<<<(unsigned)((D + 255) / 256), 256>>>(
+            dh, x + (size_t)(n - 1) * D, tf.lnfw, 1, D, tf.glnf, tf.glnf + BP_EMB);
+        k_tf_put_last<<<1, 256>>>(dy, dxl, n, D);
+        for (l = (int)BP_LAYER - 1; l >= 0; l--) {
+            struct bp_dev_tf_lay ly, gl;
+
+            bp_dev_tf_lbind(&ly, tf.lay + (size_t)l * lf);
+            bp_dev_tf_lbind(&gl, tf.glay + (size_t)l * lf);
+            tf_layer_bwd(&ly, &gl, n, D, FF, nh, &cach[l], dy, dx, dffn, dff,
+                         dh2, dxa, dao, dqkv, dh1);
+            cudaMemcpy(dy, dx, (size_t)n * D * 4, cudaMemcpyDeviceToDevice);
+            if (getenv("AECK") != NULL) {
+                float chk = tf_maxof(dy, (long)n * D);
+
+                if (!(chk <= 1.0e6f))
+                    fprintf(stderr, "TFNL k=%d l=%d dy=%.4g\n", k, l,
+                            (double)chk);
+            }
+        }
+        k_tf_emb_bwd<<<(unsigned)((n * D + 255) / 256), 256>>>(dy, dctx, gwte,
+                                                               gwpe, n, D);
+        if (getenv("AECK") != NULL) {
+            float chk = tf_maxof(dy, (long)n * D);
+
+            if (!(chk <= 1.0e6f))
+                fprintf(stderr, "TFN k=%d dy=%.6g\n", k, (double)chk);
+        }
+    }
+    /* 输出层权重梯度：V×D 扫一遍，按整批算。 */
+    k_tf_head_dw<<<(unsigned)(((long)V * D + 255) / 256), 256>>>(
+        hlast, dlog, gwte, nwin, D, V);
+    if (cudaDeviceSynchronize() != cudaSuccess)
+        goto out;
+    if (getenv("AECK") != NULL) {
+        float g1 = tf_maxof(gwte, (long)V * D);
+        float g2 = tf_maxof(tf.glay, (long)BP_LAYER * (long)lf);
+        float g3 = tf_maxof(tf.glnf, (long)BP_EMB * 2);
+        float g4 = tf_maxof(tf.wte, (long)V * D);
+
+        fprintf(stderr, "TFG gwte=%.6g glay=%.6g glnf=%.6g wte=%.6g lr=%.6g n=%d\n",
+                (double)g1, (double)g2, (double)g3, (double)g4, (double)lr, nwin);
+    }
+    if (do_update && nwin > 0) {
+        unsigned int bad = 0u;
+        long nw = (long)V * D, nl = (long)BP_LAYER * (long)lf;
+        long np = (long)C * D, nf = (long)BP_EMB * 2;
+        float m1, m2, m3, m4;
+
+        bad += tf_scrub(gwte, nw);
+        bad += tf_scrub(gwpe, np);
+        bad += tf_scrub(tf.glay, nl);
+        bad += tf_scrub(tf.glnf, nf);
+        m1 = tf_maxof(gwte, nw);
+        m2 = tf_maxof(gwpe, np);
+        m3 = tf_maxof(tf.glay, nl);
+        m4 = tf_maxof(tf.glnf, nf);
+        if (m1 > 1.0f)
+            k_tf_scale<<<512, 256>>>(gwte, nw, 1.0f / m1);
+        if (m2 > 1.0f)
+            k_tf_scale<<<128, 256>>>(gwpe, np, 1.0f / m2);
+        if (m3 > 1.0f)
+            k_tf_scale<<<512, 256>>>(tf.glay, nl, 1.0f / m3);
+        if (m4 > 1.0f)
+            k_tf_scale<<<128, 256>>>(tf.glnf, nf, 1.0f / m4);
+        if (getenv("AECK") != NULL)
+            fprintf(stderr, "TFB bad=%u max=%.4g,%.4g,%.4g,%.4g lr=%.3g n=%d\n",
+                    bad, (double)m1, (double)m2, (double)m3, (double)m4,
+                    (double)lr, nwin);
+        k_tf_apply<<<512, 256>>>(tf.wte, gwte, nw, lr);
+        k_tf_apply<<<512, 256>>>(tf.wpe, gwpe, np, lr);
+        k_tf_apply<<<512, 256>>>(tf.lay, tf.glay, nl, lr);
+        k_tf_apply<<<128, 256>>>(tf.lnfw, tf.glnf, nf, lr);
+        if (cudaDeviceSynchronize() != cudaSuccess)
+            goto out;
+        if (tf_store_w(wblk, &tf) != 0)
+            goto out;
+        if (getenv("AECK") != NULL) {
+            float a0 = 0.0f, b0 = 0.0f, a1 = 0.0f, b1 = 0.0f;
+
+            cudaMemcpy(&a0, tf.wte, 4, cudaMemcpyDeviceToHost);
+            memcpy(&b0, wblk + 8, 4);
+            cudaMemcpy(&a1, tf.wte + 1, 4, cudaMemcpyDeviceToHost);
+            memcpy(&b1, wblk + 12, 4);
+            fprintf(stderr, "TFS dev=%.9g,%.9g blob=%.9g,%.9g\n", (double)a0,
+                    (double)a1, (double)b0, (double)b1);
+        }
+    }
+    ok = 1;
+out:
+    if (!ok)
+        fprintf(stderr, "tf 训练：%s\n", cudaGetErrorString(cudaGetLastError()));
     return ok ? 0 : 1;
 }
 
@@ -4711,6 +5060,25 @@ int main(int argc, char **argv)
             /* 每批先把损失槽清零：不清的话，这一批没写到的槽会留着上一批（甚至
              * 第一批）的旧值，累加出来的"平均损失"就永远停在开局那个数上。 */
             cudaMemsetAsync(dloss, 0, (size_t)bt * 4);
+            if (BP_LAYER > 1) {
+                static unsigned char *dmem_tf = NULL;
+
+                if (dmem_tf == NULL &&
+                    cudaMalloc((void **)&dmem_tf, bp_dev_tf_bytes()) != cudaSuccess) {
+                    fprintf(stderr, "tf 容器分配 %zu B 失败：%s\n",
+                            (size_t)bp_dev_tf_bytes(),
+                            cudaGetErrorString(cudaGetLastError()));
+                    return 1;
+                }
+                {
+                    const char *elr = getenv("AETF_LR");
+                    float tf_lr = elr != NULL ? (float)atof(elr) : 0.01f;
+
+                    if (tf_train_run(dmem_tf, blob, hctx, htgt, (int)bt, dloss,
+                                     tf_lr, 1) != 0)
+                        return 1;
+                }
+            } else
             k_run<<<grid, block, shb_run>>>( dctx, dtgt, bt, dloss, NULL, 0, dlp);
             if (getenv("AECK") != NULL) {
                 cudaError_t le = cudaGetLastError();
