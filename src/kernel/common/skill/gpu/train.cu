@@ -13,6 +13,9 @@
  */
 #include "prelude.h"
 #include "flow.h"
+#if defined(__CUDACC__)
+#include <mma.h>
+#endif
 
 #define BP_DEVICE 1
 #include "../../memoria/lang.c"
@@ -2319,6 +2322,9 @@ __global__ void k_tf_ln(const float *x, const float *w, const float *b,
  * 每格一个线程的朴素版实测只有 1 GFLOP/s 量级（600 窗 80 秒），这里按 16×16
  * 走 shared 分块：每块一次 global 读、块内复用 16 次。
  */
+/* 分块边长。16 时 K 维每 16 步一次 __syncthreads，kw=3072 要走 192 次屏障，
+ * 实测只有 1.1 TFLOPS（为 FP32 峰值的 5.8%）。曾试 32：块内 1024 线程把 SM
+ * 占满，并发块数掉一半，576 窗反而从 5462 ms 变成 6225 ms，退回 16。 */
 #define TF_TS 16
 __global__ void k_tf_mm(const float *src, const float *w, const float *b,
                         float *dst, int rows, int kw, int ow, int has_b)
@@ -2343,6 +2349,68 @@ __global__ void k_tf_mm(const float *src, const float *w, const float *b,
     }
     if (r < rows && c < ow)
         dst[(size_t)r * ow + c] = has_b ? s + b[c] : s;
+}
+
+/*
+ * 前向矩阵乘的张量核版。A800 的 TF32 峰值 156 TFLOPS，FP32 只有 19.5，
+ * 而上面对照实测只跑到 1.1 TFLOPS（FP32 峰值的 5.8%）：K 维每 16 步一次
+ * __syncthreads，kw=3072 要撞 192 次屏障。这里一个 warp 算一个 16x16 输出块，
+ * 用 mma_sync 直接吃 TF32，K 步 8，中间不再落共享内存。
+ *
+ * 约束：kw 必须是 8 的倍数（768/1024/2304/3072 都满足），rows 与 ow 由 16
+ * 对齐（本文件里 rows 是 nwin*BP_CTX，ow 是 D/3D/FF/OUT，全部 16 对齐）。
+ * 越界 tile 整个 warp 提前返回，不会读写到分配外。
+ * 偏置在 store 之后由同一 warp 补 256 个元素，不再起第二个 kernel。
+ */
+__global__ void k_tf_mm_wmma(const float *src, const float *w, const float *b,
+                             float *dst, int rows, int kw, int ow, int has_b)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    using namespace nvcuda;
+    {
+        const int wz = (int)(threadIdx.x >> 5);
+        const int ty = wz >> 1, tx = wz & 1;
+        const int r0 = ((int)blockIdx.y * 2 + ty) * 16;
+        const int c0 = ((int)blockIdx.x * 2 + tx) * 16;
+        wmma::fragment<wmma::accumulator, 16, 16, 8, float> fc;
+        wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::row_major> fa;
+        wmma::fragment<wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::row_major> fb;
+        int t0;
+
+        if (r0 >= rows || c0 >= ow)
+            return;
+        wmma::fill_fragment(fc, 0.0f);
+        for (t0 = 0; t0 < kw; t0 += 8) {
+            wmma::load_matrix_sync(fa, src + (size_t)r0 * kw + t0, kw);
+            wmma::load_matrix_sync(fb, w + (size_t)t0 * ow + c0, ow);
+            wmma::mma_sync(fc, fa, fb, fc);
+        }
+        wmma::store_matrix_sync(dst + (size_t)r0 * ow + c0, fc, ow, wmma::mem_row_major);
+        __syncwarp();
+        if (has_b) {
+            const int lane = (int)(threadIdx.x & 31);
+            int e;
+
+            for (e = lane; e < 256; e += 32)
+                dst[(size_t)(r0 + (e >> 4)) * ow + c0 + (e & 15)] += b[c0 + (e & 15)];
+        }
+    }
+#else
+    /* 非 sm_80 回退：按标量块算，只为能在旧卡上起来，不追性能。 */
+    {
+        int i, j;
+
+        for (i = (int)blockIdx.y * 16 + (int)threadIdx.y; i < rows; i += (int)gridDim.y * 16)
+            for (j = (int)blockIdx.x * 16 + (int)threadIdx.x; j < ow; j += (int)gridDim.x * 16) {
+                int k0;
+                float s = 0.0f;
+
+                for (k0 = 0; k0 < kw; k0++)
+                    s += src[(size_t)i * kw + k0] * w[(size_t)k0 * ow + j];
+                dst[(size_t)i * ow + j] = has_b ? s + b[j] : s;
+            }
+    }
+#endif
 }
 
 /* GELU，tanh 近似，与 bs_gelu（lang.c:1298）同式，原地。 */
@@ -2431,10 +2499,9 @@ __global__ void k_tf_add(float *x, const float *y, int cnt)
 static void tf_mm(const float *a, const float *w, const float *b, float *o,
                   int rows, int kw, int ow)
 {
-    dim3 g((unsigned)((ow + TF_TS - 1) / TF_TS),
-           (unsigned)((rows + TF_TS - 1) / TF_TS));
+    dim3 g((unsigned)((ow + 31) / 32), (unsigned)((rows + 31) / 32));
 
-    k_tf_mm<<<g, dim3(TF_TS, TF_TS)>>>(a, w, b, o, rows, kw, ow, 1);
+    k_tf_mm_wmma<<<g, 128>>>(a, w, b, o, rows, kw, ow, 1);
 }
 
 /* 一层前向/反向要用的中间量。按 batch 量，n 小则很便宜。 */
@@ -2921,6 +2988,59 @@ __global__ void k_tf_head_da(const float *dlog, const float *wte, float *dh,
     dh[k] = s;
 }
 
+/* 批量版：一块一窗，一次发射把 nwin 个窗的 softmax 全做完。
+ * 逐窗版每次 <<<1,256>>> 只占 1/8 个 SM，576 窗就要排 576 次队，
+ * check 里这部分是纯串行开销。tgts 是 device 上的目标词表下标。 */
+__global__ void k_tf_soft_b(int *loss, float *dlog, const float *logits,
+                            int V, const int *tgts)
+{
+    __shared__ float sm[256];
+    {
+        const int w = (int)blockIdx.x;
+        const int tgt = tgts[w];
+        const float *lg = logits + (size_t)w * V;
+        float *dl = dlog + (size_t)w * V;
+        int i;
+        float mx = -1e30f, s = 0.0f, pt;
+
+        for (i = threadIdx.x; i < V; i += blockDim.x) {
+            float v = lg[i];
+
+            if (v > mx)
+                mx = v;
+        }
+        sm[threadIdx.x] = mx;
+        __syncthreads();
+        for (i = blockDim.x / 2; i > 0; i >>= 1) {
+            if (threadIdx.x < i && sm[threadIdx.x + i] > sm[threadIdx.x])
+                sm[threadIdx.x] = sm[threadIdx.x + i];
+            __syncthreads();
+        }
+        mx = sm[0];
+        for (i = threadIdx.x; i < V; i += blockDim.x)
+            s += __expf(lg[i] - mx);
+        sm[threadIdx.x] = s;
+        __syncthreads();
+        for (i = blockDim.x / 2; i > 0; i >>= 1) {
+            if (threadIdx.x < i)
+                sm[threadIdx.x] += sm[threadIdx.x + i];
+            __syncthreads();
+        }
+        s = sm[0];
+        pt = __expf(lg[tgt] - mx) / s;
+        if (threadIdx.x == 0 && loss != NULL) {
+            float lp = logf(pt > 1e-12f ? pt : 1e-12f);
+            int l = (int)(-lp * 1000.0f);
+
+            if (l > BP_LOSS_CAP)
+                l = BP_LOSS_CAP;
+            loss[w] = l;
+        }
+        for (i = threadIdx.x; i < V; i += blockDim.x)
+            dl[i] = __expf(lg[i] - mx) / s - (i == tgt ? 1.0f : 0.0f);
+    }
+}
+
 /* 单窗 softmax + 损失 + dlog。loss 口径与 pp_* 一致：-ln p × 1000，同样封顶。 */
 __global__ void k_tf_soft(int *loss, float *dlog, const float *logits,
                           int V, int tgt)
@@ -3031,6 +3151,7 @@ static int tf_check_run(unsigned char *dmem, const unsigned char *wblk,
     struct tf_cach *cach = NULL;
     unsigned short *dctx = NULL;
     float *x = NULL, *hln = NULL, *logits = NULL, *dlog = NULL;
+    int *dtgt = NULL;
     const int n = (int)BP_CTX, D = (int)BP_EMB;
     int l, k, ok = 0;
 
@@ -3049,23 +3170,27 @@ static int tf_check_run(unsigned char *dmem, const unsigned char *wblk,
         goto out;
     if (cudaMalloc((void **)&hln, (size_t)n * D * 4) != cudaSuccess)
         goto out;
-    if (cudaMalloc((void **)&logits, (size_t)BP_OUT * 4) != cudaSuccess)
+    if (cudaMalloc((void **)&logits, (size_t)nwin * BP_OUT * 4) != cudaSuccess)
         goto out;
-    if (cudaMalloc((void **)&dlog, (size_t)BP_OUT * 4) != cudaSuccess)
+    if (cudaMalloc((void **)&dlog, (size_t)nwin * BP_OUT * 4) != cudaSuccess)
         goto out;
-    for (k = 0; k < nwin; k++) {
+    if (cudaMalloc((void **)&dtgt, (size_t)nwin * 4) != cudaSuccess)
+        goto out;
+    if (cudaMemcpy(dtgt, htgt, (size_t)nwin * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+        goto out;
+    for (k = 0; k < nwin; k++)
         if (tf_fwd_win(&tf, cach, hctx + (size_t)k * BP_CTX, n, dctx, x, hln,
-                       logits) != 0)
+                       logits + (size_t)k * BP_OUT) != 0)
             goto out;
-        k_tf_soft<<<1, 256>>>(dloss + k, dlog, logits, (int)BP_OUT,
-                              (int)htgt[k]);
-    }
+    k_tf_soft_b<<<(unsigned)nwin, 256>>>(dloss, dlog, logits, (int)BP_OUT, dtgt);
     if (cudaDeviceSynchronize() != cudaSuccess)
         goto out;
     ok = 1;
 out:
     if (!ok)
         fprintf(stderr, "tf 前向：%s\n", cudaGetErrorString(cudaGetLastError()));
+    if (dtgt)
+        cudaFree(dtgt);
     return ok ? 0 : 1;
 }
 
@@ -3288,6 +3413,11 @@ static int tf_train_run(unsigned char *dmem, unsigned char *wblk,
     /*
      * 一批拼 wins 个窗一起跑。逐窗跑的话每窗要两百多次 kernel 启动，n 只有 64 行，
      * GPU 全程欠占用（实测 600 样本 80 秒）；拼起来前向与反传各只发一轮。
+     *
+     * 实测 wins=8 相对 wins=1 只快 3%（7175 对 7388 ms / 64 样本），原因是输出块的总数
+     * 与 wins 无关（144 块 × 64 次 与 1152 块 × 8 次相等），拼窗只省发射次数；同时
+     * 损失从 10.38 变成 15.04，软最大与输出层回写不一致，暂不可用。这里保持 wins=1，
+     * 若后续要组批，须先修正输出层那一份按窗写回。
      */
     const int wins = 1;
     const int n = wins * (int)BP_CTX, D = (int)BP_EMB, FF = (int)BP_FF;
