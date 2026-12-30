@@ -22,6 +22,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [contributing/guidelines.md](contributing/guidelines.md) | 编译口径、形状档、文档规范、提交与流水线判据 |
+| [contributing/writing.md](contributing/writing.md) | 文档口径：语言与版本、人称、状态词、路径、结构、不写进文档的东西 |
 | [../tools/build.sh](../tools/build.sh) | Linux / macOS / CI 的编译入口，与 `build.ps1` 同一份口径 |
 | [../config.example.yaml](../config.example.yaml) | 本地网关配置的脱敏样例，复制成 `config.yaml` 再填 |
 | [../.github/workflows/ci.yml](../.github/workflows/ci.yml) | 推送后自动跑的编译与检查 |

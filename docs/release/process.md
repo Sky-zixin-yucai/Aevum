@@ -68,6 +68,6 @@ python -X utf8 -m libertas.network.http_service --port 33652   # 在 src\archite
 ## 提交前
 
 1. 跑 `git ls-files` 之外的东西不要指望进包；想进包就先提交。
-2. 确认 `pack.json` 里的 `data.dir` 还指着你想打包的那份数据。
+2. 确认 `pack.json` 里的 `data.dir` 还指着要打包的那份数据。
 3. 确认没有把 `mail.json`、`loop.key`、`loop.pepper` 或本机绝对路径带进提交。
 4. 模型权重不进包、不进仓库，走 Release 附件。

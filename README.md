@@ -41,7 +41,7 @@ Code is MPL-2.0. Models, motions and textures keep their own licenses; putting t
 | Desktop gateway | `interface/web/mrhua/`, `src/architecture/libertas/` | MrHua window shell and FastAPI local gateway: launcher, chat and quiet room, dev tools (hash lookup, candidate sweep, read-only layer and scope), listening on `33652` via `python mrhua.py serve` |
 | Fortuna board profile | `src/kernel/fortuna/arch/riscv/esp32s31/` | Same kernel, board bring-up path: TIMG0-driven 100 Hz tick, serial intent intake, behaviour core on the board |
 | Control plane | `control/` | Runtime registry, process start/stop, status roll-up, in-memory relay |
-| Archive | `scripts/attic/` | Not built. USB debugging scripts and a cardboard toy-car shell sketch, kept for reference |
+| Archive | `ops/scripts/attic/` | Not built. USB debugging scripts and a cardboard toy-car shell sketch, kept for reference |
 
 ## Status
 
@@ -51,7 +51,7 @@ Code is MPL-2.0. Models, motions and textures keep their own licenses; putting t
 | x86 kernel | Boots in QEMU in 720×400 text mode, 3R arm control, ring3 tasks, COW fork, signals, pipes, console fds, pool stress; reads disks through an 8-deep virtio-blk ring with a 64-shard prefetch pool (~35 MB/s on a USB SSD), and the startup panel `Enter` chainloads a whole disk into its own bootloader (verified: Kali boots to its login screen) | FS (other than the read-only ramdisk), ELF loader, SMP; process/scheduling features frozen |
 | Fortuna | Boots in QEMU RV32 `virt` and on the RV32 machine, U-mode shell, fork/wait, signals, pipes, FortunaFS, demand-paged shards, memoria as pid 2 | swap, COW, `mmap`, nested directories, full job control |
 | RV32 machine | Loads Fortuna ELFs into a Win32 window at ~62 fps instruction budget, console build runs the same images | virtio-blk/net devices, window resize |
-| Desktop gateway | The window shell runs locally: chat, quiet room (full context, nothing on disk), hash dictionary lookup, candidate sweep (250k per run, up to 256 in flight, header templates), read-only layer and scope (allowlist, path sweep, NVD version-range fingerprints, ranked candidate queue) | Sweeps still leave through one egress IP; collaboration and graph windows are mostly shells |
+| Desktop gateway | The window shell runs locally: chat, quiet room (full context, nothing on disk), hash dictionary lookup, candidate sweep (250k per run, up to 256 in flight, header templates), read-only layer and scope (allowlist, path sweep, NVD version-range fingerprints, ranked candidate queue) | Sweeps still leave through one egress IP; graph windows are mostly shells, the coop window runs (lists directories, reads source with line numbers, edits and saves, reopens where it left off) |
 | Fortuna board profile | 100 Hz tick on an ESP32-S31 dev board (TIMG0 interrupt, time base counted at the measured 80 MHz); behaviour core on the board with the control loop in the interrupt; serial intent intake; the car's shape and collision live outside, the kernel only exchanges joint targets | Wireless link, sensor tasks, board-level VFS |
 | Behaviour intelligence | 12M-parameter token-level language model on a 50,257 BPE table, 59 shards of corpus, holdout 9.89 nats (best 9.8927); one step on the card matches the host bit for bit | Holdout has stopped moving; architecture not yet changed |
 

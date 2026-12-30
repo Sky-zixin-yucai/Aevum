@@ -31,7 +31,7 @@ x86 宿主内核已经有一份等价实现；Fortuna App 和 Fortuna Tiny 都�
 ```sh
 cd src/kernel/common/geometry
 clang -std=c11 -O2 -Wall -Wextra -Werror -I. \
-  fixed.c trig.c line.c arc.c path.c tests/host/test_geometry.c \
+  fixed.c trig.c line.c arc.c path.c ../tests/geometry/test_geometry.c \
   -o /tmp/test_geometry
 /tmp/test_geometry
 ```

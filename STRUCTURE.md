@@ -65,7 +65,7 @@ Aevum/
 | `libertas/identity/identity` | `libertas/identity/profile` | 包套同名包，且无人引用 |
 | `web/cad/js/cad/` | `web/cad/js/` | 页面目录已叫 `cad`，`js` 下再套一层 |
 | `src/kernel/common/control` | `src/kernel/common/control_proto` | 与仓库根 `control/` 控制平面同名、职责不同 |
-| `src/kernel/common/*/tests/host/` | `src/kernel/common/tests/<模块>/` | 六个模块各一套 `tests/host` |
+| `src/kernel/common/*/tests/host/` | `src/kernel/common/tests/<模块>/` | 六个模块各一套 `tests/host`；`memoria` 未迁，仍留在 `src/kernel/common/memoria/tests/host/` |
 | `src/kernel/fortuna-tiny/tests/host/` | `src/kernel/fortuna-tiny/tests/` | 同上，`host` 是运行环境不是被测对象 |
 | `src/kernel/fortuna-tiny/core` | `src/kernel/fortuna-tiny/kernel-core` | 与 `engine/core`、`common/*` 的同名目录混淆 |
 | `scripts/` | `ops/scripts/` | `STRUCTURE` 早已规定脚本归 ops |

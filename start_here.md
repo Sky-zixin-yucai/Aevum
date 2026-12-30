@@ -2,7 +2,7 @@
 
 三条路，选一条。每条不超过五分钟。
 
-## 我只是想看看这是什么
+## 只想看看这是什么
 
 1. [README.md](README.md) —— 项目是干什么的，代码在哪
 2. [STRUCTURE.md](STRUCTURE.md) —— 目录怎么分层，为什么这样分
@@ -11,7 +11,7 @@
 5. [ROADMAP.md](ROADMAP.md) —— 接下来打算做什么
 6. `interface/web/index.html` —— 页面本身，双击就能打开
 
-## 我想提代码
+## 想提代码
 
 1. [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) —— 先知道边界在哪
 2. [CONTRIBUTING.md](CONTRIBUTING.md) —— 命名约定、一次更新一次提交、提交信息格式
@@ -19,7 +19,7 @@
 4. [PROGRESS.md](PROGRESS.md) 的“缺口”一节 —— 那里写着现在缺什么
 5. 从 [ROADMAP.md](ROADMAP.md) 的 P1 或 P2 挑一件，别自己发明需求
 
-## 我要在本机把 MrHua 跑起来
+## 在本机把 MrHua 跑起来
 
 Windows 和 macOS 是同一条命令，换了机器不用改脚本：
 
@@ -40,7 +40,7 @@ macOS/Linux 落到 `~/LibertasData`。想换地方就设 `LIBERTAS_DATA_DIR`，�
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 
-## 我要把它挂到服务器
+## 挂到服务器
 
 1. [interface/web/README.md](interface/web/README.md) —— 静态站怎么起、怎么更新
 2. [ops/deploy/systemd/README.md](ops/deploy/systemd/README.md) —— Linux 服务、nginx、证书

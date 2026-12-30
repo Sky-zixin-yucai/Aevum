@@ -15,9 +15,9 @@
 
 另有一条与权重无关的链：`machine/`（RV32 模拟器）+ `kernel-image/`（fortuna 镜像）。
 
-## 二、我要做什么，看哪里
+## 二、按目标找入口
 
-| 我要 | 看这个 | 怎么跑 |
+| 目标 | 入口 | 怎么跑 |
 | --- | --- | --- |
 | 编核 / 编任何程序 | `build.ps1` | `tools/build.ps1 -What driver -Shape gpt2` |
 | 让页面上有车 | `drive/restart.ps1` | `tools/drive/restart.ps1 [-Build] [-Act 1]` |
@@ -47,15 +47,15 @@
 
 | 文件 | 作用 | 状态 |
 | --- | --- | --- |
-| `std_train.c` | 标准层 CPU 训练循环（`bps_run/bps_back/bps_apply`） | 在跑（`-What standard`） |
-| `std_say.c` | 文本进文本出（BPE + 采样） | 在跑 |
-| `std_chat.c` | 常驻一次前向，给对话后端用 | 在跑 |
+| `std_train.c` | 标准层 CPU 训练循环（`bps_run/bps_back/bps_apply`） | 能跑（`-What standard`） |
+| `std_say.c` | 文本进文本出（BPE + 采样） | 能跑 |
+| `std_chat.c` | 常驻一次前向，给对话后端用 | 能跑 |
 | `std_check.c` | 前向→导出→读回→再前向，比两次 logits | 对拍 |
-| `std_export.c` | 训练产物导出成 safetensors + config + 分词器 | 在跑 |
+| `std_export.c` | 训练产物导出成 safetensors + config + 分词器 | 能跑 |
 | `std_import.c` | 别人 safetensors 收成 `.state`（单向） | 备用 |
 | `std_nats.c` | 只算损失不动权重 | 诊断 |
-| `std_grad.c` | 小配置中心差分梯度检查 | 在跑（`-What grad`） |
-| `bpe_test.c` | 分词器往返自测 | 在跑（`-What bpe`） |
+| `std_grad.c` | 小配置中心差分梯度检查 | 能跑（`-What grad`） |
+| `bpe_test.c` | 分词器往返自测 | 能跑（`-What bpe`） |
 | `langd.c` | 核独立进程（一个进程一套形状） | 备用 |
 | `load_check.c` | 读别人的 safetensors，前向一次写 `logits_c.bin` | 对拍 |
 
@@ -63,11 +63,11 @@
 
 | 文件 | 作用 | 状态 |
 | --- | --- | --- |
-| `state_selftest.c` | 写读往返、篡改必拒、老档仍认 | 在跑（`-What selftest`） |
+| `state_selftest.c` | 写读往返、篡改必拒、老档仍认 | 能跑（`-What selftest`） |
 | `state_peek.c` | 只验 `bp_set` 吃不吃这份容器，打印头字段 | 诊断 |
 | `state_parts.py` | 段级拆合（wte / layerNN / lnfw / lnfb / wpe） | 备用 |
-| `state_organ.py` | 器官级拆合（主件 + 外放器官），双向逐件校验 | 在跑 |
-| `gpt2_to_state.py` | safetensors → BPRT 容器 | 在跑（造主件） |
+| `state_organ.py` | 器官级拆合（主件 + 外放器官），双向逐件校验 | 能跑 |
+| `gpt2_to_state.py` | safetensors → BPRT 容器 | 能跑（造主件） |
 
 ### `gen/` `net/`
 
@@ -82,9 +82,9 @@
 | 文件 | 作用 | 状态 |
 | --- | --- | --- |
 | `driver.c` | **行为核本体**：世界、`rig_step`、`skill_drive`、`--serve` / `--fast` / `--hprobe` | 核心 |
-| `server.js` | 静态根 + WebSocket 转发 + UDP 指令口；`--act` 等开关原样透传 | 在跑 |
-| `restart.ps1` | 停旧进程（只停带 `server.js` 的 node）+ 起服务 + 接回权重 | 在跑 |
-| `train.ps1` | 唯一训练入口：`behavior` / `lang` 两支 | 在跑 |
+| `server.js` | 静态根 + WebSocket 转发 + UDP 指令口；`--act` 等开关原样透传 | 能跑 |
+| `restart.ps1` | 停旧进程（只停带 `server.js` 的 node）+ 起服务 + 接回权重 | 能跑 |
+| `train.ps1` | 唯一训练入口：`behavior` / `lang` 两支 | 能跑 |
 | `TRAIN.md` | 怎么启动训练、看什么、判据 | 文档 |
 | `train_long.ps1` | 语言分段长跑：一段一进程，段间搬势能，断点续 | 只由 `train.ps1` 调 |
 | `train_plain.ps1` | 语言单进程到底 | 备用 |
@@ -100,10 +100,10 @@
 
 | 文件 | 作用 | 状态 |
 | --- | --- | --- |
-| `initbig.c` | 按当前档造全新权重，落单段 `.state` | 在跑（`-What initbig/fresh`） |
-| `m12mk.c` | 12M 行为模型落盘（与小车同一套规则） | 在跑（`-What merge`） |
-| `langput.c` | 训练产物的权重段换进主件段 1 | 在跑（`-What langput`） |
-| `segput.c` | 段级覆盖：只动指定段 | 在跑（语言装回） |
+| `initbig.c` | 按当前档造全新权重，落单段 `.state` | 能跑（`-What initbig/fresh`） |
+| `m12mk.c` | 12M 行为模型落盘（与小车同一套规则） | 能跑（`-What merge`） |
+| `langput.c` | 训练产物的权重段换进主件段 1 | 能跑（`-What langput`） |
+| `segput.c` | 段级覆盖：只动指定段 | 能跑（语言装回） |
 | `setlearn.c` | 改段 5 的语言学习率与退火除数 | 备用 |
 | `famnew.c` | 按族规则从父族生成新个体 | 备用 |
 | `grow.c` | 1.45M `.act` 长到 12M，函数保持 | 备用 |
@@ -136,15 +136,15 @@
 | --- | --- | --- |
 | `data/charstat.c` | 数 jsonl 里有多少种字符、未登录率 | 备用 |
 | `data/make_u16.c` | jsonl → u16 id 流（vocab / encode / verify） | 备用 |
-| `hooks/check_host_paths.py` | pre-commit：拦文档与配置里的本机盘符 | 在跑 |
-| `hooks/check_lf.py` | pre-commit：流水线与 shell 必须 LF | 在跑 |
+| `hooks/check_host_paths.py` | pre-commit：拦文档与配置里的本机盘符 | 能跑 |
+| `hooks/check_lf.py` | pre-commit：流水线与 shell 必须 LF | 能跑 |
 | `kernel-image/mk-fortuna.ps1` | 产出 fortuna 镜像（ELF + sha256） | 另一条链 |
 | `machine/main.c` | 机器入口（交互 / 批处理） | 另一条链 |
 | `machine/rv32.c` `.h` | RV32IMAC 机器本体（UART / CLINT / PLIC） | 另一条链 |
 | `machine/mtest.c` | Windows 下 UART 输出的控制台比对 | 另一条链 |
 | `machine/win32.c` | 自造机器的窗口外壳 | 另一条链 |
-| `gram/gen_auto.py` | 从词性词典统计 `grammar/zh.auto` | 在跑 |
-| `gram/src/zh.bnf` `.lex` `.force` | 手写文法源（进库） | 在跑 |
+| `gram/gen_auto.py` | 从词性词典统计 `grammar/zh.auto` | 能跑 |
+| `gram/src/zh.bnf` `.lex` `.force` | 手写文法源（进库） | 能跑 |
 | `gram/README.md` | 文法数据怎么做出来的 | 文档 |
 
 ## 四、行为训练只有一处

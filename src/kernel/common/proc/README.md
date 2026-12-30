@@ -57,8 +57,8 @@ App（Fortuna，RV32 S-mode）与 Tiny（Fortuna Tiny，ESP32-C3 M-mode）是
 
 ```sh
 cc -std=c11 -Wall -Wextra -Werror -I. signal.c table.c \
-   tests/host/test_proc_core.c -o /tmp/test_proc_core && /tmp/test_proc_core
+   ../tests/proc/test_proc_core.c -o /tmp/test_proc_core && /tmp/test_proc_core
 ```
 
 App/Tiny 的 Makefile 各自把本目录编进 kernel 与 host 测试，两条内核跑同一份
-`tests/host/test_proc_core.c`，任何一侧语义漂移都会在任一侧的 `make test` 里失败。
+`../tests/proc/test_proc_core.c`，任何一侧语义漂移都会在任一侧的 `make test` 里失败。

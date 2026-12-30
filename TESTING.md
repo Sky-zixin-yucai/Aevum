@@ -211,7 +211,7 @@ python src/kernel/host/bridge/serial_bridge.py
 
 - 测试过程中一度出现 **headless QEMU 和用户可见 QEMU 不是同一个实例**：
   - 用户截图是 3R、`AUTO`、`q1=72.9° / q2=-112.9° / q3=31.1°`
-  - 我这边 Forge 连的是另一个 4R 实例
+  - 本机 Forge 连接的是另一个 4R 实例
   - 结论：**测试对象错了**，不是手动控制不存在
 - 可见 QEMU 在一次手动测试后退出/失联：
   - `5555` 不再监听，`8765` 桥断开

@@ -43,5 +43,5 @@
 make test
 ```
 
-host 测试在 `tests/host/test_motion.c`，覆盖 MOVE 1 m、左右 90°、执行中替换、
+host 测试在 `../tests/motion/test_motion.c`（相对本目录），覆盖 MOVE 1 m、左右 90°、执行中替换、
 `APPEND`、`DRIVE/STOP`。

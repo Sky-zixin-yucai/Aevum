@@ -115,5 +115,6 @@ joint <q0> <q1>      两个都是 Q16.16 的十六进制，和位姿行 s31: p �
 make test
 ```
 
-host 测试在 `tests/host/test_goal.c` 和 `tests/host/test_intent.c`，覆盖编解码、
+host 测试在 `../tests/control/test_goal.c` 和 `../tests/control/test_intent.c`（相对本目录，
+目录名按被测模块记作 `control`），覆盖编解码、
 TLV、关节绑定、位移/转向映射、钳位和错误帧。
