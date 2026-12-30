@@ -1,0 +1,210 @@
+/* 协作台：远端本地仓库改代码的窗口样式 */
+
+#win-coop {
+    --co-bg: #1b1b26;
+    --co-panel: #20202e;
+    --co-line: #2e2e44;
+    --co-text: #cfd6ea;
+    --co-dim: #7b8199;
+    --co-hi: #2c2c40;
+    --co-sel: #2f3a52;
+    background: var(--co-bg);
+    color: var(--co-text);
+}
+
+#win-coop .window-body {
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+    background: var(--co-bg);
+}
+
+#win-coop .co-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--co-line);
+    background: var(--co-panel);
+}
+
+#win-coop #co-dir {
+    flex: 0 0 220px;
+    height: 28px;
+    padding: 0 8px;
+    border: 1px solid var(--co-line);
+    background: #15151f;
+    color: var(--co-text);
+    font-family: Consolas, monospace;
+    font-size: 12px;
+    border-radius: 4px;
+    outline: none;
+}
+
+#win-coop #co-dir:focus {
+    border-color: #5468a8;
+}
+
+#win-coop .co-bar button {
+    height: 28px;
+    padding: 0 12px;
+    border: 1px solid var(--co-line);
+    background: #2a2a3c;
+    color: var(--co-text);
+    font-size: 12px;
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+#win-coop .co-bar button:hover {
+    background: #35354f;
+}
+
+#win-coop #co-status {
+    flex: 1;
+    font-size: 12px;
+    color: var(--co-dim);
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+#win-coop .co-main {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+}
+
+#win-coop #co-filelist {
+    flex: 0 0 200px;
+    overflow: auto;
+    padding: 6px 0;
+    border-right: 1px solid var(--co-line);
+    background: var(--co-panel);
+    font-size: 12px;
+}
+
+#win-coop #co-filelist > div {
+    padding: 4px 10px;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: #a9b1c8;
+}
+
+#win-coop #co-filelist > div:hover {
+    background: var(--co-hi);
+}
+
+#win-coop #co-filelist > div.co-active {
+    background: #35354f;
+    color: #fff;
+}
+
+#win-coop .co-up {
+    color: var(--co-dim) !important;
+}
+
+#win-coop #co-code {
+    flex: 1;
+    overflow: auto;
+    padding: 6px 0;
+    font-family: Consolas, monospace;
+    font-size: 12.5px;
+    line-height: 20px;
+    background: #15151f;
+}
+
+#win-coop .co-row {
+    display: flex;
+    white-space: pre;
+    cursor: text;
+}
+
+#win-coop .co-row:hover {
+    background: #1f1f2c;
+}
+
+#win-coop .co-row.co-sel {
+    background: var(--co-sel);
+}
+
+#win-coop .co-row.co-sel .co-no {
+    color: #9fb4ff;
+}
+
+#win-coop .co-no {
+    flex: 0 0 46px;
+    text-align: right;
+    padding-right: 10px;
+    color: #4d5470;
+    user-select: none;
+}
+
+#win-coop .co-tx {
+    flex: 1;
+    padding-right: 16px;
+}
+
+#win-coop #co-editor-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+}
+
+#win-coop #co-hl,
+#win-coop #co-editor {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    padding: 8px 12px;
+    border: 0;
+    font-family: Consolas, monospace;
+    font-size: 12.5px;
+    line-height: 20px;
+    white-space: pre;
+    overflow: auto;
+    tab-size: 4;
+}
+
+#win-coop #co-hl {
+    pointer-events: none;
+    background: #15151f;
+    color: var(--co-text);
+}
+
+#win-coop #co-editor {
+    background: transparent;
+    color: transparent;
+    caret-color: #e6e9f2;
+    resize: none;
+    outline: none;
+}
+
+#win-coop .co-edit-bar {
+    display: flex;
+    justify-content: flex-end;
+    padding: 6px 10px;
+    border-top: 1px solid var(--co-line);
+    background: var(--co-panel);
+}
+
+#win-coop .co-edit-bar button {
+    height: 28px;
+    padding: 0 14px;
+    border: 1px solid #3d5aa8;
+    background: #2b3a63;
+    color: #dbe4ff;
+    font-size: 12px;
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+#win-coop .t-c { color: #6b7a90; font-style: italic; }
+#win-coop .t-s { color: #c3e88d; }
+#win-coop .t-n { color: #f78c6c; }
+#win-coop .t-k { color: #c792ea; }
+#win-coop .t-t { color: #ffcb6b; }
+#win-coop .t-f { color: #82aaff; }
+#win-coop .t-p { color: #89ddff; }

@@ -1050,6 +1050,7 @@
                     quickscan: { width: 750, height: 600, top: '8%', left: '12%' },
                     codegen: { width: 880, height: 680, top: '4%', left: '8%' },
                     codeeditor: { width: 960, height: 700, top: '3%', left: '5%' },
+                    coop: { width: 1100, height: 760, top: '4%', left: '4%' },
                     devtools: { width: 720, height: 600, top: '8%', left: '15%' },
                     persona: { width: 700, height: 580, top: '8%', left: '18%' },
                     memory: { width: 750, height: 600, top: '8%', left: '15%' },
@@ -11307,7 +11308,7 @@ const results = asArray(data.results);
                     {id:'nodesync',name:'节点同步',icon:'🔄',cat:'协作'},{id:'contributions',name:'贡献',icon:'🏆',cat:'协作'},
                     {id:'contacts',name:'联系人',icon:'👥',cat:'协作'},{id:'memory',name:'记忆',icon:'🧠',cat:'知识'},
                     {id:'knowledge',name:'知识库',icon:'📚',cat:'知识'},{id:'notes',name:'速记板',icon:'📝',cat:'知识'},
-                    {id:'codegen',name:'代码工坊',icon:'💻',cat:'开发'},{id:'codeeditor',name:'代码编辑器',icon:'📂',cat:'开发'},
+                    {id:'codegen',name:'代码工坊',icon:'💻',cat:'开发'},{id:'codeeditor',name:'代码编辑器',icon:'📂',cat:'开发'},{id:'coop',name:'协作台',icon:'🤝',cat:'开发'},
                     {id:'devtools',name:'开发者工具',icon:'🔧',cat:'开发'},{id:'plugins',name:'插件',icon:'🧩',cat:'开发'},
                     {id:'versionmgr',name:'版本发布',icon:'🚀',cat:'开发'},{id:'snapshots',name:'快照管理',icon:'📸',cat:'开发'},
                     {id:'settings',name:'设置',icon:'⚙️',cat:'系统'},{id:'monitor',name:'系统监控',icon:'📊',cat:'系统'},
@@ -11323,10 +11324,10 @@ const results = asArray(data.results);
                 // MrHua 内部不设订阅入口：订阅只保留 3D 桌面的原生窗口，避免入口重复。
                 // governance 的统计/角色接口本轮已接上；它不进 /api/capabilities 的
                 // 三项 READY_TOOLS（部署脚本仍检查 count:3），所以前端单独保留。
-                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'quiet', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'plugins', 'wanshare', 'settings', 'browser', 'auth', 'rulewriter'];
+                const BACKEND_READY_FALLBACK = ['identity', 'chat', 'quiet', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'coop', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'plugins', 'wanshare', 'settings', 'browser', 'auth', 'rulewriter'];
                 // auth（人格设置）后端是 /api/prompt/config，早就通了，只是清单漏登记，导致
                 // 快捷搜索里搜不到这扇窗；它不在 /api/capabilities 的 tools 里，所以两边都要写。
-                const LOCAL_READY_TOOLS = ['quiet', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'auth'];
+                const LOCAL_READY_TOOLS = ['quiet', 'governance', 'scan', 'memory', 'status', 'monitor', 'notes', 'terminal', 'devtools', 'search', 'http', 'codeeditor', 'coop', 'tasks', 'notifications', 'alerts', 'toolinstaller', 'sandbox', 'snapshots', 'versionmgr', 'auth'];
                 const ORB_TOOLS = ORB_TOOLS_ALL.filter(t => BACKEND_READY_FALLBACK.includes(t.id));
                 // 工具窗口的唯一来源：任务栏 / Exposé / 启动器都从这里取，避免多处登记漂移
                 window.MR_ORB_TOOLS = ORB_TOOLS;

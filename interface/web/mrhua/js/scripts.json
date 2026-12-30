@@ -7,5 +7,6 @@
   "/interface/console/world/world-app.js",
   "/interface/console/dialogue/voice.js",
   "./js/quiet-chat.js?v=20261224b",
-  "./js/loop-subscribe.js"
+  "./js/loop-subscribe.js",
+  "./js/coop.js"
 ]

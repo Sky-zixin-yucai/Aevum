@@ -53,6 +53,7 @@
   "windows/security/rulewriter.html",
   "windows/ai/ai-center.html",
   "windows/workspace/whiteboard.html",
+  "windows/workspace/coop.html",
   "windows/workspace/terminal.html",
   "shell/dialogs.html",
   "shell/overlays.html",
