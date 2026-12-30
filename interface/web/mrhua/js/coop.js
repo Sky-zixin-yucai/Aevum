@@ -16,6 +16,24 @@
     var selected = null;
     var pinText = '';
     var loadedOnce = false;
+    var curText = '';
+    var DIR_KEY = 'mr.coop.dir';
+
+    function recallDir() {
+        try {
+            return localStorage.getItem(DIR_KEY) || '';
+        } catch (e) {
+            return '';
+        }
+    }
+
+    function rememberDir(dir) {
+        try {
+            if (dir) localStorage.setItem(DIR_KEY, dir);
+        } catch (e) {
+            /* 存不下就不存，不提示 */
+        }
+    }
 
     function $(id) { return document.getElementById(id); }
 
@@ -31,6 +49,7 @@
         el.editor = $('co-editor');
         el.hl = $('co-hl');
         el.wrap = $('co-editor-wrap');
+        el.main = document.querySelector('#win-coop .co-main');
     }
 
     function shortPath(p) {
@@ -250,6 +269,7 @@
             up.textContent = '⬑ 上一级';
             up.onclick = function () {
                 var p = parentPath(absPath(el.dir.value));
+                if (p.length < REPO.length) return;
                 el.dir.value = shortPath(p);
                 loadDir(p);
             };
@@ -272,6 +292,7 @@
                 el.list.appendChild(row);
             });
 
+            rememberDir(data.path || dir);
             setStatus(items_count(data) + ' 项', 'info');
         } catch (e) {
             setStatus('列目录失败：' + e.message, 'error');
@@ -296,8 +317,10 @@
                 return;
             }
             curPath = path;
+            curText = data.content || '';
+            if (el.editor) el.editor.value = curText;
             markActive(path);
-            render(data.content || '');
+            render(curText);
             setStatus('', 'info');
         } catch (e) {
             setStatus('读文件失败：' + e.message, 'error');
@@ -316,11 +339,11 @@
             setStatus('先打开一个文件', 'error');
             return;
         }
+        if (el.main) el.main.style.display = 'none';
         el.wrap.style.display = 'flex';
         el.wrap.style.flexDirection = 'column';
-        el.code.style.display = 'none';
         el.edit.textContent = '退出';
-        el.editor.value = el.editor.value || '';
+        el.editor.value = curText;
         syncHL();
         el.editor.focus();
         el.editor.selectionStart = 0;
@@ -330,7 +353,7 @@
 
     function exitEdit() {
         el.wrap.style.display = 'none';
-        el.code.style.display = '';
+        if (el.main) el.main.style.display = '';
         el.edit.textContent = '编辑';
     }
 
@@ -403,7 +426,9 @@
     function autoLoad() {
         if (loadedOnce) return;
         loadedOnce = true;
-        loadDir(absPath(el.dir.value.trim()));
+        var gone = recallDir() || REPO;
+        el.dir.value = shortPath(gone);
+        loadDir(absPath(el.dir.value));
     }
 
     function open(dir) {
