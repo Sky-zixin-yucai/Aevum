@@ -1,31 +1,31 @@
 <!-- 协作台：远程的本地仓库帮忙改代码 -->
-<div class="window" id="win-coop" data-window="coop" style="display:none;">
-    <div class="window-header">
-        <span class="window-title">协作台</span>
-        <div class="window-controls">
-            <button class="win-btn win-min" data-act="minimize">—</button>
-            <button class="win-btn win-max" data-act="maximize">□</button>
-            <button class="win-btn win-close" data-act="close">×</button>
-        </div>
-    </div>
-    <div class="window-body">
-        <div class="co-bar">
-            <input id="co-dir" type="text" value="src/kernel/common/skill/gpu" spellcheck="false">
-            <button id="co-browse">打开</button>
-            <span id="co-status"></span>
-            <button id="co-edit">编辑</button>
-        </div>
-        <div class="co-main">
-            <div id="co-filelist"></div>
-            <div id="co-code"></div>
-        </div>
-        <div id="co-editor-wrap" style="display:none;">
-            <pre id="co-hl"></pre>
-            <textarea id="co-editor" spellcheck="false"></textarea>
-            <div class="co-edit-bar">
-                <button id="co-save">保存</button>
+    <div class="window" id="win-coop" data-window="coop" style="width:1100px;height:760px;top:4%;left:4%;">
+        <div class="window-header">
+            <span class="title">🤝 协作台</span>
+            <div class="window-controls">
+                <button class="btn-minimize" title="最小化">─</button>
+                <button class="btn-maximize" title="最大化">☐</button>
+                <button class="btn-close" title="关闭">✕</button>
             </div>
         </div>
+        <div class="window-body">
+            <div class="co-bar">
+                <input id="co-dir" type="text" value="src/kernel/common/skill/gpu" spellcheck="false">
+                <button id="co-browse">打开</button>
+                <span id="co-status"></span>
+                <button id="co-edit">编辑</button>
+            </div>
+            <div class="co-main">
+                <div id="co-filelist"></div>
+                <div id="co-code"></div>
+            </div>
+            <div id="co-editor-wrap" style="display:none;">
+                <pre id="co-hl"></pre>
+                <textarea id="co-editor" spellcheck="false"></textarea>
+                <div class="co-edit-bar">
+                    <button id="co-save">保存</button>
+                </div>
+            </div>
+        </div>
+        <div class="window-resize-handle"></div>
     </div>
-    <div class="window-resize-handle"></div>
-</div>

@@ -15,6 +15,7 @@
     var curPath = '';
     var selected = null;
     var pinText = '';
+    var loadedOnce = false;
 
     function $(id) { return document.getElementById(id); }
 
@@ -358,6 +359,10 @@
     function mount() {
         cache();
         if (!el.win) return false;
+        if (el.win.__coopBound) return true;
+        el.win.__coopBound = true;
+
+        watchShow();
 
         if (el.browse) el.browse.addEventListener('click', function () { loadDir(absPath(el.dir.value.trim())); });
         if (el.edit) el.edit.addEventListener('click', function () {
@@ -385,17 +390,44 @@
         return true;
     }
 
+    function watchShow() {
+        if (!el.win || el.win.__coopWatch) return;
+        el.win.__coopWatch = true;
+        var mo = new MutationObserver(function () {
+            if (el.win.classList.contains('active')) autoLoad();
+        });
+        mo.observe(el.win, { attributes: true, attributeFilter: ['class'] });
+        if (el.win.classList.contains('active')) autoLoad();
+    }
+
+    function autoLoad() {
+        if (loadedOnce) return;
+        loadedOnce = true;
+        loadDir(absPath(el.dir.value.trim()));
+    }
+
     function open(dir) {
         if (!mount()) return;
-        if (el.win) el.win.style.display = 'flex';
-        loadDir(absPath(dir || el.dir.value || 'src/kernel/common/skill/gpu'));
+        el.win.classList.add('active');
+        if (dir) el.dir.value = shortPath(absPath(dir));
+        autoLoad();
     }
 
     window.MrCoop = { mount: mount, open: open };
 
+    function start() {
+        if (mount()) return;
+        var tries = 0;
+        (function tick() {
+            if (mount()) return;
+            if (++tries >= 200) return;
+            setTimeout(tick, 100);
+        })();
+    }
+
     if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', function () { mount(); });
+        document.addEventListener('DOMContentLoaded', start);
     } else {
-        mount();
+        start();
     }
 })();

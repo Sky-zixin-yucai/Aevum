@@ -12,6 +12,11 @@
     color: var(--co-text);
 }
 
+#win-coop .window-header,
+#win-coop .window-header .title {
+    color: #2b2b38;
+}
+
 #win-coop .window-body {
     display: flex;
     flex-direction: column;
