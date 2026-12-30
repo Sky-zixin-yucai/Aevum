@@ -147,6 +147,10 @@
     padding-right: 16px;
 }
 
+#win-coop #co-code .co-tx {
+    color: var(--co-text);
+}
+
 #win-coop #co-editor-wrap {
     position: relative;
     flex: 1;
